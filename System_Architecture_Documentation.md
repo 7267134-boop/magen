@@ -1,93 +1,94 @@
-# מגן (Magen) - תיעוד ארכיטקטוני הנדסי מקיף למערך הגנת הרשת והסינון (Core & Watchdog)
+# Magen System - Comprehensive Architecture & Engineering Documentation
 
-**תאריך יצירה:** 26 לפברואר 2026
-**מטרה:** מסמך זה מוכנס לפרויקט כדי להוות בסיס היסטורי, הנדסי וארכיטקטוני לכל צוות שימשיך את העבודה על מערכת הסינון "מגן", ומטרתו להסביר לפרטי פרטים את ליבת המערכת וכל השלבים שמרכיבים אותה כרגע.
+**Date:** February 26, 2026
 
----
-
-## 1. תקציר המערכת (System Overview)
-
-פרויקט הליבה של "מגן" מחולק למספר תהליכים ומנועים שנועדו לפקח, לחטוף ולהזרים מחדש תעבורת רשת של משתמש קצה (Windows), מבלי אפשרות למשתמש רמות אדמין לעקוף, למחוק או לסגור את המערכת. מערכת הליבה אינה מבצעת את סיווג ה-AI בעצמה אלא משמשת כ"צנרת קשיחה" לתפיסת המידע (HTML, DNS) ולשליטתו.
-
-### עקרונות ברזל של הארכיטקטורה
-
-1. **הפרדת רשויות (Separation of Concerns):** הליבה נטו שואבת תעבורה, הפרוקסי פותח תעבורה, ה-AI מנתח תעבורה.
-2. **Fail-Closed Security (אבטחת קריסה-סגורה):** אם הרכיב קורס - האינטרנט של המשתמש קורס יחד איתו (ננעל). שום בייט לא יוצא לאינטרנט ללא אישור והסכמת המערכת.
-3. **Survivability (שרידות מירבית):** שימוש ב-IPC, WMI וכלבי שמירה כך שהתהליכים שומרים אחד על חיי השני.
+**Purpose:** This document is embedded within the project to serve as the historical, engineering, and architectural baseline for any development team participating in the "Magen" filtering ecosystem. Its purpose is to explain in meticulous detail the core system and all the development phases that currently construct it.
 
 ---
 
-## 2. מבנה השירותים (Service Topology)
+## 1. System Overview
 
-המערכת בנויה כעת כשני שירותי חלונות (Windows Services) הנרשמים במערכת ההפעלה, מופעלים ברקע ורצים כ-`LocalSystem` (או `SYSTEM` רמת אבטחה הגבוהה ביותר).
+The core project of "Magen" is divided into multiple processes and engines designed to monitor, intercept, and reroute the network traffic of an end-user (Windows environment) without granting administrative-level users the ability to bypass, delete, or terminate the system. The Core system does not perform AI classification itself; rather, it functions as a "Rigid Pipeline" for seizing data (HTML, DNS) and imposing absolute control.
 
-1. **`Magen.CoreService.exe`**: מוח הרשת. מכיל את הקשר לקרנל, דרייבר היירוט, הפרוקסי הפנימי ושרת ה-DNS הפנימי שלנו. הוא "המשאבה".
-2. **`Magen.WatchdogService.exe`**: כלב השמירה. שירות מזערי שהתפקיד היחיד שלו הוא להאזין לדופק של ה-CoreService ולהחזיר אותו לחיים באלימות ובמהירות אם הוא קרס משגיאה או נרצח בידי האקר/משתמש.
+### Immutable Architectural Principles
+
+1. **Separation of Concerns:** The Core strictly pumps traffic, the MITM Proxy decrypts traffic, and the external AI Analyzes traffic.
+2. **Fail-Closed Security:** If the Core component crashes, the user's internet connection collapses alongside it (Network Lockout). Not a single byte exits to the internet without explicit approval and system viability.
+3. **Survivability:** Implement IPC (Inter-Process Communication), WMI Event tracking, and lightweight watchdogs ensuring the distinct processes aggressively maintain each other's lifecycles.
 
 ---
 
-## 3. פירוט וסיכום שלבי הפיתוח להנדסת הליבה (Phases 1-7)
+## 2. Service Topology
 
-להלן סקירה מקיפה של כל שורת קוד, רכיב ולוגיקה ששולבו בשלבי הליבה של הפרויקט.
+The system is currently built as two background Windows Services registered within the Operating System, running silently as `LocalSystem` (or `SYSTEM`—the highest security ring).
+
+1. **`Magen.CoreService.exe`**: The Network Brain. Interacts with the kernel, hosts the interceptor driver, the internal proxy, and our internal DNS Sinkhole server. This is the "Pump."
+2. **`Magen.WatchdogService.exe`**: The Guardian. A microscopic service whose singular purpose is to listen to the CoreService heartbeat and resurrect it violently and immediately if it crashes via exception or is assassinated by an attacker/user.
+
+---
+
+## 3. Engineering Phases Breakdown (Phases 1-7)
+
+Below is a comprehensive overview of every code segment, component, and logic incorporated during the Core development phases.
 
 ### Phase 1: Fail-Closed Network Lockdown (WFP)
 
-כדי לייצר מצב של "Fail-Closed", השתמשנו במנגנון חלונות המובנה – Windows Filtering Platform (WFP).
+To establish a "Fail-Closed" state, we leveraged the native Windows Filtering Platform (WFP) engine.
 
-* **מנגנון הפעולה:** רשמנו כללים (Filters) של `FWPM_FILTER_FLAG_BOOTTIME` ו-`FWPM_FILTER_FLAG_PERSISTENT` בדרגות עדיפות קריטיות ש*חוסמים הכל*. כלומר, בזמן שמערכת ההפעלה עולה (עוד לפני שיש אינטרנט או שירות שלנו פועל במשתמש עצמו), הדרייבר בקרנל של מיקרוסופט זורק כל חבילת רשת.
-* **ההזרקה:** כאשר ה-`Magen.CoreService` מתייצב (דרך `WfpManager.cs`), הוא יוצר *סשן דינמי* משלו, ומזריק בו סדרת כללי *Permit* (אישור) בעלי עדיפות גבוהה יותר.
-* **הקרסה:** אם השירות שלנו נופל, עף, או התהליך מת, הסשן הדינמי נמחק אוטומטית על ידי הקרנל. כללי ה-Permit נמחקים, וכללי החסימה הראשוניים חוזרים לשלוט - האינטרנט נחתך מיד.
+* **Mechanism of Action:** We registered critical priority filter blocks (`FWPM_FILTER_FLAG_BOOTTIME` and `FWPM_FILTER_FLAG_PERSISTENT`). Consequently, during Operating System boot initialization (before the user logs in or Magen even starts), the Microsoft kernel driver discards all network packets.
+* **The Injection:** When `Magen.CoreService` stabilizes (via `WfpManager.cs`), it instances its own *Dynamic Session* and injects an array of *Permit* rules wielding higher authoritative weight.
+* **The Collapse:** If our service drops, throws an exception, or the execution halts, the dynamic session is purged automatically by the kernel. Permit rules evaporate, and the baseline block rules assume dominion, severing internet connectivity instantaneously.
 
-### Phase 2: מנוע יירוט הרשת ומתאם התהליכים (WinDivert & PID Correlation)
+### Phase 2: Network Interception Engine & Process Correlator (WinDivert & PID Correlation)
 
-יצרנו שכבה ב-`NetworkInterceptor.cs` שמשתמשת בספריית WinDivert כדי לרדת ממשק כבל הרשת ולהוציא חבילות מידע מתוך מערכת ההפעלה לפני שהן בכלל נשלחות.
+We established a layer within `NetworkInterceptor.cs` utilizing the WinDivert library to descend to the network adapter abstraction and extract data packets before they are emitted physically.
 
-* ברמת Socket (`ContextInterceptor.cs`): כל פעם שאפליקציה פותחת סוקט, אנחנו רושמים את מקור וכתובת היעד (ה-5 Tuple: Src IP, Dst IP, Src Port, Dst Port, Protocol) ומתאימים לו את מזהה התהליך (PID) שיצר אותו.
-* מאגר התאמות מתקדם (`ProcessCorrelationTable.cs`): שומר בקאש במבנה של `ConcurrentDictionary` את הנתונים כדי לדעת בשניה נתונה איזו חבילת קוד שייכת למי.
+* **Socket Level (`ContextInterceptor.cs`)**: Each time an application opens a socket, we record the destination and source addresses (The 5-Tuple: Src IP, Dst IP, Src Port, Dst Port, Protocol) and match it to the originating Process ID (PID).
+* **Advanced Match Caching (`ProcessCorrelationTable.cs`)**: Retains state data within a highly optimized `ConcurrentDictionary` to instantly map circulating network packets to their executing applications.
 
-### Phase 3: הפרוקסי השקוף (Transparent Proxy & SSL Termination)
+### Phase 3: The Transparent Proxy (SSL Termination)
 
-התעבורה חסומה מעל ה-WFP אבל המשתמש חייב לגלוש.
-בתוך ה-`ProxyManager.cs` הטמענו מנוע פרוקסי מסוג MITM (Man in the Middle) מבוסס (Titanium Web Proxy).
+Traffic is unblocked above WFP, but filtering necessitates deep packet inspection (DPI).
+We integrated a MITM (Man in the Middle) proxy engine based on Titanium Web Proxy located in `ProxyManager.cs`.
 
-* ה-`ProxyRouter.cs` (מנתב ההסטות) מזהה במנוע היירוט מ-Phase 2 אם החבילה היא בקשה לפורט 80/443 (HTTP/S), חוטף אותה (Mutate), מחליף מהר את הכתובת היעד ל-`127.0.0.1` בפורט `8080` שלנו, ומחשב את ה-Checksum של התעבורה מחדש ומחזיר לקרנל. הדפדפן ממשיך לחשוב שהוא מקבל שירות מהאינטרנט.
-* הפרוקסי פותח את הצפנת ה-SSL/TLS, קורא את ה-HTML שחוזר מהאתר, ושומר עליו עד לקבלת החלטה ממנוע ה-AI (הכנה לקראת מערכי הסינון הבאים).
+* The **`ProxyRouter.cs`** (Routing Mutator) queries the Phase 2 interceptor to determine if a packet targets HTTP/S ports (80/443). If so, it Hijacks (Mutates) the packet, rapidly hot-swaps the destination IP to `127.0.0.1` and port to `8080`, recalculates the localized TCP/IPv4 Network Checksum, and re-injects it. The browser proceeds, unaware of the redirection.
+* The local Proxy unwraps the SSL/TLS encryption, reads the returning HTML payloads, and suspends them pending the future AI engine's verdict (Preparation for external filtering arrays).
 
-### Phase 4: ניהול עומסים, החריגות ושיפור ביצועים (Load Management)
+### Phase 4: Load Management, Exclusions & Performance Optimization
 
-מערכת סינון קוצרת רשת לא יכולה לבזבז זמן וזיכרון על שירותי חלונות ברקע בגלל מנוע ה-AI שעלול לקרוס.
+A robust network filtering pipeline cannot afford excessive RAM and processing latency overhead (which might trigger core collapse).
 
-* **סינון משכספי רקע (Session 0)**: ב-`ProcessAnalyzer.cs` השתמשנו בקריאות P/Invoke של Win32 API כדי לזהות אם לאפליקציה שפונה לאינטרנט יש חלון תצוגה מוגדר (UI). אם אין לה חלון גלוי (היא Headless כמו `svchost` או הוירוסים/עדכוני חלונות השקטיים), ה-`NetworkInterceptor` שמשייך את הבקשה אליה פשוט קובע Fast-Path שנוטש אותה מעל רשת הפרוקסי המכביד ונותן לה לעבור כרגיל. כך המערכת לא מסננת את העדכונים של Windows ע"י ה-AI ומורידה עומס נורת.
-* **החרגת קבצים גדולים ובינאריים**: בתוך `ProxyManager.cs`, מצאנו מתי השרת מחזיר קובץ (על ידי קריאת הכותרת `Content-Length > 15MB` או `Content-Type` בסגנון Video/ZIP). במקרה כזה אנחנו מפעילים את מה שידוע כ-"Stream Passthrough Mode" - מדלגים על פתיחת הנתונים ומעבירים אותם ישירות כדי לא לצרוך גיגה-בייטים של זכרון RAM כשהמשתמש מוריד קובץ וידאו ענק.
+* **Background Service Exclusion (Session 0)**: Inside `ProcessAnalyzer.cs`, we conduct Win32 API `P/Invoke` calls to deduce if an application requesting internet access owns a visible window (UI). If it possesses no GUI (Headless procedures like `svchost.exe` or silent Windows Updates), the `NetworkInterceptor` dictates a **Fast-Path**, bypassing the MITM SSL decryption completely and permitting native transit. This shields the engine from processing gigabytes of OS updates with AI classifiers.
+* **Large File & Binary Exclusions**: Inside `ProxyManager.cs`, we query returning server headers (`Content-Length > 15MB` or specific Video/ZIP `Content-Types`). Upon detection, we trigger the "Stream Passthrough Mode", evading payload string-conversion and piping raw bytes directly back to the browser, preempting total memory exhaustion during expansive downloads.
 
-### Phase 5: השלב ההתקפי ושרידות המערכת (Survivability & SDDL Shielding)
+### Phase 5: Active Defense Mechanisms (Survivability & SDDL Shielding)
 
-כאן דאגנו שהאקרים, משתמשים "שובבים", או תוכנות נגד-נוזקות יתקשו במיוחד להרוס לנו את המערכת.
+This phase ensured that hackers, inquisitive users, or misconfigured anti-malware suites face extreme friction when attempting to dismantle the filtering network.
 
-1. **מנגנון Heartbeat IPC**: שירות הליבה שלנו שולח חבילות חיים (Ping) דרך Named Pipes ב-`HeartbeatEmitter.cs` ל-`Magen.WatchdogService`. אם השעון של כלב השמירה לא מקבל זיהוי למעלה מחצי שנייה מתחיל טיימר דריכות. אחרי 2 שניות בלי דופק - כלב השמירה מבצע `Process Kill` למנוע ומחזיר אותו דרך מנהל השירותים של חלונות להתנעת אש.
-2. **מוניטור קריסות פתוח עם WMI**: כדי לזרז עניינים וגם לפקח בכיוון השני (שירות המקור יתניע את הפעולה אם הורגים חלקים אחרים במערכת), רשמנו הודעות מערכת בסיסיות למערכת חלונות (`WmiProcessMonitor.cs`). פילטר ה-`Win32_ProcessStopTrace` מתריע באלפית השניה שמזהה (השגת רצח של PID רשום שלנו) קרה, מהירות תגובה מיידית לחידוש אבטחה ושירות.
-3. **שיקוי הרשאות (SDDL Injector)**: פנינו בהמשך API של מערכות ההפעלה (`SecurityDescriptorHelper.cs`) והזרקנו את הכלל המחמיר `D:(D;;WPDTDC;;;BA)` שיצר צורת אובייקט DACL חסומה לחלוטין. גם מי שמריץ כרגע CMD כמנהל מורשה של המחשב (Administrator) ויקליד Sc stop MagenCore יקבל את הודעת השגיאה "Access Denied".
+1. **Heartbeat IPC Mechanism**: The Core Service transmits lifepulses (Pings) via Named Pipes (`HeartbeatEmitter.cs`) to `Magen.WatchdogService`. If the watchdog's clock registers a 2-second heartbeat absence, it initiates a hard `Process Kill` sequence to the engine trace and invokes the Windows Service Manager to ignite a restart.
+2. **WMI Open-Crash Monitor**: To guarantee immediate mutual recovery functionality, we subscribe to base system metrics (`WmiProcessMonitor.cs`). A `Win32_ProcessStopTrace` WMI filter flags immediately if the complementary service PID is assassinated, resulting in millisecond-response restorations of the defensive suite.
+3. **Privilege Evaporation (SDDL Injector)**: We invoke the Windows OS Security API (`SecurityDescriptorHelper.cs`) and inject the draconian rule `D:(D;;WPDTDC;;;BA)` to yield an absolute locked Discretionary Access Control List (DACL) object. Even if manipulating a native CMD terminal as the system `Administrator`, typing `sc stop MagenCore` responds violently with an `Access Denied` status.
 
-### Phase 6: מניעת עקיפות מודרניות ומצבי שגיאות בקוד
+### Phase 6: Modern Protocol Evasion & Error Confinement
 
-1. **מגני פרוטוקול QUIC (UDP 443 Block)**: דפדפנים מודרניים (דוגמת Chrome) גולשים מעל UDP שקשה בהרבה לשקף ולפענח בעבור AI. ב-`NetworkInterceptor.cs` עצרנו מיד כל חבילה מסוג UDP שהיעד/מקור קורא ל-443 והפלנו אותה. הדפדפנים מבחינתם קורסים לכישלון תוך מילי-שניות ועוברים באלגנטיות לאבטח עם TCP הרגיל והבטוח אותו אנו מפענחים.
-2. **אכיפה קשיחה של Fail-Closed התרסקויות תוכנות**: עטפנו בצורה תקינה את שורות הליבה הקוראות את הכותרות בעזרת שגיאה `Try..Catch`. אם יש חוסר שוויון מתמטי בקוד (זיכרון לא מוקצה וכו'), הקוד שובר את התהליך אך מוודא שהחבילה לעולם לא משתחררת החוצה ללא רשות, מה שגורם להישארות מצב "חסום" מול קריסה פתוחה ומזלגת רשת שה-WFP לא פקס.
-3. **מונע תקשורות WebSockets**: סידרנו תיעוד והפיכתו לקוד בתוך מנגנון הפרוקסי לצד שימוש ושליטה עתידי בפענוח צינורות האלו.
+1. **QUIC Deflection (UDP 443 Block)**: Modern browsers (like Google Chrome) construct pipelines over HTTP/3 (QUIC/UDP), notoriously difficult to decrypt implicitly. Within `NetworkInterceptor.cs`, we locate outbound UDP packets to port 443 and intentionally DROP them. Browsers interpret this as native UDP exhaustion and elegantly fallback to the older, secure, sniffable TCP protocols.
+2. **Absolute Fail-Closed Coding**: We encase crucial packet evaluation logic segments within stringent `try...catch` loops. If mathematical incongruence occurs (e.g., failed buffer allocation), the code halts the sequence. Crucially, the packet is NEVER re-injected back to the adapter upon exception—resulting in a localized network request block rather than a catastrophic "Crash Open" state.
+3. **WebSocket Observation**: Implemented the scaffolding and internal classifications inside the proxy module for future WebSocket interception/terminations, resolving asynchronous stream evasion.
 
-### Phase 7: רשת ה-DNS הלא עקיפה (Persistent DNS Interception & Sinkholing)
+### Phase 7: Persistent DNS Interception (Sinkholing)
 
-כאשר המשתמש מרכך את יכולת הסינון שלנו על ידי החלפת כרטיס הרשת לשרת פרטי (דוגמת גוגל - 8.8.8.8).
+Safeguards against end-users overriding AI filtering abilities by arbitrarily changing network adapter DNS entries (e.g., manually routing to Google `8.8.8.8`).
 
-* **הסטה (Mutation)**: במקום דרייבר, הלכנו דרך היירוט המודרני בחזרה לסבב הלכידה של פייז 2 והוספנו תוספת מהירה: כאשר אנו מזהים חבילת UDP לפורט 53 אנו מיירטים אותה ומשולחים אותה בחזרה ל-Localhost אצלנו מול פורט נבחר המיוצג כשרת עצמאי שרשמנו.
-* **תיבת Sinkhole מובנית (DnsProxyManager.cs)**: יצרנו שירות שרץ על המחשב (ללא תפיסת פורט 53 שמתנגש בחלונות בדר"כ, אלא פורט חלופי). הוא מחלץ מה-UDP את אובייקט ה-Domain שאותו המשתמש ביקש ברשת הפיזית.
-* אם הדומיין ברשימת "הכישלונות הקטלניים הקשיחים" ("adult, xxxx...") הוא יוצר חבילה משלו של החזר עמוס בקואורדינטות ברוטאליות אל `0.0.0.0` ומשחרר אותה לדפדפן של המשתמש. הדפדפן מחסל מיד את הקריאה במקום להמתין לענן. האתר לא עולה.
-* כל שאר התעבורה חולפת על פני המסננת וניתבת לרשת אמינה (1.1.1.1 חזרה לרשת חלונות בצורה חדה).
+* **Routing Mutation**: Bypassing complex driver construction, we augment the Phase 2 intercept loop: when outbound UDP traffic targeting Port 53 is observed, we capture it, and mutate the delivery coordinates specifically to our Localhost endpoint at a custom unprivileged port.
+* **Internal Sinkhole Engine (`DnsProxyManager.cs`)**: Constructed a localized engine that deconstructs the raw UDP format to isolate the requested Domain String.
+* If the domain inherently matches a secondary, hardcoded disaster-list (e.g., the AI service is offline but an adult site is hit), it artificially crafts a response packet stipulating the server's IP is `0.0.0.0` and releases it to the user. The browser natively terminates the request (DNS Block).
+* All secure traffic bypasses the sinkhole matrix and correctly forwards over external trusted pipelines (e.g., `1.1.1.1`), normalizing the experience.
 
-## 4. ארכיטקטורה עתידית לפיזור פעילויות
+---
 
-לאור השלבים הושלמים, נוצר מצע חזק לשירות Core שלעולם לא אמור לקרוס מחישובים, ולא אמור להתעסק ב"ממשק הפניות למשתמש וניהולו". השירות יעביר את המושכות בהמשך לשירותים קלים יותר ופנימיים המיועדים רק עבור שולחן העבודה של המשתמש והעיבוד שלו, הכל דרך כתיב רמת צינורות הפרוצדורלים שקריטיים בניהול ערוץ פנימי IPC מאובטח:
+## 4. Operational Architecture Segregation (Next Steps)
 
-1. בניית מנוע צלעות בינה מלאכותית לקבלת HTML מהפרוקסי של `Core`.
-2. שרת מותניים עבור אפליקציות WPF של Tray System שיעבירו אישורים לאדמיניסטרטור וסיסמאות דרך Named Pipes או gRPC בביטחה. מוטמע במקביל התיעוד ב-`api_integration.md`.
+With the baseline architecture stabilized, the Core Pipeline is engineered to mathematically avoid crashing under severe algorithmic calculations and is devoid of "User Experience" code-flow. Responsibilities now shift towards lighter, localized application structures utilizing the secured Inter-Process Pipelines (IPC):
 
-*סוף דוח סיכום מערכת.*
+1. **Analysis Edge (Magen.Analyzer)**: Bootstrapping an AI classification tier to securely acquire stripped HTML sequences from the `Core` proxy pipeline.
+2. **UI & Configuration Gateway**: Instantiating a Windows Presentation Foundation (WPF) Tray Application structure to negotiate Administrator passwords and clearance rules traversing natively across Named Pipes or secured gRPC endpoints *(Documented conceptually within `api_integration.md`)*.
