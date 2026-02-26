@@ -1,0 +1,42 @@
+using Magen.CoreService;
+using Magen.CoreService.Wfp;
+using Magen.CoreService.Network;
+
+var builder = Host.CreateApplicationBuilder(args);
+
+builder.Services.AddWindowsService(options =>
+{
+    options.ServiceName = "MagenCore";
+});
+
+builder.Services.AddSingleton<WfpManager>();
+
+// Phase 2: WinDivert Networking
+builder.Services.AddSingleton<ProcessCorrelationTable>();
+builder.Services.AddSingleton<ContextInterceptor>();
+builder.Services.AddSingleton<NetworkInterceptor>();
+builder.Services.AddSingleton<WinDivertManager>();
+
+// Phase 4: System Layer Analytics
+builder.Services.AddSingleton<Magen.CoreService.SystemLayer.ProcessAnalyzer>();
+
+// Phase 5: Survivability & SDDL
+builder.Services.AddSingleton<Magen.CoreService.SystemLayer.SecurityDescriptorHelper>();
+builder.Services.AddSingleton<Magen.CoreService.SystemLayer.HeartbeatEmitter>();
+builder.Services.AddSingleton(provider => 
+{
+    var logger = provider.GetRequiredService<ILogger<Magen.CoreService.SystemLayer.WmiProcessMonitor>>();
+    // The Core Service monitors the Watchdog
+    return new Magen.CoreService.SystemLayer.WmiProcessMonitor(logger, "MagenWatchdog.exe", "MagenWatchdog");
+});
+
+// Phase 3: Transparent Proxy
+builder.Services.AddSingleton<ProxyManager>();
+
+// Phase 7: DNS Sinkhole Proxy
+builder.Services.AddSingleton<DnsProxyManager>();
+
+builder.Services.AddHostedService<Worker>();
+
+var host = builder.Build();
+host.Run();

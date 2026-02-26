@@ -1,0 +1,70 @@
+namespace Magen.CoreService.Network;
+
+using System;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.Extensions.Logging;
+
+/// <summary>
+/// Orchestrates the dual-handle architecture of WinDivert.
+/// Manages the lifecycles of the Socket and Network interceptors cleanly.
+/// </summary>
+public class WinDivertManager : IDisposable
+{
+    private readonly ILogger<WinDivertManager> _logger;
+    private readonly ContextInterceptor _contextInterceptor;
+    private readonly NetworkInterceptor _networkInterceptor;
+    
+    private CancellationTokenSource? _cancellationTokenSource;
+    private Task? _contextTask;
+    private Task? _networkTask;
+
+    public WinDivertManager(
+        ILogger<WinDivertManager> logger, 
+        ContextInterceptor contextInterceptor, 
+        NetworkInterceptor networkInterceptor)
+    {
+        _logger = logger;
+        _contextInterceptor = contextInterceptor;
+        _networkInterceptor = networkInterceptor;
+    }
+
+    public void Start()
+    {
+        _logger.LogInformation("Starting WinDivert Manager Orchestrator...");
+        _cancellationTokenSource = new CancellationTokenSource();
+        CancellationToken token = _cancellationTokenSource.Token;
+
+        // Start Context interceptor first to ensure we map PIDs BEFORE we start blocking connections
+        _contextTask = Task.Run(() => _contextInterceptor.Start(token), token);
+        
+        // Give the socket layer a tiny fraction of a second to hook
+        Thread.Sleep(50);
+        
+        // Start Network interceptor
+        _networkTask = Task.Run(() => _networkInterceptor.Start(token), token);
+        
+        _logger.LogInformation("WinDivert Dual-Handle Architecture is now active.");
+    }
+
+    public void Stop()
+    {
+        if (_cancellationTokenSource != null && !_cancellationTokenSource.IsCancellationRequested)
+        {
+            _logger.LogInformation("Stopping WinDivert Manager Orchestrator...");
+            _cancellationTokenSource.Cancel();
+            
+            // Wait for threads to cleanly shut down their divert handles
+            if (_contextTask != null && _networkTask != null)
+            {
+                Task.WaitAll(new[] { _contextTask, _networkTask }, TimeSpan.FromSeconds(2));
+            }
+        }
+    }
+
+    public void Dispose()
+    {
+        Stop();
+        _cancellationTokenSource?.Dispose();
+    }
+}
