@@ -62,6 +62,6 @@ function RegisterForSafeMode {
 }
 
 Write-Host "Applying Phase 5 Shielding..."
-# LockFilesystem
+LockFilesystem
 RegisterForSafeMode
 Write-Host "Shielding Complete."

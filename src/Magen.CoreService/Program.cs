@@ -20,15 +20,18 @@ builder.Services.AddSingleton<WinDivertManager>();
 // Phase 4: System Layer Analytics
 builder.Services.AddSingleton<Magen.CoreService.SystemLayer.ProcessAnalyzer>();
 
-// Phase 5: Survivability & SDDL
-builder.Services.AddSingleton<Magen.CoreService.SystemLayer.SecurityDescriptorHelper>();
+// Phase 5: Survivability & SDDL (from Magen.Shared)
+builder.Services.AddSingleton<Magen.Shared.SystemLayer.SecurityDescriptorHelper>();
 builder.Services.AddSingleton<Magen.CoreService.SystemLayer.HeartbeatEmitter>();
 builder.Services.AddSingleton(provider => 
 {
-    var logger = provider.GetRequiredService<ILogger<Magen.CoreService.SystemLayer.WmiProcessMonitor>>();
+    var logger = provider.GetRequiredService<ILogger<Magen.Shared.SystemLayer.WmiProcessMonitor>>();
     // The Core Service monitors the Watchdog
-    return new Magen.CoreService.SystemLayer.WmiProcessMonitor(logger, "MagenWatchdog.exe", "MagenWatchdog");
+    return new Magen.Shared.SystemLayer.WmiProcessMonitor(logger, "MagenWatchdog.exe", "MagenWatchdog");
 });
+
+// Phase 6: IPC Command Listener (external commands, password-protected uninstall)
+builder.Services.AddSingleton<Magen.CoreService.SystemLayer.IpcCommandListener>();
 
 // Phase 3: Transparent Proxy
 builder.Services.AddSingleton<ProxyManager>();

@@ -1,4 +1,4 @@
-namespace Magen.CoreService.SystemLayer;
+namespace Magen.Shared.SystemLayer;
 
 using System;
 using System.Diagnostics;
@@ -6,8 +6,9 @@ using System.Management;
 using Microsoft.Extensions.Logging;
 
 /// <summary>
-/// Subscribes to WMI Win32_ProcessStopTrace events to instantly detect if the Watchdog is killed.
-/// This acts as the second layer of the Dual-Service architecture.
+/// Subscribes to WMI Win32_ProcessStopTrace events to instantly detect process termination.
+/// Used by both CoreService (watching Watchdog) and WatchdogService (watching Core)
+/// as the second layer of the Dual-Service survivability architecture.
 /// </summary>
 public class WmiProcessMonitor : IDisposable
 {
@@ -27,17 +28,17 @@ public class WmiProcessMonitor : IDisposable
     {
         try
         {
-            // Note: WMI tracing requires Administrative privileges
+            // WMI tracing requires Administrative privileges (SYSTEM account in production)
             string query = $"SELECT * FROM Win32_ProcessStopTrace WHERE ProcessName = '{_targetProcessName}'";
             _watcher = new ManagementEventWatcher(new WqlEventQuery(query));
             _watcher.EventArrived += OnProcessStopped;
             _watcher.Start();
             
-            _logger.LogInformation($"Started WMI monitoring for termination of {_targetProcessName}");
+            _logger.LogInformation("Started WMI monitoring for termination of {ProcessName}", _targetProcessName);
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, $"Failed to start WMI Process Monitor for {_targetProcessName}");
+            _logger.LogWarning(ex, "Failed to start WMI Process Monitor for {ProcessName}", _targetProcessName);
         }
     }
 
@@ -46,7 +47,8 @@ public class WmiProcessMonitor : IDisposable
         try
         {
             uint processId = (uint)e.NewEvent.Properties["ProcessID"].Value;
-            _logger.LogWarning($"CRITICAL: Monitored process '{_targetProcessName}' (PID {processId}) was terminated! Restarting it immediately.");
+            _logger.LogWarning("CRITICAL: Monitored process '{ProcessName}' (PID {Pid}) was terminated! Restarting immediately.",
+                _targetProcessName, processId);
             
             RestartTargetService();
         }
@@ -60,7 +62,6 @@ public class WmiProcessMonitor : IDisposable
     {
         try
         {
-            // Start via Windows Service Control Manager (SCM)
             var startInfo = new ProcessStartInfo
             {
                 FileName = "sc.exe",
@@ -69,11 +70,11 @@ public class WmiProcessMonitor : IDisposable
                 UseShellExecute = false
             };
             Process.Start(startInfo);
-            _logger.LogInformation($"Service start command issued for {_serviceToRestart}.");
+            _logger.LogInformation("Service start command issued for {Service}.", _serviceToRestart);
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, $"Failed to restart {_serviceToRestart} service.");
+            _logger.LogError(ex, "Failed to restart {Service} service.", _serviceToRestart);
         }
     }
 

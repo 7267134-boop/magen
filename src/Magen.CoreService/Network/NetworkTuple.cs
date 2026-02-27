@@ -38,20 +38,8 @@ public readonly struct NetworkTuple : IEquatable<NetworkTuple>
 
     public override bool Equals(object? obj) => obj is NetworkTuple other && Equals(other);
 
-    public override int GetHashCode()
-    {
-        // unchecked allows safe overflow
-        unchecked
-        {
-            int hash = 17;
-            hash = hash * 31 + SourceAddress.GetHashCode();
-            hash = hash * 31 + DestinationAddress.GetHashCode();
-            hash = hash * 31 + SourcePort.GetHashCode();
-            hash = hash * 31 + DestinationPort.GetHashCode();
-            hash = hash * 31 + Protocol.GetHashCode();
-            return hash;
-        }
-    }
+    public override int GetHashCode() =>
+        HashCode.Combine(SourceAddress, DestinationAddress, SourcePort, DestinationPort, Protocol);
 
     public override string ToString()
     {

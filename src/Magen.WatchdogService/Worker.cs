@@ -14,17 +14,13 @@ public class Worker : BackgroundService
     private const string PipeName = "MagenHeartbeatPipe";
     private readonly TimeSpan _heartbeatTimeout = TimeSpan.FromSeconds(2);
     
-    // We instantiate the same Wmi class, but tell it to monitor the **Core** process
-    private readonly Magen.CoreService.SystemLayer.WmiProcessMonitor _wmiMonitor;
+    // Injected via DI — monitors the Core process for termination (Phase 5)
+    private readonly Magen.Shared.SystemLayer.WmiProcessMonitor _wmiMonitor;
 
-    public Worker(ILogger<Worker> logger)
+    public Worker(ILogger<Worker> logger, Magen.Shared.SystemLayer.WmiProcessMonitor wmiMonitor)
     {
         _logger = logger;
-        
-        // Setup WMI to monitor the Core process
-        var factory = LoggerFactory.Create(builder => builder.AddConsole());
-        var wmiLogger = factory.CreateLogger<Magen.CoreService.SystemLayer.WmiProcessMonitor>();
-        _wmiMonitor = new Magen.CoreService.SystemLayer.WmiProcessMonitor(wmiLogger, "MagenCore.exe", "MagenCore");
+        _wmiMonitor = wmiMonitor;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)

@@ -9,6 +9,7 @@ using Magen.CoreService.Wfp;
 using Magen.CoreService.Network;
 using Magen.CoreService.Proxy;
 using Magen.CoreService.SystemLayer;
+using Magen.Shared.SystemLayer;
 
 public class Worker : BackgroundService
 {
@@ -20,6 +21,7 @@ public class Worker : BackgroundService
     private readonly SecurityDescriptorHelper _securityHelper;
     private readonly HeartbeatEmitter _heartbeatEmitter;
     private readonly WmiProcessMonitor _wmiProcessMonitor;
+    private readonly IpcCommandListener _ipcCommandListener;
 
     public Worker(
         ILogger<Worker> logger, 
@@ -29,7 +31,8 @@ public class Worker : BackgroundService
         DnsProxyManager dnsProxyManager,
         SecurityDescriptorHelper securityHelper,
         HeartbeatEmitter heartbeatEmitter,
-        WmiProcessMonitor wmiProcessMonitor)
+        WmiProcessMonitor wmiProcessMonitor,
+        IpcCommandListener ipcCommandListener)
     {
         _logger = logger;
         _wfpManager = wfpManager;
@@ -39,6 +42,7 @@ public class Worker : BackgroundService
         _securityHelper = securityHelper;
         _heartbeatEmitter = heartbeatEmitter;
         _wmiProcessMonitor = wmiProcessMonitor;
+        _ipcCommandListener = ipcCommandListener;
     }
 
     protected override Task ExecuteAsync(CancellationToken stoppingToken)
@@ -47,11 +51,12 @@ public class Worker : BackgroundService
         
         try
         {
-            // Phase 5: Harden Service SDDL early
+            // Phase 5: Harden BOTH Service SDDL entries early
             // Only works if the service is actually installed and running as a service, not in debug/console mode.
             if (!Environment.UserInteractive)
             {
                 _securityHelper.HardenServiceSecurity("MagenCore");
+                _securityHelper.HardenServiceSecurity("MagenWatchdog");
             }
 
             // Phase 5: Start IPC Heartbeat to Watchdog
@@ -59,6 +64,9 @@ public class Worker : BackgroundService
             
             // Phase 5: Start WMI Monitor to watch the Watchdog
             _wmiProcessMonitor.Start();
+
+            // Phase 6: Start IPC Command Listener (external commands, uninstall)
+            _ipcCommandListener.Start(stoppingToken);
 
             // Phase 1: Fail-Closed WFP logic
             _wfpManager.Initialize();
@@ -89,7 +97,8 @@ public class Worker : BackgroundService
     {
         _logger.LogInformation("Magen Core Service stopping.");
         
-        // Phase 5 cleanup
+        // Phase 5+6 cleanup
+        _ipcCommandListener.Dispose();
         _wmiProcessMonitor.Stop();
         _heartbeatEmitter.Dispose();
 

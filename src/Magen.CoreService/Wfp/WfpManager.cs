@@ -1,21 +1,32 @@
 namespace Magen.CoreService.Wfp;
 
 using System;
-using System.Runtime.InteropServices;
 using Microsoft.Extensions.Logging;
 
+/// <summary>
+/// Manages the WFP (Windows Filtering Platform) engine sessions and filter lifecycle.
+///
+/// Architecture: Fail-Closed via dual-session strategy:
+///   - Persistent session: owns BLOCK filters with deterministic GUIDs (survive reboot)
+///   - Dynamic session: owns PERMIT filters (auto-deleted when handle is closed/leaked)
+///
+/// Net effect: internet only works while this service is alive. Service death = instant lockdown.
+/// </summary>
 public class WfpManager : IDisposable
 {
     private readonly ILogger<WfpManager> _logger;
-    private IntPtr _persistentEngine = IntPtr.Zero;
-    private IntPtr _dynamicEngine = IntPtr.Zero;
-    
-    private ulong _v4BlockId = 0;
-    private ulong _v6BlockId = 0;
-    private ulong _v4PermitId = 0;
-    private ulong _v6PermitId = 0;
+    private WfpNative.WfpEngineHandle? _persistentEngine;
+    private WfpNative.WfpEngineHandle? _dynamicEngine;
+    private bool _isDisposed;
 
-    private static readonly Guid MAGEN_SUBLAYER_GUID = new Guid("ab3e9f4d-1111-4444-8888-000000000000");
+    // Deterministic GUIDs ensure idempotent filter registration.
+    // FwpmFilterAdd0 returns FWP_E_ALREADY_EXISTS (0x8032001A) if the filter is already present,
+    // preventing duplicate accumulation across restarts.
+    private static readonly Guid MAGEN_SUBLAYER_GUID = new("ab3e9f4d-1111-4444-8888-000000000000");
+    private static readonly Guid MAGEN_BLOCK_V4_GUID = new("ab3e9f4d-2222-4444-8888-000000000001");
+    private static readonly Guid MAGEN_BLOCK_V6_GUID = new("ab3e9f4d-2222-4444-8888-000000000002");
+
+    private const uint FWP_E_ALREADY_EXISTS = 0x8032001A;
 
     public WfpManager(ILogger<WfpManager> logger)
     {
@@ -25,118 +36,169 @@ public class WfpManager : IDisposable
     public void Initialize()
     {
         _logger.LogInformation("Initializing WFP Manager...");
-        
-        // 1. Open persistent engine session
-        uint status = WfpNative.FwpmEngineOpen0(null, WfpNative.RPC_C_AUTHN_WINNT, IntPtr.Zero, IntPtr.Zero, out _persistentEngine);
-        if (status != 0) throw new Exception($"Failed to open persistent WFP engine: {status}");
 
-        // 2. Open dynamic engine session
-        WfpNative.FWPM_SESSION0 dynamicSession = new WfpNative.FWPM_SESSION0 { flags = WfpNative.FWPM_SESSION_FLAG_DYNAMIC };
-        status = WfpNative.FwpmEngineOpen0(null, WfpNative.RPC_C_AUTHN_WINNT, IntPtr.Zero, ref dynamicSession, out _dynamicEngine);
-        if (status != 0) throw new Exception($"Failed to open dynamic WFP engine: {status}");
+        // 1. Persistent engine (non-dynamic) — owns boot-time and persistent block filters
+        uint status = WfpNative.FwpmEngineOpen0(
+            null, WfpNative.RPC_C_AUTHN_WINNT, IntPtr.Zero, IntPtr.Zero, out var persistentHandle);
+        if (status != 0) throw new Exception($"Failed to open persistent WFP engine: 0x{status:X8}");
+        _persistentEngine = persistentHandle;
+
+        // 2. Dynamic engine — filters auto-deleted when SafeHandle is disposed/finalized
+        var dynamicSession = new WfpNative.FWPM_SESSION0 { flags = WfpNative.FWPM_SESSION_FLAG_DYNAMIC };
+        status = WfpNative.FwpmEngineOpen0(
+            null, WfpNative.RPC_C_AUTHN_WINNT, IntPtr.Zero, ref dynamicSession, out var dynamicHandle);
+        if (status != 0) throw new Exception($"Failed to open dynamic WFP engine: 0x{status:X8}");
+        _dynamicEngine = dynamicHandle;
 
         // 3. Ensure sublayer exists
-        AddSubLayer(_persistentEngine);
+        AddSubLayer();
 
-        // 4. Add persistent block filters
+        // 4. Persistent block filters (idempotent, wrapped in WFP transaction)
         AddPersistentBlockFilters();
 
-        // 5. Add dynamic permit filters
+        // 5. Dynamic permit filters (higher weight overrides block)
         AddDynamicPermitFilters();
-        
-        _logger.LogInformation("WFP initialization complete.");
+
+        _logger.LogInformation("WFP initialization complete. Fail-Closed architecture active.");
     }
 
-    private void AddSubLayer(IntPtr engine)
+    private void AddSubLayer()
     {
-        WfpNative.FWPM_SUBLAYER0 subLayer = new WfpNative.FWPM_SUBLAYER0
+        var subLayer = new WfpNative.FWPM_SUBLAYER0
         {
             subLayerKey = MAGEN_SUBLAYER_GUID,
-            displayData = new WfpNative.FWPM_DISPLAY_DATA0 { name = "Magen SubLayer", description = "Sublayer for Magen Filtering Core" },
-            weight = 0xFFFF // Highest weight
+            displayData = new WfpNative.FWPM_DISPLAY_DATA0
+            {
+                name = "Magen SubLayer",
+                description = "Sublayer for Magen Filtering Core"
+            },
+            weight = 0xFFFF
         };
 
-        uint status = WfpNative.FwpmSubLayerAdd0(engine, ref subLayer, IntPtr.Zero);
-        // Error 0x8032001A (FWP_E_ALREADY_EXISTS) is fine
-        if (status != 0 && status != 0x8032001A)
-        {
-            _logger.LogWarning($"FwpmSubLayerAdd0 returned {status}");
-        }
+        uint status = WfpNative.FwpmSubLayerAdd0(_persistentEngine!, ref subLayer, IntPtr.Zero);
+        if (status != 0 && status != FWP_E_ALREADY_EXISTS)
+            _logger.LogWarning("FwpmSubLayerAdd0 returned 0x{Status:X8}", status);
     }
 
     private void AddPersistentBlockFilters()
     {
-        WfpNative.FWPM_FILTER0 filterV4 = new WfpNative.FWPM_FILTER0
+        // Atomic insertion via WFP transaction
+        uint txnStatus = WfpNative.FwpmTransactionBegin0(_persistentEngine!, 0);
+        if (txnStatus != 0)
+            _logger.LogWarning("FwpmTransactionBegin0 failed: 0x{Status:X8}. Proceeding without transaction.", txnStatus);
+
+        bool committed = false;
+        try
         {
-            filterKey = Guid.NewGuid(),
-            displayData = new WfpNative.FWPM_DISPLAY_DATA0 { name = "Magen Fail-Closed Block V4", description = "Blocks all IPv4 outside of Magen" },
+            AddBlockFilter(WfpNative.FWPM_LAYER_ALE_AUTH_CONNECT_V4, MAGEN_BLOCK_V4_GUID, "V4");
+            AddBlockFilter(WfpNative.FWPM_LAYER_ALE_AUTH_CONNECT_V6, MAGEN_BLOCK_V6_GUID, "V6");
+
+            if (txnStatus == 0)
+            {
+                WfpNative.FwpmTransactionCommit0(_persistentEngine!);
+                committed = true;
+            }
+        }
+        finally
+        {
+            if (txnStatus == 0 && !committed)
+                WfpNative.FwpmTransactionAbort0(_persistentEngine!);
+        }
+    }
+
+    private void AddBlockFilter(Guid layerKey, Guid filterGuid, string label)
+    {
+        var filter = new WfpNative.FWPM_FILTER0
+        {
+            filterKey = filterGuid,
+            displayData = new WfpNative.FWPM_DISPLAY_DATA0
+            {
+                name = $"Magen Fail-Closed Block {label}",
+                description = $"Blocks all IP{label} outside of Magen"
+            },
             flags = WfpNative.FWPM_FILTER_FLAG_BOOTTIME | WfpNative.FWPM_FILTER_FLAG_PERSISTENT,
-            layerKey = WfpNative.FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+            layerKey = layerKey,
             subLayerKey = MAGEN_SUBLAYER_GUID,
-            weight = new WfpNative.FWP_VALUE0 { type = WfpNative.FWP_UINT8, value = 1 }, 
+            weight = new WfpNative.FWP_VALUE0 { type = WfpNative.FWP_UINT8, value = 1 },
             action = new WfpNative.FWPM_ACTION0 { type = WfpNative.FWP_ACTION_BLOCK }
         };
 
-        uint status = WfpNative.FwpmFilterAdd0(_persistentEngine, ref filterV4, IntPtr.Zero, out _v4BlockId);
-        if (status != 0 && status != 0x8032001A) _logger.LogError($"Failed to add V4 block filter: {status}");
-
-        WfpNative.FWPM_FILTER0 filterV6 = filterV4;
-        filterV6.filterKey = Guid.NewGuid();
-        filterV6.displayData.name = "Magen Fail-Closed Block V6";
-        filterV6.layerKey = WfpNative.FWPM_LAYER_ALE_AUTH_CONNECT_V6;
-        
-        status = WfpNative.FwpmFilterAdd0(_persistentEngine, ref filterV6, IntPtr.Zero, out _v6BlockId);
-        if (status != 0 && status != 0x8032001A) _logger.LogError($"Failed to add V6 block filter: {status}");
+        uint status = WfpNative.FwpmFilterAdd0(_persistentEngine!, ref filter, IntPtr.Zero, out _);
+        if (status == FWP_E_ALREADY_EXISTS)
+            _logger.LogInformation("{Label} block filter already exists (idempotent). OK.", label);
+        else if (status != 0)
+            _logger.LogError("Failed to add {Label} block filter: 0x{Status:X8}", label, status);
     }
 
     private void AddDynamicPermitFilters()
     {
-        WfpNative.FWPM_FILTER0 filterV4 = new WfpNative.FWPM_FILTER0
+        AddPermitFilter(WfpNative.FWPM_LAYER_ALE_AUTH_CONNECT_V4, "V4");
+        AddPermitFilter(WfpNative.FWPM_LAYER_ALE_AUTH_CONNECT_V6, "V6");
+    }
+
+    private void AddPermitFilter(Guid layerKey, string label)
+    {
+        var filter = new WfpNative.FWPM_FILTER0
         {
-            filterKey = Guid.NewGuid(),
-            displayData = new WfpNative.FWPM_DISPLAY_DATA0 { name = "Magen Dynamic Permit V4", description = "Permits IPv4 while service runs" },
-            flags = 0, // Dynamic
-            layerKey = WfpNative.FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+            filterKey = Guid.NewGuid(), // Random GUID — session-scoped, auto-deleted on crash
+            displayData = new WfpNative.FWPM_DISPLAY_DATA0
+            {
+                name = $"Magen Dynamic Permit {label}",
+                description = $"Permits IP{label} while service runs"
+            },
+            flags = 0,
+            layerKey = layerKey,
             subLayerKey = MAGEN_SUBLAYER_GUID,
-            weight = new WfpNative.FWP_VALUE0 { type = WfpNative.FWP_UINT8, value = 15 }, 
+            weight = new WfpNative.FWP_VALUE0 { type = WfpNative.FWP_UINT8, value = 15 },
             action = new WfpNative.FWPM_ACTION0 { type = WfpNative.FWP_ACTION_PERMIT }
         };
 
-        uint status = WfpNative.FwpmFilterAdd0(_dynamicEngine, ref filterV4, IntPtr.Zero, out _v4PermitId);
-        if (status != 0) _logger.LogError($"Failed to add V4 permit filter: {status}");
-
-        WfpNative.FWPM_FILTER0 filterV6 = filterV4;
-        filterV6.filterKey = Guid.NewGuid();
-        filterV6.displayData.name = "Magen Dynamic Permit V6";
-        filterV6.layerKey = WfpNative.FWPM_LAYER_ALE_AUTH_CONNECT_V6;
-        
-        status = WfpNative.FwpmFilterAdd0(_dynamicEngine, ref filterV6, IntPtr.Zero, out _v6PermitId);
-        if (status != 0) _logger.LogError($"Failed to add V6 permit filter: {status}");
+        uint status = WfpNative.FwpmFilterAdd0(_dynamicEngine!, ref filter, IntPtr.Zero, out _);
+        if (status != 0)
+            _logger.LogError("Failed to add {Label} permit filter: 0x{Status:X8}", label, status);
     }
 
+    /// <summary>
+    /// Removes persistent block filters by deterministic GUID.
+    /// Called ONLY during password-protected uninstallation (Phase 6).
+    /// Uses FwpmFilterDeleteByKey0 which works regardless of filter ID state.
+    /// </summary>
     public void CleanupPersistentFilters()
     {
-        if (_persistentEngine != IntPtr.Zero)
+        if (_isDisposed || _persistentEngine == null || _persistentEngine.IsInvalid)
         {
-            if (_v4BlockId != 0) WfpNative.FwpmFilterDeleteById0(_persistentEngine, _v4BlockId);
-            if (_v6BlockId != 0) WfpNative.FwpmFilterDeleteById0(_persistentEngine, _v6BlockId);
-            _v4BlockId = 0;
-            _v6BlockId = 0;
-            _logger.LogInformation("Cleaned up persistent Block filters. Internet access will be open now.");
+            _logger.LogWarning("CleanupPersistentFilters called on disposed or invalid engine. Skipping.");
+            return;
         }
+
+        Guid v4 = MAGEN_BLOCK_V4_GUID;
+        Guid v6 = MAGEN_BLOCK_V6_GUID;
+
+        uint status = WfpNative.FwpmFilterDeleteByKey0(_persistentEngine, ref v4);
+        if (status != 0)
+            _logger.LogWarning("Failed to delete V4 block filter by GUID: 0x{Status:X8}", status);
+
+        status = WfpNative.FwpmFilterDeleteByKey0(_persistentEngine, ref v6);
+        if (status != 0)
+            _logger.LogWarning("Failed to delete V6 block filter by GUID: 0x{Status:X8}", status);
+
+        _logger.LogInformation("Cleaned up persistent Block filters. Internet access will be open now.");
     }
 
+    /// <summary>
+    /// Closes engine sessions. Dynamic session closure causes OS to auto-delete PERMIT filters,
+    /// immediately reinstating the persistent BLOCK rules (Fail-Closed).
+    /// SafeHandle guarantees this happens even during unhandled exceptions.
+    /// </summary>
     public void Dispose()
     {
-        if (_dynamicEngine != IntPtr.Zero)
-        {
-            WfpNative.FwpmEngineClose0(_dynamicEngine);
-            _dynamicEngine = IntPtr.Zero;
-        }
-        if (_persistentEngine != IntPtr.Zero)
-        {
-            WfpNative.FwpmEngineClose0(_persistentEngine);
-            _persistentEngine = IntPtr.Zero;
-        }
+        if (_isDisposed) return;
+        _isDisposed = true;
+
+        _dynamicEngine?.Dispose();
+        _dynamicEngine = null;
+
+        _persistentEngine?.Dispose();
+        _persistentEngine = null;
     }
 }

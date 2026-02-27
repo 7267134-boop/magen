@@ -1,7 +1,8 @@
 namespace Magen.CoreService.Network;
 
 using System;
-using System.Net;
+using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
@@ -10,30 +11,56 @@ using Magen.CoreService.Proxy;
 
 /// <summary>
 /// Intercepts traffic at WINDIVERT_LAYER_NETWORK.
-/// Purpose: To capture actual network packets, correlate their 5-tuple against the ProcessCorrelationTable,
-/// log the PID mapping (Phase 2), and optionally re-inject them.
+/// Captures outbound packets for proxy routing and QUIC/DNS enforcement,
+/// and inbound packets from the local proxy for Reverse NAT restoration.
 /// </summary>
-public class NetworkInterceptor
+public class NetworkInterceptor : IDisposable
 {
     private readonly ILogger<NetworkInterceptor> _logger;
     private readonly ProcessCorrelationTable _correlationTable;
     private IntPtr _divertHandle = IntPtr.Zero;
 
+    /// <summary>
+    /// Reverse NAT table. Maps the browser's local socket identity to the original server endpoint.
+    /// Key = (SrcAddr, SrcPort, Protocol) — uniquely identifies the browser connection.
+    /// Value = (OriginalDstIp, OriginalDstPort) — the real server that was replaced by 127.0.0.1:8080.
+    ///
+    /// Using a full tuple key prevents collisions when ephemeral ports are reused
+    /// by different processes or across TIME_WAIT recycling.
+    /// </summary>
+    private readonly ConcurrentDictionary<NatKey, NatEntry> _reverseNatTable = new();
+
+    private const uint LocalhostIpNetworkOrder = 0x0100007F; // 127.0.0.1 in network byte order
+
+    /// <summary>
+    /// Identifies a browser socket for Reverse NAT lookup.
+    /// </summary>
+    private readonly record struct NatKey(uint SrcAddr, ushort SrcPort, byte Protocol);
+
+    /// <summary>
+    /// The original server endpoint that was replaced during outbound mutation.
+    /// </summary>
+    private readonly record struct NatEntry(uint OriginalDstIp, ushort OriginalDstPort, DateTime EstablishedAt);
+
+    private readonly Timer _reverseNatEvictionTimer;
+    private readonly TimeSpan _reverseNatTtl = TimeSpan.FromMinutes(5);
+
     public NetworkInterceptor(ILogger<NetworkInterceptor> logger, ProcessCorrelationTable correlationTable)
     {
         _logger = logger;
         _correlationTable = correlationTable;
+        
+        // Start periodic eviction timer for the Reverse NAT table
+        _reverseNatEvictionTimer = new Timer(EvictStaleReverseNat, null, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1));
     }
 
     public void Start(CancellationToken cancellationToken)
     {
-        // Intercept outbound TCP and UDP traffic (we will proxy HTTPS/DNS later)
-        // outbound meaning we catch it before it leaves the machine.
-        string filter = "outbound and (tcp or udp)";
-        
-        // WINDIVERT_LAYER_NETWORK = 0
-        // We do not use SNIFF here because in Phase 3 we will be modifying these packets 
-        // to route them to the local proxy. WinDivert blocks them until we re-inject.
+        // Intercept:
+        //   1. ALL outbound TCP and UDP traffic (for proxy routing, QUIC drop, DNS redirect)
+        //   2. Inbound TCP from local proxy port (for Reverse NAT — restore original server IP)
+        string filter = $"(outbound and (tcp or udp)) or (inbound and tcp.SrcPort == {ProxyManager.ProxyPort})";
+
         _divertHandle = WinDivert.WinDivertOpen(filter, WinDivertLayer.Network, 0, 0);
 
         if (_divertHandle == IntPtr.Zero || _divertHandle == new IntPtr(-1))
@@ -43,15 +70,11 @@ public class NetworkInterceptor
         }
 
         _logger.LogInformation("Network Interceptor (Network Layer) started successfully.");
-
-        // We launch a dedicated task to handle these packets. Because we are blocking traffic
-        // until we process it, this needs to be incredibly fast.
         Task.Run(() => CaptureLoop(cancellationToken), cancellationToken);
     }
 
     private unsafe void CaptureLoop(CancellationToken token)
     {
-        // Maximum IP packet size is 65535 bytes
         using var packetBuffer = new WinDivertBuffer();
 
         while (!token.IsCancellationRequested)
@@ -66,9 +89,7 @@ public class NetworkInterceptor
             catch (Exception ex)
             {
                 if (!token.IsCancellationRequested)
-                {
                     _logger.LogError(ex, "Error receiving packet in Network Layer.");
-                }
             }
         }
 
@@ -80,96 +101,137 @@ public class NetworkInterceptor
     {
         try
         {
-            // Parse the raw packet to extract IP and TCP/UDP headers
             WinDivertParseResult parseResult = WinDivert.WinDivertHelperParsePacket(buffer, readLen);
 
-            if (parseResult.IPv4Header != null)
+            if (parseResult.IPv4Header == null)
             {
-                byte protocol = parseResult.IPv4Header->Protocol;
-                uint srcAddress = parseResult.IPv4Header->SrcAddr;
-                uint dstAddress = parseResult.IPv4Header->DstAddr;
-                
-                ushort srcPort = 0;
-                ushort dstPort = 0;
+                ReinjectPacket(buffer, readLen, ref addr);
+                return;
+            }
 
-                if (parseResult.TcpHeader != null)
+            byte protocol = parseResult.IPv4Header->Protocol;
+            uint srcAddress = parseResult.IPv4Header->SrcAddr;
+            uint dstAddress = parseResult.IPv4Header->DstAddr;
+
+            ushort srcPort = 0;
+            ushort dstPort = 0;
+
+            if (parseResult.TcpHeader != null)
+            {
+                srcPort = parseResult.TcpHeader->SrcPort;
+                dstPort = parseResult.TcpHeader->DstPort;
+            }
+            else if (parseResult.UdpHeader != null)
+            {
+                srcPort = parseResult.UdpHeader->SrcPort;
+                dstPort = parseResult.UdpHeader->DstPort;
+            }
+
+            // ─── INBOUND PATH: Reverse NAT for proxy responses ───
+            if (srcAddress == LocalhostIpNetworkOrder && parseResult.TcpHeader != null)
+            {
+                var natKey = new NatKey(dstAddress, dstPort, protocol);
+                if (_reverseNatTable.TryGetValue(natKey, out var original))
                 {
-                    srcPort = parseResult.TcpHeader->SrcPort;
-                    dstPort = parseResult.TcpHeader->DstPort;
+                    ProxyRouter.MutateToClient(buffer, readLen, original.OriginalDstIp, original.OriginalDstPort);
+                    _logger.LogTrace("Reverse NAT: rewrote inbound proxy response for port {Port}.", dstPort);
                 }
-                else if (parseResult.UdpHeader != null)
+                ReinjectPacket(buffer, readLen, ref addr);
+                return;
+            }
+
+            // ─── OUTBOUND PATH ───
+            // Skip loopback traffic to avoid recursive proxy loops
+            if (srcAddress == LocalhostIpNetworkOrder || dstAddress == LocalhostIpNetworkOrder)
+            {
+                ReinjectPacket(buffer, readLen, ref addr);
+                return;
+            }
+
+            var tuple = new NetworkTuple(srcAddress, dstAddress, srcPort, dstPort, protocol);
+
+            // Phase 6: QUIC Kill — universally drop UDP port 443
+            if ((dstPort == 443 || srcPort == 443) && parseResult.UdpHeader != null)
+            {
+                _logger.LogTrace("Dropped QUIC (UDP {Port}) packet to force TCP fallback.", dstPort);
+                return; // DROP — do not reinject
+            }
+
+            // Phase 7: DNS Redirect — universally redirect port 53/853 to local DNS proxy
+            if (parseResult.UdpHeader != null && (dstPort == 53 || dstPort == 853))
+            {
+                _logger.LogTrace("Intercepted DNS query (UDP {Port}). Routing to internal DNS Sinkhole.", dstPort);
+                ProxyRouter.MutateUdpToProxy(buffer, readLen, DnsProxyManager.DnsProxyPort);
+                WinDivert.WinDivertHelperCalcChecksums(buffer, readLen, ref parseResult, 0);
+                ReinjectPacket(buffer, readLen, ref addr);
+                return;
+            }
+
+            // Phase 3 & 4: Process Correlation & Fast-Path
+            if (_correlationTable.TryGetProcessInfo(tuple, out uint pid, out bool isHeadless))
+            {
+                if (isHeadless)
                 {
-                    srcPort = parseResult.UdpHeader->SrcPort;
-                    dstPort = parseResult.UdpHeader->DstPort;
-                }
-
-                // Exclude loopback/localhost traffic to avoid recursive proxy loops
-                if (srcAddress == 0x7F000001 || dstAddress == 0x7F000001)
-                {
-                    ReinjectPacket(buffer, readLen, ref addr);
-                    return;
-                }
-
-                NetworkTuple tuple = new NetworkTuple(srcAddress, dstAddress, srcPort, dstPort, protocol);
-
-                // Phase 3 & 4: Process Correlation & Fast-Path
-                if (_correlationTable.TryGetProcessInfo(tuple, out uint pid, out bool isHeadless))
-                {
-                    if (isHeadless)
-                    {
-                        // Phase 4: Headless processes bypass HTTP Proxy
-                        _logger.LogTrace($"[NetworkInterceptor] Fast-Pathing OUTBOUND packet for HEADLESS PID: {pid}. Tuple: {tuple}");
-
-                        // Phase 6 & 7 applied to headless too (System DNS & QUIC limits)
-                        if (dstPort == 443 || srcPort == 443)
-                        {
-                            _logger.LogTrace($"[NetworkInterceptor] Dropped QUIC (UDP 443) packet to force TCP fallback.");
-                            return; // DROP
-                        }
-
-                        if (dstPort == 53) // Outbound DNS Query
-                        {
-                            _logger.LogTrace($"[NetworkInterceptor] Intercepted DNS Query (UDP 53). Routing to internal DNS Sinkhole.");
-                            ProxyRouter.MutateUdpToProxy(buffer, readLen, DnsProxyManager.DnsProxyPort);
-                            
-                            WinDivert.WinDivertHelperCalcChecksums(buffer, readLen, ref parseResult, 0);
-                            ReinjectPacket(buffer, readLen, ref addr);
-                            return;
-                        }
-                    }
-                    else
-                    {
-                        // UI-Visible process -> Route HTTP to Proxy
-                        _logger.LogTrace($"[NetworkInterceptor] Routing outbound packet for UI-Visible PID: {pid}. Tuple: {tuple} to Proxy.");
-                        
-                        // Let's filter TCP 443/80
-                        if (parseResult.TcpHeader != null && (dstPort == 443 || dstPort == 80))
-                        {
-                            ProxyRouter.MutateToProxy(buffer, readLen, ProxyManager.ProxyPort);
-                        }
-                    }
+                    _logger.LogTrace("Fast-pathing OUTBOUND for HEADLESS PID: {Pid}.", pid);
                 }
                 else
                 {
-                    // Unmapped traffic flows normally
-                    _logger.LogTrace($"Packet with NO PID mapping. Tuple: {tuple}");
+                    // UI-visible process → route HTTP/HTTPS to transparent proxy
+                    if (parseResult.TcpHeader != null && (dstPort == 443 || dstPort == 80))
+                    {
+                        _logger.LogTrace("Routing outbound for UI PID: {Pid} to Proxy.", pid);
+
+                        // Store original destination in Reverse NAT table before mutation
+                        var natKey = new NatKey(srcAddress, srcPort, protocol);
+                        _reverseNatTable[natKey] = new NatEntry(dstAddress, dstPort, DateTime.UtcNow);
+
+                        ProxyRouter.MutateToProxy(buffer, readLen, ProxyManager.ProxyPort);
+                    }
                 }
             }
+            else
+            {
+                _logger.LogTrace("Packet with NO PID mapping. Tuple: {Tuple}", tuple);
+            }
 
-            // Must re-inject the packet to resume network flow (potentially modified)
             ReinjectPacket(buffer, readLen, ref addr);
         }
         catch (Exception ex)
         {
-            // Phase 6: Application Error State (Fail-Closed)
-            // If anything goes wrong in calculation, we swallow the packet. It's better to break
-            // a single page load than allow an uninspected packet to reach the destination via crash-open.
-            _logger.LogError(ex, "[NetworkInterceptor] CRITICAL ERROR during packet logic. Packet DROPPED (Fail-Closed).");
+            // Phase 6: Fail-Closed — swallow the packet on any error
+            _logger.LogError(ex, "CRITICAL ERROR during packet logic. Packet DROPPED (Fail-Closed).");
         }
     }
-    
+
     private void ReinjectPacket(WinDivertBuffer buffer, uint readLen, ref WinDivertAddress addr)
     {
-        WinDivert.WinDivertSend(_divertHandle, buffer, readLen, ref addr, out uint writeLen);
+        WinDivert.WinDivertSend(_divertHandle, buffer, readLen, ref addr, out _);
+    }
+
+    private void EvictStaleReverseNat(object? state)
+    {
+        int evicted = 0;
+        DateTime cutoff = DateTime.UtcNow - _reverseNatTtl;
+        foreach (var kvp in _reverseNatTable)
+        {
+            if (kvp.Value.EstablishedAt < cutoff)
+            {
+                if (_reverseNatTable.TryRemove(kvp.Key, out _))
+                    evicted++;
+            }
+        }
+        if (evicted > 0)
+        {
+            _logger.LogDebug("Evicted {Count} stale entries from Reverse NAT table.", evicted);
+        }
+    }
+
+    /// <summary>
+    /// Disposes the eviction timer. Called by WinDivertManager during shutdown.
+    /// Ensures cleanup even if Start() was never invoked.
+    /// </summary>
+    public void Dispose()
+    {
+        _reverseNatEvictionTimer.Dispose();
     }
 }

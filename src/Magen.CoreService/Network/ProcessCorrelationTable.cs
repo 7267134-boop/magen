@@ -1,24 +1,32 @@
 namespace Magen.CoreService.Network;
 
 using System.Collections.Concurrent;
+using System.Threading;
 using Microsoft.Extensions.Logging;
 
 /// <summary>
 /// O(1) thread-safe high-speed lock-free dictionary for mapping NetworkTuples to Process IDs.
+/// Includes TTL-based eviction to prevent unbounded memory growth from stale connections.
 /// </summary>
-public class ProcessCorrelationTable
+public class ProcessCorrelationTable : IDisposable
 {
-    // C# tuple to store the PID and whether it was determined to be Headless
-    private readonly ConcurrentDictionary<NetworkTuple, (uint ProcessId, bool IsHeadless)> _table;
+    // C# tuple to store the PID, whether it was determined to be Headless, and when it was registered
+    private readonly ConcurrentDictionary<NetworkTuple, (uint ProcessId, bool IsHeadless, DateTime RegisteredAt)> _table;
     private readonly ILogger<ProcessCorrelationTable> _logger;
+    private readonly Timer _evictionTimer;
+    private readonly TimeSpan _entryTtl = TimeSpan.FromMinutes(5); // Entries expire after 5 minutes
+    private readonly TimeSpan _evictionInterval = TimeSpan.FromSeconds(60); // Run eviction every 60 seconds
 
     public ProcessCorrelationTable(ILogger<ProcessCorrelationTable> logger)
     {
         // Initialize with high concurrency level for performance
         int initialCapacity = 10000;
         int numProcs = Environment.ProcessorCount;
-        _table = new ConcurrentDictionary<NetworkTuple, (uint, bool)>(numProcs, initialCapacity);
+        _table = new ConcurrentDictionary<NetworkTuple, (uint, bool, DateTime)>(numProcs, initialCapacity);
         _logger = logger;
+        
+        // Start periodic eviction timer
+        _evictionTimer = new Timer(EvictStaleEntries, null, _evictionInterval, _evictionInterval);
     }
 
     /// <summary>
@@ -27,9 +35,9 @@ public class ProcessCorrelationTable
     /// </summary>
     public void RegisterProcess(NetworkTuple tuple, uint processId, bool isHeadless)
     {
-        // AddOrUpdate so we don't throw if a port is rapidly reused
-        _table.AddOrUpdate(tuple, (processId, isHeadless), (key, existingVal) => (processId, isHeadless));
-        _logger.LogTrace($"Registered tuple: {tuple} to PID: {processId} (Headless: {isHeadless})");
+        // ConcurrentDictionary indexer is thread-safe for simple set operations
+        _table[tuple] = (processId, isHeadless, DateTime.UtcNow);
+        _logger.LogTrace("Registered tuple: {Tuple} to PID: {Pid} (Headless: {IsHeadless})", tuple, processId, isHeadless);
     }
 
     /// <summary>
@@ -57,7 +65,37 @@ public class ProcessCorrelationTable
     {
         if (_table.TryRemove(tuple, out var info))
         {
-            _logger.LogTrace($"Unregistered tuple: {tuple} from PID: {info.ProcessId}");
+            _logger.LogTrace("Unregistered tuple: {Tuple} from PID: {Pid}", tuple, info.ProcessId);
         }
+    }
+
+    /// <summary>
+    /// Periodically removes entries older than _entryTtl to prevent memory leaks.
+    /// </summary>
+    private void EvictStaleEntries(object? state)
+    {
+        int evicted = 0;
+        DateTime cutoff = DateTime.UtcNow - _entryTtl;
+
+        foreach (var kvp in _table)
+        {
+            if (kvp.Value.RegisteredAt < cutoff)
+            {
+                if (_table.TryRemove(kvp.Key, out _))
+                {
+                    evicted++;
+                }
+            }
+        }
+
+        if (evicted > 0)
+        {
+            _logger.LogDebug("Evicted {Count} stale entries from ProcessCorrelationTable. Remaining: {Remaining}", evicted, _table.Count);
+        }
+    }
+
+    public void Dispose()
+    {
+        _evictionTimer.Dispose();
     }
 }

@@ -35,7 +35,7 @@ public class DnsProxyManager : IDisposable
         _udpListener = new UdpClient(new IPEndPoint(IPAddress.Loopback, DnsProxyPort));
         _listenerTask = Task.Run(() => ListenAsync(_cts.Token), _cts.Token);
         
-        _logger.LogInformation($"DNS Sinkhole Proxy started on 127.0.0.1:{DnsProxyPort}");
+        _logger.LogInformation("DNS Sinkhole Proxy started on 127.0.0.1:{Port}", DnsProxyPort);
     }
 
     private async Task ListenAsync(CancellationToken token)
@@ -66,27 +66,27 @@ public class DnsProxyManager : IDisposable
         try
         {
             string domain = ParseDnsDomain(queryBuffer);
-            _logger.LogTrace($"[DNS Request] Intercepted query for: {domain}");
+            _logger.LogTrace("[DNS Request] Intercepted query for: {Domain}", domain);
 
             // Hardcoded Fallback Blacklist Check (Sinkhole)
             if (domain.Contains("pornhub.com") || domain.Contains("xamster.com") || domain.Contains("adult"))
             {
-                _logger.LogWarning($"[DNS Sinkhole] BLOCKED query for: {domain}. Returning 0.0.0.0");
+                _logger.LogWarning("[DNS Sinkhole] BLOCKED query for: {Domain}. Returning 0.0.0.0", domain);
                 byte[] nxDomainResponse = CreateSinkholeResponse(queryBuffer);
                 await _udpListener!.SendAsync(nxDomainResponse, nxDomainResponse.Length, clientEndPoint);
                 return;
             }
 
-            // Forward to Upstream
+            // Forward to upstream DNS with async timeout
+            // (ReceiveTimeout only applies to synchronous calls — async ReceiveAsync ignores it)
             using var upstreamClient = new UdpClient();
-            upstreamClient.Client.ReceiveTimeout = 3000;
-            
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+            timeoutCts.CancelAfter(3000); // 3 seconds max wait for upstream
+
             await upstreamClient.SendAsync(queryBuffer, queryBuffer.Length, _upstreamDns);
-            
-            // Wait for upstream response
-            UdpReceiveResult upstreamResult = await upstreamClient.ReceiveAsync();
-            
-            // Send back to client
+            UdpReceiveResult upstreamResult = await upstreamClient.ReceiveAsync(timeoutCts.Token);
+
+            // Relay upstream response back to the original client
             await _udpListener!.SendAsync(upstreamResult.Buffer, upstreamResult.Buffer.Length, clientEndPoint);
         }
         catch (Exception ex)

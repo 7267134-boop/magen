@@ -31,7 +31,7 @@ public class ContextInterceptor
     public void Start(CancellationToken cancellationToken)
     {
         // Intercept all socket connect/bind events
-        string filter = "true"; // Match everything at the socket layer layer
+        string filter = "true"; // Match everything at the socket layer
         
         // WINDIVERT_LAYER_SOCKET = 2
         // WINDIVERT_FLAG_RECV_ONLY = 1 (we only need to read the events, no need to modify or block)
@@ -88,7 +88,8 @@ public class ContextInterceptor
         var socketAddr = addr.Socket;
         
         // Exclude loopback/localhost traffic to avoid recursive proxy loops
-        if (socketAddr.LocalAddr[0] == 0x7F000001 || socketAddr.RemoteAddr[0] == 0x7F000001)
+        // WinDivert socket layer uses network byte order: 127.0.0.1 = 0x0100007F
+        if (socketAddr.LocalAddr[0] == 0x0100007F || socketAddr.RemoteAddr[0] == 0x0100007F)
             return;
 
         NetworkTuple tuple = new NetworkTuple(
