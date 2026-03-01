@@ -11,7 +11,7 @@ A Windows kernel-level network filtering system built on WFP (Windows Filtering 
 
 ## Project Structure
 
-```
+```text
 Magen.sln
 ├── Magen.CoreService        — Network Brain (WFP, WinDivert, MITM proxy, DNS sinkhole, IPC)
 ├── Magen.WatchdogService    — Guardian (heartbeat monitor, process resurrection)
@@ -41,7 +41,12 @@ sc.exe start MagenWatchdog
 
 ## Architecture
 
-See [System Architecture Documentation](System_Architecture_Documentation.md) for full details, and [System Design Diagram](docs/system_design.md) for visual overview.
+See the `docs` folder for comprehensive documentation:
+
+- [System Architecture](docs/system_architecture_documentation.md) (Detailed engineering rationale for Phases 1-7)
+- [System Design Diagram](docs/system_design.md) (Visual Mermaid diagram)
+- [Project Files Overview](docs/project_files_overview.md) (High-level explanation of each project file)
+- [Functions Reference](docs/functions_reference.md) (Detailed breakdown of core methods across the system)
 
 ### Core Phases
 

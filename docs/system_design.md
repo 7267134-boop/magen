@@ -9,7 +9,7 @@ For comprehensive engineering documentation, see [`System_Architecture_Documenta
 
 ## Project Structure
 
-```
+```text
 Magen.sln
 ├── Magen.CoreService        (Network Brain — interception, proxy, WFP, IPC)
 ├── Magen.WatchdogService    (Guardian — heartbeat monitor, process resurrection)
