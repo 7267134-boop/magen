@@ -27,6 +27,7 @@ public class IpcCommandListener : IDisposable
     private readonly ILogger<IpcCommandListener> _logger;
     private readonly WfpManager _wfpManager;
     private readonly SecurityDescriptorHelper _securityHelper;
+    private readonly IHostApplicationLifetime _appLifetime;
     private CancellationTokenSource? _cts;
     private Task? _listenerTask;
 
@@ -40,11 +41,13 @@ public class IpcCommandListener : IDisposable
     public IpcCommandListener(
         ILogger<IpcCommandListener> logger,
         WfpManager wfpManager,
-        SecurityDescriptorHelper securityHelper)
+        SecurityDescriptorHelper securityHelper,
+        IHostApplicationLifetime appLifetime)
     {
         _logger = logger;
         _wfpManager = wfpManager;
         _securityHelper = securityHelper;
+        _appLifetime = appLifetime;
     }
 
     public void Start(CancellationToken parentToken)
@@ -156,12 +159,13 @@ public class IpcCommandListener : IDisposable
                 CreateNoWindow = true,
                 UseShellExecute = false
             };
-            System.Diagnostics.Process.Start(stopInfo);
+            using var stopProc = System.Diagnostics.Process.Start(stopInfo);
 
             await writer.WriteLineAsync("OK|UNINSTALL_COMPLETE");
             _logger.LogWarning("Uninstall sequence complete. Services can now be deleted.");
 
-            Environment.Exit(0);
+            // Gracefully stop the host — triggers Worker.StopAsync() for proper cleanup
+            _appLifetime.StopApplication();
         }
         catch (Exception ex)
         {

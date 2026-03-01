@@ -45,6 +45,8 @@ public static class ProxyRouter
 
         if (parseResult.IPv4Header != null && parseResult.TcpHeader != null)
         {
+            // originalServerIp/Port are already in network byte order (captured from the original packet header)
+            // so no ReverseEndianness is needed here, unlike MutateToProxy which converts host-order ports.
             parseResult.IPv4Header->SrcAddr = originalServerIp;
             parseResult.TcpHeader->SrcPort = originalServerPort;
             WinDivert.WinDivertHelperCalcChecksums(buffer, readLen, ref parseResult, 0);

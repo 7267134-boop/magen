@@ -162,7 +162,7 @@ public class NetworkInterceptor : IDisposable
             {
                 _logger.LogTrace("Intercepted DNS query (UDP {Port}). Routing to internal DNS Sinkhole.", dstPort);
                 ProxyRouter.MutateUdpToProxy(buffer, readLen, DnsProxyManager.DnsProxyPort);
-                WinDivert.WinDivertHelperCalcChecksums(buffer, readLen, ref parseResult, 0);
+                // Checksum is already recalculated inside MutateUdpToProxy — no need to recalculate here
                 ReinjectPacket(buffer, readLen, ref addr);
                 return;
             }
@@ -227,11 +227,18 @@ public class NetworkInterceptor : IDisposable
     }
 
     /// <summary>
-    /// Disposes the eviction timer. Called by WinDivertManager during shutdown.
+    /// Disposes the eviction timer and closes any open WinDivert handle.
+    /// Called by WinDivertManager during shutdown.
     /// Ensures cleanup even if Start() was never invoked.
     /// </summary>
     public void Dispose()
     {
         _reverseNatEvictionTimer.Dispose();
+
+        if (_divertHandle != IntPtr.Zero && _divertHandle != new IntPtr(-1))
+        {
+            WinDivert.WinDivertClose(_divertHandle);
+            _divertHandle = IntPtr.Zero;
+        }
     }
 }

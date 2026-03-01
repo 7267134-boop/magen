@@ -66,5 +66,7 @@ public class WinDivertManager : IDisposable
     {
         Stop();
         _cancellationTokenSource?.Dispose();
+        _contextInterceptor.Dispose();
+        _networkInterceptor.Dispose();
     }
 }

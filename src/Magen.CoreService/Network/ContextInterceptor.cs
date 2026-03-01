@@ -14,7 +14,7 @@ using Magen.CoreService.SystemLayer;
 /// Purpose: To associate a NetworkTuple (5-tuple) with the originating Process ID (PID).
 /// This runs highly efficiently without modifying traffic.
 /// </summary>
-public class ContextInterceptor
+public class ContextInterceptor : IDisposable
 {
     private readonly ILogger<ContextInterceptor> _logger;
     private readonly ProcessCorrelationTable _correlationTable;
@@ -109,6 +109,19 @@ public class ContextInterceptor
             bool isHeadless = !_processAnalyzer.HasVisibleWindow(pid);
             
             _correlationTable.RegisterProcess(tuple, pid, isHeadless);
+        }
+    }
+
+    /// <summary>
+    /// Closes the WinDivert handle if it was opened.
+    /// Ensures cleanup even if Start() was never invoked.
+    /// </summary>
+    public void Dispose()
+    {
+        if (_divertHandle != IntPtr.Zero && _divertHandle != new IntPtr(-1))
+        {
+            WinDivert.WinDivertClose(_divertHandle);
+            _divertHandle = IntPtr.Zero;
         }
     }
 }

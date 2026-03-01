@@ -23,7 +23,7 @@ Hosts the **Titanium Web Proxy** instance, actively terminating SSL connections 
 
 ### `DnsProxyManager.cs` -> Local Sinkhole & DNS Relay (Phase 7)
 
-A tightly written, zero-dependency, asynchronous UDP server listening specifically on `127.0.0.1:53353` for forged DNS requests routed from the WinDivert engine.
+A tightly written, asynchronous UDP server using only `System.Net.Sockets` (no external NuGet packages), listening specifically on `127.0.0.1:53353` for forged DNS requests routed from the WinDivert engine.
 
 * **`HandleQueryAsync(byte[], IPEndPoint, CancellationToken)`**: Receives raw UDP payload originating from any OS application seeking name resolution.
 * **`ParseDnsDomain(byte[] buffer)`**: Byte-shifts through the raw DNS Header framework to cleanly decode and extract the ASCII domain name string (e.g. `google.com`) requested.

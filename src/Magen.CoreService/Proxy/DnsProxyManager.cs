@@ -110,6 +110,9 @@ public class DnsProxyManager : IDisposable
             int length = buffer[position++];
             if (length == 0) break;
 
+            // Guard against malformed packets with label length exceeding buffer
+            if (position + length > buffer.Length) break;
+
             if (domain.Length > 0) domain.Append('.');
             
             domain.Append(Encoding.UTF8.GetString(buffer, position, length));

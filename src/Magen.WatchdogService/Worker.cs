@@ -84,7 +84,7 @@ public class Worker : BackgroundService
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _logger.LogWarning($"Pipe connection error: {ex.Message}");
+            _logger.LogWarning("Pipe connection error: {Message}", ex.Message);
         }
     }
 
@@ -96,7 +96,7 @@ public class Worker : BackgroundService
             var processes = Process.GetProcessesByName("MagenCore");
             foreach (var p in processes)
             {
-                p.Kill();
+                using (p) { p.Kill(); }
             }
 
             // Start via Windows Service Control Manager (SCM)
@@ -107,7 +107,7 @@ public class Worker : BackgroundService
                 CreateNoWindow = true,
                 UseShellExecute = false
             };
-            Process.Start(startInfo);
+            using var proc = Process.Start(startInfo);
             _logger.LogInformation("Service start command issued.");
         }
         catch (Exception ex)

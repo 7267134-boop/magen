@@ -5,12 +5,12 @@ Packet interception, correlation, and routing engine using WinDivert's dual-hand
 ## Components
 
 | File | Role |
-|---|---|
+| --- | --- |
 | `ContextInterceptor.cs` | Socket-layer (WINDIVERT_LAYER_SOCKET) — correlates PIDs to network tuples |
 | `NetworkInterceptor.cs` | Network-layer — packet mutation, QUIC drop, DNS redirect, Reverse NAT |
 | `ProcessCorrelationTable.cs` | Thread-safe `ConcurrentDictionary` with TTL-based eviction |
 | `ProxyRouter.cs` | Static header mutation using `BinaryPrimitives.ReverseEndianness` |
-| `NetworkTuple.cs` | `readonly record struct` for high-perf dictionary key usage |
+| `NetworkTuple.cs` | `readonly struct` for high-perf dictionary key usage |
 | `WinDivertManager.cs` | Orchestrates dual-handle lifecycle |
 
 ## Key Design Decisions

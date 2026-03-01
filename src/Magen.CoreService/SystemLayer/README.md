@@ -30,8 +30,8 @@ Leverages Windows Access Control Lists (DACLs) through Security Descriptor Defin
 
 Responsible for proving to the Watchdog Service that the Core is intact.
 
-* **`Start()` / `EmitHeartbeatLoop()`**: Provisions an asynchronous `NamedPipeServerStream` (Named `MagenHeartbeatPipe`).
-* Emits a constant stream of "PING" messages every 500 milliseconds to any connected client. If the Core crashes or freezes, the loop halts, causing the client (Watchdog) to violently restart the service via the SCM API.
+* **`Start()` / `EmitterLoopAsync()`**: Provisions an asynchronous `NamedPipeServerStream` (Named `MagenHeartbeatPipe`).
+* Emits a constant stream of `HEARTBEAT|<timestamp>` messages every 500 milliseconds to any connected client. If the Core crashes or freezes, the loop halts, causing the client (Watchdog) to violently restart the service via the SCM API.
 
 ### `WmiProcessMonitor.cs` -> Immediate Crash Detection (Phase 5)
 

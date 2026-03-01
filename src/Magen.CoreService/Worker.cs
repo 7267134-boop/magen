@@ -22,6 +22,8 @@ public class Worker : BackgroundService
     private readonly HeartbeatEmitter _heartbeatEmitter;
     private readonly WmiProcessMonitor _wmiProcessMonitor;
     private readonly IpcCommandListener _ipcCommandListener;
+    private readonly ProcessCorrelationTable _correlationTable;
+    private readonly ProcessAnalyzer _processAnalyzer;
 
     public Worker(
         ILogger<Worker> logger, 
@@ -32,7 +34,9 @@ public class Worker : BackgroundService
         SecurityDescriptorHelper securityHelper,
         HeartbeatEmitter heartbeatEmitter,
         WmiProcessMonitor wmiProcessMonitor,
-        IpcCommandListener ipcCommandListener)
+        IpcCommandListener ipcCommandListener,
+        ProcessCorrelationTable correlationTable,
+        ProcessAnalyzer processAnalyzer)
     {
         _logger = logger;
         _wfpManager = wfpManager;
@@ -43,6 +47,8 @@ public class Worker : BackgroundService
         _heartbeatEmitter = heartbeatEmitter;
         _wmiProcessMonitor = wmiProcessMonitor;
         _ipcCommandListener = ipcCommandListener;
+        _correlationTable = correlationTable;
+        _processAnalyzer = processAnalyzer;
     }
 
     protected override Task ExecuteAsync(CancellationToken stoppingToken)
@@ -82,7 +88,7 @@ public class Worker : BackgroundService
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Failed to initialize WFP manager.");
+            _logger.LogError(ex, "Failed to initialize Magen Core Service.");
             throw;
         }
 
@@ -102,12 +108,16 @@ public class Worker : BackgroundService
         _wmiProcessMonitor.Stop();
         _heartbeatEmitter.Dispose();
 
-        // Stop packet interception cleanly
+        // Stop packet interception cleanly (also disposes child interceptors)
         _winDivertManager.Stop();
         
         // Stop the proxies
         _proxyManager.Stop();
         _dnsProxyManager.Stop();
+
+        // Dispose correlation table and process analyzer timers
+        _correlationTable.Dispose();
+        _processAnalyzer.Dispose();
         
         // Let the dynamic session close cleanly, dropping permit filters
         _wfpManager.Dispose();

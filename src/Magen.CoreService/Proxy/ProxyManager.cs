@@ -56,7 +56,7 @@ public class ProxyManager : IDisposable
         // Phase 6: Evasion Handling - WebSockets
         if (e.HttpClient.Request.UpgradeToWebSocket)
         {
-            _logger.LogWarning($"[Proxy] WebSocket connection initiated for {e.HttpClient.Request.Url}. Currently ALLOWING without deep packet inspection.");
+            _logger.LogWarning("[Proxy] WebSocket connection initiated for {Url}. Currently ALLOWING without deep packet inspection.", e.HttpClient.Request.Url);
             // To block WebSockets entirely in the future:
             // e.Ok("<html><body>WebSocket Blocked</body></html>");
             // return;
@@ -89,7 +89,7 @@ public class ProxyManager : IDisposable
 
         if (isLargeFile || isBinaryType)
         {
-            _logger.LogWarning($"[Proxy] Stream Passthrough Mode activated for {e.HttpClient.Request.Url}. Reason: (Large: {isLargeFile}, Binary: {isBinaryType})");
+            _logger.LogWarning("[Proxy] Stream Passthrough Mode activated for {Url}. Reason: (Large: {IsLarge}, Binary: {IsBinary})", e.HttpClient.Request.Url, isLargeFile, isBinaryType);
             // By NOT calling GetResponseBodyAsString, Titanium streams the bytes natively directly to the browser.
             return;
         }
@@ -101,7 +101,7 @@ public class ProxyManager : IDisposable
             string body = await e.GetResponseBodyAsString();
             
             // This is where we will pass the DOM/HTML to the external AI module
-            _logger.LogTrace($"[Proxy] Intercepted HTML payload from {e.HttpClient.Request.Url}. Length: {body.Length}");
+            _logger.LogTrace("[Proxy] Intercepted HTML payload from {Url}. Length: {Length}", e.HttpClient.Request.Url, body.Length);
             
             // e.SetResponseBodyString(modifiedBody) could be used here to rewrite elements
         }

@@ -1,6 +1,6 @@
 # Magen System Architecture Diagram
 
-**Last Updated:** February 27, 2026
+**Last Updated:** March 1, 2026
 
 This document provides a visual overview of the Magen filtering system architecture.
 For comprehensive engineering documentation, see [`System_Architecture_Documentation.md`](../System_Architecture_Documentation.md).
@@ -50,8 +50,8 @@ graph TB
 
         subgraph "Phase 2: Network Interception"
             WDM["WinDivertManager"]
-            CTX["ContextInterceptor (Socket Layer)"]
-            NET["NetworkInterceptor (Network Layer)"]
+            CTX["ContextInterceptor (Socket Layer - IDisposable)"]
+            NET["NetworkInterceptor (Network Layer - IDisposable)"]
             PCT["ProcessCorrelationTable"]
             NT["NetworkTuple (5-tuple key)"]
             CTX -->|"PID mapping"| PCT
