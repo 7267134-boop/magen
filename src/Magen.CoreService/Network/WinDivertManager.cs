@@ -54,7 +54,13 @@ public class WinDivertManager : IDisposable
             _logger.LogInformation("Stopping WinDivert Manager Orchestrator...");
             _cancellationTokenSource.Cancel();
             
-            // Wait for threads to cleanly shut down their divert handles
+            // Close WinDivert handles to unblock the blocking WinDivertRecv calls.
+            // This is the canonical shutdown pattern — CancellationToken alone cannot
+            // wake a thread stuck inside WinDivertRecv.
+            _contextInterceptor.Stop();
+            _networkInterceptor.Stop();
+            
+            // Wait for threads to finish after handles are closed
             if (_contextTask != null && _networkTask != null)
             {
                 Task.WaitAll(new[] { _contextTask, _networkTask }, TimeSpan.FromSeconds(2));

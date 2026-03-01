@@ -19,6 +19,7 @@ public class NetworkInterceptor : IDisposable
     private readonly ILogger<NetworkInterceptor> _logger;
     private readonly ProcessCorrelationTable _correlationTable;
     private IntPtr _divertHandle = IntPtr.Zero;
+    private volatile bool _stopped;
 
     /// <summary>
     /// Reverse NAT table. Maps the browser's local socket identity to the original server endpoint.
@@ -77,7 +78,7 @@ public class NetworkInterceptor : IDisposable
     {
         using var packetBuffer = new WinDivertBuffer();
 
-        while (!token.IsCancellationRequested)
+        while (!token.IsCancellationRequested && !_stopped)
         {
             try
             {
@@ -88,12 +89,13 @@ public class NetworkInterceptor : IDisposable
             }
             catch (Exception ex)
             {
-                if (!token.IsCancellationRequested)
+                // Suppress expected errors during shutdown — closing the handle
+                // from Stop() causes WinDivertRecv to throw intentionally.
+                if (!token.IsCancellationRequested && !_stopped)
                     _logger.LogError(ex, "Error receiving packet in Network Layer.");
             }
         }
 
-        WinDivert.WinDivertClose(_divertHandle);
         _logger.LogInformation("Network Interceptor stopped.");
     }
 
@@ -227,18 +229,23 @@ public class NetworkInterceptor : IDisposable
     }
 
     /// <summary>
-    /// Disposes the eviction timer and closes any open WinDivert handle.
-    /// Called by WinDivertManager during shutdown.
-    /// Ensures cleanup even if Start() was never invoked.
+    /// Stops the capture loop by closing the WinDivert handle.
+    /// WinDivertRecv is a blocking call — closing the handle from an external thread
+    /// is the canonical way to unblock it, causing WinDivertRecv to fail immediately.
     /// </summary>
-    public void Dispose()
+    public void Stop()
     {
-        _reverseNatEvictionTimer.Dispose();
-
+        _stopped = true;
         if (_divertHandle != IntPtr.Zero && _divertHandle != new IntPtr(-1))
         {
             WinDivert.WinDivertClose(_divertHandle);
             _divertHandle = IntPtr.Zero;
         }
+    }
+
+    public void Dispose()
+    {
+        _reverseNatEvictionTimer.Dispose();
+        Stop();
     }
 }

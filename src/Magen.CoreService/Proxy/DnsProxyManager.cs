@@ -18,6 +18,7 @@ public class DnsProxyManager : IDisposable
 {
     private readonly ILogger<DnsProxyManager> _logger;
     private UdpClient? _udpListener;
+    private UdpClient? _upstreamSocket; // Persistent upstream socket — avoids per-query allocation
     private CancellationTokenSource? _cts;
     private Task? _listenerTask;
 
@@ -33,6 +34,13 @@ public class DnsProxyManager : IDisposable
     {
         _cts = new CancellationTokenSource();
         _udpListener = new UdpClient(new IPEndPoint(IPAddress.Loopback, DnsProxyPort));
+        
+        // Create a single persistent socket for upstream DNS queries.
+        // Reusing one socket across all queries eliminates the overhead of
+        // creating/binding/destroying a UdpClient on every DNS request.
+        _upstreamSocket = new UdpClient();
+        _upstreamSocket.Connect(_upstreamDns);
+        
         _listenerTask = Task.Run(() => ListenAsync(_cts.Token), _cts.Token);
         
         _logger.LogInformation("DNS Sinkhole Proxy started on 127.0.0.1:{Port}", DnsProxyPort);
@@ -77,14 +85,13 @@ public class DnsProxyManager : IDisposable
                 return;
             }
 
-            // Forward to upstream DNS with async timeout
-            // (ReceiveTimeout only applies to synchronous calls — async ReceiveAsync ignores it)
-            using var upstreamClient = new UdpClient();
+            // Forward to upstream DNS using the persistent socket.
+            // Timeout via linked CancellationToken (3 seconds max).
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token);
-            timeoutCts.CancelAfter(3000); // 3 seconds max wait for upstream
+            timeoutCts.CancelAfter(3000);
 
-            await upstreamClient.SendAsync(queryBuffer, queryBuffer.Length, _upstreamDns);
-            UdpReceiveResult upstreamResult = await upstreamClient.ReceiveAsync(timeoutCts.Token);
+            await _upstreamSocket!.SendAsync(queryBuffer, queryBuffer.Length);
+            UdpReceiveResult upstreamResult = await _upstreamSocket.ReceiveAsync(timeoutCts.Token);
 
             // Relay upstream response back to the original client
             await _udpListener!.SendAsync(upstreamResult.Buffer, upstreamResult.Buffer.Length, clientEndPoint);
@@ -173,6 +180,7 @@ public class DnsProxyManager : IDisposable
         {
             _cts.Cancel();
             _udpListener?.Close();
+            _upstreamSocket?.Close();
             _listenerTask?.Wait(2000);
             _cts.Dispose();
             _logger.LogInformation("DNS Sinkhole Proxy stopped.");
@@ -183,5 +191,6 @@ public class DnsProxyManager : IDisposable
     {
         Stop();
         _udpListener?.Dispose();
+        _upstreamSocket?.Dispose();
     }
 }

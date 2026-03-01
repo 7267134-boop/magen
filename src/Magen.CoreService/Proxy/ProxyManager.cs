@@ -3,6 +3,9 @@ namespace Magen.CoreService.Proxy;
 using System;
 using System.Net;
 using System.Threading.Tasks;
+using Magen.CoreService.Network;
+using Magen.CoreService.Pipeline;
+using Magen.CoreService.Pipeline.Models;
 using Microsoft.Extensions.Logging;
 using Titanium.Web.Proxy;
 using Titanium.Web.Proxy.EventArguments;
@@ -14,14 +17,21 @@ using Titanium.Web.Proxy.Models;
 public class ProxyManager : IDisposable
 {
     private readonly ILogger<ProxyManager> _logger;
+    private readonly IPipelineOrchestrator _pipelineOrchestrator;
+    private readonly ProcessCorrelationTable _correlationTable;
     private ProxyServer? _proxyServer;
     private TransparentProxyEndPoint? _explicitEndPoint;
 
     public const int ProxyPort = 8080;
 
-    public ProxyManager(ILogger<ProxyManager> logger)
+    public ProxyManager(
+        ILogger<ProxyManager> logger,
+        IPipelineOrchestrator pipelineOrchestrator,
+        ProcessCorrelationTable correlationTable)
     {
         _logger = logger;
+        _pipelineOrchestrator = pipelineOrchestrator;
+        _correlationTable = correlationTable;
     }
 
     public void Start()
@@ -100,10 +110,77 @@ public class ProxyManager : IDisposable
         {
             string body = await e.GetResponseBodyAsString();
             
-            // This is where we will pass the DOM/HTML to the external AI module
             _logger.LogTrace("[Proxy] Intercepted HTML payload from {Url}. Length: {Length}", e.HttpClient.Request.Url, body.Length);
+
+            try
+            {
+                // Guard: Titanium Proxy endpoints can be null on failed TLS handshakes
+                // or aborted connections. Explicit check avoids expensive NullReferenceException
+                // stacktrace generation (~100x faster than try/catch on the hot path).
+                if (e.ClientLocalEndPoint is not IPEndPoint clientEp || 
+                    e.ClientRemoteEndPoint is not IPEndPoint serverEp)
+                {
+                    _logger.LogTrace("[Proxy] Incomplete session for {Url} — skipping Pipeline.", e.HttpClient.Request.Url);
+                    return;
+                }
+
+                byte protocolTcp = 6; // TCP
             
-            // e.SetResponseBodyString(modifiedBody) could be used here to rewrite elements
+                // GetAddressBytes() instead of deprecated IPAddress.Address (long),
+                // which throws for IPv6. BitConverter.ToUInt32 reads first 4 bytes (IPv4).
+                uint clientAddr = BitConverter.ToUInt32(clientEp.Address.GetAddressBytes(), 0);
+                uint serverAddr = BitConverter.ToUInt32(serverEp.Address.GetAddressBytes(), 0);
+                
+                var tuple = new NetworkTuple(
+                    clientAddr, 
+                    serverAddr, 
+                    (ushort)clientEp.Port, 
+                    (ushort)serverEp.Port, 
+                    protocolTcp);
+                
+                _correlationTable.TryGetProcessInfo(tuple, out uint pid, out bool isHeadless);
+
+                // Create the FCO (Filtering Context Object) for the Pipeline
+                var context = FilteringContextObject.Create(pid, e.HttpClient.Request.Url, isHeadless);
+
+                // Execute the Data Pipeline
+                var verdict = await _pipelineOrchestrator.ProcessHtmlPayloadAsync(context, body);
+
+                // Enforce UVDM Directive
+                EnforceVerdict(e, verdict);
+            }
+            catch (Exception ex)
+            {
+                // FAIL-OPEN: If the pipeline crashes, let the original content pass through
+                // rather than hanging the user's browser. This prevents a bug in analysis
+                // from becoming a full denial-of-service on the user's machine.
+                _logger.LogError(ex, "[Proxy] Pipeline failed for {Url}. FAIL-OPEN: allowing original content.", e.HttpClient.Request.Url);
+            }
+        }
+    }
+
+    private void EnforceVerdict(SessionEventArgs e, UnifiedVerdictDataModel verdict)
+    {
+        switch (verdict.Directive)
+        {
+            case ActionDirective.Allow:
+                _logger.LogTrace("[Proxy/Egress] Directive: ALLOW for {Url}", e.HttpClient.Request.Url);
+                // Do nothing, the original bytes pass through
+                break;
+                
+            case ActionDirective.BlockConnection:
+                _logger.LogWarning("[Proxy/Egress] Directive: BLOCK for {Url}. Terminating connection.", e.HttpClient.Request.Url);
+                // Hard block via Proxy
+                e.Ok("<html><head><title>Magen Filter</title></head><body><h1>Connection Blocked by Magen</h1><p>This content was proactively blocked by the local security pipeline due to severe policy violation.</p></body></html>");
+                break;
+                
+            case ActionDirective.RemoveNode:
+            case ActionDirective.BlurNode:
+                _logger.LogWarning("[Proxy/Egress] Directive: {Action} for {Url}. (Not implemented - requires Titanium DOM replacement engine). Allowing natively.", verdict.Directive, e.HttpClient.Request.Url);
+                // FUTURE TODO: Implement body replacing using Titanium e.SetResponseBodyString()
+                // string modifiedBody = DOM_Engine.ApplySurgicalChanges(body, verdict);
+                // e.SetResponseBodyString(modifiedBody);
+                break;
         }
     }
 

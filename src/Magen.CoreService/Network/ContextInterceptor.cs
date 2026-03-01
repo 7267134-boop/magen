@@ -20,6 +20,7 @@ public class ContextInterceptor : IDisposable
     private readonly ProcessCorrelationTable _correlationTable;
     private readonly ProcessAnalyzer _processAnalyzer;
     private IntPtr _divertHandle = IntPtr.Zero;
+    private volatile bool _stopped;
 
     public ContextInterceptor(ILogger<ContextInterceptor> logger, ProcessCorrelationTable correlationTable, ProcessAnalyzer processAnalyzer)
     {
@@ -55,7 +56,7 @@ public class ContextInterceptor : IDisposable
         // they are relatively small structures.
         using var packetBuffer = new WinDivertBuffer();
 
-        while (!token.IsCancellationRequested)
+        while (!token.IsCancellationRequested && !_stopped)
         {
             try
             {
@@ -66,14 +67,15 @@ public class ContextInterceptor : IDisposable
             }
             catch (Exception ex)
             {
-                if (!token.IsCancellationRequested)
+                // Suppress expected errors during shutdown — closing the handle causes
+                // WinDivertRecv to throw, which is our intentional unblock mechanism.
+                if (!token.IsCancellationRequested && !_stopped)
                 {
                     _logger.LogError(ex, "Error receiving packet in Socket Layer.");
                 }
             }
         }
 
-        WinDivert.WinDivertClose(_divertHandle);
         _logger.LogInformation("Context Interceptor stopped.");
     }
 
@@ -113,15 +115,23 @@ public class ContextInterceptor : IDisposable
     }
 
     /// <summary>
-    /// Closes the WinDivert handle if it was opened.
-    /// Ensures cleanup even if Start() was never invoked.
+    /// Closes the WinDivert handle to unblock the capture loop.
+    /// WinDivertRecv is a blocking call — the only way to wake it up
+    /// is to close the handle from an external thread, which causes
+    /// WinDivertRecv to return with an error immediately.
     /// </summary>
-    public void Dispose()
+    public void Stop()
     {
+        _stopped = true;
         if (_divertHandle != IntPtr.Zero && _divertHandle != new IntPtr(-1))
         {
             WinDivert.WinDivertClose(_divertHandle);
             _divertHandle = IntPtr.Zero;
         }
+    }
+
+    public void Dispose()
+    {
+        Stop();
     }
 }

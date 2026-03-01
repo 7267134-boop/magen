@@ -33,6 +33,12 @@ builder.Services.AddSingleton(provider =>
 // Phase 6: IPC Command Listener (external commands, password-protected uninstall)
 builder.Services.AddSingleton<Magen.CoreService.SystemLayer.IpcCommandListener>();
 
+// --- PIPELINE ARCHITECTURE (Phase 8) ---
+builder.Services.AddMemoryCache();
+builder.Services.AddSingleton<Magen.CoreService.Pipeline.ITtlCacheManager, Magen.CoreService.Pipeline.PipelineCache>();
+builder.Services.AddSingleton<Magen.CoreService.Pipeline.IDecisionEngine, Magen.CoreService.Pipeline.BayesianDecisionEngine>();
+builder.Services.AddSingleton<Magen.CoreService.Pipeline.IPipelineOrchestrator, Magen.CoreService.Pipeline.PipelineManager>();
+
 // Phase 3: Transparent Proxy
 builder.Services.AddSingleton<ProxyManager>();
 
