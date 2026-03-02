@@ -200,5 +200,7 @@ public class WfpManager : IDisposable
 
         _persistentEngine?.Dispose();
         _persistentEngine = null;
+
+        GC.SuppressFinalize(this);
     }
 }

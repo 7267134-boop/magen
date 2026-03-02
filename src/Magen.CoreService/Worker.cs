@@ -99,6 +99,16 @@ public class Worker : BackgroundService
         return tcs.Task;
     }
 
+    /// <summary>
+    /// Performs orderly shutdown of all subsystems.
+    ///
+    /// NOTE: All Stop()/Dispose() calls are synchronous because the underlying
+    /// components (WinDivert, WFP, Named Pipes, WMI) expose only synchronous
+    /// shutdown APIs. If any call blocks beyond the host's StopAsync timeout
+    /// (default 5 seconds for BackgroundService), the host may force-terminate
+    /// the process. This is acceptable because the WFP fail-closed architecture
+    /// ensures safety even on abrupt termination.
+    /// </summary>
     public override async Task StopAsync(CancellationToken cancellationToken)
     {
         _logger.LogInformation("Magen Core Service stopping.");

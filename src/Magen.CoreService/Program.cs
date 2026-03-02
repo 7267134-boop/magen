@@ -35,9 +35,12 @@ builder.Services.AddSingleton<Magen.CoreService.SystemLayer.IpcCommandListener>(
 
 // --- PIPELINE ARCHITECTURE (Phase 8) ---
 builder.Services.AddMemoryCache();
+builder.Services.AddSingleton<Magen.CoreService.Pipeline.Models.FilteringThresholds>();
 builder.Services.AddSingleton<Magen.CoreService.Pipeline.ITtlCacheManager, Magen.CoreService.Pipeline.PipelineCache>();
-builder.Services.AddSingleton<Magen.CoreService.Pipeline.IDecisionEngine, Magen.CoreService.Pipeline.BayesianDecisionEngine>();
+builder.Services.AddSingleton<Magen.CoreService.Pipeline.IStatisticalDecisionEngine, Magen.CoreService.Pipeline.StatisticalDecisionEngine>();
 builder.Services.AddSingleton<Magen.CoreService.Pipeline.IPipelineOrchestrator, Magen.CoreService.Pipeline.PipelineManager>();
+// Note: IFilteringStage implementations (DNS, HIL, AI) will be registered here
+// when those modules are developed. PipelineManager accepts IEnumerable<IFilteringStage>.
 
 // Phase 3: Transparent Proxy
 builder.Services.AddSingleton<ProxyManager>();

@@ -1,6 +1,6 @@
 # Magen System Architecture Diagram
 
-**Last Updated:** March 1, 2026
+**Last Updated:** March 2, 2026
 
 This document provides a visual overview of the Magen filtering system architecture.
 For comprehensive engineering documentation, see [`System_Architecture_Documentation.md`](../System_Architecture_Documentation.md).
@@ -80,7 +80,22 @@ graph TB
             Core_SDDL["SDDL Hardening"]
         end
 
-        subgraph "Phase 7: DNS Sinkhole"
+        subgraph "Phase 6: Live Content Manipulation (TDL)"
+            SRW["StreamingRewriter (HTML Lexical Parser)"]
+            PM --> SRW
+        end
+
+        subgraph "Phase 7: Decision Engine"
+            SDE["StatisticalDecisionEngine"]
+            FD["FrameDifferencer (Video HIL)"]
+            SC["ScoringContext"]
+            PM --> SDE
+            SDE --> FD
+            SDE --> SC
+            SDE -->|"Directive"| SRW
+        end
+
+        subgraph "Phase 8: DNS Sinkhole"
             DNS["DnsProxyManager"]
             NET -->|"MutateUdpToProxy"| DNS
         end
@@ -93,6 +108,8 @@ graph TB
         Worker --> IPC
         Worker --> Core_WMI
         Worker --> Core_SDDL
+        Worker --> SDE
+        Worker --> SRW
     end
 
     %% Cross-service relationships

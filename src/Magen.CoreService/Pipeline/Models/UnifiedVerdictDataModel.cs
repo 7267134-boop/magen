@@ -2,6 +2,7 @@ namespace Magen.CoreService.Pipeline.Models;
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
 
 /// <summary>
 /// Defines the logical source that produced the verdict.
@@ -84,6 +85,21 @@ public class UnifiedVerdictDataModel
     public IReadOnlyList<string> TargetDomNodeIds { get; init; } = Array.Empty<string>();
 
     /// <summary>
+    /// Per-object verdicts for surgical enforcement.
+    /// Key = element identifier (img src hash, XPath, data-magen-id).
+    /// Value = the action to apply to that specific element.
+    /// Empty for whole-page Allow/Block decisions.
+    /// </summary>
+    public IReadOnlyDictionary<string, ActionDirective> ObjectVerdicts { get; init; } 
+        = new Dictionary<string, ActionDirective>();
+
+    /// <summary>
+    /// Indicates this verdict came from a borderline case where the user's
+    /// BorderlinePolicy was AllowWithFlag. Enables downstream logging/review.
+    /// </summary>
+    public bool IsFlagged { get; init; }
+
+    /// <summary>
     /// Creates a UVDM representing a clean pass (Allow).
     /// Preserves the actual final probability so the cache and logs reflect the true risk level.
     /// </summary>
@@ -113,4 +129,28 @@ public class UnifiedVerdictDataModel
             Directive = ActionDirective.BlockConnection
         };
     }
+
+    /// <summary>
+    /// Creates a UVDM representing a mixed/surgical verdict:
+    /// the page itself is allowed, but specific objects are blocked (RemoveNode/BlurNode).
+    /// Used when overall page probability is safe but individual elements are flagged.
+    /// </summary>
+    public static UnifiedVerdictDataModel CreateSurgical(
+        Guid requestId, 
+        SourceLayer source, 
+        double pageProbability,
+        IReadOnlyDictionary<string, ActionDirective> objectVerdicts)
+    {
+        return new UnifiedVerdictDataModel
+        {
+            RequestId = requestId,
+            Source = source,
+            ProbabilityScore = pageProbability,
+            SeverityLevel = 5, // Mid severity — page OK but objects need action
+            Directive = ActionDirective.RemoveNode, // Primary surgical action
+            TargetDomNodeIds = objectVerdicts.Keys.ToArray(),
+            ObjectVerdicts = objectVerdicts
+        };
+    }
 }
+

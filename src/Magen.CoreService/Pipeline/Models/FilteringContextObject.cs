@@ -34,8 +34,9 @@ public class FilteringContextObject
     /// <summary>
     /// The initial Bayesian prior probability of threat (0.0 to 1.0),
     /// calculated from early heuristics like DNS reputation or Host categorization.
+    /// Immutable after creation — the ScoringContext manages live probability state.
     /// </summary>
-    public double PriorProbability { get; set; }
+    public double PriorProbability { get; init; }
     
     /// <summary>
     /// Indicates whether the originating process is currently headless/backgrounded,

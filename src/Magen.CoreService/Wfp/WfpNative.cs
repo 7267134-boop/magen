@@ -175,11 +175,6 @@ public static class WfpNative
         out ulong id);
 
     [DllImport(FwpuclntDll, ExactSpelling = true)]
-    public static extern uint FwpmFilterDeleteById0(
-        WfpEngineHandle engineHandle,
-        ulong id);
-
-    [DllImport(FwpuclntDll, ExactSpelling = true)]
     public static extern uint FwpmFilterDeleteByKey0(
         WfpEngineHandle engineHandle,
         ref Guid key);
@@ -203,5 +198,4 @@ public static class WfpNative
 
     // ─── Constants ───
     public const uint RPC_C_AUTHN_WINNT = 10;
-    public const uint RPC_C_AUTHN_DEFAULT = 0xFFFFFFFF;
 }

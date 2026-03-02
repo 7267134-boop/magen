@@ -29,7 +29,10 @@ public class WmiProcessMonitor : IDisposable
         try
         {
             // WMI tracing requires Administrative privileges (SYSTEM account in production)
-            string query = $"SELECT * FROM Win32_ProcessStopTrace WHERE ProcessName = '{_targetProcessName}'";
+            // Escape single quotes to prevent WQL injection (defense-in-depth,
+            // even though constructor values are currently hardcoded).
+            string safeProcessName = _targetProcessName.Replace("'", "''");
+            string query = $"SELECT * FROM Win32_ProcessStopTrace WHERE ProcessName = '{safeProcessName}'";
             _watcher = new ManagementEventWatcher(new WqlEventQuery(query));
             _watcher.EventArrived += OnProcessStopped;
             _watcher.Start();

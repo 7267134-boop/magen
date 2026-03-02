@@ -20,7 +20,7 @@ public class ProxyManager : IDisposable
     private readonly IPipelineOrchestrator _pipelineOrchestrator;
     private readonly ProcessCorrelationTable _correlationTable;
     private ProxyServer? _proxyServer;
-    private TransparentProxyEndPoint? _explicitEndPoint;
+    private TransparentProxyEndPoint? _transparentEndPoint;
 
     public const int ProxyPort = 8080;
 
@@ -47,13 +47,13 @@ public class ProxyManager : IDisposable
         _proxyServer.BeforeRequest += OnRequest;
         _proxyServer.BeforeResponse += OnResponse;
 
-        _explicitEndPoint = new TransparentProxyEndPoint(IPAddress.Loopback, ProxyPort, true)
+        _transparentEndPoint = new TransparentProxyEndPoint(IPAddress.Loopback, ProxyPort, true)
         {
             // Use SNI to detect the target host
             GenericCertificateName = "localhost" 
         };
 
-        _proxyServer.AddEndPoint(_explicitEndPoint);
+        _proxyServer.AddEndPoint(_transparentEndPoint);
         _proxyServer.Start();
         
         _logger.LogInformation("Proxy started successfully.");
@@ -151,9 +151,23 @@ public class ProxyManager : IDisposable
             }
             catch (Exception ex)
             {
-                // FAIL-OPEN: If the pipeline crashes, let the original content pass through
-                // rather than hanging the user's browser. This prevents a bug in analysis
-                // from becoming a full denial-of-service on the user's machine.
+                // ╔══════════════════════════════════════════════════════════════════╗
+                // ║ DESIGN DECISION: FAIL-OPEN at the proxy layer.                    ║
+                // ║                                                                    ║
+                // ║ This is INTENTIONALLY different from the FAIL-CLOSED policy at     ║
+                // ║ the WinDivert/WFP network layer. Rationale:                        ║
+                // ║                                                                    ║
+                // ║ • Network layer (WFP + WinDivert): fail-closed is safe because     ║
+                // ║   it drops a single packet, which TCP retransmits. The worst        ║
+                // ║   case is a brief stall, not a broken browsing session.             ║
+                // ║                                                                    ║
+                // ║ • Proxy layer (here): fail-closed would hang the user's browser     ║
+                // ║   tab permanently, creating a full denial-of-service. A pipeline    ║
+                // ║   bug should not punish the user with a broken internet.            ║
+                // ║                                                                    ║
+                // ║ The WFP fail-closed layer still provides the safety net:            ║
+                // ║ if the entire service crashes, ALL traffic is blocked.              ║
+                // ╚══════════════════════════════════════════════════════════════════╝
                 _logger.LogError(ex, "[Proxy] Pipeline failed for {Url}. FAIL-OPEN: allowing original content.", e.HttpClient.Request.Url);
             }
         }

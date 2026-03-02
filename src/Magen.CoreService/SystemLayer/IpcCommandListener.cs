@@ -63,9 +63,25 @@ public class IpcCommandListener : IDisposable
         {
             try
             {
-                using var pipeServer = new NamedPipeServerStream(
+                // S-1: Restrict pipe access to SYSTEM and Administrators only.
+                // Prevents unauthorized local users from connecting (DoS via holding
+                // the single-instance pipe busy, or information leakage via STATUS/PING).
+                var pipeSecurity = new PipeSecurity();
+                pipeSecurity.AddAccessRule(new PipeAccessRule(
+                    new System.Security.Principal.SecurityIdentifier(
+                        System.Security.Principal.WellKnownSidType.LocalSystemSid, null),
+                    PipeAccessRights.FullControl, 
+                    System.Security.AccessControl.AccessControlType.Allow));
+                pipeSecurity.AddAccessRule(new PipeAccessRule(
+                    new System.Security.Principal.SecurityIdentifier(
+                        System.Security.Principal.WellKnownSidType.BuiltinAdministratorsSid, null),
+                    PipeAccessRights.FullControl,
+                    System.Security.AccessControl.AccessControlType.Allow));
+
+                using var pipeServer = NamedPipeServerStreamAcl.Create(
                     CommandPipeName, PipeDirection.InOut, 1,
-                    PipeTransmissionMode.Message, PipeOptions.Asynchronous);
+                    PipeTransmissionMode.Message, PipeOptions.Asynchronous,
+                    inBufferSize: 0, outBufferSize: 0, pipeSecurity);
 
                 _logger.LogTrace("IPC Command Listener waiting for connection...");
                 await pipeServer.WaitForConnectionAsync(token);

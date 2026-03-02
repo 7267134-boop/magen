@@ -62,11 +62,11 @@ public class ProcessAnalyzer : IDisposable
 
         bool hasWindow = EvaluateWindowVisibility(processId);
         
-        _cache[processId] = new ProcessState 
-        { 
-            HasVisibleWindow = hasWindow, 
-            LastChecked = DateTime.UtcNow 
-        };
+        // Use AddOrUpdate for thread-safety — the WinEvent hook thread
+        // may invalidate (TryRemove) this entry between our TryGetValue and this write.
+        _cache.AddOrUpdate(processId,
+            _ => new ProcessState { HasVisibleWindow = hasWindow, LastChecked = DateTime.UtcNow },
+            (_, existing) => { existing.HasVisibleWindow = hasWindow; existing.LastChecked = DateTime.UtcNow; return existing; });
 
         return hasWindow;
     }

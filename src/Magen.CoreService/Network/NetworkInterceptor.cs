@@ -3,6 +3,7 @@ namespace Magen.CoreService.Network;
 using System;
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
@@ -25,6 +26,11 @@ public class NetworkInterceptor : IDisposable
     /// Reverse NAT table. Maps the browser's local socket identity to the original server endpoint.
     /// Key = (SrcAddr, SrcPort, Protocol) — uniquely identifies the browser connection.
     /// Value = (OriginalDstIp, OriginalDstPort) — the real server that was replaced by 127.0.0.1:8080.
+    ///
+    /// BYTE ORDER CONVENTION: All IP addresses and ports in this table are stored in
+    /// NETWORK byte order (big-endian), as read directly from WinDivert packet headers.
+    /// No host-order conversion is performed. ProxyRouter methods handle endianness
+    /// internally when writing host-order constants (e.g., ProxyPort → ReverseEndianness).
     ///
     /// Using a full tuple key prevents collisions when ephemeral ports are reused
     /// by different processes or across TIME_WAIT recycling.
@@ -55,7 +61,12 @@ public class NetworkInterceptor : IDisposable
         _reverseNatEvictionTimer = new Timer(EvictStaleReverseNat, null, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1));
     }
 
-    public void Start(CancellationToken cancellationToken)
+    /// <summary>
+    /// Opens the WinDivert handle and starts the capture loop.
+    /// Returns the background capture Task so the caller can observe completion/faults.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">Thrown if WinDivert fails to open.</exception>
+    public Task Start(CancellationToken cancellationToken)
     {
         // Intercept:
         //   1. ALL outbound TCP and UDP traffic (for proxy routing, QUIC drop, DNS redirect)
@@ -66,12 +77,13 @@ public class NetworkInterceptor : IDisposable
 
         if (_divertHandle == IntPtr.Zero || _divertHandle == new IntPtr(-1))
         {
-            _logger.LogError("Failed to open WinDivert handle for Network Layer.");
-            return;
+            int error = Marshal.GetLastWin32Error();
+            throw new InvalidOperationException(
+                $"Failed to open WinDivert handle for Network Layer. Win32 Error: {error} (0x{error:X8})");
         }
 
         _logger.LogInformation("Network Interceptor (Network Layer) started successfully.");
-        Task.Run(() => CaptureLoop(cancellationToken), cancellationToken);
+        return Task.Run(() => CaptureLoop(cancellationToken), cancellationToken);
     }
 
     private unsafe void CaptureLoop(CancellationToken token)

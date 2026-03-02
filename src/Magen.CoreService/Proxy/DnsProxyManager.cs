@@ -18,7 +18,6 @@ public class DnsProxyManager : IDisposable
 {
     private readonly ILogger<DnsProxyManager> _logger;
     private UdpClient? _udpListener;
-    private UdpClient? _upstreamSocket; // Persistent upstream socket — avoids per-query allocation
     private CancellationTokenSource? _cts;
     private Task? _listenerTask;
 
@@ -34,12 +33,6 @@ public class DnsProxyManager : IDisposable
     {
         _cts = new CancellationTokenSource();
         _udpListener = new UdpClient(new IPEndPoint(IPAddress.Loopback, DnsProxyPort));
-        
-        // Create a single persistent socket for upstream DNS queries.
-        // Reusing one socket across all queries eliminates the overhead of
-        // creating/binding/destroying a UdpClient on every DNS request.
-        _upstreamSocket = new UdpClient();
-        _upstreamSocket.Connect(_upstreamDns);
         
         _listenerTask = Task.Run(() => ListenAsync(_cts.Token), _cts.Token);
         
@@ -76,8 +69,10 @@ public class DnsProxyManager : IDisposable
             string domain = ParseDnsDomain(queryBuffer);
             _logger.LogTrace("[DNS Request] Intercepted query for: {Domain}", domain);
 
-            // Hardcoded Fallback Blacklist Check (Sinkhole)
-            if (domain.Contains("pornhub.com") || domain.Contains("xamster.com") || domain.Contains("adult"))
+            // PLACEHOLDER: Hardcoded fallback blacklist for early development.
+            // This will be replaced by the DNS Reputation filtering stage (IFilteringStage)
+            // which loads a comprehensive, configurable domain blacklist.
+            if (domain.Contains("pornhub.com") || domain.Contains("xhamster.com") || domain.Contains("adult"))
             {
                 _logger.LogWarning("[DNS Sinkhole] BLOCKED query for: {Domain}. Returning 0.0.0.0", domain);
                 byte[] nxDomainResponse = CreateSinkholeResponse(queryBuffer);
@@ -85,13 +80,17 @@ public class DnsProxyManager : IDisposable
                 return;
             }
 
-            // Forward to upstream DNS using the persistent socket.
-            // Timeout via linked CancellationToken (3 seconds max).
+            // Forward to upstream DNS using a per-query socket.
+            // Each query gets its own UdpClient to prevent response cross-contamination
+            // when multiple concurrent DNS queries are in flight (UDP is connectionless,
+            // so a shared socket's ReceiveAsync could pick up another query's response).
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token);
             timeoutCts.CancelAfter(3000);
 
-            await _upstreamSocket!.SendAsync(queryBuffer, queryBuffer.Length);
-            UdpReceiveResult upstreamResult = await _upstreamSocket.ReceiveAsync(timeoutCts.Token);
+            using var upstreamSocket = new UdpClient();
+            upstreamSocket.Connect(_upstreamDns);
+            await upstreamSocket.SendAsync(queryBuffer, queryBuffer.Length);
+            UdpReceiveResult upstreamResult = await upstreamSocket.ReceiveAsync(timeoutCts.Token);
 
             // Relay upstream response back to the original client
             await _udpListener!.SendAsync(upstreamResult.Buffer, upstreamResult.Buffer.Length, clientEndPoint);
@@ -114,8 +113,16 @@ public class DnsProxyManager : IDisposable
 
         while (position < buffer.Length)
         {
-            int length = buffer[position++];
+            int length = buffer[position];
             if (length == 0) break;
+
+            // DNS compression pointer (RFC 1035 §4.1.4): top 2 bits set → pointer, not label
+            if ((length & 0xC0) == 0xC0) break;
+
+            // RFC 1035 §2.3.4: labels are limited to 63 octets
+            if (length > 63) break;
+
+            position++; // Advance past the length byte
 
             // Guard against malformed packets with label length exceeding buffer
             if (position + length > buffer.Length) break;
@@ -134,6 +141,9 @@ public class DnsProxyManager : IDisposable
     /// </summary>
     private byte[] CreateSinkholeResponse(byte[] request)
     {
+        // Malformed packet guard — DNS header is 12 bytes minimum
+        if (request.Length < 12) return request;
+
         // Copy original request to formulate response
         byte[] response = new byte[request.Length + 16];
         Buffer.BlockCopy(request, 0, response, 0, request.Length);
@@ -180,7 +190,6 @@ public class DnsProxyManager : IDisposable
         {
             _cts.Cancel();
             _udpListener?.Close();
-            _upstreamSocket?.Close();
             _listenerTask?.Wait(2000);
             _cts.Dispose();
             _logger.LogInformation("DNS Sinkhole Proxy stopped.");
@@ -191,6 +200,5 @@ public class DnsProxyManager : IDisposable
     {
         Stop();
         _udpListener?.Dispose();
-        _upstreamSocket?.Dispose();
     }
 }

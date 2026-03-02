@@ -75,8 +75,11 @@ public class HeartbeatEmitter : IDisposable
                 CleanupPipe();
                 if (!token.IsCancellationRequested)
                 {
-                    // Brief pause before trying to recreate the server pipe
-                    await Task.Delay(1000, token);
+                    // Brief pause before trying to recreate the server pipe.
+                    // Wrapped in try/catch because the token can be signaled between
+                    // the IsCancellationRequested check and the actual await.
+                    try { await Task.Delay(1000, token); }
+                    catch (OperationCanceledException) { /* Shutdown is fine */ }
                 }
             }
         }

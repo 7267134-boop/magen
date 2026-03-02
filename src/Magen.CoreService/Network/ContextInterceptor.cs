@@ -2,6 +2,7 @@ namespace Magen.CoreService.Network;
 
 using System;
 using System.Net;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
@@ -29,7 +30,12 @@ public class ContextInterceptor : IDisposable
         _processAnalyzer = processAnalyzer;
     }
 
-    public void Start(CancellationToken cancellationToken)
+    /// <summary>
+    /// Opens the WinDivert handle and starts the capture loop.
+    /// Returns the background capture Task so the caller can observe completion/faults.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">Thrown if WinDivert fails to open.</exception>
+    public Task Start(CancellationToken cancellationToken)
     {
         // Intercept all socket connect/bind events
         string filter = "true"; // Match everything at the socket layer
@@ -41,13 +47,14 @@ public class ContextInterceptor : IDisposable
 
         if (_divertHandle == IntPtr.Zero || _divertHandle == new IntPtr(-1))
         {
-            _logger.LogError("Failed to open WinDivert handle for Socket Layer.");
-            return;
+            int error = Marshal.GetLastWin32Error();
+            throw new InvalidOperationException(
+                $"Failed to open WinDivert handle for Socket Layer. Win32 Error: {error} (0x{error:X8})");
         }
 
         _logger.LogInformation("Context Interceptor (Socket Layer) started successfully.");
 
-        Task.Run(() => CaptureLoop(cancellationToken), cancellationToken);
+        return Task.Run(() => CaptureLoop(cancellationToken), cancellationToken);
     }
 
     private unsafe void CaptureLoop(CancellationToken token)

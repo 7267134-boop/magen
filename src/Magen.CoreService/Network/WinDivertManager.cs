@@ -35,14 +35,15 @@ public class WinDivertManager : IDisposable
         _cancellationTokenSource = new CancellationTokenSource();
         CancellationToken token = _cancellationTokenSource.Token;
 
-        // Start Context interceptor first to ensure we map PIDs BEFORE we start blocking connections
-        _contextTask = Task.Run(() => _contextInterceptor.Start(token), token);
+        // Start Context interceptor first to ensure we map PIDs BEFORE we start blocking connections.
+        // Start() now opens the WinDivert handle (throwing on failure) and returns the capture loop Task.
+        _contextTask = _contextInterceptor.Start(token);
         
         // Give the socket layer a tiny fraction of a second to hook
         Thread.Sleep(50);
         
         // Start Network interceptor
-        _networkTask = Task.Run(() => _networkInterceptor.Start(token), token);
+        _networkTask = _networkInterceptor.Start(token);
         
         _logger.LogInformation("WinDivert Dual-Handle Architecture is now active.");
     }
