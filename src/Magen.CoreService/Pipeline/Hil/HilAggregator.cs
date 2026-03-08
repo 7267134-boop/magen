@@ -109,7 +109,12 @@ public sealed class HilAggregator
         }
 
         // ── Build StageResult ────────────────────────────────────────
-        if (decisiveEvidence != null)
+        // Only page-level decisive factors (BlockConnection/Allow) are stage-decisive.
+        // Object-level actions (BlurNode/RemoveNode) are NOT stage-decisive — they
+        // should not cause the entire TCP connection to be dropped.
+        if (decisiveEvidence != null && 
+            (decisiveEvidence.Value.DecisiveAction == ActionDirective.BlockConnection ||
+             decisiveEvidence.Value.DecisiveAction == ActionDirective.Allow))
         {
             return new StageResult
             {

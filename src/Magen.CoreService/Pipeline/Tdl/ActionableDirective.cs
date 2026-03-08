@@ -13,7 +13,7 @@ using Magen.CoreService.Pipeline.Models;
 public sealed class ActionableDirective
 {
     /// <summary>The final aggregated safety decision for this session.</summary>
-    public ActionDirective PrimaryAction { get; init; } = ActionDirective.None;
+    public ActionDirective PrimaryAction { get; init; } = ActionDirective.Allow;
 
     /// <summary>
     /// If Action is RemoveNode or BlurNode, this contains a list of specific

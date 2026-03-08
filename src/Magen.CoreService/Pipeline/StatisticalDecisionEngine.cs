@@ -89,6 +89,9 @@ public sealed class StatisticalDecisionEngine : IStatisticalDecisionEngine
                     // Push log-odds to extreme value to reflect decisive confidence
                     objScore.LogOdds = evidence.DecisiveAction == ActionDirective.Allow ? -15.0 : 15.0;
                     objScore.LastUpdatedBy = result.Source;
+                    // Preserve the intended action (BlurNode vs RemoveNode) for end-to-end enforcement
+                    if (evidence.DecisiveAction == ActionDirective.BlurNode || evidence.DecisiveAction == ActionDirective.RemoveNode)
+                        objScore.IntendedAction = evidence.DecisiveAction;
                     continue;
                 }
 
@@ -210,7 +213,10 @@ public sealed class StatisticalDecisionEngine : IStatisticalDecisionEngine
             double objProb = kvp.Value.Probability;
             if (objProb >= _thresholds.ObjectBlockThreshold)
             {
-                objectVerdicts[kvp.Key] = ActionDirective.RemoveNode;
+                // Preserve the object's actual intended action (e.g., BlurNode from ImageAnalyzer)
+                // instead of forcing RemoveNode for all.
+                ActionDirective objAction = kvp.Value.IntendedAction ?? ActionDirective.RemoveNode;
+                objectVerdicts[kvp.Key] = objAction;
             }
         }
 

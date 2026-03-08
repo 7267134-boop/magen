@@ -71,7 +71,15 @@ public class PipelineCache : ITtlCacheManager
     /// </summary>
     private static string GenerateCacheKey(FilteringContextObject context, string contentHash)
     {
-        return $"pipe_cache_{context.IsHeadless}_{contentHash}";
+        // Include the host/origin to prevent cross-domain cache poisoning:
+        // a malicious domain serving identical HTML must not inherit a benign domain's "Allow" verdict.
+        string host = "unknown";
+        if (!string.IsNullOrEmpty(context.Url))
+        {
+            if (Uri.TryCreate(context.Url, UriKind.Absolute, out var uri))
+                host = uri.Host.ToLowerInvariant();
+        }
+        return $"pipe_cache_{context.IsHeadless}_{host}_{contentHash}";
     }
 
     /// <summary>

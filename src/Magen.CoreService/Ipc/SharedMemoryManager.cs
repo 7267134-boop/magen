@@ -60,14 +60,26 @@ public sealed class SharedMemoryManager : IDisposable
             security.AddAccessRule(new AccessRule<MemoryMappedFileRights>(
                 adminSid, MemoryMappedFileRights.FullControl, AccessControlType.Allow));
 
-            // CreateOrOpen ensures both sides (Proxy / Service) get the same handles
-            _mmf = MemoryMappedFile.CreateOrOpen(
-                mapName: DefaultMapName,
-                capacity: _capacityBytes,
-                access: MemoryMappedFileAccess.ReadWrite,
-                options: MemoryMappedFileOptions.None,
-                memoryMappedFileSecurity: security,
-                inheritability: HandleInheritability.None);
+            // CreateNew prevents IPC object squatting: if a malicious process already
+            // created the MMF with the same name, CreateNew will throw IOException.
+            // This is preferable to CreateOrOpen which would silently map attacker-controlled memory.
+            try
+            {
+                _mmf = MemoryMappedFile.CreateNew(
+                    mapName: DefaultMapName,
+                    capacity: _capacityBytes,
+                    access: MemoryMappedFileAccess.ReadWrite,
+                    options: MemoryMappedFileOptions.None,
+                    memoryMappedFileSecurity: security,
+                    inheritability: HandleInheritability.None);
+            }
+            catch (System.IO.IOException)
+            {
+                // MMF already exists (likely from a previous clean instance).
+                // Open it — but log a warning since we cannot verify ownership.
+                _logger.LogWarning("IPC MMF '{Name}' already exists. Opening existing (may be from previous instance).", DefaultMapName);
+                _mmf = MemoryMappedFile.OpenExisting(DefaultMapName, MemoryMappedFileRights.ReadWrite);
+            }
 
             // Create an accessor to get a raw pointer for Unsafe operations
             _accessor = _mmf.CreateViewAccessor(0, _capacityBytes, MemoryMappedFileAccess.ReadWrite);

@@ -66,6 +66,18 @@ public sealed class DomParser
     /// </summary>
     public DomNode Parse(string rawHtml)
     {
+        var (root, _) = ParseAndAnnotate(rawHtml);
+        return root;
+    }
+
+    /// <summary>
+    /// Parses HTML and returns both the DomNode tree AND the annotated HTML
+    /// with data-magen-id attributes injected into elements.
+    /// The annotated HTML should be passed to StreamingRewriter so it can
+    /// locate synthesized IDs in the raw byte stream.
+    /// </summary>
+    public (DomNode Root, string AnnotatedHtml) ParseAndAnnotate(string rawHtml)
+    {
         var doc = _parser.ParseDocument(rawHtml);
 
         int idCounter = 0;
@@ -76,7 +88,12 @@ public sealed class DomParser
             BuildTree(doc.Body, root, ref idCounter, parentSemantic: null, 0);
         }
 
-        return root;
+        // Serialize the annotated DOM back to HTML. The BuildTree method
+        // injects data-magen-id attributes into AngleSharp elements during
+        // traversal, so the serialized output includes them.
+        string annotatedHtml = doc.DocumentElement?.OuterHtml ?? rawHtml;
+
+        return (root, annotatedHtml);
     }
 
     // ── Recursive tree builder ────────────────────────────────────────────
@@ -118,6 +135,11 @@ public sealed class DomParser
         {
             string id = element.GetAttribute("data-magen-id")
                         ?? $"{tag}_{idCounter++}";
+
+            // Inject the synthesized ID back into the AngleSharp element
+            // so it appears in the serialized HTML for StreamingRewriter to find.
+            if (element.GetAttribute("data-magen-id") == null)
+                element.SetAttribute("data-magen-id", id);
 
             var node = new DomNode
             {

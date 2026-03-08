@@ -148,4 +148,11 @@ public sealed class ObjectScore
     /// The last filtering stage that updated this score.
     /// </summary>
     public SourceLayer LastUpdatedBy { get; set; }
+
+    /// <summary>
+    /// The intended surgical action for this object (BlurNode vs RemoveNode),
+    /// set when a per-object decisive factor is applied. Null means no specific
+    /// action was requested — default to RemoveNode at finalization.
+    /// </summary>
+    public ActionDirective? IntendedAction { get; set; }
 }

@@ -35,7 +35,8 @@ public static class PixelUtilities
         for (int i = 0; i < count; i++)
         {
             int off = i * channels;
-            outputGrey[i] = (byte)(0.299 * rgba[off] + 0.587 * rgba[off + 1] + 0.114 * rgba[off + 2]);
+            // BT.601 integer approximation: (R * 299 + G * 587 + B * 114) / 1000
+            outputGrey[i] = (byte)((rgba[off] * 299 + rgba[off + 1] * 587 + rgba[off + 2] * 114) / 1000);
         }
     }
 

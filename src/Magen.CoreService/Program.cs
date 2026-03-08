@@ -48,7 +48,7 @@ builder.Services.AddSingleton<Magen.CoreService.Pipeline.Hil.HilAggregator>();
 builder.Services.AddSingleton<Magen.CoreService.Pipeline.Hil.Text.AhoCorasickMatcher>();
 builder.Services.AddSingleton<Magen.CoreService.Pipeline.Hil.Text.NaiveBayesClassifier>();
 // Link channel sub-components
-builder.Services.AddSingleton<Magen.CoreService.Pipeline.Hil.Link.BloomFilter>();
+builder.Services.AddSingleton(sp => Magen.CoreService.Pipeline.Hil.Link.BloomFilter.CreateOptimal(expectedItems: 100_000));
 builder.Services.AddSingleton<Magen.CoreService.Pipeline.Hil.Link.ILinkDatabase, Magen.CoreService.Pipeline.Hil.Link.DummyLinkDatabase>();
 // Image channel sub-components
 builder.Services.AddSingleton<Magen.CoreService.Pipeline.Hil.Vision.SkinDetector>();
@@ -58,8 +58,7 @@ builder.Services.AddSingleton<Magen.CoreService.Pipeline.Hil.Video.FrameDifferen
 // Register all four HIL channels (IHilChannel)
 builder.Services.AddSingleton<Magen.CoreService.Pipeline.Hil.IHilChannel, Magen.CoreService.Pipeline.Hil.Text.TextAnalyzer>();
 builder.Services.AddSingleton<Magen.CoreService.Pipeline.Hil.IHilChannel, Magen.CoreService.Pipeline.Hil.Link.LinkAnalyzer>();
-builder.Services.AddSingleton<Magen.CoreService.Pipeline.Hil.IHilChannel, Magen.CoreService.Pipeline.Hil.Vision.ImageAnalyzer>();
-builder.Services.AddSingleton<Magen.CoreService.Pipeline.Hil.IHilChannel, Magen.CoreService.Pipeline.Hil.Video.VideoAnalyzer>();
+
 // Register HilStage as a filtering stage
 builder.Services.AddSingleton<Magen.CoreService.Pipeline.IFilteringStage, Magen.CoreService.Pipeline.Hil.HilStage>();
 

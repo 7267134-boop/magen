@@ -118,7 +118,16 @@ public class DnsProxyManager : IDisposable
         }
         catch (Exception ex)
         {
-            _logger.LogDebug(ex, "Failed to resolve DNS query.");
+            _logger.LogDebug(ex, "Failed to resolve DNS query. Returning SERVFAIL.");
+            try
+            {
+                byte[] servfail = CreateServFailResponse(queryBuffer);
+                await _udpListener!.SendAsync(servfail, servfail.Length, clientEndPoint);
+            }
+            catch (Exception sendEx)
+            {
+                _logger.LogDebug(sendEx, "Failed to send SERVFAIL response.");
+            }
         }
     }
 
@@ -160,6 +169,21 @@ public class DnsProxyManager : IDisposable
         }
 
         return domain.ToString().ToLowerInvariant();
+    }
+
+    /// <summary>
+    /// Constructs a SERVFAIL DNS response (RCODE=2) to return on internal errors.
+    /// Prevents the client from hanging until timeout.
+    /// </summary>
+    private byte[] CreateServFailResponse(byte[] request)
+    {
+        if (request.Length < 12) return request;
+        byte[] response = new byte[request.Length];
+        Buffer.BlockCopy(request, 0, response, 0, request.Length);
+        response[2] = 0x81; // Standard query response
+        response[3] = 0x82; // RCODE = 2 (SERVFAIL)
+        response[6] = 0x00; response[7] = 0x00; // No Answers
+        return response;
     }
 
     /// <summary>

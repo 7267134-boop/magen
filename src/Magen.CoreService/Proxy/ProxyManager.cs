@@ -39,6 +39,10 @@ public sealed class ProxyManager : IDisposable
 
     public const int ProxyPort = 8080;
 
+    // Root CA thumbprint pinning. If set, the service refuses to start if the cert is missing/mismatched.
+    // Leave empty for development mode (auto-generates and trusts a root cert).
+    private const string PinnedRootCaThumbprint = ""; // TODO: Set via installer/config in production
+
     public ProxyManager(
         ILogger<ProxyManager> logger,
         IPipelineOrchestrator pipelineOrchestrator,
@@ -61,9 +65,33 @@ public sealed class ProxyManager : IDisposable
 
         _proxyServer = new ProxyServer(userTrustRootCertificate: true);
         
-        // Generate and trust root certificate on first run
-        _proxyServer.CertificateManager.CreateRootCertificate();
-        _proxyServer.CertificateManager.TrustRootCertificate(true);
+        if (!string.IsNullOrEmpty(PinnedRootCaThumbprint))
+        {
+            // Production mode: load pinned cert from machine store, refuse to start if missing
+            var store = new System.Security.Cryptography.X509Certificates.X509Store(
+                System.Security.Cryptography.X509Certificates.StoreName.Root,
+                System.Security.Cryptography.X509Certificates.StoreLocation.LocalMachine);
+            store.Open(System.Security.Cryptography.X509Certificates.OpenFlags.ReadOnly);
+            var certs = store.Certificates.Find(
+                System.Security.Cryptography.X509Certificates.X509FindType.FindByThumbprint,
+                PinnedRootCaThumbprint, validOnly: false);
+            store.Close();
+
+            if (certs.Count == 0)
+                throw new InvalidOperationException(
+                    $"Pinned root CA certificate (thumbprint: {PinnedRootCaThumbprint}) not found in LocalMachine\\Root store. " +
+                    "Provision it via the installer before starting the service.");
+
+            _proxyServer.CertificateManager.RootCertificate = certs[0];
+            _logger.LogInformation("Loaded pinned root CA certificate: {Thumbprint}", PinnedRootCaThumbprint);
+        }
+        else
+        {
+            // Development mode: auto-generate and trust (existing behavior, with warning)
+            _logger.LogWarning("[Proxy] No pinned root CA thumbprint configured. Auto-generating root cert (DEV MODE ONLY).");
+            _proxyServer.CertificateManager.CreateRootCertificate();
+            _proxyServer.CertificateManager.TrustRootCertificate(true);
+        }
 
         _proxyServer.BeforeRequest += OnRequest;
         _proxyServer.BeforeResponse += OnResponse;
@@ -144,9 +172,15 @@ public sealed class ProxyManager : IDisposable
         if (response.ContentType != null && 
             response.ContentType.Contains("text/html", StringComparison.OrdinalIgnoreCase))
         {
-            string body = await e.GetResponseBodyAsString();
-
-            _logger.LogTrace("[Proxy] Intercepted HTML payload from {Url}. Length: {Length}", e.HttpClient.Request.Url, body.Length);
+            // Size-capped inspection to prevent OOM from maliciously large payloads
+            const int MaxInspectionBytes = 2 * 1024 * 1024; // 2 MB cap
+            byte[] bodyBytes = await e.GetResponseBody();
+            if (bodyBytes.Length > MaxInspectionBytes)
+            {
+                _logger.LogWarning("[Proxy] HTML payload exceeds inspection cap ({Len} bytes). Truncating to {Max} bytes.", bodyBytes.Length, MaxInspectionBytes);
+                bodyBytes = bodyBytes[..MaxInspectionBytes];
+            }
+            string body = System.Text.Encoding.UTF8.GetString(bodyBytes);
 
             try
             {

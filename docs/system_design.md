@@ -139,3 +139,5 @@ graph TB
 | **Zero-Copy IPC** | Shared memory blocks prevent local TCP bottleneck during AI ML evaluation |
 | **Magen.Shared library** | Decouples WatchdogService from CoreService, eliminates transitive deps |
 | **Timer-based eviction** | All ConcurrentDictionary caches (NAT, PID, Process) prevent unbounded growth |
+| **Integer Pixel Math** | BT.601 integer expansion replaces double-precision floats in PixelUtilities (Audit Fix) |
+| **2-Channel HIL** | Optimized HIL stage running Text and Link analyzers (Vision/Video channels inert/disabled) |

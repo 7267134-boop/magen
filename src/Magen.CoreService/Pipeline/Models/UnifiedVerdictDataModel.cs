@@ -141,13 +141,27 @@ public class UnifiedVerdictDataModel
         double pageProbability,
         IReadOnlyDictionary<string, ActionDirective> objectVerdicts)
     {
+        // Determine page-level Directive from the object verdicts:
+        // If any object requires Blur, use BlurNode as the primary action;
+        // if all are RemoveNode, use RemoveNode. This preserves blur intent
+        // end-to-end so the UI can enforce hiding vs redacting accurately.
+        ActionDirective primaryAction = ActionDirective.RemoveNode;
+        foreach (var action in objectVerdicts.Values)
+        {
+            if (action == ActionDirective.BlurNode)
+            {
+                primaryAction = ActionDirective.BlurNode;
+                break;
+            }
+        }
+
         return new UnifiedVerdictDataModel
         {
             RequestId = requestId,
             Source = source,
             ProbabilityScore = pageProbability,
             SeverityLevel = 5, // Mid severity — page OK but objects need action
-            Directive = ActionDirective.RemoveNode, // Primary surgical action
+            Directive = primaryAction,
             TargetDomNodeIds = objectVerdicts.Keys.ToArray(),
             ObjectVerdicts = objectVerdicts
         };

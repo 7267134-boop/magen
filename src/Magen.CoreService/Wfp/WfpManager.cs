@@ -143,7 +143,7 @@ public class WfpManager : IDisposable
         if (status == FWP_E_ALREADY_EXISTS)
             _logger.LogInformation("{Label} block filter already exists (idempotent). OK.", label);
         else if (status != 0)
-            _logger.LogError("Failed to add {Label} block filter: 0x{Status:X8}", label, status);
+            throw new Exception($"FATAL: Failed to add {label} block filter: 0x{status:X8}. Aborting startup.");
     }
 
     private void AddDynamicPermitFilters()
@@ -171,7 +171,7 @@ public class WfpManager : IDisposable
 
         uint status = WfpNative.FwpmFilterAdd0(_dynamicEngine!, ref filter, IntPtr.Zero, out _);
         if (status != 0)
-            _logger.LogError("Failed to add {Label} permit filter: 0x{Status:X8}", label, status);
+            throw new Exception($"FATAL: Failed to add {label} permit filter: 0x{status:X8}. Aborting startup.");
     }
 
     /// <summary>

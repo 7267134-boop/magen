@@ -3,7 +3,6 @@ namespace Magen.CoreService.Ipc;
 using System;
 using System.Text;
 using Microsoft.Extensions.Logging;
-using Magen.CoreService.Ipc.Models;
 using Magen.CoreService.Ipc.RingBuffer;
 
 /// <summary>

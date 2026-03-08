@@ -75,6 +75,19 @@ public readonly struct StageResult
         IsDecisive = true,
         DecisiveAction = action
     };
+
+    /// <summary>
+    /// Creates a fail-closed result that blocks the connection when analysis encounters an error.
+    /// Prevents attackers from crafting payloads that crash parsers to bypass the filter.
+    /// </summary>
+    public static StageResult CreateFailClosed(SourceLayer source) => new()
+    {
+        Source = source,
+        PageLikelihoodRatio = 1.0,
+        ObjectEvidences = Array.Empty<ObjectEvidence>(),
+        IsDecisive = true,
+        DecisiveAction = ActionDirective.BlockConnection
+    };
 }
 
 /// <summary>

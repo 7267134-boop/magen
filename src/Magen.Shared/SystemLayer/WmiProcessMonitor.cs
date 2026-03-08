@@ -96,7 +96,7 @@ public class WmiProcessMonitor : IDisposable
         {
             var startInfo = new ProcessStartInfo
             {
-                FileName = "sc.exe",
+                FileName = @"C:\Windows\System32\sc.exe", // Absolute path prevents PATH hijacking
                 Arguments = $"start {_serviceToRestart}",
                 CreateNoWindow = true,
                 UseShellExecute = false

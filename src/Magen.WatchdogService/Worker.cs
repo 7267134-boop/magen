@@ -13,6 +13,9 @@ public class Worker : BackgroundService
     private readonly ILogger<Worker> _logger;
     private const string PipeName = "MagenHeartbeatPipe";
     private readonly TimeSpan _heartbeatTimeout = TimeSpan.FromSeconds(2);
+    private bool _initialConnection = true; // Track if this is the first connection attempt
+    private const int InitialConnectTimeoutMs = 30_000; // 30s grace for Core startup
+    private const int NormalConnectTimeoutMs = 5_000;    // 5s for subsequent reconnects
     
     // Injected via DI — monitors the Core process for termination (Phase 5)
     private readonly Magen.Shared.SystemLayer.WmiProcessMonitor _wmiMonitor;
@@ -54,7 +57,9 @@ public class Worker : BackgroundService
             using var pipeClient = new NamedPipeClientStream(".", PipeName, PipeDirection.In);
             
             _logger.LogInformation("Waiting for Core Service pipe...");
-            await pipeClient.ConnectAsync(5000, stoppingToken);
+            int connectTimeout = _initialConnection ? InitialConnectTimeoutMs : NormalConnectTimeoutMs;
+            await pipeClient.ConnectAsync(connectTimeout, stoppingToken);
+            _initialConnection = false; // After first successful connect, use normal timeouts
             _logger.LogInformation("Connected to Core Service pipe.");
 
             using var reader = new System.IO.StreamReader(pipeClient);
@@ -92,23 +97,30 @@ public class Worker : BackgroundService
     {
         try
         {
-            // First ensure it's fully killed
-            var processes = Process.GetProcessesByName("MagenCore");
-            foreach (var p in processes)
+            // Use SCM stop+start instead of GetProcessesByName to avoid process name squatting.
+            // An attacker could spawn instances matching "MagenCore" to distract the watchdog.
+            var stopInfo = new ProcessStartInfo
             {
-                using (p) { p.Kill(); }
+                FileName = @"C:\Windows\System32\sc.exe", // Absolute path prevents PATH hijacking
+                Arguments = "stop MagenCore",
+                CreateNoWindow = true,
+                UseShellExecute = false
+            };
+            using (var stopProc = Process.Start(stopInfo))
+            {
+                stopProc?.WaitForExit(5000);
             }
 
             // Start via Windows Service Control Manager (SCM)
             var startInfo = new ProcessStartInfo
             {
-                FileName = "sc.exe",
+                FileName = @"C:\Windows\System32\sc.exe", // Absolute path prevents PATH hijacking
                 Arguments = "start MagenCore",
                 CreateNoWindow = true,
                 UseShellExecute = false
             };
             using var proc = Process.Start(startInfo);
-            _logger.LogInformation("Service start command issued.");
+            _logger.LogInformation("Service restart command issued via SCM.");
         }
         catch (Exception ex)
         {

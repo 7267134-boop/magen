@@ -161,13 +161,13 @@ public class NetworkInterceptor : IDisposable
 
             if (parseResult.TcpHeader != null)
             {
-                srcPort = parseResult.TcpHeader->SrcPort;
-                dstPort = parseResult.TcpHeader->DstPort;
+                srcPort = BinaryPrimitives.ReverseEndianness(parseResult.TcpHeader->SrcPort);
+                dstPort = BinaryPrimitives.ReverseEndianness(parseResult.TcpHeader->DstPort);
             }
             else if (parseResult.UdpHeader != null)
             {
-                srcPort = parseResult.UdpHeader->SrcPort;
-                dstPort = parseResult.UdpHeader->DstPort;
+                srcPort = BinaryPrimitives.ReverseEndianness(parseResult.UdpHeader->SrcPort);
+                dstPort = BinaryPrimitives.ReverseEndianness(parseResult.UdpHeader->DstPort);
             }
 
             // ─── INBOUND PATH: Reverse NAT for proxy responses ───

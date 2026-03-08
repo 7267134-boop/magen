@@ -43,7 +43,7 @@ using Magen.CoreService.Pipeline.Models;
 public sealed class HilStage : IFilteringStage
 {
     public string StageName => "HIL Scanner";
-    public SourceLayer Source => SourceLayer.Hil;
+    public SourceLayer Source => SourceLayer.HeuristicHIL;
     public int Priority => 20;
 
     private readonly ILogger<HilStage> _logger;
@@ -126,9 +126,10 @@ public sealed class HilStage : IFilteringStage
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _logger.LogError(ex, "[HIL] Analysis failed for request {Req}", context.RequestId);
-            // Fail-open: return neutral on error to keep the pipeline moving.
-            return StageResult.Neutral(Source);
+            _logger.LogError(ex, "[HIL] Analysis failed — FAIL-CLOSED for request {Req}", context.RequestId);
+            // Fail-closed: block on error to prevent attackers from crafting payloads
+            // that crash parsers to bypass the filter.
+            return StageResult.CreateFailClosed(Source);
         }
     }
 }
