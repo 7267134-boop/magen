@@ -7,6 +7,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Win32;
 using Magen.CoreService.Wfp;
@@ -22,7 +23,7 @@ using Magen.Shared.SystemLayer;
 ///   - The password is never stored in plaintext or hardcoded.
 ///   - DPAPI ensures only SYSTEM on this machine can read the hash.
 /// </summary>
-public class IpcCommandListener : IDisposable
+public sealed class IpcCommandListener : IDisposable
 {
     private readonly ILogger<IpcCommandListener> _logger;
     private readonly WfpManager _wfpManager;

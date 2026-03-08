@@ -9,6 +9,16 @@ using Microsoft.Extensions.Logging;
 /// Subscribes to WMI Win32_ProcessStopTrace events to instantly detect process termination.
 /// Used by both CoreService (watching Watchdog) and WatchdogService (watching Core)
 /// as the second layer of the Dual-Service survivability architecture.
+/// 
+/// Purpose: Provides an immediate, kernel-assisted notification when the partner 
+/// process is maliciously or accidentally terminated, triggering an instant restart.
+/// 
+/// Dependencies:
+///   - System.Management (WMI)
+/// 
+/// Side Effects:
+///   - Registers a WMI Event Watcher query.
+///   - Executes `sc.exe start` to natively restart the fallen companion service.
 /// </summary>
 public class WmiProcessMonitor : IDisposable
 {
@@ -24,6 +34,12 @@ public class WmiProcessMonitor : IDisposable
         _serviceToRestart = serviceToRestart;
     }
 
+    /// <summary>
+    /// Compiles the WQL query and starts listening for WMI events asynchronously.
+    /// 
+    /// Side Effects: Binds an event handler to WMI.
+    /// Errors/Exceptions: Catches and logs WMI initialization errors (e.g., missing permissions).
+    /// </summary>
     public void Start()
     {
         try
@@ -45,6 +61,14 @@ public class WmiProcessMonitor : IDisposable
         }
     }
 
+    /// <summary>
+    /// Event handler triggered when the target process exits.
+    /// 
+    /// Inputs:
+    ///   - sender: The ManagementEventWatcher.
+    ///   - e: The WMI event arguments containing the dropped PID.
+    /// Side Effects: Invokes the RestartTargetService routine.
+    /// </summary>
     private void OnProcessStopped(object sender, EventArrivedEventArgs e)
     {
         try
@@ -61,6 +85,11 @@ public class WmiProcessMonitor : IDisposable
         }
     }
 
+    /// <summary>
+    /// Issues a shell command to restart the monitored service.
+    /// 
+    /// Side Effects: Spawns `sc.exe` as a child process.
+    /// </summary>
     private void RestartTargetService()
     {
         try

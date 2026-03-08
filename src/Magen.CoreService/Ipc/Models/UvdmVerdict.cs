@@ -15,10 +15,11 @@ using System.Runtime.InteropServices;
 public struct UvdmVerdict
 {
     /// <summary>
-    /// ID of the DOM element experiencing the verdict. Max 15 chars.
+    /// ID of the DOM element experiencing the verdict. Max 37 chars + null terminator.
     /// Used for surgical DOM alteration.
+    /// char[38] = 76 bytes (C# char is 2 bytes).
     /// </summary>
-    public unsafe fixed char DomAnchorId[16];
+    public unsafe fixed char DomAnchorId[38];
 
     /// <summary>Which engine made this decision.</summary>
     public SourceLayer Source;
@@ -41,6 +42,9 @@ public struct UvdmVerdict
     /// <summary>Action required (if Decisive/Early Exit).</summary>
     public ActionDirective DecisiveAction;
 
-    /// <summary>Padding to align struct size (currently 40 bytes + 8 bytes padding = 48 bytes).</summary>
+    /// <summary>
+    /// Padding to align struct to exactly 104 bytes.
+    /// Layout: 76 (DomAnchorId) + 1 (Source) + 4 (Prob) + 4×4 (Regions) + 1 (Action) + 6 (Pad) = 104.
+    /// </summary>
     public unsafe fixed byte Padding[6];
 }

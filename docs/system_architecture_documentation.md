@@ -84,6 +84,15 @@ Safeguards against end-users overriding AI filtering abilities by arbitrarily ch
 * If the domain inherently matches a secondary, hardcoded disaster-list (e.g., the AI service is offline but an adult site is hit), it artificially crafts a response packet stipulating the server's IP is `0.0.0.0` and releases it to the user. The browser natively terminates the request (DNS Block).
 * All secure traffic bypasses the sinkhole matrix and correctly forwards over external trusted pipelines (e.g., `1.1.1.1`), normalizing the experience.
 
+### Phase 8: Central Filtering Pipeline (UVDM & Bayesian Math)
+
+To intelligently parse intercepted HTML payloads, we established an orchestrator that mathematically unifies arbitrary evidence from external heuristic engines and internal sensors.
+
+1. **PipelineManager (`PipelineManager.cs`)**: Serves as the central governor. Routes intercepted strings through active filtering modules (like `DomParser` and internal DNS checks).
+2. **Bayesian Decision Engine (`StatisticalDecisionEngine.cs`)**: Utilizes Log-Odds formulations to aggregate risk scores from distinct layers. Includes dynamic thresholds based on environmental context (headless process vs interactive user).
+3. **Unified Verdict Data Model (UVDM)**: An explicit schema contract guaranteeing standard directives (`Allow`, `Block`, `Surgical`) passed back to the `ProxyManager` for enforcement.
+4. **Surgical Rewriter (`StreamingRewriter.cs`)**: Removes specific malicious elements natively from the HTML stream on-the-fly without corrupting the rendering of surrounding site structures.
+
 ---
 
 ## 4. Operational Architecture Segregation (Next Steps)

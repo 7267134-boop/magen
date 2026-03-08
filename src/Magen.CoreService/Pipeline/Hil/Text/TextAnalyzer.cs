@@ -2,23 +2,46 @@ namespace Magen.CoreService.Pipeline.Hil.Text;
 
 using System;
 using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 using Magen.CoreService.Pipeline.Models;
 
 /// <summary>
-/// Orchestrates the two text-analysis algorithms (Aho-Corasick pattern
-/// matching and Multinomial Naive Bayes classification) over every text
-/// node in the DOM tree.
+/// The Text analysis channel of the HIL pipeline.
 ///
-/// <para><b>Flow</b>:
-///   1. Collect all <see cref="DomNode"/>s that carry text content.
-///   2. Run Aho-Corasick → blacklisted patterns → high–LR object evidence.
-///   3. Run NBC on each text block → per-category probability → page-level LR.
-///   4. Return aggregated page LR + per-object evidences.
+/// Implements <see cref="IHilChannel"/> to provide text-based content
+/// classification using two complementary algorithms:
+///
+/// <para><b>Aho-Corasick (AC)</b>:
+///   Fast multi-pattern matching against a blacklisted keyword set.
+///   Each match pushes a strong evidence ObjectEvidence and contributes
+///   (dampened) to the page-level Likelihood Ratio.
+/// </para>
+///
+/// <para><b>Multinomial Naive Bayes (NBC)</b>:
+///   Statistical classification of each text block into content categories.
+///   Non-safe classifications above the neutral floor generate per-object
+///   evidence and contribute to the page LR.
+/// </para>
+///
+/// <para><b>Responsibilities</b>:
+///   - Collect text-bearing DOM nodes via <see cref="DomCollector"/>.
+///   - Run AC pattern scan on each node's text content.
+///   - Run NBC classification on each node's text content.
+///   - Aggregate per-node results into a <see cref="ChannelAnalysisResult"/>.
+/// </para>
+///
+/// <para><b>Extension points</b>:
+///   - Add new text heuristics (e.g., regex patterns, sentiment analysis)
+///     by injecting additional analysers into the constructor and running
+///     them alongside AC/NBC in the <see cref="AnalyzeAsync"/> loop.
 /// </para>
 /// </summary>
-public sealed class TextAnalyzer
+public sealed class TextAnalyzer : IHilChannel
 {
+    public string ChannelName => "Text";
+
     private readonly ILogger<TextAnalyzer> _logger;
     private readonly AhoCorasickMatcher _acMatcher;
     private readonly NaiveBayesClassifier _nbClassifier;
@@ -36,21 +59,18 @@ public sealed class TextAnalyzer
         _config = config;
     }
 
-    /// <summary>
-    /// Analyses all text nodes in <paramref name="root"/> and returns a
-    /// page-level Likelihood Ratio together with per-object evidences for
-    /// any flagged text blocks.
-    /// </summary>
-    public TextAnalysisResult Analyze(DomNode root)
+    /// <inheritdoc/>
+    public Task<ChannelAnalysisResult> AnalyzeAsync(DomNode root, CancellationToken ct)
     {
-        var textNodes = new List<DomNode>();
-        CollectTextNodes(root, textNodes);
+        var textNodes = DomCollector.CollectTextNodes(root);
 
         double pageLR = 1.0; // neutral
         var objectEvidences = new List<ObjectEvidence>();
 
         foreach (var node in textNodes)
         {
+            ct.ThrowIfCancellationRequested();
+
             if (string.IsNullOrWhiteSpace(node.TextContent))
                 continue;
 
@@ -65,9 +85,7 @@ public sealed class TextAnalyzer
                     _logger.LogTrace("[HIL-Text] AC matched {Count} patterns in node {Id}",
                         matches.Count, node.Id);
 
-                    // Each matched node gets a strong evidence push.
                     double lr = _config.AcMatchLikelihoodRatio;
-                    // Multiple matches in the same node compound evidence slightly.
                     double compoundLR = Math.Pow(lr, Math.Min(matches.Count, _config.AcMaxCompoundMatches));
 
                     objectEvidences.Add(new ObjectEvidence
@@ -78,7 +96,6 @@ public sealed class TextAnalyzer
                         IsDecisive = false
                     });
 
-                    // Also push the page LR upward.
                     pageLR *= Math.Pow(compoundLR, _config.AcToPageDampeningExponent);
                 }
             }
@@ -90,12 +107,11 @@ public sealed class TextAnalyzer
 
                 if (category != ContentCategory.Safe && probability > _config.NbcNeutralFloor)
                 {
+                    // Danger evidence: content classified as unsafe
                     _logger.LogTrace(
                         "[HIL-Text] NBC classified node {Id} as {Cat} (p={Prob:F3})",
                         node.Id, category, probability);
 
-                    // Convert probability → Likelihood Ratio
-                    // LR = P(danger) / P(safe) ≈ p / (1 - p)
                     double lr = probability / (1.0 - Math.Min(probability, 0.999));
 
                     objectEvidences.Add(new ObjectEvidence
@@ -108,36 +124,38 @@ public sealed class TextAnalyzer
 
                     pageLR *= Math.Pow(lr, _config.NbcToPageDampeningExponent);
                 }
+                else if (category == ContentCategory.Safe && probability > 0.70)
+                {
+                    // Safety evidence: content is clearly safe → LR < 1.0
+                    // This accelerates early ALLOW decisions via the
+                    // StatisticalDecisionEngine's threshold check.
+                    double safetyLR = (1.0 - probability) / Math.Max(probability, 0.001);
+
+                    _logger.LogTrace(
+                        "[HIL-Text] NBC safety signal for node {Id} (p={Prob:F3}, safetyLR={LR:F3})",
+                        node.Id, probability, safetyLR);
+
+                    objectEvidences.Add(new ObjectEvidence
+                    {
+                        ElementId = node.Id,
+                        ElementType = node.Tag,
+                        LikelihoodRatio = safetyLR,
+                        IsDecisive = false
+                    });
+
+                    pageLR *= Math.Pow(safetyLR, _config.NbcToPageDampeningExponent);
+                }
             }
         }
 
         _logger.LogTrace("[HIL-Text] Done — PageLR={LR:F3}, Evidences={Count}",
             pageLR, objectEvidences.Count);
 
-        return new TextAnalysisResult
+        return Task.FromResult(new ChannelAnalysisResult
         {
+            ChannelName = ChannelName,
             PageLikelihoodRatio = pageLR,
             ObjectEvidences = objectEvidences
-        };
+        });
     }
-
-    // ── Helpers ───────────────────────────────────────────────────────────
-
-    private static void CollectTextNodes(DomNode node, List<DomNode> results)
-    {
-        if (!string.IsNullOrWhiteSpace(node.TextContent))
-            results.Add(node);
-
-        foreach (var child in node.Children)
-            CollectTextNodes(child, results);
-    }
-}
-
-/// <summary>
-/// Aggregated result of the text analysis pass.
-/// </summary>
-public sealed class TextAnalysisResult
-{
-    public double PageLikelihoodRatio { get; init; } = 1.0;
-    public List<ObjectEvidence> ObjectEvidences { get; init; } = new();
 }

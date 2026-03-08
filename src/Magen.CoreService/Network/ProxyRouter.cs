@@ -11,6 +11,17 @@ using WinDivertSharp;
 ///
 /// All port byte-swapping uses BinaryPrimitives.ReverseEndianness for clarity and performance
 /// (compiles to a single BSWAP instruction on x64).
+/// 
+/// Purpose: Provides high-performance, allocation-free methods to overwrite IP addresses
+/// and ports within raw WinDivert packet buffers.
+/// 
+/// Dependencies:
+///   - WinDivertSharp
+///   - System.Buffers.Binary
+/// 
+/// Side Effects:
+///   - Modifies byte sequences directly in-memory via raw pointers.
+///   - Automatically recalculates IPv4, TCP, and UDP hardware checksums.
 /// </summary>
 public static class ProxyRouter
 {
@@ -18,6 +29,12 @@ public static class ProxyRouter
 
     /// <summary>
     /// Rewrites outbound packet: DstAddr → 127.0.0.1, DstPort → proxyPort.
+    /// 
+    /// Inputs:
+    ///   - buffer: The packet buffer to mutate.
+    ///   - readLen: Total packet length.
+    ///   - proxyPort: The destination port in host byte order.
+    /// Side Effects: Modifies the IPv4/TCP headers in place and updates checksums.
     /// </summary>
     public static unsafe void MutateToProxy(WinDivertBuffer buffer, uint readLen, ushort proxyPort)
     {
@@ -34,6 +51,13 @@ public static class ProxyRouter
     /// <summary>
     /// Rewrites inbound proxy response: SrcAddr → originalServerIp, SrcPort → originalServerPort.
     /// Makes the browser believe the packet came from the real external server.
+    /// 
+    /// Inputs:
+    ///   - buffer: The packet buffer to mutate.
+    ///   - readLen: Total packet length.
+    ///   - originalServerIp: The original IP in network byte order.
+    ///   - originalServerPort: The original port in network byte order.
+    /// Side Effects: Modifies the IPv4/TCP headers in place and updates checksums.
     /// </summary>
     public static unsafe void MutateToClient(
         WinDivertBuffer buffer, 
@@ -56,6 +80,12 @@ public static class ProxyRouter
     /// <summary>
     /// Rewrites outbound UDP packet: DstAddr → 127.0.0.1, DstPort → proxyPort.
     /// Used for DNS redirection (port 53/853 → local DNS sinkhole).
+    /// 
+    /// Inputs:
+    ///   - buffer: The UDP packet buffer to mutate.
+    ///   - readLen: Total packet length.
+    ///   - proxyPort: The destination port in host byte order.
+    /// Side Effects: Modifies the IPv4/UDP headers in place and updates checksums.
     /// </summary>
     public static unsafe void MutateUdpToProxy(WinDivertBuffer buffer, uint readLen, ushort proxyPort)
     {

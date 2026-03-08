@@ -9,10 +9,18 @@ using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 
 /// <summary>
-/// A high-performance Local DNS Proxy. 
-/// Intercepts DNS Queries mutated to localhost by WinDivert.
-/// Acts as a Sinkhole for blacklisted adult domains, or forwards safe queries to 1.1.1.1.
-/// (Implemented using Raw UDP for zero-dependency high-throughput, as an alternative/complement to DNS NuGet).
+/// A high-performance Local DNS Proxy implemented over Raw UDP.
+/// 
+/// Purpose: Intercepts DNS queries forcibly mutated to localhost by the NetworkInterceptor.
+/// Acts as a Sinkhole for domains flagged by localized blacklists or external intelligence,
+/// while forwarding safe queries uninhibITED to upstream resolvers (e.g., Cloudflare).
+/// 
+/// Dependencies:
+///   - System.Net.Sockets.UdpClient
+/// 
+/// Side Effects:
+///   - Creates spoofed DNS responses claiming restricted domains reside at 0.0.0.0 or ::
+///   - Binds to UDP port 53353 on the loopback adapter.
 /// </summary>
 public class DnsProxyManager : IDisposable
 {
@@ -29,6 +37,11 @@ public class DnsProxyManager : IDisposable
         _logger = logger;
     }
 
+    /// <summary>
+    /// Starts the background UDP listener thread.
+    /// 
+    /// Side Effects: Opens a UDP socket on Loopback:53353 and spawns a long-running Task.
+    /// </summary>
     public void Start()
     {
         _cts = new CancellationTokenSource();
@@ -62,6 +75,14 @@ public class DnsProxyManager : IDisposable
         }
     }
 
+    /// <summary>
+    /// Parses an incoming DNS query buffer, determines sinkhole necessity, and responds.
+    /// 
+    /// Inputs:
+    ///   - queryBuffer: The raw UDP byte array containing the DNS question.
+    ///   - clientEndPoint: The local endpoint of the querying process (translated by WinDivert).
+    ///   - token: Cancellation token.
+    /// </summary>
     private async Task HandleQueryAsync(byte[] queryBuffer, IPEndPoint clientEndPoint, CancellationToken token)
     {
         try
@@ -103,6 +124,11 @@ public class DnsProxyManager : IDisposable
 
     /// <summary>
     /// Parses the requested domain name from a raw DNS UDP payload.
+    /// 
+    /// Inputs:
+    ///   - buffer: The raw DNS query packet.
+    /// Returns: The extracted domain string in lower-case invariant format.
+    /// Errors/Exceptions: Contains safety bounds to prevent malformed packet out-of-range exceptions.
     /// </summary>
     private string ParseDnsDomain(byte[] buffer)
     {
@@ -137,51 +163,85 @@ public class DnsProxyManager : IDisposable
     }
 
     /// <summary>
-    /// Constructs a spoofed DNS response pointing to 0.0.0.0.
+    /// Constructs a spoofed DNS response pointing to 0.0.0.0 for A, :: for AAAA, or NXDOMAIN for others.
+    /// 
+    /// Inputs:
+    ///   - request: The original DNS query packet.
+    /// Returns: A newly allocated byte array representing a DNS answer packet.
     /// </summary>
     private byte[] CreateSinkholeResponse(byte[] request)
     {
         // Malformed packet guard — DNS header is 12 bytes minimum
         if (request.Length < 12) return request;
 
-        // Copy original request to formulate response
-        byte[] response = new byte[request.Length + 16];
-        Buffer.BlockCopy(request, 0, response, 0, request.Length);
+        // Find QTYPE to determine response type
+        int position = 12;
+        while (position < request.Length)
+        {
+            int len = request[position];
+            if (len == 0)
+            {
+                position++;
+                break;
+            }
+            if ((len & 0xC0) == 0xC0)
+            {
+                position += 2;
+                break;
+            }
+            position += len + 1;
+        }
 
-        // Modify Header for Response
-        response[2] = 0x81; // Standard query response, No error
-        response[3] = 0x80;
+        if (position + 2 > request.Length) return request;
         
-        // Answer Count = 1
-        response[6] = 0x00;
-        response[7] = 0x01;
+        int qType = (request[position] << 8) | request[position + 1];
 
-        // Append Answer Record (Pointer to question name, Type A, Class IN, TTL, Length 4, IP 0.0.0.0)
-        int offset = request.Length;
-        response[offset++] = 0xC0; // Pointer
-        response[offset++] = 0x0C; // To offset 12 (Question)
-        
-        response[offset++] = 0x00; // Type A
-        response[offset++] = 0x01;
-        
-        response[offset++] = 0x00; // Class IN
-        response[offset++] = 0x01;
-        
-        response[offset++] = 0x00; // TTL (60 seconds)
-        response[offset++] = 0x00;
-        response[offset++] = 0x00;
-        response[offset++] = 0x3C;
-        
-        response[offset++] = 0x00; // Data Length (4 bytes for IPv4)
-        response[offset++] = 0x04;
-        
-        // IP Address (0.0.0.0)
-        response[offset++] = 0x00;
-        response[offset++] = 0x00;
-        response[offset++] = 0x00;
-        response[offset++] = 0x00;
+        if (qType == 1) // A
+        {
+            byte[] response = new byte[request.Length + 16];
+            Buffer.BlockCopy(request, 0, response, 0, request.Length);
 
-        return response;
+            response[2] = 0x81; // Standard query response, No error
+            response[3] = 0x80;
+            response[6] = 0x00; response[7] = 0x01; // Answer Count = 1
+
+            int offset = request.Length;
+            response[offset++] = 0xC0; response[offset++] = 0x0C; // Pointer to question name
+            response[offset++] = 0x00; response[offset++] = 0x01; // Type A
+            response[offset++] = 0x00; response[offset++] = 0x01; // Class IN
+            response[offset++] = 0x00; response[offset++] = 0x00;
+            response[offset++] = 0x00; response[offset++] = 0x3C; // TTL 60
+            response[offset++] = 0x00; response[offset++] = 0x04; // Data Length 4
+            response[offset++] = 0x00; response[offset++] = 0x00;
+            response[offset++] = 0x00; response[offset++] = 0x00; // IP 0.0.0.0
+            return response;
+        }
+        else if (qType == 28) // AAAA
+        {
+            byte[] response = new byte[request.Length + 28];
+            Buffer.BlockCopy(request, 0, response, 0, request.Length);
+
+            response[2] = 0x81; response[3] = 0x80;
+            response[6] = 0x00; response[7] = 0x01;
+
+            int offset = request.Length;
+            response[offset++] = 0xC0; response[offset++] = 0x0C;
+            response[offset++] = 0x00; response[offset++] = 0x1C; // Type AAAA
+            response[offset++] = 0x00; response[offset++] = 0x01;
+            response[offset++] = 0x00; response[offset++] = 0x00;
+            response[offset++] = 0x00; response[offset++] = 0x3C;
+            response[offset++] = 0x00; response[offset++] = 0x10; // Data Length 16
+            for (int i = 0; i < 16; i++) response[offset++] = 0x00; // IP ::
+            return response;
+        }
+        else // Others -> NXDOMAIN
+        {
+            byte[] response = new byte[request.Length];
+            Buffer.BlockCopy(request, 0, response, 0, request.Length);
+            response[2] = 0x81; response[3] = 0x83; // Standard query response, NXDOMAIN
+            response[6] = 0x00; response[7] = 0x00; // No Answers
+            return response;
+        }
     }
 
     public void Stop()

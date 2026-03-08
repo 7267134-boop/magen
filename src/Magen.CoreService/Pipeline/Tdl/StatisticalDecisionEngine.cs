@@ -13,15 +13,15 @@ using Magen.CoreService.Pipeline.Models;
 /// wave function into a single, highly-deterministic <see cref="ActionableDirective"/> that the 
 /// physical interception layer (Proxy/Streaming Rewriter) can execute immediately.
 /// </summary>
-public sealed class StatisticalDecisionEngine
+public sealed class TdlDirectiveResolver
 {
-    private readonly ILogger<StatisticalDecisionEngine> _logger;
+    private readonly ILogger<TdlDirectiveResolver> _logger;
 
     // Hard thresholds (will be moved to configuration later)
     private const float HardBlockThreshold = 0.85f;
     private const float SurgicalRemoveThreshold = 0.50f;
 
-    public StatisticalDecisionEngine(ILogger<StatisticalDecisionEngine> logger)
+    public TdlDirectiveResolver(ILogger<TdlDirectiveResolver> logger)
     {
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
     }
@@ -71,7 +71,7 @@ public sealed class StatisticalDecisionEngine
                 hasSurgicalMutations = true;
                 
                 // Extract string safely from fixed char buffer
-                string anchorId = GetStringSafe(verdict.DomAnchorId, 16);
+                string anchorId = GetStringSafe(verdict.DomAnchorId, 38);
                 
                 if (!string.IsNullOrEmpty(anchorId))
                 {

@@ -6,15 +6,30 @@ using System.Threading.Tasks;
 using Magen.CoreService.Network;
 using Magen.CoreService.Pipeline;
 using Magen.CoreService.Pipeline.Models;
+using Magen.CoreService.Pipeline.Tdl;
 using Microsoft.Extensions.Logging;
 using Titanium.Web.Proxy;
 using Titanium.Web.Proxy.EventArguments;
 using Titanium.Web.Proxy.Models;
 
 /// <summary>
-/// Hosts the Titanium Web Proxy to handle SSL MITM and payload extraction.
+/// Hosts the Titanium Web Proxy to handle SSL MITM communication and payload extraction.
+/// 
+/// Purpose: Serves as the transparent gateway that unwraps encrypted HTTPS traffic,
+/// extracting plaintext HTML payloads for the analytical pipeline, and enforcing
+/// the pipeline's verdicts.
+/// 
+/// Dependencies:
+/// - Titanium.Web.Proxy
+/// - IPipelineOrchestrator
+/// - ProcessCorrelationTable
+/// 
+/// Side Effects:
+/// - Generates and trusts a local root certificate on the host machine.
+/// - Mutates returning network streams based on unified pipeline verdicts.
+/// - Terminates connections actively in a fail-closed sequence on critical errors.
 /// </summary>
-public class ProxyManager : IDisposable
+public sealed class ProxyManager : IDisposable
 {
     private readonly ILogger<ProxyManager> _logger;
     private readonly IPipelineOrchestrator _pipelineOrchestrator;
@@ -34,6 +49,12 @@ public class ProxyManager : IDisposable
         _correlationTable = correlationTable;
     }
 
+    /// <summary>
+    /// Initializes and starts the transparent MITM proxy server.
+    /// 
+    /// Purpose: Generates trust certificates and binds the proxy endpoints.
+    /// Side Effects: Modifies OS certificate store (trusts root cert), opens TCP listening port 8080.
+    /// </summary>
     public void Start()
     {
         _logger.LogInformation("Starting MITM Transparent Proxy on port {Port}...", ProxyPort);
@@ -59,6 +80,14 @@ public class ProxyManager : IDisposable
         _logger.LogInformation("Proxy started successfully.");
     }
 
+    /// <summary>
+    /// Event handler intercepting outgoing HTTP/HTTPS requests before they hit the upstream server.
+    /// 
+    /// Purpose: Blocks unauthorized protocols (like WebSockets) or performs early evasive actions.
+    /// Inputs:
+    ///   - sender: The ProxyServer instance.
+    ///   - e: The session event arguments containing the request.
+    /// </summary>
     private async Task OnRequest(object sender, SessionEventArgs e)
     {
         // Phase 4: Handle Background Processes / Exemptions here
@@ -66,16 +95,23 @@ public class ProxyManager : IDisposable
         // Phase 6: Evasion Handling - WebSockets
         if (e.HttpClient.Request.UpgradeToWebSocket)
         {
-            _logger.LogWarning("[Proxy] WebSocket connection initiated for {Url}. Currently ALLOWING without deep packet inspection.", e.HttpClient.Request.Url);
-            // To block WebSockets entirely in the future:
-            // e.Ok("<html><body>WebSocket Blocked</body></html>");
-            // return;
+            _logger.LogWarning("[Proxy] WebSocket connection initiated for {Url}. BLOCKING as deep packet inspection is not supported for WS yet.", e.HttpClient.Request.Url);
+            e.Ok("<html><head><title>Magen Filter</title></head><body><h1>WebSocket Blocked</h1><p>WebSocket connections are proactively blocked by Magen security policy.</p></body></html>");
+            return;
         }
 
         // Let the request continue to the actual server
         await Task.CompletedTask;
     }
 
+    /// <summary>
+    /// Event handler intercepting incoming HTTP/HTTPS responses from the upstream server.
+    /// 
+    /// Purpose: Implements load management (skipping large/binary files) and extracts
+    /// text/html payloads for deep packet inspection via the Pipeline Orchestrator.
+    /// 
+    /// Errors/Exceptions: Catches all exceptions to enforce a Fail-Closed network block.
+    /// </summary>
     private async Task OnResponse(object sender, SessionEventArgs e)
     {
         // Phase 4: Handle Load Management (Large files / Binary)
@@ -109,7 +145,7 @@ public class ProxyManager : IDisposable
             response.ContentType.Contains("text/html", StringComparison.OrdinalIgnoreCase))
         {
             string body = await e.GetResponseBodyAsString();
-            
+
             _logger.LogTrace("[Proxy] Intercepted HTML payload from {Url}. Length: {Length}", e.HttpClient.Request.Url, body.Length);
 
             try
@@ -129,16 +165,8 @@ public class ProxyManager : IDisposable
                 // GetAddressBytes() instead of deprecated IPAddress.Address (long),
                 // which throws for IPv6. BitConverter.ToUInt32 reads first 4 bytes (IPv4).
                 uint clientAddr = BitConverter.ToUInt32(clientEp.Address.GetAddressBytes(), 0);
-                uint serverAddr = BitConverter.ToUInt32(serverEp.Address.GetAddressBytes(), 0);
                 
-                var tuple = new NetworkTuple(
-                    clientAddr, 
-                    serverAddr, 
-                    (ushort)clientEp.Port, 
-                    (ushort)serverEp.Port, 
-                    protocolTcp);
-                
-                _correlationTable.TryGetProcessInfo(tuple, out uint pid, out bool isHeadless);
+                _correlationTable.TryGetProcessInfoBySource(clientAddr, (ushort)clientEp.Port, protocolTcp, out uint pid, out bool isHeadless);
 
                 // Create the FCO (Filtering Context Object) for the Pipeline
                 var context = FilteringContextObject.Create(pid, e.HttpClient.Request.Url, isHeadless);
@@ -147,33 +175,34 @@ public class ProxyManager : IDisposable
                 var verdict = await _pipelineOrchestrator.ProcessHtmlPayloadAsync(context, body);
 
                 // Enforce UVDM Directive
-                EnforceVerdict(e, verdict);
+                EnforceVerdict(e, body, verdict);
             }
             catch (Exception ex)
             {
                 // ╔══════════════════════════════════════════════════════════════════╗
-                // ║ DESIGN DECISION: FAIL-OPEN at the proxy layer.                    ║
+                // ║ DESIGN DECISION: FAIL-CLOSED at the proxy layer.                  ║
                 // ║                                                                    ║
-                // ║ This is INTENTIONALLY different from the FAIL-CLOSED policy at     ║
-                // ║ the WinDivert/WFP network layer. Rationale:                        ║
-                // ║                                                                    ║
-                // ║ • Network layer (WFP + WinDivert): fail-closed is safe because     ║
-                // ║   it drops a single packet, which TCP retransmits. The worst        ║
-                // ║   case is a brief stall, not a broken browsing session.             ║
-                // ║                                                                    ║
-                // ║ • Proxy layer (here): fail-closed would hang the user's browser     ║
-                // ║   tab permanently, creating a full denial-of-service. A pipeline    ║
-                // ║   bug should not punish the user with a broken internet.            ║
-                // ║                                                                    ║
-                // ║ The WFP fail-closed layer still provides the safety net:            ║
-                // ║ if the entire service crashes, ALL traffic is blocked.              ║
+                // ║ This aligns with the rigid security mandate. An unhandled          ║
+                // ║ exception in the inspection pipeline could allow an attacker       ║
+                // ║ to bypass the filter entirely with a specially crafted payload.    ║
+                // ║ Any error must drop the traffic rather than pass it uninspected.   ║
                 // ╚══════════════════════════════════════════════════════════════════╝
-                _logger.LogError(ex, "[Proxy] Pipeline failed for {Url}. FAIL-OPEN: allowing original content.", e.HttpClient.Request.Url);
+                _logger.LogError(ex, "[Proxy] Pipeline failed for {Url}. FAIL-CLOSED: blocking content due to critical error.", e.HttpClient.Request.Url);
+                e.Ok("<html><head><title>Magen Filter</title></head><body><h1>Connection Blocked by Magen</h1><p>This content was proactively blocked because the local security pipeline encountered a critical error during inspection. This Fail-Closed mechanism protects against targeted evasion attacks.</p></body></html>");
             }
         }
     }
 
-    private void EnforceVerdict(SessionEventArgs e, UnifiedVerdictDataModel verdict)
+    /// <summary>
+    /// Enforces the analytical verdict returned by the pipeline by mutating the proxy response.
+    /// 
+    /// Inputs:
+    ///   - e: The proxy session.
+    ///   - body: The original HTML payload.
+    ///   - verdict: The UVDM directive indicating the required action (Allow/Block/Remove).
+    /// Side Effects: May prematurely close the socket (Block) or overwrite the response body (Remove).
+    /// </summary>
+    private void EnforceVerdict(SessionEventArgs e, string body, UnifiedVerdictDataModel verdict)
     {
         switch (verdict.Directive)
         {
@@ -190,12 +219,59 @@ public class ProxyManager : IDisposable
                 
             case ActionDirective.RemoveNode:
             case ActionDirective.BlurNode:
-                _logger.LogWarning("[Proxy/Egress] Directive: {Action} for {Url}. (Not implemented - requires Titanium DOM replacement engine). Allowing natively.", verdict.Directive, e.HttpClient.Request.Url);
-                // FUTURE TODO: Implement body replacing using Titanium e.SetResponseBodyString()
-                // string modifiedBody = DOM_Engine.ApplySurgicalChanges(body, verdict);
-                // e.SetResponseBodyString(modifiedBody);
+                _logger.LogWarning("[Proxy/Egress] Directive: {Action} for {Url}. Applying surgical DOM modification. Targets: {Count}", 
+                    verdict.Directive, e.HttpClient.Request.Url, verdict.TargetDomNodeIds.Count);
+                
+                string modifiedBody = ApplySurgicalModification(body, verdict);
+                e.SetResponseBodyString(modifiedBody);
                 break;
         }
+    }
+
+    /// <summary>
+    /// Applies surgical DOM modifications using both:
+    ///   1. StreamingRewriter — strips targeted elements from the HTML body
+    ///   2. CssInjector — injects CSS/JS to hide elements and monitor SPA re-renders
+    /// 
+    /// Inputs:
+    ///   - body: The raw HTML payload.
+    ///   - verdict: The directive containing targeted data-magen-id strings.
+    /// Returns: The mutated HTML string.
+    /// </summary>
+    private string ApplySurgicalModification(string body, UnifiedVerdictDataModel verdict)
+    {
+        // Build an ActionableDirective for CssInjector
+        var directive = new ActionableDirective
+        {
+            PrimaryAction = verdict.Directive,
+            TargetNodeIds = new System.Collections.Generic.List<string>(verdict.TargetDomNodeIds)
+        };
+
+        // Phase 1: Strip targeted elements from the raw HTML
+        var rewriter = new StreamingRewriter(_logger, verdict.TargetDomNodeIds);
+        string stripped = rewriter.ProcessChunk(body);
+
+        // Phase 2: Inject CSS/JS for SPA resilience (handles dynamic re-renders)
+        string cssOverride = CssInjector.GenerateSurgicalCssOverride(directive);
+        if (!string.IsNullOrEmpty(cssOverride))
+        {
+            // Inject before </head> if present, otherwise before </body>
+            int headClose = stripped.IndexOf("</head>", StringComparison.OrdinalIgnoreCase);
+            if (headClose != -1)
+            {
+                stripped = stripped.Insert(headClose, cssOverride);
+            }
+            else
+            {
+                int bodyClose = stripped.IndexOf("</body>", StringComparison.OrdinalIgnoreCase);
+                if (bodyClose != -1)
+                    stripped = stripped.Insert(bodyClose, cssOverride);
+                else
+                    stripped += cssOverride; // Fallback: append at end
+            }
+        }
+
+        return stripped;
     }
 
     public void Stop()

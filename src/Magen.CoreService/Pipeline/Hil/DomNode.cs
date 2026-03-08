@@ -44,6 +44,19 @@ public sealed class DomNode
     /// </summary>
     public string? Href { get; set; }
 
+    /// <summary>
+    /// CSS <c>background-image: url(...)</c> extracted from inline styles.
+    /// Null when no background image is present.
+    /// Allows the Image channel to analyse images not delivered via &lt;img&gt; tags.
+    /// </summary>
+    public string? BackgroundImageUrl { get; set; }
+
+    /// <summary>
+    /// True if this node is an embed-type element (&lt;iframe&gt;, &lt;embed&gt;, &lt;object&gt;)
+    /// whose <see cref="Src"/> points to external content requiring URL-level checks.
+    /// </summary>
+    public bool IsEmbed { get; set; }
+
     // ── Normalised bounding-box (0.0 – 1.0) ─────────────────────────────
     // Coordinates are normalised against the viewport so that enforcement
     // logic is resolution-independent.  When CSS geometry is unavailable

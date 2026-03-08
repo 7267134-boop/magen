@@ -9,7 +9,8 @@ using Microsoft.Extensions.Logging;
 /// A lock-free, zero-copy Ring Buffer mapped directly over the SharedMemoryManager's unmanaged pointer.
 /// 
 /// Provides thread-safe methods to lease Memory slots for Writing (Proxy) and Reading (Pipeline).
-/// Uses Interlocked primitives to manage Head/Tail cursors safely across process boundaries.
+/// Uses atomic 64-bit packed (Head, Tail) cursors with CompareExchange to prevent ABA race conditions
+/// that would occur if Head and Tail were updated independently.
 /// </summary>
 public sealed unsafe class SharedRingBuffer
 {
@@ -18,14 +19,14 @@ public sealed unsafe class SharedRingBuffer
     private readonly int _capacity;
 
     // Header layout:
-    // Offset 0: int32 Head (Write Cursor)
-    // Offset 4: int32 Tail (Read Cursor)
+    // Offset 0: int64 PackedCursors — high 32 bits = Head (Write), low 32 bits = Tail (Read)
     // Offset 8: Padding / Reserved (to 64 bytes)
-    private int* HeadPtr => (int*)_basePointer;
-    private int* TailPtr => (int*)(_basePointer + 4);
+    private long* PackedCursorsPtr => (long*)_basePointer;
 
     // FCO Array starts at offset 64
     private FCO* FcoArray => (FCO*)(_basePointer + 64);
+
+    public int Capacity => _capacity;
 
     public SharedRingBuffer(ILogger<SharedRingBuffer> logger, SharedMemoryManager manager)
     {
@@ -41,14 +42,21 @@ public sealed unsafe class SharedRingBuffer
         _logger.LogInformation("SharedRingBuffer active over unmanaged memory. Capacity: {Capacity} slots.", _capacity);
     }
 
+    // ─── Packed cursor helpers ────────────────────────────────────────────
+    private static long Pack(int head, int tail) => ((long)head << 32) | (uint)tail;
+    private static int UnpackHead(long packed) => (int)(packed >> 32);
+    private static int UnpackTail(long packed) => (int)(packed & 0xFFFFFFFF);
+
     /// <summary>
     /// Attempts to lease an empty slot for the Proxy to write into.
-    /// Thread-safe lock-free operation via CompareExchange.
+    /// Thread-safe lock-free operation via single atomic CAS on packed (Head, Tail) cursor.
     /// </summary>
     public FCO* TryLeaseForWrite()
     {
-        int tail = Volatile.Read(ref *TailPtr);
-        int head = Volatile.Read(ref *HeadPtr);
+        // Single atomic read of both cursors eliminates ABA race
+        long packed = Interlocked.Read(ref *PackedCursorsPtr);
+        int head = UnpackHead(packed);
+        int tail = UnpackTail(packed);
 
         // Check if full: Head is right behind Tail
         if ((head + 1) % _capacity == tail)
@@ -56,9 +64,10 @@ public sealed unsafe class SharedRingBuffer
             return null; // Buffer Full
         }
 
-        // Reserve the head slot using atomic CMPXCHG
+        // Reserve the head slot using atomic CMPXCHG on packed cursors
         int nextHead = (head + 1) % _capacity;
-        if (Interlocked.CompareExchange(ref *HeadPtr, nextHead, head) == head)
+        long newPacked = Pack(nextHead, tail);
+        if (Interlocked.CompareExchange(ref *PackedCursorsPtr, newPacked, packed) == packed)
         {
             FCO* slot = &FcoArray[head];
             
@@ -68,6 +77,9 @@ public sealed unsafe class SharedRingBuffer
                 // Force reset stale slot
                 slot->Status = FcoStatus.Empty;
             }
+
+            // Increment Generation to gracefully abandon slow consumers (#9 Race Condition)
+            slot->Generation++;
 
             return slot;
         }
@@ -89,12 +101,14 @@ public sealed unsafe class SharedRingBuffer
 
     /// <summary>
     /// Scans from the Tail pointer looking for any slot marked PendingAnalysis.
-    /// Advances the Tail pointer lock-free.
+    /// Advances the Tail pointer lock-free using packed atomic CAS.
     /// </summary>
     public FCO* TryDequeueForRead()
     {
-        int tail = Volatile.Read(ref *TailPtr);
-        int head = Volatile.Read(ref *HeadPtr);
+        // Single atomic read of both cursors eliminates ABA race
+        long packed = Interlocked.Read(ref *PackedCursorsPtr);
+        int head = UnpackHead(packed);
+        int tail = UnpackTail(packed);
 
         // Empty?
         if (tail == head) return null;
@@ -105,8 +119,9 @@ public sealed unsafe class SharedRingBuffer
 
         if (slot->Status == FcoStatus.PendingAnalysis)
         {
-            // Atomically update Tail
-            if (Interlocked.CompareExchange(ref *TailPtr, nextTail, tail) == tail)
+            // Atomically update Tail via packed CAS (Head stays unchanged)
+            long newPacked = Pack(head, nextTail);
+            if (Interlocked.CompareExchange(ref *PackedCursorsPtr, newPacked, packed) == packed)
             {
                 slot->Status = FcoStatus.Processing;
                 return slot;
@@ -116,6 +131,19 @@ public sealed unsafe class SharedRingBuffer
         {
             // Slot at tail is not pending (maybe still empty/writing), skip it for now
             // Cannot advance tail yet to preserve order.
+
+            // FIX: Head-of-Line Blocking Resiliency
+            // If the slot is stuck for >30 seconds (crashed producer), force advance Tail.
+            long elapsedTicks = DateTime.UtcNow.Ticks - slot->TimestampTicks;
+            if (elapsedTicks > TimeSpan.TicksPerSecond * 30)
+            {
+                _logger.LogWarning("[RingBuffer] Head-of-Line Blocking Detected. Evicting abandoned slot at Tail={Tail}.", tail);
+                long newPacked = Pack(head, nextTail);
+                if (Interlocked.CompareExchange(ref *PackedCursorsPtr, newPacked, packed) == packed)
+                {
+                    slot->Status = FcoStatus.Error; // Mark as Error so any delayed reader drops it
+                }
+            }
         }
 
         return null; // Contention or nothing ready

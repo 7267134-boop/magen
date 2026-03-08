@@ -2,32 +2,55 @@ namespace Magen.CoreService.Pipeline.Hil.Link;
 
 using System;
 using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 using Magen.CoreService.Pipeline.Models;
 
 /// <summary>
-/// Analyses all links (&lt;a&gt; elements) in the DOM tree against a Bloom filter
-/// blacklist, applying DOM-weighted scoring based on structural context.
+/// The Link analysis channel of the HIL pipeline.
 ///
-/// <para><b>Flow</b>:
-///   1. Collect all <see cref="DomNode"/>s with <c>href</c> attributes.
-///   2. Normalise each URL to its domain (host) component.
-///   3. Check the domain against the Bloom filter blacklist.
-///   4. Apply a DOM-position weight multiplier (nav &gt; main &gt; footer).
-///   5. Aggregate into page-level LR and per-link object evidences.
+/// Implements <see cref="IHilChannel"/> to detect links to known-bad
+/// domains and rated URLs, using two complementary data sources:
+///
+/// <para><b>Bloom Filter</b>:
+///   Ultra-fast probabilistic check against a pre-loaded domain blacklist.
+///   Matches are weighted by DOM position (nav &gt; main &gt; footer).
 /// </para>
 ///
-/// <para>
-/// The Bloom filter is <b>not pre-loaded with data</b>.  Call
-/// <see cref="BloomFilter.Add"/> or <see cref="BloomFilter.LoadFromFile"/>
-/// to populate it before invoking <see cref="Analyze"/>.
+/// <para><b>Database Rating (ILinkDatabase)</b>:
+///   Asynchronous lookup of domain risk ratings from a local database.
+///   Returns exact LR values when available.
+/// </para>
+///
+/// <para><b>Coverage</b>:
+///   - &lt;a href&gt; elements (explicit links)
+///   - Naked URLs in text content (discovered by <see cref="DomCollector"/>)
+///   - &lt;iframe&gt;, &lt;embed&gt;, &lt;object&gt; src URLs (embed elements)
+/// </para>
+///
+/// <para><b>Responsibilities</b>:
+///   - Collect link nodes and embed nodes via <see cref="DomCollector"/>.
+///   - Extract and normalise domain from each URL.
+///   - Run Bloom filter check → evidence if hit.
+///   - Run DB rating lookup → evidence if rated.
+///   - Apply DOM-weight multiplier based on semantic position.
+///   - Aggregate into a <see cref="ChannelAnalysisResult"/>.
+/// </para>
+///
+/// <para><b>Extension points</b>:
+///   - Add new link-reputation sources by injecting additional services
+///     alongside <see cref="ILinkDatabase"/>.
 /// </para>
 /// </summary>
-public sealed class LinkAnalyzer
+public sealed class LinkAnalyzer : IHilChannel
 {
+    public string ChannelName => "Link";
+
     private readonly ILogger<LinkAnalyzer> _logger;
     private readonly BloomFilter _bloomFilter;
     private readonly HilConfiguration _config;
+    private readonly ILinkDatabase _linkDatabase;
 
     /// <summary>
     /// Base Likelihood Ratio assigned to a link whose domain matches
@@ -38,40 +61,42 @@ public sealed class LinkAnalyzer
     public LinkAnalyzer(
         ILogger<LinkAnalyzer> logger,
         BloomFilter bloomFilter,
-        HilConfiguration config)
+        HilConfiguration config,
+        ILinkDatabase linkDatabase)
     {
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _bloomFilter = bloomFilter;
         _config = config;
+        _linkDatabase = linkDatabase ?? throw new ArgumentNullException(nameof(linkDatabase));
     }
 
-    /// <summary>
-    /// Analyses all link nodes under <paramref name="root"/> and returns
-    /// page-level LR and per-object evidences.
-    /// </summary>
-    public LinkAnalysisResult Analyze(DomNode root)
+    /// <inheritdoc/>
+    public async Task<ChannelAnalysisResult> AnalyzeAsync(DomNode root, CancellationToken ct)
     {
-        var linkNodes = new List<DomNode>();
-        CollectLinkNodes(root, linkNodes);
+        // Collect all link-like nodes: <a>, naked URLs, and embed src URLs
+        var linkNodes = DomCollector.CollectLinkNodes(root);
+        var embedNodes = DomCollector.CollectEmbedNodes(root);
 
         double pageLR = 1.0;
         var objectEvidences = new List<ObjectEvidence>();
 
-        foreach (var node in linkNodes)
+        // Process all link and embed URLs
+        foreach (var node in EnumerateAllUrlNodes(linkNodes, embedNodes))
         {
-            if (string.IsNullOrWhiteSpace(node.Href))
+            ct.ThrowIfCancellationRequested();
+
+            string? url = node.Href ?? node.Src;
+            if (string.IsNullOrWhiteSpace(url))
                 continue;
 
-            string? domain = ExtractDomain(node.Href);
+            string? domain = ExtractDomain(url);
             if (domain == null)
                 continue;
 
             // ── Bloom filter check ───────────────────────────────────
             if (_bloomFilter.MayContain(domain))
             {
-                // Determine DOM weight based on structural position
                 double weight = GetDomWeight(node.ParentSemanticTag);
-
                 double lr = BaseBloomMatchLR * weight;
 
                 _logger.LogTrace(
@@ -84,27 +109,63 @@ public sealed class LinkAnalyzer
                     ElementType = node.Tag,
                     LikelihoodRatio = lr,
                     IsDecisive = false,
-                    SourceUrl = node.Href
+                    SourceUrl = url
                 });
 
-                // Dampened contribution to page level
                 pageLR *= Math.Pow(lr, 0.4);
+            }
+
+            // ── Database Rating Check ────────────────────────────────
+            double? dbRating = await _linkDatabase.GetLinkRatingAsync(domain, ct);
+            if (dbRating.HasValue)
+            {
+                double weight = GetDomWeight(node.ParentSemanticTag);
+                double dbLr = dbRating.Value * weight;
+
+                _logger.LogTrace(
+                    "[HIL-Link] DB hit for domain '{Domain}' in node {Id} (weight={W:F1}, LR={LR:F1})",
+                    domain, node.Id, weight, dbLr);
+
+                objectEvidences.Add(new ObjectEvidence
+                {
+                    ElementId = node.Id + "_db",
+                    ElementType = node.Tag,
+                    LikelihoodRatio = dbLr,
+                    IsDecisive = false,
+                    SourceUrl = url
+                });
+
+                pageLR *= Math.Pow(dbLr, 0.4);
             }
         }
 
-        return new LinkAnalysisResult
+        return new ChannelAnalysisResult
         {
+            ChannelName = ChannelName,
             PageLikelihoodRatio = pageLR,
             ObjectEvidences = objectEvidences
         };
     }
 
-    // ── DOM weight based on structural position ──────────────────────────
+    // ── Helpers ───────────────────────────────────────────────────────────
 
+    /// <summary>
+    /// Yields all nodes that carry a URL for checking (links + embeds).
+    /// </summary>
+    private static IEnumerable<DomNode> EnumerateAllUrlNodes(
+        List<DomNode> linkNodes, List<DomNode> embedNodes)
+    {
+        foreach (var n in linkNodes) yield return n;
+        foreach (var n in embedNodes) yield return n;
+    }
+
+    /// <summary>
+    /// DOM weight based on structural position.
+    /// </summary>
     private double GetDomWeight(string? semanticTag)
     {
         if (semanticTag == null)
-            return _config.LinkWeightMain; // default (content body)
+            return _config.LinkWeightMain;
 
         return semanticTag.ToLowerInvariant() switch
         {
@@ -114,39 +175,18 @@ public sealed class LinkAnalyzer
         };
     }
 
-    // ── URL normalisation ────────────────────────────────────────────────
-
     /// <summary>
     /// Extracts the domain (host) from a URL string.
     /// Returns null for malformed / relative URLs.
     /// </summary>
     private static string? ExtractDomain(string href)
     {
-        // Handle protocol-relative URLs
         if (href.StartsWith("//"))
             href = "https:" + href;
 
-        if (Uri.TryCreate(href, UriKind.Absolute, out var uri))
+        if (Uri.TryCreate(href.Trim(), UriKind.Absolute, out var uri))
             return uri.Host.ToLowerInvariant();
 
-        return null; // relative link — not relevant for domain blacklist
+        return null;
     }
-
-    private static void CollectLinkNodes(DomNode node, List<DomNode> results)
-    {
-        if (node.Tag == "a" && !string.IsNullOrWhiteSpace(node.Href))
-            results.Add(node);
-
-        foreach (var child in node.Children)
-            CollectLinkNodes(child, results);
-    }
-}
-
-/// <summary>
-/// Aggregated result of the link analysis pass.
-/// </summary>
-public sealed class LinkAnalysisResult
-{
-    public double PageLikelihoodRatio { get; init; } = 1.0;
-    public List<ObjectEvidence> ObjectEvidences { get; init; } = new();
 }

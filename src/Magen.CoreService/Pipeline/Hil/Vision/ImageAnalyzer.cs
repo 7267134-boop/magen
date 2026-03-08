@@ -2,30 +2,51 @@ namespace Magen.CoreService.Pipeline.Hil.Vision;
 
 using System;
 using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 using Magen.CoreService.Pipeline.Models;
 
 /// <summary>
-/// Orchestrates the two image-analysis heuristics (skin-tone detection and
-/// perceptual hash matching) over every media node in the DOM tree.
+/// The Image analysis channel of the HIL pipeline.
 ///
-/// <para><b>Flow</b>:
-///   1. Collect <see cref="DomNode"/>s with tag img / picture / canvas.
-///   2. Obtain raw pixel data (from inline base-64 or byte buffer provided externally).
-///   3. SkinDetector → density score → ObjectEvidence if above threshold.
-///   4. PerceptualHasher → blacklist match → decisive ObjectEvidence if matched.
-///   5. Return aggregated results.
+/// Implements <see cref="IHilChannel"/> to detect suspicious images using
+/// two complementary heuristics:
+///
+/// <para><b>Perceptual Hash (pHash)</b>:
+///   64-bit DCT-based fingerprint compared against a blacklist of
+///   known-bad image hashes.  Near-matches (Hamming distance ≤ threshold)
+///   are flagged — perfect matches are <b>decisive</b>.
 /// </para>
 ///
-/// <para>
-/// <b>Note:</b> Actual pixel sourcing (HTTP fetch, cache lookup, base-64 decode)
-/// is outside the scope of the HIL module and will be wired by the proxy
-/// integration layer.  The analyser accepts raw byte buffers via
-/// <see cref="AnalyzeImage"/>.
+/// <para><b>Skin Density Detection</b>:
+///   Dual-filter (YCbCr + HSV) pixel classification measuring the fraction
+///   of exposed skin.  Density above threshold generates a probabilistic
+///   evidence ObjectEvidence.
+/// </para>
+///
+/// <para><b>Coverage</b>:
+///   - &lt;img&gt;, &lt;picture&gt;, &lt;canvas&gt;, &lt;svg&gt; elements
+///   - Elements with CSS <c>background-image: url(...)</c> (via <see cref="DomNode.BackgroundImageUrl"/>)
+/// </para>
+///
+/// <para><b>Note</b>:
+///   Actual pixel sourcing (HTTP fetch, cache lookup, base-64 decode)
+///   is outside the scope of the HIL module and will be wired by the proxy
+///   integration layer.  The analyser accepts raw byte buffers via
+///   <see cref="AnalyzeImage"/>.
+/// </para>
+///
+/// <para><b>Extension points</b>:
+///   - Inject a pixel provider via DI to enable the channel for live analysis.
+///   - Add new image heuristics (e.g., OCR, object classification) alongside
+///     existing skin/pHash checks.
 /// </para>
 /// </summary>
-public sealed class ImageAnalyzer
+public sealed class ImageAnalyzer : IHilChannel
 {
+    public string ChannelName => "Image";
+
     private readonly ILogger<ImageAnalyzer> _logger;
     private readonly SkinDetector _skinDetector;
     private readonly PerceptualHasher _hasher;
@@ -41,6 +62,20 @@ public sealed class ImageAnalyzer
         _skinDetector = skinDetector;
         _hasher = hasher;
         _config = config;
+    }
+
+    /// <inheritdoc/>
+    /// <remarks>
+    /// Currently returns neutral — pixel sourcing is not yet wired.
+    /// When integrated with ProxyManager, this method will call
+    /// <see cref="AnalyzeAll"/> with a pixel provider delegate.
+    /// </remarks>
+    public Task<ChannelAnalysisResult> AnalyzeAsync(DomNode root, CancellationToken ct)
+    {
+        // Image analysis requires pixel data not yet available from HTML alone.
+        // When integrated with the proxy layer, the orchestrator will supply
+        // a pixel provider and call AnalyzeAll() directly.
+        return Task.FromResult(ChannelAnalysisResult.Neutral(ChannelName));
     }
 
     /// <summary>
@@ -68,9 +103,8 @@ public sealed class ImageAnalyzer
                 "[HIL-Image] pHash blacklist match for node {Id} (distance={Dist})",
                 node.Id, matchDistance);
 
-            // Near-certain match → very high LR, could be decisive.
             double lr = matchDistance == 0 ? 1000.0 : 200.0;
-            bool decisive = matchDistance <= 2; // near-perfect matches are decisive
+            bool decisive = matchDistance <= 2;
 
             return new ObjectEvidence
             {
@@ -92,9 +126,6 @@ public sealed class ImageAnalyzer
                 "[HIL-Image] Skin density {Density:P1} for node {Id}",
                 density, node.Id);
 
-            // Convert density to Likelihood Ratio.
-            // Higher density → stronger evidence.
-            // density = 0.40 → LR ≈ 2.0; density = 0.80 → LR ≈ 16.0
             double lr = Math.Pow(density / _config.SkinDensityThreshold, 3.0);
 
             return new ObjectEvidence
@@ -107,7 +138,7 @@ public sealed class ImageAnalyzer
             };
         }
 
-        return null; // image is considered safe
+        return null;
     }
 
     /// <summary>
@@ -115,13 +146,12 @@ public sealed class ImageAnalyzer
     /// <paramref name="pixelProvider"/> is called for each image node to
     /// obtain the raw pixels (may return null to skip).
     /// </summary>
-    public List<ObjectEvidence> AnalyzeAll(
+    public ChannelAnalysisResult AnalyzeAll(
         DomNode root,
         Func<DomNode, (byte[]? pixels, int width, int height)?> pixelProvider)
     {
         var results = new List<ObjectEvidence>();
-        var imageNodes = new List<DomNode>();
-        CollectImageNodes(root, imageNodes);
+        var imageNodes = DomCollector.CollectImageNodes(root);
 
         foreach (var node in imageNodes)
         {
@@ -134,15 +164,15 @@ public sealed class ImageAnalyzer
                 results.Add(evidence.Value);
         }
 
-        return results;
-    }
+        double pageLR = 1.0;
+        foreach (var ev in results)
+            pageLR *= Math.Pow(ev.LikelihoodRatio, 0.3);
 
-    private static void CollectImageNodes(DomNode node, List<DomNode> results)
-    {
-        if (node.Tag is "img" or "picture" or "canvas" or "svg")
-            results.Add(node);
-
-        foreach (var child in node.Children)
-            CollectImageNodes(child, results);
+        return new ChannelAnalysisResult
+        {
+            ChannelName = ChannelName,
+            PageLikelihoodRatio = pageLR,
+            ObjectEvidences = results
+        };
     }
 }

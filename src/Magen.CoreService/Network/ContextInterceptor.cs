@@ -14,6 +14,15 @@ using Magen.CoreService.SystemLayer;
 /// Intercepts traffic at WINDIVERT_LAYER_SOCKET.
 /// Purpose: To associate a NetworkTuple (5-tuple) with the originating Process ID (PID).
 /// This runs highly efficiently without modifying traffic.
+/// 
+/// Dependencies:
+///   - WinDivertSharp
+///   - ProcessCorrelationTable
+///   - ProcessAnalyzer
+/// 
+/// Side Effects:
+///   - Opens a kernel-level socket sniffing handle.
+///   - Populates the shared correlation table with process data.
 /// </summary>
 public class ContextInterceptor : IDisposable
 {
@@ -33,6 +42,12 @@ public class ContextInterceptor : IDisposable
     /// <summary>
     /// Opens the WinDivert handle and starts the capture loop.
     /// Returns the background capture Task so the caller can observe completion/faults.
+    /// 
+    /// Inputs:
+    ///   - cancellationToken: Token to gracefully terminate the sniff loop.
+    /// Returns: A background Task executing the capture loop.
+    /// Errors/Exceptions:
+    ///   - InvalidOperationException: Thrown if WinDivert fails to open.
     /// </summary>
     /// <exception cref="InvalidOperationException">Thrown if WinDivert fails to open.</exception>
     public Task Start(CancellationToken cancellationToken)
@@ -86,6 +101,13 @@ public class ContextInterceptor : IDisposable
         _logger.LogInformation("Context Interceptor stopped.");
     }
 
+    /// <summary>
+    /// Processes a single socket event from WinDivert.
+    /// 
+    /// Inputs:
+    ///   - addr: The WinDivert address struct containing socket metadata.
+    /// Side Effects: Calls the ProcessAnalyzer and inserts data into the CorrelationTable.
+    /// </summary>
     private void HandleSocketEvent(ref WinDivertAddress addr)
     {
         // We only care about IPv4 for Phase 2

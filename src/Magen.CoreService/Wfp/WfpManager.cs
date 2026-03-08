@@ -11,6 +11,16 @@ using Microsoft.Extensions.Logging;
 ///   - Dynamic session: owns PERMIT filters (auto-deleted when handle is closed/leaked)
 ///
 /// Net effect: internet only works while this service is alive. Service death = instant lockdown.
+/// 
+/// Purpose: Enforces system-wide Fail-Closed security at the OS kernel level, ensuring
+/// that if the Magen service crashes or is killed, all network egress is blocked by WFP.
+/// 
+/// Dependencies:
+///   - WfpNative (P/Invoke wrappers for fwpuclnt.dll)
+/// 
+/// Side Effects:
+///   - Alters the Windows Firewall/WFP filter graph.
+///   - Drops network connectivity immediately if the dynamic session is disposed.
 /// </summary>
 public class WfpManager : IDisposable
 {
@@ -33,6 +43,12 @@ public class WfpManager : IDisposable
         _logger = logger;
     }
 
+    /// <summary>
+    /// Opens the dual WFP engine sessions and establishes the Fail-Closed filter state.
+    /// 
+    /// Side Effects: Commits persistent Block filters and dynamic Permit filters to the OS.
+    /// Errors/Exceptions: Throws if the WFP engine cannot be opened (typically requires admin/SYSTEM privileges).
+    /// </summary>
     public void Initialize()
     {
         _logger.LogInformation("Initializing WFP Manager...");
@@ -162,6 +178,8 @@ public class WfpManager : IDisposable
     /// Removes persistent block filters by deterministic GUID.
     /// Called ONLY during password-protected uninstallation (Phase 6).
     /// Uses FwpmFilterDeleteByKey0 which works regardless of filter ID state.
+    /// 
+    /// Side Effects: Restores normal unbound internet connectivity.
     /// </summary>
     public void CleanupPersistentFilters()
     {
@@ -189,6 +207,8 @@ public class WfpManager : IDisposable
     /// Closes engine sessions. Dynamic session closure causes OS to auto-delete PERMIT filters,
     /// immediately reinstating the persistent BLOCK rules (Fail-Closed).
     /// SafeHandle guarantees this happens even during unhandled exceptions.
+    /// 
+    /// Side Effects: OS immediately enforces the persistent Block rules, cutting off the internet.
     /// </summary>
     public void Dispose()
     {

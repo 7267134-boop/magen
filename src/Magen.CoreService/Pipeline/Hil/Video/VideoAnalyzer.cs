@@ -2,33 +2,49 @@ namespace Magen.CoreService.Pipeline.Hil.Video;
 
 using System;
 using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 using Magen.CoreService.Pipeline.Hil.Vision;
 using Magen.CoreService.Pipeline.Models;
 
 /// <summary>
-/// Analyses video elements by sub-sampling frames, filtering redundant ones
-/// via <see cref="FrameDifferencer"/>, and running the image analysis pipeline
-/// (skin detection + pHash) on surviving keyframes.
+/// The Video analysis channel of the HIL pipeline.
 ///
-/// <para><b>Flow</b>:
-///   1. Locate <c>&lt;video&gt;</c> DOM nodes.
-///   2. Accept a stream of decoded greyscale frames via <see cref="AnalyzeFrameSequence"/>.
-///   3. Apply temporal sub-sampling (target FPS from config).
-///   4. For each candidate frame, <see cref="FrameDifferencer.IsKeyframe"/> filters duplicates.
-///   5. Run <see cref="SkinDetector"/> on surviving keyframes.
-///   6. Sliding-window temporal aggregation of skin densities.
-///   7. Produce per-video-element <see cref="ObjectEvidence"/>.
+/// Implements <see cref="IHilChannel"/> to detect suspicious video content
+/// using temporal frame analysis:
+///
+/// <para><b>Frame Filtering (<see cref="FrameDifferencer"/>)</b>:
+///   Reduces frame count by discarding redundant (SAD) and
+///   uninformative (entropy) frames, keeping only keyframes.
 /// </para>
 ///
-/// <para><b>Note:</b>
-///   Actual frame decoding and the connection to Windows.Graphics.Capture (WGC)
-///   or DXGI are outside the scope of the HIL module.  The analyser consumes
-///   raw greyscale/RGBA buffers supplied by the integration layer.
+/// <para><b>Skin Density Aggregation</b>:
+///   Runs <see cref="SkinDetector"/> on surviving keyframes and
+///   aggregates densities using a sliding temporal window.
+///   Maximum window-averaged density above threshold generates evidence.
+/// </para>
+///
+/// <para><b>Coverage</b>:
+///   - &lt;video&gt; and &lt;source&gt; elements
+/// </para>
+///
+/// <para><b>Note</b>:
+///   Actual frame decoding and the connection to Windows.Graphics.Capture
+///   (WGC) or DXGI are outside the scope of the HIL module.  The analyser
+///   consumes raw RGBA buffers supplied by the integration layer.
+/// </para>
+///
+/// <para><b>Extension points</b>:
+///   - Inject a frame provider via DI to enable the channel for live analysis.
+///   - Add new frame heuristics (e.g., motion patterns, scene classification)
+///     alongside skin detection.
 /// </para>
 /// </summary>
-public sealed class VideoAnalyzer
+public sealed class VideoAnalyzer : IHilChannel
 {
+    public string ChannelName => "Video";
+
     private readonly ILogger<VideoAnalyzer> _logger;
     private readonly FrameDifferencer _frameDiff;
     private readonly SkinDetector _skinDetector;
@@ -44,6 +60,18 @@ public sealed class VideoAnalyzer
         _frameDiff = frameDiff;
         _skinDetector = skinDetector;
         _config = config;
+    }
+
+    /// <inheritdoc/>
+    /// <remarks>
+    /// Currently returns neutral — frame sourcing is not yet wired.
+    /// When integrated with WGC/DXGI, the orchestrator will call
+    /// <see cref="AnalyzeFrameSequence"/> directly for each video node.
+    /// </remarks>
+    public Task<ChannelAnalysisResult> AnalyzeAsync(DomNode root, CancellationToken ct)
+    {
+        // Video analysis requires decoded frames not yet available from HTML alone.
+        return Task.FromResult(ChannelAnalysisResult.Neutral(ChannelName));
     }
 
     /// <summary>
@@ -64,46 +92,62 @@ public sealed class VideoAnalyzer
         byte[] previousKeyframe = Array.Empty<byte>();
         double maxWindowAvg = 0.0;
 
-        foreach (var frame in frames)
+        try
         {
-            if (frame.Pixels == null || frame.Width <= 0 || frame.Height <= 0)
-                continue;
-
-            int pixelCount = frame.Width * frame.Height;
-
-            // Convert to greyscale for SAD/entropy checks
-            byte[] greyFrame = ConvertToGreyscale(frame.Pixels, frame.Width, frame.Height, 4);
-
-            // Frame filtering: is this a valid keyframe?
-            if (!_frameDiff.IsKeyframe(greyFrame, previousKeyframe, pixelCount))
-                continue;
-
-            // Update reference keyframe
-            previousKeyframe = greyFrame;
-
-            // Run skin detection on the RGBA pixels
-            double density = _skinDetector.ComputeSkinDensity(
-                frame.Pixels, frame.Width, frame.Height, 4);
-
-            // Add to sliding window
-            windowDensities.Enqueue((frame.TimestampSeconds, density));
-
-            // Expire entries outside the window
-            double windowStart = frame.TimestampSeconds - windowSeconds;
-            while (windowDensities.Count > 0 && windowDensities.Peek().timestamp < windowStart)
-                windowDensities.Dequeue();
-
-            // Compute window average
-            if (windowDensities.Count > 0)
+            foreach (var frame in frames)
             {
-                double sum = 0;
-                foreach (var (_, d) in windowDensities)
-                    sum += d;
-                double avg = sum / windowDensities.Count;
+                if (frame.Pixels == null || frame.Width <= 0 || frame.Height <= 0)
+                    continue;
 
-                if (avg > maxWindowAvg)
-                    maxWindowAvg = avg;
+                int pixelCount = frame.Width * frame.Height;
+
+                // Convert to greyscale using shared utility
+                byte[] greyFrame = System.Buffers.ArrayPool<byte>.Shared.Rent(pixelCount);
+                PixelUtilities.ConvertToGreyscale(frame.Pixels, frame.Width, frame.Height, 4, greyFrame);
+
+                // Frame filtering: is this a valid keyframe?
+                if (!_frameDiff.IsKeyframe(greyFrame, previousKeyframe, pixelCount))
+                {
+                    System.Buffers.ArrayPool<byte>.Shared.Return(greyFrame);
+                    continue;
+                }
+
+                // Update reference keyframe
+                if (previousKeyframe.Length > 0)
+                {
+                    System.Buffers.ArrayPool<byte>.Shared.Return(previousKeyframe);
+                }
+                previousKeyframe = greyFrame;
+
+                // Run skin detection on the RGBA pixels
+                double density = _skinDetector.ComputeSkinDensity(
+                    frame.Pixels, frame.Width, frame.Height, 4);
+
+                // Add to sliding window
+                windowDensities.Enqueue((frame.TimestampSeconds, density));
+
+                // Expire entries outside the window
+                double windowStart = frame.TimestampSeconds - windowSeconds;
+                while (windowDensities.Count > 0 && windowDensities.Peek().timestamp < windowStart)
+                    windowDensities.Dequeue();
+
+                // Compute window average
+                if (windowDensities.Count > 0)
+                {
+                    double sum = 0;
+                    foreach (var (_, d) in windowDensities)
+                        sum += d;
+                    double avg = sum / windowDensities.Count;
+
+                    if (avg > maxWindowAvg)
+                        maxWindowAvg = avg;
+                }
             }
+        }
+        finally
+        {
+            if (previousKeyframe.Length > 0)
+                System.Buffers.ArrayPool<byte>.Shared.Return(previousKeyframe);
         }
 
         // Evaluate the maximum window-averaged skin density
@@ -126,23 +170,6 @@ public sealed class VideoAnalyzer
         }
 
         return null;
-    }
-
-    // ── Helpers ───────────────────────────────────────────────────────────
-
-    /// <summary>
-    /// Converts RGBA pixels to greyscale (BT.601 luminance) for SAD/entropy.
-    /// </summary>
-    private static byte[] ConvertToGreyscale(byte[] rgba, int width, int height, int channels)
-    {
-        int count = width * height;
-        var grey = new byte[count];
-        for (int i = 0; i < count; i++)
-        {
-            int off = i * channels;
-            grey[i] = (byte)(0.299 * rgba[off] + 0.587 * rgba[off + 1] + 0.114 * rgba[off + 2]);
-        }
-        return grey;
     }
 }
 

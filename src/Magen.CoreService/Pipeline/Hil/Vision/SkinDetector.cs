@@ -111,7 +111,9 @@ public sealed class SkinDetector
         }
         else if (max == rd)
         {
-            h = 60.0 * (((gd - bd) / delta) % 6.0);
+            double mod6 = ((gd - bd) / delta) % 6.0;
+            if (mod6 < 0) mod6 += 6.0; // C# % preserves sign; fix to proper modulus
+            h = 60.0 * mod6;
         }
         else if (max == gd)
         {

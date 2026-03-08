@@ -15,6 +15,15 @@ using AngleSharp.Dom;
 /// The parser assigns a stable <c>data-magen-id</c> to every node that does
 /// not already carry one, ensuring that UVDM verdicts can reference DOM
 /// elements unambiguously even across repeated analyses.
+/// 
+/// Purpose: Structures flat HTML into a hierarchical model suitable for heuristic
+/// analysis (e.g., text extraction, geometry calculation, link inspection).
+/// 
+/// Dependencies:
+///   - AngleSharp
+/// 
+/// Exceptions:
+///   - Hardcoded recursion depth limit (256) prevents StackOverflow.
 /// </summary>
 public sealed class DomParser
 {
@@ -34,6 +43,11 @@ public sealed class DomParser
     private static readonly HashSet<string> LinkTags = new(StringComparer.OrdinalIgnoreCase)
     {
         "a"
+    };
+
+    private static readonly HashSet<string> EmbedTags = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "iframe", "embed", "object"
     };
 
     // Semantic ancestors used for DOM-weight calculation.
@@ -59,7 +73,7 @@ public sealed class DomParser
 
         if (doc.Body != null)
         {
-            BuildTree(doc.Body, root, ref idCounter, parentSemantic: null);
+            BuildTree(doc.Body, root, ref idCounter, parentSemantic: null, 0);
         }
 
         return root;
@@ -67,8 +81,22 @@ public sealed class DomParser
 
     // ── Recursive tree builder ────────────────────────────────────────────
 
-    private static void BuildTree(IElement element, DomNode parent, ref int idCounter, string? parentSemantic)
+    /// <summary>
+    /// Recursively walks the AngleSharp DOM to extract relevant nodes (Text, Media, Links),
+    /// generates deterministic Magen IDs, and flattens irrelevant semantic wrappers.
+    /// 
+    /// Inputs:
+    ///   - element: The AngleSharp source node.
+    ///   - parent: The mapped Magen DomNode parent to append to.
+    ///   - idCounter: Shared counter for synthesizing structural IDs.
+    ///   - parentSemantic: The closest enclosing semantic context (nav, footer, etc).
+    ///   - depth: Current recursion depth wrapper to prevent stack overflows.
+    /// Side Effects: Instantiates Magen DomNodes and appends them to the tree.
+    /// </summary>
+    private static void BuildTree(IElement element, DomNode parent, ref int idCounter, string? parentSemantic, int depth)
     {
+        if (depth > 256) return; // Prevent StackOverflow from deeply nested malicious HTML
+
         string tag = element.LocalName; // already lower-case in AngleSharp
 
         // Track the nearest semantic ancestor.
@@ -78,8 +106,15 @@ public sealed class DomParser
         bool isText = TextTags.Contains(tag);
         bool isMedia = MediaTags.Contains(tag);
         bool isLink = LinkTags.Contains(tag);
+        bool isEmbed = EmbedTags.Contains(tag);
 
-        if (isText || isMedia || isLink)
+        string? directText = ExtractDirectText(element);
+        if (!isText && !string.IsNullOrWhiteSpace(directText))
+        {
+            isText = true; // Promote to text node to capture bare text
+        }
+
+        if (isText || isMedia || isLink || isEmbed)
         {
             string id = element.GetAttribute("data-magen-id")
                         ?? $"{tag}_{idCounter++}";
@@ -94,7 +129,7 @@ public sealed class DomParser
             // Text content — direct text only (not from child elements).
             if (isText)
             {
-                node.TextContent = ExtractDirectText(element);
+                node.TextContent = directText;
             }
 
             // Media source.
@@ -116,12 +151,24 @@ public sealed class DomParser
             // Attempt to extract inline bounding box from style/width/height.
             ParseGeometry(element, node);
 
+            // Extract background-image from inline style.
+            ExtractBackgroundImage(element, node);
+
+            // Flag embed elements.
+            if (isEmbed)
+            {
+                node.IsEmbed = true;
+                node.Src = element.GetAttribute("src")
+                           ?? element.GetAttribute("data")
+                           ?? element.GetAttribute("data-src");
+            }
+
             parent.Children.Add(node);
 
             // Recurse into children under this new node.
             foreach (var child in element.Children)
             {
-                BuildTree(child, node, ref idCounter, semantic);
+                BuildTree(child, node, ref idCounter, semantic, depth + 1);
             }
         }
         else
@@ -129,7 +176,7 @@ public sealed class DomParser
             // Non-relevant wrapper — recurse but attach children to the parent directly.
             foreach (var child in element.Children)
             {
-                BuildTree(child, parent, ref idCounter, semantic);
+                BuildTree(child, parent, ref idCounter, semantic, depth + 1);
             }
         }
     }
@@ -210,5 +257,38 @@ public sealed class DomParser
         }
 
         return 0f;
+    }
+
+    /// <summary>
+    /// Extracts a <c>background-image: url(...)</c> value from inline style.
+    /// Sets <see cref="DomNode.BackgroundImageUrl"/> if found.
+    /// </summary>
+    private static void ExtractBackgroundImage(AngleSharp.Dom.IElement element, DomNode node)
+    {
+        var style = element.GetAttribute("style");
+        if (string.IsNullOrEmpty(style))
+            return;
+
+        int idx = style.IndexOf("background-image", StringComparison.OrdinalIgnoreCase);
+        if (idx < 0) return;
+
+        int urlStart = style.IndexOf("url(", idx, StringComparison.OrdinalIgnoreCase);
+        if (urlStart < 0) return;
+        urlStart += 4; // skip "url("
+
+        // Strip optional quotes
+        if (urlStart < style.Length && (style[urlStart] == '\'' || style[urlStart] == '"'))
+            urlStart++;
+
+        int urlEnd = style.IndexOf(')', urlStart);
+        if (urlEnd <= urlStart) return;
+
+        // Strip trailing quote
+        int actualEnd = urlEnd;
+        if (actualEnd > urlStart && (style[actualEnd - 1] == '\'' || style[actualEnd - 1] == '"'))
+            actualEnd--;
+
+        if (actualEnd > urlStart)
+            node.BackgroundImageUrl = style[urlStart..actualEnd].Trim();
     }
 }

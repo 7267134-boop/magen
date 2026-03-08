@@ -1,41 +1,50 @@
-# Magen Core Service - SystemLayer Module
+# 1. Module/Project Name
 
-This module forms the bedrock of the "Active Protection" and "Survivability" characteristics of the Magen architecture. It interacts directly with deep-level Windows components (WMI, Windows API via P/Invoke, and IPC) to ensure that the core service operates with extreme resilience, avoids unnecessary resource consumption, and resists administrative termination attempts.
+Magen SystemLayer Module
 
-## Core Objective
+## 2. Objective
 
-1. Discern background processes from user-facing ones (Load Management).
-2. Provide IPC capability to notify the Watchdog that the service is alive.
-3. Automatically revive dead ecosystem processes (WMI Tracking).
-4. Lock down the service definition (SDDL) to prevent rogue/administrator shutdown commands.
+Forms the bedrock of the "Active Protection" and "Survivability" characteristics of the architecture. It interacts directly with Windows components (WMI, Windows API via P/Invoke) to ensure resilient operation, manage load, and resist administrative termination.
 
-## Key Files & Functions
+## 3. Architecture Overview
 
-### `ProcessAnalyzer.cs` -> Load Management (Phase 4)
+Operates at the intersection of user-mode service security and desktop windowing. Uses push/pull strategies for UI tracking (EnumWindows + WinEvent hooks) and leverages kernel notification mechanisms (WMI StopTrace) alongside SDDL injection for unbreakable dual-service mutual protection.
 
-Using Win32 API interactions, this class determines whether an active process identifier (PID) is tied to a visible user interface window.
+## 4. Data/Execution Flow
 
-* **`EnumWindowsProc` / `EnumWindows`**: P/Invokes into user32.dll to iterate over all active desktop windows.
-* **`GetWindowThreadProcessId`**: Determines which process owns a specific enumerated window.
-* **`HasVisibleWindow(uint processId)`**: Main entry point. Caches results for performance (critical for network traffic). If a process (like `svchost.exe`) has no visible GUI, it evaluates to `true` (Headless). The network interceptor uses this to apply a "Fast-Path", skipping heavy HTTP Proxy inspection for background services, preserving CPU/RAM processing power.
+1. **Load Management:** `ProcessAnalyzer` is queried by the Network module. It checks if the PID corresponds to a visible UI window.
+2. **Fast-Pathing:** If headless, traffic avoids payload inspection.
+3. **Survivability (Boot):** `SecurityDescriptorHelper` injects a Deny ACE into the service's DACL, blocking `sc stop`.
+4. **Survivability (Runtime):** `HeartbeatEmitter` streams a signal over an IPC Named Pipe to the Watchdog.
+5. **Crash Detection:** `WmiProcessMonitor` listens to `Win32_ProcessStopTrace` events. If a partner process dies, it instantly spawns a new one via `sc start`.
 
-### `SecurityDescriptorHelper.cs` -> Self-Defense (Phase 5)
+## 5. Key Components
 
-Leverages Windows Access Control Lists (DACLs) through Security Descriptor Definition Language (SDDL) manipulations.
+- `ProcessAnalyzer.cs`: P/Invokes `user32.dll` to manage UI visibility caching.
+- `SecurityDescriptorHelper.cs`: Adjusts Service DACL via SDDL (`D:(D;;WPDTDC;;;BA)`).
+- `HeartbeatEmitter.cs`: Asynchronous `NamedPipeServerStream` broadcasting lifecycle state.
+- `WmiProcessMonitor.cs`: Uses `ManagementEventWatcher` hooked into WMI query language.
 
-* **`HardenServiceSecurity(string serviceName)`**: Uses `Advapi32.dll` (specifically `OpenSCManager`, `OpenService`, `SetServiceObjectSecurity`) to dynamically rewrite the service's permissions while it's running.
-* It injects the SDDL string `D:(D;;WPDTDC;;;BA)`. This string explicitly **Denies** `Create`, `Stop`, and `Delete` actions against the service to the `BUILTIN\Administrators` group (`BA`). Thus, ordinary CLI commands like `sc stop MagenCore` result in an `Access Denied` error, even in an elevated prompt.
+## 6. Dependencies
 
-### `HeartbeatEmitter.cs` -> IPC Watchdog Signal (Phase 5)
+- **External:** Windows API (`user32.dll`, `advapi32.dll`, `dwmapi.dll`), System.Management (WMI).
+- **Internal:** Relies on Magen.Shared definitions and the cross-process Watchdog service.
 
-Responsible for proving to the Watchdog Service that the Core is intact.
+## 7. Security Posture
 
-* **`Start()` / `EmitterLoopAsync()`**: Provisions an asynchronous `NamedPipeServerStream` (Named `MagenHeartbeatPipe`).
-* Emits a constant stream of `HEARTBEAT|<timestamp>` messages every 500 milliseconds to any connected client. If the Core crashes or freezes, the loop halts, causing the client (Watchdog) to violently restart the service via the SCM API.
+- **Tamper-Proofing:** Explicitly denies `Create`, `Stop`, and `Delete` actions against the service to the `BUILTIN\Administrators` group.
+- **Fail-Closed Dual-Process:** If the Core crashes or freezes, Watchdog violently restarts it. If Watchdog dies, Core detects and revives it instantly.
 
-### `WmiProcessMonitor.cs` -> Immediate Crash Detection (Phase 5)
+## 8. Known Limitations/Edge Cases
 
-Acts as a secondary, instantaneous protective membrane utilizing Windows Management Instrumentation (WMI).
+- The `ProcessAnalyzer` relies on WinEvent hooks, which can miss events out-of-context. A 30s TTL cache limits the window of incorrect background-process classification.
+- Requires Administrative privileges (LocalSystem in prod) to rewrite SDDL and subscribe to WMI kernel traces.
 
-* **`Start()` / `OnProcessStopped(...)`**: Uses `ManagementEventWatcher` hooked into the WMI querying language `Win32_ProcessStopTrace`.
-* Listens specifically for the termination of `MagenWatchdog.exe`. If a malicious actor successfully kills the Watchdog (before the Watchdog can restart the Core), the Core detects the death within milliseconds and spawns a new instance of the Watchdog immediately. This creates a mutually reinforcing "Dual-Process" lock mechanism.
+## 9. Configuration/Environment
+
+- The process analyzer's WinEvent hook must run on a dedicated background thread with an active message loop (`GetMessage`/`DispatchMessage`).
+
+## 10. Testing/Verification
+
+- `SCM Tests`: Try to run `sc stop MagenCore` from an Admin prompt. It must fail with `Access Denied`.
+- `Survivability Tests`: Terminate `MagenWatchdog.exe` forcefully; verify `Magen.CoreService` automatically resurrects it within 1 second.

@@ -28,7 +28,9 @@ public static class CssInjector
         // CSS Force hide
         foreach (var id in directive.TargetNodeIds)
         {
-            sb.AppendLine($"  [data-magen-id='{id}'] {{ display: none !important; visibility: hidden !important; }}");
+            // Sanitize for CSS attribute selector safely
+            string safeCssId = id.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("'", "\\'");
+            sb.AppendLine($"  [data-magen-id='{safeCssId}'] {{ display: none !important; visibility: hidden !important; }}");
         }
         sb.AppendLine("</style>");
         
@@ -36,7 +38,7 @@ public static class CssInjector
         sb.AppendLine("<script>");
         sb.AppendLine("  (function() {");
         sb.AppendLine("    const idList = new Set([");
-        foreach(var id in directive.TargetNodeIds) { sb.AppendLine($"'{id}',"); }
+        foreach(var id in directive.TargetNodeIds) { sb.AppendLine($"{System.Text.Json.JsonSerializer.Serialize(id)},"); }
         sb.AppendLine("    ]);");
         sb.AppendLine("    const observer = new MutationObserver(mutations => {");
         sb.AppendLine("      mutations.forEach(m => {");

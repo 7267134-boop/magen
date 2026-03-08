@@ -12,25 +12,28 @@ using System.Runtime.InteropServices;
 /// NO managed references (strings, arrays, classes) and have a completely fixed layout.
 /// </para>
 /// </summary>
-[StructLayout(LayoutKind.Sequential, Pack = 1)]
+[StructLayout(LayoutKind.Sequential)]
 public struct FCO
 {
     // ── Header (Metadata) ─────────────────────────────────────────────────
     
-    /// <summary>Atomic lifecycle state of this slot in the Ring Buffer.</summary>
-    public FcoStatus Status;
-    
     /// <summary>Unique request identifier matching the proxy stream.</summary>
     public ulong RequestId;
-    
-    /// <summary>The OS Process ID that initiated this network request (from WFP).</summary>
-    public uint SourcePid;
     
     /// <summary>
     /// Tick count when the proxy wrote this request. Used for TTL/Eviction 
     /// tracking inside the Ring Buffer to clear stalled slots.
     /// </summary>
     public long TimestampTicks;
+
+    /// <summary>Generation counter to detect aggressive recycling by producers.</summary>
+    public int Generation;
+
+    /// <summary>Atomic lifecycle state of this slot in the Ring Buffer.</summary>
+    public FcoStatus Status;
+    
+    /// <summary>The OS Process ID that initiated this network request (from WFP).</summary>
+    public uint SourcePid;
 
     // ── Input Payload (Proxy -> Pipeline) ─────────────────────────────────
     
@@ -52,9 +55,9 @@ public struct FCO
     // ── Fixed Buffers ─────────────────────────────────────────────────────
 
     /// <summary>
-    /// Array of up to 32 UVDM verdicts. 32 * 48 bytes = 1,536 bytes.
+    /// Array of up to 32 UVDM verdicts. 32 * 104 bytes = 3,328 bytes.
     /// </summary>
-    public unsafe fixed byte UvdmVerdictsBuffer[1536];
+    public unsafe fixed byte UvdmVerdictsBuffer[3328];
 
     /// <summary>
     /// Statically-sized buffer for the incoming HTML/Text payload from the proxy.
@@ -63,6 +66,6 @@ public struct FCO
     public unsafe fixed byte HtmlPayloadBuffer[1024 * 1024];
 
     // ── Total Size ────────────────────────────────────────────────────────
-    // 1(Status) + 8(Req) + 4(PID) + 8(Ticks) + 4(Len) + 4(Score) + 4(Count) + 1536(UVDM) + 1,048,576(HTML) = ~1,050,145 bytes (~1MB per slot).
-    // With a 50MB shared memory pool, we can hold exactly 50 concurrent requests in transit simultaneously.
+    // 1(Status) + 8(Req) + 4(PID) + 8(Ticks) + 4(Len) + 4(Score) + 4(Count) + 1536(UVDM: 32×48) + 1,048,576(HTML) = ~1,050,145 bytes (~1MB per slot).
+    // With a 50MB shared memory pool, we can hold ~47 concurrent requests in transit simultaneously.
 }

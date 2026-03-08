@@ -108,7 +108,13 @@ public sealed class NaiveBayesClassifier
             string token = br.ReadString();
             int[] lls = new int[_categoryCount];
             for (int c = 0; c < _categoryCount; c++)
-                lls[c] = br.ReadInt32();
+            {
+                int val = br.ReadInt32();
+                // Additive Unknown Penalties: Laplace smoothing on zero-incidence values
+                // to prevent anomalous spike behavior in small payloads.
+                if (val == 0) val = -_quantScale * 2;
+                lls[c] = val;
+            }
             _logLikelihoods[token] = lls;
         }
     }
@@ -124,6 +130,15 @@ public sealed class NaiveBayesClassifier
         _quantScale = quantScale;
         _categoryCount = logPriors.Length;
         _logPriors = logPriors;
+
+        // Additive Unknown Penalties: Laplace smoothing on zero-incidence values
+        foreach (var lls in logLikelihoods.Values)
+        {
+            for (int c = 0; c < _categoryCount; c++)
+            {
+                if (lls[c] == 0) lls[c] = -quantScale * 2;
+            }
+        }
         _logLikelihoods = logLikelihoods;
     }
 
@@ -143,7 +158,8 @@ public sealed class NaiveBayesClassifier
 
         // Compute quantised log-posterior for each category
         var scores = new long[_categoryCount]; // use long to avoid overflow on many tokens
-        Array.Copy(_logPriors, 0, scores, 0, _categoryCount); // copy as widened
+        for (int c = 0; c < _categoryCount; c++)
+            scores[c] = _logPriors[c]; // explicit widening from int to long
 
         foreach (var token in tokens)
         {

@@ -1,32 +1,51 @@
-# Magen Core Service - Proxy Module
+# 1. Module/Project Name
 
-This module is responsible for the dissection and analysis of intercepted application layer protocols (HTTP, HTTPS, WebSockets) and Domain Name Resolution (DNS). It sits functionally 'above' the Network Interceptor module, receiving streams that have been forcibly routed here by Network Address Translation (NAT) mutations.
+Magen Proxy Module
 
-## Core Objective
+## 2. Objective
 
-1. Serve as a Transparent Man-In-The-Middle (MITM) proxy to intercept, decrypt, and extract HTML content from outgoing HTTPS requests.
-2. Filter oversized files entirely via Stream-Passthrough mechanisms.
-3. Serve as a DNS Sinkhole to halt access to dangerous domains natively, circumventing OS-level user DNS overrides (Phase 7).
+Serves as a Transparent Man-In-The-Middle (MITM) proxy for TLS inspection and as a local DNS sinkhole. It intercepts outbound HTTPS requests (routed via WinDivert) and unencrypted DNS queries to filter threats natively.
 
-## Key Files & Functions
+## 3. Architecture Overview
 
-### `ProxyManager.cs` -> The Deep Packet Inspector (Phase 3 & 4)
+Functions as the application-layer enforcement engine. It hosts a local Titanium Web Proxy for HTTP(S) decryption and payload extraction, and a dedicated asynchronous UDP server (`DnsProxyManager`) strictly for DNS interception and spoofing.
 
-Hosts the **Titanium Web Proxy** instance, actively terminating SSL connections by utilizing dynamically generated proxy certificates which are implicitly trusted by the local machine.
+## 4. Data/Execution Flow
 
-* **`Start()`**: Generates the root certificates, initializes endpoint bindings on `127.0.0.1:8080` (Transparent mode via SNI hostname detection), and subscribes to the `BeforeRequest` and `BeforeResponse` events.
-* **`OnRequest(SessionEventArgs e)`**: Processes outbound requests.
-  * Identifies `UpgradeToWebSocket` requests (Phase 6). WebSockets are currently allowed to prevent breakage of chat applications but are heavily logged for future drop-policies.
-* **`OnResponse(SessionEventArgs e)`**: The extraction workhorse.
-  * Checks payload weight (`ContentLength > 15MB`) and binary `ContentType` (like `octet-stream`, `zip`, video). If identified as heavy media, it refuses to call `GetResponseBodyAsString()`, inducing a native stream-passthrough. This prevents severe memory starvation during large downloads.
-  * If the content is `text/html`, it extracts the body, preparing it for upcoming AI module classification.
+1. **DNS Phase:** `DnsProxyManager` binds to `127.0.0.1:53353`. WinDivert routes UDP 53 traffic here.
+2. The domain is parsed. If hazardous, a forged `0.0.0.0` A-record is returned. If safe, it forwards to Cloudflare (`1.1.1.1`).
+3. **HTTP(S) Phase:** `ProxyManager` binds to `127.0.0.1:8080`.
+4. WinDivert routes TCP 80/443 traffic here. `ProxyManager` dynamically generates trusted certificates for MITM.
+5. `OnRequest` event captures metadata. WebSockets are allowed to pass through without deep inspection.
+6. `OnResponse` event captures the payload. Heavy binary streams bypass memory extraction. Active HTML bodies are dispatched to `PipelineManager`.
+7. Verdicts from the pipeline (Allow, Block, Surgical) dictate if the proxy forwards the payload or terminates the connection.
 
-### `DnsProxyManager.cs` -> Local Sinkhole & DNS Relay (Phase 7)
+## 5. Key Components
 
-A tightly written, asynchronous UDP server using only `System.Net.Sockets` (no external NuGet packages), listening specifically on `127.0.0.1:53353` for forged DNS requests routed from the WinDivert engine.
+- `ProxyManager.cs`: The Deep Packet Inspector orchestrating Titanium Web Proxy.
+- `DnsProxyManager.cs`: The standalone UDP parsing server and DNS Sinkhole.
 
-* **`HandleQueryAsync(byte[], IPEndPoint, CancellationToken)`**: Receives raw UDP payload originating from any OS application seeking name resolution.
-* **`ParseDnsDomain(byte[] buffer)`**: Byte-shifts through the raw DNS Header framework to cleanly decode and extract the ASCII domain name string (e.g. `google.com`) requested.
-* **Sinkhole Logic**: Contains a hardcoded safety net. If a known adult domain is detected, it does not consult external engines. Instead, it triggers `CreateSinkholeResponse()`.
-* **`CreateSinkholeResponse(byte[] request)`**: Artificially constructs a valid DNS answer record, forging an IP address response of `0.0.0.0`. Upon ingestion, the client browser instantly collapses the connection (Block).
-* **Upstream Forwarding**: If the domain is deemed safe, a secondary internal `UdpClient` bounces the query via standard pathways toward Cloudflare (`1.1.1.1`), ensuring the system resolves securely and completely ignoring custom networking adapter definitions.
+## 6. Dependencies
+
+- **External:** `Titanium.Web.Proxy` for mature MITM SSL termination.
+- **Internal:** Relies heavily on the routing capabilities of the `Network` module, and dispatches to the `Pipeline` module.
+
+## 7. Security Posture
+
+- **Certificate Pinning Bypass:** Intercepts traffic at the OS level, meaning applications employing strict certificate pinning may fail to connect unless manually exempted.
+- **Stream Passthrough:** Enforces memory safety by ignoring large binary files (video, zips) to prevent High Memory bounds exceptions.
+
+## 8. Known Limitations/Edge Cases
+
+- Heavy dependence on generating and validating dynamic Root CAs on the fly. If the local trust store is locked down, the service will irreparably fail to decrypt traffic.
+- Transparent SNI host detection can fail on very heavily obfuscated non-standard HTTP(s) packets.
+
+## 9. Configuration/Environment
+
+- Automatically trusts the Magen Root CA in the Windows Certificate Store upon `Start()`.
+- Ports bound locally: `8080` (TCP for HTTP/S) and `53353` (UDP for DNS).
+
+## 10. Testing/Verification
+
+- `Sinkhole Tests`: Use `nslookup blocked-domain.com 127.0.0.1 -port=53353` and confirm it returns `0.0.0.0`.
+- `MITM Tests`: Verify that navigating to `https://google.com` displays the Magen Root Certificate in the browser's certificate chain.

@@ -11,6 +11,16 @@ using Magen.CoreService.Ipc.RingBuffer;
 /// <summary>
 /// Listens to the Shared Memory Ring Buffer for new data injected by the Proxy.
 /// Continuously dequeues Unmanaged FCOs and acts as the entry-point for the Pipeline.
+/// 
+/// Purpose: Facilitates high-speed, zero-copy inter-process communication by reading
+/// unmanaged structs from a memory-mapped file via pointers.
+/// 
+/// Dependencies:
+///   - SharedRingBuffer
+///   - FCO (FilteringContextObject struct)
+/// 
+/// Side Effects:
+///   - Mutates read-pointers in the lock-free ring buffer array.
 /// </summary>
 public sealed class IpcConsumer
 {
@@ -26,6 +36,8 @@ public sealed class IpcConsumer
     /// <summary>
     /// Reads a single pending workload from the ring buffer.
     /// This is a non-blocking fast-path return.
+    /// 
+    /// Returns: An unsafe pointer to the leased FCO slot, or null if empty.
     /// </summary>
     public unsafe FCO* TryDequeueWorkload()
     {
@@ -33,26 +45,52 @@ public sealed class IpcConsumer
     }
 
     /// <summary>
-    /// Extracts the raw UTF-8 HTML payload directly from the memory mapped file
-    /// into a managed string for the C# DOM Parser (AngleSharp).
+    /// Safely decodes the UTF-8 HTML payload from the unmanaged memory slot.
+    /// 
+    /// Inputs:
+    ///   - slot: Pointer to the memory slot.
+    ///   - expectedGeneration: The ABA generation counter to prevent race conditions.
+    /// Returns: The decoded string, or empty if invalid/stale.
     /// </summary>
-    public unsafe string DecodePayload(FCO* slot)
+    public unsafe string DecodePayload(FCO* slot, int expectedGeneration)
     {
         if (slot == null || slot->HtmlPayloadLength <= 0)
             return string.Empty;
 
-        // Note: Creating a string from the byte* does allocate a C# string on the heap,
-        // but it completely avoids serializing massive JSON objects or transferring memory
-        // between processes over named pipes.
-        return Encoding.UTF8.GetString(slot->HtmlPayloadBuffer, slot->HtmlPayloadLength);
+        // Verify generation hasn't changed (Aggressive Recycling Race Condition Fix)
+        if (slot->Generation != expectedGeneration)
+            return string.Empty;
+
+        // Apply bounds checking to prevent out-of-bounds Read (Guards against negative lengths causing DoS)
+        int length = Math.Clamp(slot->HtmlPayloadLength, 0, 1024 * 1024);
+        if (length == 0) return string.Empty;
+
+        string payload = Encoding.UTF8.GetString(slot->HtmlPayloadBuffer, length);
+
+        // Verify again after reading
+        if (slot->Generation != expectedGeneration)
+            return string.Empty;
+
+        return payload;
     }
 
     /// <summary>
-    /// Marks the FCO as fully analyzed and seals the verdict in the ring buffer.
+    /// Writes the final pipeline verdict back into the shared memory slot and commits the read.
+    /// 
+    /// Inputs:
+    ///   - slot: Pointer to the memory slot.
+    ///   - safetyScore: The aggregate Bayesian probability score.
+    ///   - verdicts: The array of surgical UVDM actions.
+    ///   - expectedGeneration: The ABA generation counter.
+    /// Side Effects: Mutates the unmanaged memory slot and advances the ring buffer tail.
     /// </summary>
-    public unsafe void CompleteWorkload(FCO* slot, float safetyScore, ReadOnlySpan<UvdmVerdict> verdicts)
+    public unsafe void CompleteWorkload(FCO* slot, float safetyScore, ReadOnlySpan<UvdmVerdict> verdicts, int expectedGeneration)
     {
         if (slot == null) return;
+
+        // Verify generation hasn't changed
+        if (slot->Generation != expectedGeneration)
+            return;
 
         // Ensure we don't overflow the fixed buffer (max 32 UVDM entries = 1536 bytes)
         int count = Math.Min(verdicts.Length, 32);

@@ -21,6 +21,17 @@ using Magen.CoreService.Pipeline.Models;
 ///   1. Decisive Factor from a stage → immediate exit
 ///   2. Certainty Threshold crossed → early exit (saves CPU by skipping heavy stages)
 ///   3. End-of-Funnel → all stages ran, forced final verdict (including surgical)
+/// 
+/// Purpose: Drives the flow of a single HTTP payload through multiple decoupled 
+/// security analysis layers (DNS, Structural, AI) until a terminal verdict is reached.
+/// 
+/// Dependencies:
+///   - IStatisticalDecisionEngine
+///   - ITtlCacheManager
+///   - IFilteringStage (collection injected via DI)
+/// 
+/// Side Effects:
+///   - Caches verdicts persistently via IMemoryCache.
 /// </summary>
 public sealed class PipelineManager : IPipelineOrchestrator
 {
@@ -47,7 +58,16 @@ public sealed class PipelineManager : IPipelineOrchestrator
             _stages.Length, string.Join(" → ", _stages.Select(s => s.StageName)));
     }
 
-    /// <inheritdoc />
+    /// <summary>
+    /// Executes the pipeline for a single HTML payload.
+    /// 
+    /// Inputs:
+    ///   - context: The telemetry Context object containing URL, PID, RequestID.
+    ///   - rawHtml: The plaintext HTML source.
+    ///   - cancellationToken: For async teardown.
+    /// Returns: A UnifiedVerdictDataModel representing the final Enforce behavior.
+    /// Side Effects: Updates the internal ScoringContext at each stage.
+    /// </summary>
     public async Task<UnifiedVerdictDataModel> ProcessHtmlPayloadAsync(
         FilteringContextObject context,
         string rawHtml,

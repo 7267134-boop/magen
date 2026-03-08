@@ -9,6 +9,12 @@ using Magen.CoreService.Ipc.RingBuffer;
 /// <summary>
 /// Facilitates injecting payload data (e.g. from the Proxy) into the Shared Memory IPC.
 /// Provides safe wrappers around the unmanaged pointer operations.
+/// 
+/// Purpose: Serves as the high-speed transit ingress into the analytical pipeline by 
+/// encoding strings into unmanaged byte buffers within the Ring Buffer.
+/// 
+/// Dependencies:
+///   - SharedRingBuffer
 /// </summary>
 public sealed class IpcProducer
 {
@@ -23,7 +29,13 @@ public sealed class IpcProducer
 
     /// <summary>
     /// Encodes a raw UTF-8 HTML payload into the Zero-Copy shared memory ring buffer.
-    /// Returns true if successfully queued, false if the buffer is full.
+    /// 
+    /// Inputs:
+    ///   - requestId: Unique identifier for the payload.
+    ///   - sourcePid: The originating process ID.
+    ///   - utf8HtmlPayload: The byte span of the payload.
+    /// Returns: True if successfully queued, false if the buffer is full or payload exceeds 1MB.
+    /// Side Effects: Leases a memory slot, overwrites memory, and commits the write.
     /// </summary>
     public unsafe bool TryEnqueuePayload(ulong requestId, uint sourcePid, ReadOnlySpan<byte> utf8HtmlPayload)
     {

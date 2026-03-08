@@ -14,6 +14,18 @@ using Magen.CoreService.Proxy;
 /// Intercepts traffic at WINDIVERT_LAYER_NETWORK.
 /// Captures outbound packets for proxy routing and QUIC/DNS enforcement,
 /// and inbound packets from the local proxy for Reverse NAT restoration.
+///
+/// Purpose: Performs low-level packet mutations and policy enforcement (like blocking QUIC)
+/// before packets leave or enter the network adapter.
+/// 
+/// Dependencies:
+///   - WinDivertSharp
+///   - ProcessCorrelationTable
+///   - ProxyRouter
+/// 
+/// Side Effects:
+///   - Drops packets permanently to enforce FAIL-CLOSED and QUIC drops.
+///   - Modifies packet headers and recalculates checksums in-memory.
 /// </summary>
 public class NetworkInterceptor : IDisposable
 {
@@ -64,6 +76,12 @@ public class NetworkInterceptor : IDisposable
     /// <summary>
     /// Opens the WinDivert handle and starts the capture loop.
     /// Returns the background capture Task so the caller can observe completion/faults.
+    /// 
+    /// Inputs:
+    ///   - cancellationToken: Controls the lifetime of the capture loop.
+    /// Returns: A background Task representing the capture loop.
+    /// Errors/Exceptions:
+    ///   - InvalidOperationException: Thrown if WinDivert driver fails to open or filter is invalid.
     /// </summary>
     /// <exception cref="InvalidOperationException">Thrown if WinDivert fails to open.</exception>
     public Task Start(CancellationToken cancellationToken)
@@ -111,6 +129,17 @@ public class NetworkInterceptor : IDisposable
         _logger.LogInformation("Network Interceptor stopped.");
     }
 
+    /// <summary>
+    /// Evaluates an intercepted packet, performs PID correlation, mutates headers for proxy routing,
+    /// or restores headers via Reverse NAT.
+    /// 
+    /// Inputs:
+    ///   - buffer: Raw packet buffer.
+    ///   - readLen: Length of intercepted packet.
+    ///   - addr: WinDivert metadata address.
+    /// Side Effects: Mutates the TCP/UDP/IPv4 headers. Re-injects the packet to the OS network stack.
+    /// Errors/Exceptions: Swallows all exceptions to drop the packet, enforcing Fail-Closed.
+    /// </summary>
     private unsafe void HandleNetworkPacket(WinDivertBuffer buffer, uint readLen, ref WinDivertAddress addr)
     {
         try

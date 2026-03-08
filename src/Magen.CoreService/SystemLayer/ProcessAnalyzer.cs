@@ -15,8 +15,15 @@ using Microsoft.Extensions.Logging;
 ///   - Pull: On cache miss, EnumWindows performs a one-time full scan.
 ///   - TTL: 30-second cache expiration as safety net for missed events.
 ///
-/// This avoids the cost of polling EnumWindows (which scans ALL top-level windows)
-/// on every packet while still maintaining fresh visibility data.
+/// Purpose: Facilitates the "Load Management" phase by identifying background UI-less 
+/// processes (like svchost) whose traffic can be fast-pathed without deep HTTP inspection.
+/// 
+/// Dependencies:
+///   - user32.dll, dwmapi.dll (P/Invoke)
+/// 
+/// Side Effects:
+///   - Installs a global WinEvent hooks on a dedicated background thread.
+///   - Maintains a concurrent dictionary cache of PID visibility states.
 /// </summary>
 public class ProcessAnalyzer : IDisposable
 {
@@ -51,6 +58,11 @@ public class ProcessAnalyzer : IDisposable
     /// <summary>
     /// Returns true if the given PID owns a visible, uncloaked window.
     /// Fast path: checks local cache. Slow path: P/Invokes EnumWindows.
+    /// 
+    /// Inputs:
+    ///   - processId: The PID to evaluate.
+    /// Returns: True if at least one visible window is owned by the PID.
+    /// Side Effects: Triggers a pull-based enum scan on cache misses and updates the cache.
     /// </summary>
     public bool HasVisibleWindow(uint processId)
     {

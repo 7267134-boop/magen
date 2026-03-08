@@ -39,8 +39,29 @@ builder.Services.AddSingleton<Magen.CoreService.Pipeline.Models.FilteringThresho
 builder.Services.AddSingleton<Magen.CoreService.Pipeline.ITtlCacheManager, Magen.CoreService.Pipeline.PipelineCache>();
 builder.Services.AddSingleton<Magen.CoreService.Pipeline.IStatisticalDecisionEngine, Magen.CoreService.Pipeline.StatisticalDecisionEngine>();
 builder.Services.AddSingleton<Magen.CoreService.Pipeline.IPipelineOrchestrator, Magen.CoreService.Pipeline.PipelineManager>();
-// Note: IFilteringStage implementations (DNS, HIL, AI) will be registered here
-// when those modules are developed. PipelineManager accepts IEnumerable<IFilteringStage>.
+
+// --- HIL Stage (Phase 8: 4-Channel Architecture) ---
+builder.Services.AddSingleton<Magen.CoreService.Pipeline.Hil.HilConfiguration>();
+builder.Services.AddSingleton<Magen.CoreService.Pipeline.Hil.DomParser>();
+builder.Services.AddSingleton<Magen.CoreService.Pipeline.Hil.HilAggregator>();
+// Text channel sub-components
+builder.Services.AddSingleton<Magen.CoreService.Pipeline.Hil.Text.AhoCorasickMatcher>();
+builder.Services.AddSingleton<Magen.CoreService.Pipeline.Hil.Text.NaiveBayesClassifier>();
+// Link channel sub-components
+builder.Services.AddSingleton<Magen.CoreService.Pipeline.Hil.Link.BloomFilter>();
+builder.Services.AddSingleton<Magen.CoreService.Pipeline.Hil.Link.ILinkDatabase, Magen.CoreService.Pipeline.Hil.Link.DummyLinkDatabase>();
+// Image channel sub-components
+builder.Services.AddSingleton<Magen.CoreService.Pipeline.Hil.Vision.SkinDetector>();
+builder.Services.AddSingleton<Magen.CoreService.Pipeline.Hil.Vision.PerceptualHasher>();
+// Video channel sub-components
+builder.Services.AddSingleton<Magen.CoreService.Pipeline.Hil.Video.FrameDifferencer>();
+// Register all four HIL channels (IHilChannel)
+builder.Services.AddSingleton<Magen.CoreService.Pipeline.Hil.IHilChannel, Magen.CoreService.Pipeline.Hil.Text.TextAnalyzer>();
+builder.Services.AddSingleton<Magen.CoreService.Pipeline.Hil.IHilChannel, Magen.CoreService.Pipeline.Hil.Link.LinkAnalyzer>();
+builder.Services.AddSingleton<Magen.CoreService.Pipeline.Hil.IHilChannel, Magen.CoreService.Pipeline.Hil.Vision.ImageAnalyzer>();
+builder.Services.AddSingleton<Magen.CoreService.Pipeline.Hil.IHilChannel, Magen.CoreService.Pipeline.Hil.Video.VideoAnalyzer>();
+// Register HilStage as a filtering stage
+builder.Services.AddSingleton<Magen.CoreService.Pipeline.IFilteringStage, Magen.CoreService.Pipeline.Hil.HilStage>();
 
 // Phase 3: Transparent Proxy
 builder.Services.AddSingleton<ProxyManager>();

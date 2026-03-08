@@ -18,6 +18,12 @@ using Magen.CoreService.Pipeline.Models;
 ///   2. Certainty Threshold → early exit when probability crosses Allow or Block threshold
 ///   3. End-of-Funnel → forced final verdict after all stages (including surgical mixed verdicts)
 ///
+/// Purpose: Consolidates arbitrary Risk/Safe evidences from independent plugins 
+/// into a mathematically sound, unified probability score.
+/// 
+/// Dependencies:
+///   - FilteringThresholds (options/config)
+/// 
 /// Performance: all math is addition on FP64 (~1ns per update). 50 objects × 3 stages = ~150ns.
 /// </summary>
 public sealed class StatisticalDecisionEngine : IStatisticalDecisionEngine
@@ -37,7 +43,14 @@ public sealed class StatisticalDecisionEngine : IStatisticalDecisionEngine
     //  APPLY STAGE RESULT — Bayesian Log-Odds Update
     // ═════════════════════════════════════════════════════════════════════
 
-    /// <inheritdoc />
+    /// <summary>
+    /// Updates the internal Bayesian Context with the evidence from a completed stage.
+    /// 
+    /// Inputs:
+    ///   - scoring: The active tracking session for this request.
+    ///   - result: The Likelihood Ratios returned by the completed Stage.
+    /// Side Effects: Modifies the `scoring` object's LogOdds values (Page and Object level).
+    /// </summary>
     public void ApplyStageResult(ScoringContext scoring, StageResult result)
     {
         // ── Handle Decisive Factor ───────────────────────────────────────
@@ -95,7 +108,15 @@ public sealed class StatisticalDecisionEngine : IStatisticalDecisionEngine
     //  EVALUATE DECISION — Check if we can exit early
     // ═════════════════════════════════════════════════════════════════════
 
-    /// <inheritdoc />
+    /// <summary>
+    /// Checks the current accumulated log-odds against configured thresholds to see 
+    /// if an early terminal decision can be reached to save CPU time.
+    /// 
+    /// Inputs:
+    ///   - scoring: The active tracking session.
+    ///   - context: Request context metadata.
+    /// Returns: A terminal UVDM verdict if threshold crossed; null if still uncertain.
+    /// </summary>
     public UnifiedVerdictDataModel? EvaluateDecision(
         ScoringContext scoring,
         FilteringContextObject context)
@@ -124,12 +145,17 @@ public sealed class StatisticalDecisionEngine : IStatisticalDecisionEngine
         // Check ALLOW threshold (page is very likely safe)
         if (pageProb <= allowThreshold)
         {
-            _logger.LogInformation(
-                "[DecisionEngine] EARLY ALLOW: PageProb={Prob:P2} <= AllowThreshold={Thresh:P2}",
-                pageProb, allowThreshold);
+            // Fix #11: Ensure we don't Early Allow if there are decisive/blocked objects
+            bool hasBlockedObjects = scoring.ObjectScores.Values.Any(o => o.Probability >= _thresholds.ObjectBlockThreshold);
+            if (!hasBlockedObjects)
+            {
+                _logger.LogInformation(
+                    "[DecisionEngine] EARLY ALLOW: PageProb={Prob:P2} <= AllowThreshold={Thresh:P2}",
+                    pageProb, allowThreshold);
 
-            return UnifiedVerdictDataModel.CreateAllow(
-                context.RequestId, SourceLayer.None, pageProb);
+                return UnifiedVerdictDataModel.CreateAllow(
+                    context.RequestId, SourceLayer.None, pageProb);
+            }
         }
 
         // Check BLOCK threshold (page is very likely dangerous)
@@ -152,7 +178,15 @@ public sealed class StatisticalDecisionEngine : IStatisticalDecisionEngine
     //  FINALIZE VERDICT — End-of-funnel forced decision
     // ═════════════════════════════════════════════════════════════════════
 
-    /// <inheritdoc />
+    /// <summary>
+    /// Forces a final verdict when all stages are exhausted.
+    /// Handles mixed edge cases (e.g., Safe page but 3 blocked images).
+    /// 
+    /// Inputs:
+    ///   - scoring: The finalized Tracking session.
+    ///   - context: Request context metadata.
+    /// Returns: A complete UVDM representing Block, Allow, or Surgical modification.
+    /// </summary>
     public UnifiedVerdictDataModel FinalizeVerdict(
         ScoringContext scoring,
         FilteringContextObject context)

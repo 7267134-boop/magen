@@ -10,6 +10,15 @@ using Microsoft.Extensions.Logging;
 /// and to restore DACL during safe uninstallation (Phase 6).
 ///
 /// Shared between CoreService and WatchdogService via the Magen.Shared assembly.
+/// 
+/// Purpose: Enforces the Anti-Tamper mechanism by dynamically injecting an SDDL Deny ACE 
+/// into the live service descriptor, breaking standard `sc stop` commands.
+/// 
+/// Dependencies:
+///   - advapi32.dll (P/Invoke)
+/// 
+/// Exceptions:
+///   - Catches Win32 API errors internally and logs them; does not throw.
 /// </summary>
 public class SecurityDescriptorHelper
 {
@@ -29,6 +38,10 @@ public class SecurityDescriptorHelper
     /// <summary>
     /// Applies the Fail-Closed survivability SDDL deny ACE to a service.
     /// Idempotent: skips insertion if the deny rule already exists.
+    /// 
+    /// Inputs:
+    ///   - serviceName: The short name of the Windows service to harden.
+    /// Side Effects: Modifies the live DACL of the target service in the SCM database.
     /// </summary>
     public void HardenServiceSecurity(string serviceName)
     {
@@ -79,6 +92,10 @@ public class SecurityDescriptorHelper
     /// <summary>
     /// Restores the service DACL by removing the Magen deny ACE.
     /// Called during safe uninstallation (Phase 6).
+    /// 
+    /// Inputs:
+    ///   - serviceName: The short name of the Windows service to restore.
+    /// Side Effects: Modifies the live DACL to remove the Anti-Tamper blocks.
     /// </summary>
     public void RestoreServiceSecurity(string serviceName)
     {

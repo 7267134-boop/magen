@@ -1,65 +1,69 @@
 # Magen — Fail-Closed Network Filtering System
 
-A Windows kernel-level network filtering system built on WFP (Windows Filtering Platform) and WinDivert. Implements a **fail-closed** architecture where internet access is blocked by default and only permitted while the service is actively running.
+## 1. Objective
 
-## Prerequisites
+A Windows kernel-level network filtering system built on WFP and WinDivert. It implements a fail-closed architecture to provide MITM proxying and DNS sinkholing, where internet access is blocked by default and only permitted while the service actively runs.
 
-- **Windows 10/11 x64** (kernel driver support required)
-- **.NET 8.0 SDK** (target: `net8.0-windows`)
-- **Administrator privileges** (required for WFP, WinDivert driver, and service installation)
-- **WinDivert driver** (installed automatically via the `WinDivertSharp` NuGet package)
+## 2. Architecture Overview
 
-## Project Structure
+The system relies on a dual-service architecture: `Magen.CoreService` (Network Brain) and `Magen.WatchdogService` (Guardian). It uses the Windows Filtering Platform (WFP) to enforce kernel-level default-deny rules, while WinDivert intercepts allowed traffic for HTTP/HTTPS MITM inspection and DNS filtering.
 
-```text
-Magen.sln
-├── Magen.CoreService        — Network Brain (WFP, WinDivert, MITM proxy, DNS sinkhole, IPC)
-├── Magen.WatchdogService    — Guardian (heartbeat monitor, process resurrection)
-└── Magen.Shared             — Shared library (WmiProcessMonitor, SecurityDescriptorHelper)
-```
+## 3. Data/Execution Flow
 
-## Build
+1. **WFP Enforcement:** Persistent WFP boot-time filters block all egress; dynamic permit filters open egress only when CoreService runs.
+2. **DNS Sinkhole:** WinDivert intercepts UDP Port 53; DnsProxyManager resolves or blocks domains based on reputation.
+3. **Traffic Interception:** WinDivert intercepts TCP Port 80/443; ContextInterceptor maps 5-tuples to originating processes.
+4. **Fast-Path/Inspection:** ProcessAnalyzer checks if the process is headless. If yes, traffic is fast-pathed. If no, traffic routes to the local MITM proxy.
+5. **MITM & Pipeline:** Proxy intercepts HTTP(S), decrypts, and passes HTML to the PipelineManager for DNS, HIL, and AI scoring.
+6. **Verdict Enforcement:** StatisticalDecisionEngine yields an Allow, Block, or Surgical (StreamingRewriter) directive.
+7. **Survivability/Watchdog:** WatchdogService monitors CoreService via WMI and reverse IPC heartbeat. If Core dies, WFP cuts the internet, and Watchdog restarts Core.
 
-```powershell
-dotnet build Magen.sln -c Release -r win-x64
-```
+## 4. Key Components
 
-## Service Installation
+- **Magen.CoreService:** WFP Manager, WinDivert Router, Titanium Web Proxy, DNS Manager, DOM Pipeline.
+- **Magen.WatchdogService:** Monitors the Core mechanism and handles native Service recovery.
+- **Magen.Shared:** Common models, IPC ring buffer definition, SDDL hardening scripts.
+- **ProcessAnalyzer:** Push/Pull cache for UI visibility tracking.
+- **StatisticalDecisionEngine:** Bayesian log-odds engine for filtering verdicts.
 
-```powershell
-# Install services (run as Administrator)
-sc.exe create MagenCore binPath="C:\Program Files\Magen\Magen.CoreService.exe" start=auto obj=LocalSystem
-sc.exe create MagenWatchdog binPath="C:\Program Files\Magen\Magen.WatchdogService.exe" start=auto obj=LocalSystem
+## 5. Dependencies
 
-# Apply Safe Mode and NTFS hardening
-powershell -ExecutionPolicy Bypass -File .\src\Magen.CoreService\Install-Shielding.ps1
+- **External:** Windows 10/11 x64, .NET 8.0 SDK, WinDivert (driver), Titanium.Web.Proxy, AngleSharp.
+- **Internal:** Magen.Shared, Magen.CoreService, Magen.WatchdogService.
 
-# Start services
-sc.exe start MagenCore
-sc.exe start MagenWatchdog
-```
+## 6. Security Posture
 
-## Architecture
+- **Fail-Closed:** Dynamic WFP permits are tied to process lifecycle. Crash equals instant network lockdown.
+- **Anti-Tamper (SDDL):** Service descriptors are hardened to prevent Administrator termination via `sc stop`.
+- **Dual-Service Monitoree:** Both Core and Watchdog monitor each other via WMI ProcessStopTrace.
+- **Safe Uninstall:** Requires DPAPI-protected password check over IPC.
 
-See the `docs` folder for comprehensive documentation:
+## 7. Known Limitations/Edge Cases
 
-- [System Architecture](docs/system_architecture_documentation.md) (Detailed engineering rationale for Phases 1-7)
-- [System Design Diagram](docs/system_design.md) (Visual Mermaid diagram)
-- [Project Files Overview](docs/project_files_overview.md) (High-level explanation of each project file)
-- [Functions Reference](docs/functions_reference.md) (Detailed breakdown of core methods across the system)
+- Heavy UI processes may cause high load on EnumWindows if WinEventHooks drop (mitigated by 30s TTL).
+- QUIC protocol is blocked by default to force fallback to inspectable TCP/TLS.
+- Requires WinDivert driver installation, which necessitates disabling Secure Boot in some strict corporate environments unless the driver is signed by an EV cert trusted by the enterprise.
 
-### Core Phases
+## 8. Configuration/Environment
 
-| Phase | Component | Description |
-| --- | --- | --- |
-| 1 | WFP (Fail-Closed) | Persistent block filters + dynamic permit filters |
-| 2 | WinDivert | Dual-handle packet interception + PID correlation |
-| 3 | MITM Proxy | Titanium Web Proxy for SSL termination |
-| 4 | Process Analyzer | Push-based UI detection for load management |
-| 5 | Survivability | Heartbeat IPC, WMI crash detection, SDDL hardening |
-| 6 | IPC Commands | Password-protected uninstall (DPAPI + PBKDF2) |
-| 7 | DNS Sinkhole | Local DNS proxy with domain blacklist |
+- **Runtime:** Requires `Administrator` or `LocalSystem` privileges.
+- **Build:** `dotnet build Magen.sln -c Release -r win-x64`
+- **Installation:**
 
-## License
+  ```powershell
+  sc.exe create MagenCore binPath="C:\Program Files\Magen\Magen.CoreService.exe" start=auto obj=LocalSystem
+  sc.exe create MagenWatchdog binPath="C:\Program Files\Magen\Magen.WatchdogService.exe" start=auto obj=LocalSystem
+  powershell -ExecutionPolicy Bypass -File .\src\Magen.CoreService\Install-Shielding.ps1
+  sc.exe start MagenCore
+  sc.exe start MagenWatchdog
+  ```
+
+## 9. Testing/Verification
+
+- Run `sc stop MagenCore` as Admin; it should fail with "Access Denied" (SDDL hardening).
+- Kill the `Magen.CoreService.exe` process via Task Manager; internet should instantly drop (WFP Fail-Closed).
+- Wait 2 seconds; internet should restore automatically (Watchdog revival).
+
+## 10. License
 
 All rights reserved.

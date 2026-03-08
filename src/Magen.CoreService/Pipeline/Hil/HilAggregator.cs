@@ -5,17 +5,37 @@ using System.Collections.Generic;
 using Magen.CoreService.Pipeline.Models;
 
 /// <summary>
-/// Aggregates all sub-analyser evidences (text, image, link, video) into a
-/// single page-level Likelihood Ratio and a consolidated list of per-object
-/// evidences, ready for consumption by <see cref="HilStage"/> and the
+/// Aggregates all channel evidences into a single page-level Likelihood
+/// Ratio and a consolidated list of per-object evidences, ready for
+/// consumption by <see cref="HilStage"/> and the
 /// <c>StatisticalDecisionEngine</c>.
+///
+/// <para><b>Dual-Track Evidence</b>:
+///   The aggregator preserves BOTH danger evidence (LR &gt; 1.0) and
+///   safety evidence (LR &lt; 1.0).  Safety evidence drives early ALLOW
+///   exits via the decision engine's threshold checks, while danger
+///   evidence drives early BLOCK exits.  Neutral evidence (LR ≈ 1.0)
+///   is filtered out as uninformative.
+/// </para>
+///
+/// <para><b>Multi-Channel Merge</b>:
+///   Accepts an arbitrary number of <see cref="ChannelAnalysisResult"/>
+///   objects (one per channel) and combines them multiplicatively:
+///   <c>combinedPageLR = ∏ channelLR_i</c>
+///   This means safety evidence (LR &lt; 1) from one channel can pull the
+///   combined LR below 1.0, accelerating an early ALLOW decision.
+/// </para>
 ///
 /// <para><b>Global_Safety_Score</b>:
 ///   Computes the fractional area of the viewport occupied by "safe" elements
 ///   (those with LR ≤ 1.0 or no evidence at all).
 ///   Score = Σ(safe element areas) / Σ(all element areas)
-///   This metric tells the decision engine how much of the visible page is
-///   considered clean, even if individual objects are flagged.
+/// </para>
+///
+/// <para><b>Safety Dampening</b>:
+///   If safety score &gt; 95% but page LR is marginally elevated (1.0–3.0),
+///   the page LR is dampened toward neutral (√LR), because the page is
+///   mostly clean.
 /// </para>
 /// </summary>
 public sealed class HilAggregator
@@ -28,25 +48,34 @@ public sealed class HilAggregator
     }
 
     /// <summary>
-    /// Merges page-level LRs from all sub-analysers and produces the final
-    /// HIL-stage <see cref="StageResult"/>.
+    /// Merges results from all HIL channels into a single
+    /// <see cref="StageResult"/>.
+    ///
+    /// Both positive (safety, LR &lt; 1) and negative (danger, LR &gt; 1)
+    /// object evidences are preserved and forwarded to the
+    /// <c>StatisticalDecisionEngine</c> for Bayesian Log-Odds update.
     /// </summary>
     /// <param name="root">The parsed DOM tree root node.</param>
-    /// <param name="textPageLR">Page-level LR from text analysis.</param>
-    /// <param name="linkPageLR">Page-level LR from link analysis.</param>
-    /// <param name="objectEvidences">All per-object evidences across all sub-analysers.</param>
+    /// <param name="channelResults">Results from each channel.</param>
     public StageResult Aggregate(
         DomNode root,
-        double textPageLR,
-        double linkPageLR,
-        List<ObjectEvidence> objectEvidences)
+        IReadOnlyList<ChannelAnalysisResult> channelResults)
     {
         // ── Merge page LRs multiplicatively ──────────────────────────
-        // Each sub-analyser contributes independent evidence to the page level.
-        double combinedPageLR = textPageLR * linkPageLR;
+        // Safety evidence (LR < 1) from any channel pulls the combined
+        // LR down, enabling early ALLOW.  Danger evidence (LR > 1)
+        // pushes it up, enabling early BLOCK.
+        double combinedPageLR = 1.0;
+        var allEvidences = new List<ObjectEvidence>();
+
+        foreach (var result in channelResults)
+        {
+            combinedPageLR *= result.PageLikelihoodRatio;
+            allEvidences.AddRange(result.ObjectEvidences);
+        }
 
         // ── Compute Global_Safety_Score from DOM geometry ────────────
-        double safetyScore = ComputeGlobalSafetyScore(root, objectEvidences);
+        double safetyScore = ComputeGlobalSafetyScore(root, allEvidences);
 
         // If safety score is very high (>95% safe area) but page LR is marginally
         // elevated, pull the page LR back toward neutral — the page is mostly clean.
@@ -55,17 +84,22 @@ public sealed class HilAggregator
             combinedPageLR = Math.Sqrt(combinedPageLR); // dampen toward 1.0
         }
 
-        // ── Filter object evidences: only keep flagged objects ────────
-        var flaggedObjects = new List<ObjectEvidence>();
-        foreach (var ev in objectEvidences)
+        // ── Filter: keep ALL non-neutral object evidences ────────────
+        // Both danger (LR > 1) and safety (LR < 1) evidences are
+        // forwarded to the StatisticalDecisionEngine.  Only truly
+        // neutral evidences (LR ≈ 1.0) are discarded.
+        var significantObjects = new List<ObjectEvidence>();
+        foreach (var ev in allEvidences)
         {
-            if (ev.LikelihoodRatio > 1.0 + _config.AggregationFlagFloor)
-                flaggedObjects.Add(ev);
+            bool isDanger = ev.LikelihoodRatio > 1.0 + _config.AggregationFlagFloor;
+            bool isSafety = ev.LikelihoodRatio < 1.0 - _config.AggregationFlagFloor;
+            if (isDanger || isSafety || ev.IsDecisive)
+                significantObjects.Add(ev);
         }
 
         // ── Check for any decisive evidence ──────────────────────────
         ObjectEvidence? decisiveEvidence = null;
-        foreach (var ev in flaggedObjects)
+        foreach (var ev in significantObjects)
         {
             if (ev.IsDecisive)
             {
@@ -75,19 +109,22 @@ public sealed class HilAggregator
         }
 
         // ── Build StageResult ────────────────────────────────────────
-        var result = new StageResult
-        {
-            PageLikelihoodRatio = combinedPageLR,
-            ObjectEvidences = flaggedObjects
-        };
-
         if (decisiveEvidence != null)
         {
-            result.IsDecisive = true;
-            result.DecisiveAction = decisiveEvidence.Value.DecisiveAction;
+            return new StageResult
+            {
+                PageLikelihoodRatio = combinedPageLR,
+                ObjectEvidences = significantObjects,
+                IsDecisive = true,
+                DecisiveAction = decisiveEvidence.Value.DecisiveAction
+            };
         }
 
-        return result;
+        return new StageResult
+        {
+            PageLikelihoodRatio = combinedPageLR,
+            ObjectEvidences = significantObjects
+        };
     }
 
     // ── Global Safety Score ───────────────────────────────────────────────
@@ -98,13 +135,11 @@ public sealed class HilAggregator
     /// </summary>
     private double ComputeGlobalSafetyScore(DomNode root, List<ObjectEvidence> evidences)
     {
-        // Build a lookup of flagged element IDs → LR
         var flaggedLRs = new Dictionary<string, double>(StringComparer.Ordinal);
         foreach (var ev in evidences)
         {
             if (ev.LikelihoodRatio > 1.0)
             {
-                // Keep the highest LR if multiple evidences for same element
                 if (!flaggedLRs.TryGetValue(ev.ElementId, out double existing) ||
                     ev.LikelihoodRatio > existing)
                 {
@@ -113,7 +148,6 @@ public sealed class HilAggregator
             }
         }
 
-        // Walk the DOM tree and sum areas
         float totalArea = 0f;
         float safeArea = 0f;
         ComputeAreas(root, flaggedLRs, ref totalArea, ref safeArea);

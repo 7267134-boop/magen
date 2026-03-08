@@ -56,15 +56,16 @@ public sealed class FilteringContext : IDisposable
     {
         try
         {
-            // Max allowed proxy delay is 3 seconds. If the pipeline is dead, we fail-open/closed based on global policy.
+            // Max allowed proxy delay is 3 seconds. If the pipeline is dead, we fail-closed.
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeoutCts.CancelAfter(3000);
 
             return await _tcs.Task.WaitAsync(timeoutCts.Token);
         }
-        catch (TimeoutException)
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
-            // The pipeline did not respond in time (crash or extreme load).
+            // The linked timeout token fired (pipeline did not respond in 3s).
+            // The parent cancellationToken is still alive, so this is a true timeout.
             return new ActionableDirective
             {
                 PrimaryAction = ActionDirective.BlockConnection,
