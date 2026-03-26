@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted
+**[DEPRECATED]** - As of the Modular Monolith refactor, all cross-boundary communication happens in-process.
 
 ## Context
 

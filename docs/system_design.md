@@ -1,26 +1,30 @@
 # Magen System Architecture Diagram
 
-**Last Updated:** March 2, 2026
+**Last Updated:** March 26, 2026
 
 This document provides a visual overview of the Magen filtering system architecture.
 For comprehensive engineering documentation, see [`system_architecture_documentation.md`](system_architecture_documentation.md).
 
 ---
 
-## Project Structure
+## Project Structure (Strict Modular Monolith)
 
 ```text
 Magen.sln
-├── Magen.CoreService        (Network Brain — interception, proxy, WFP, IPC)
-├── Magen.WatchdogService    (Guardian — heartbeat monitor, process resurrection)
-└── Magen.Shared             (Shared library — WmiProcessMonitor, SDDL)
+├── Magen.Shared             Contracts: interfaces, DTOs, enums
+├── Magen.Inspection         Content analysis: Pipeline, HIL, TDL (all strict internal)
+├── Magen.Traffic            Network interception: WFP, WinDivert, Proxy, DNS (all strict internal)
+├── Magen.CoreService        Host: DI composition root, OS SystemLayer
+├── Magen.Tests              Architectural boundary validation (ArchUnitNET) + Unit Tests
+└── Magen.WatchdogService    Guardian: heartbeat monitor, process resurrection
 ```
 
-**Dependency Graph:**
+**Dependency Graph Rules:**
 
-- `Magen.CoreService` → `Magen.Shared`
-- `Magen.WatchdogService` → `Magen.Shared`
-- No direct dependency between CoreService and WatchdogService
+- `Magen.CoreService` → References `Magen.Inspection` and `Magen.Traffic` ONLY for Dependency Injection registration.
+- `Magen.Inspection` → References `Magen.Shared`. **CANNOT REFERENCE Traffic.**
+- `Magen.Traffic` → References `Magen.Shared`. **CANNOT REFERENCE Inspection.**
+- Enforced algorithmically via `ArchUnitNET` rules built into `Magen.Tests`.
 
 ---
 
@@ -28,10 +32,10 @@ Magen.sln
 
 ```mermaid
 graph TB
-    subgraph "Magen.Shared"
-        WMI["WmiProcessMonitor"]
+    subgraph "Magen.Shared (Contracts Layer)"
         SDDL["SecurityDescriptorHelper"]
-        RingBuffer["SharedRingBuffer (IPC)"]
+        Contracts["Interfaces: IPipelineOrchestrator,<br/>IFilteringStage, IProcessCorrelation,<br/>IProcessAnalyzer, IHilChannel"]
+        DTOs["DTOs: FilteringContextObject,<br/>UnifiedVerdictDataModel, ScoringContext"]
     end
 
     subgraph "Magen.WatchdogService"
@@ -40,23 +44,42 @@ graph TB
         WD_WMI["WMI Monitor (Core)"]
     end
 
-    subgraph "Magen.Analyzer (Out of Process)"
-        AI_Worker["YOLO/NMS AI Engine"]
-        IPC_Cons["IpcConsumer"]
-        IPC_Cons <--> AI_Worker
+    subgraph "Magen.Inspection (Internal API)"
+        subgraph "Pipeline"
+            PIPE["PipelineManager"]
+            SDE["StatisticalDecisionEngine"]
+            CACHE["PipelineCache"]
+        end
+
+        subgraph "HIL Stage"
+            HIL["HilStage"]
+            TXT["TextAnalyzer (Aho-Corasick + NaiveBayes)"]
+            LINK["LinkAnalyzer (BloomFilter + DummyLinkDatabase)"]
+            VIS["ImageAnalyzer & VideoAnalyzer"]
+            HIL --> TXT
+            HIL --> LINK
+            HIL --> VIS
+        end
+
+        subgraph "TDL (Enforcement)"
+            SRW["StreamingRewriter"]
+            CSS["CssInjector"]
+        end
+
+        PIPE --> SDE
+        PIPE --> HIL
+        PIPE --> SRW
     end
 
-    subgraph "Magen.CoreService"
-        Worker["Worker (BackgroundService)"]
-
-        subgraph "Phase 1: Fail-Closed (WFP)"
-            WfpNative["WfpNative (P/Invoke + SafeHandle)"]
+    subgraph "Magen.Traffic (Internal API)"
+        subgraph "WFP (Fail-Closed Core)"
+            WfpNative["WfpNative (P/Invoke)"]
             WfpManager["WfpManager"]
             WfpManager --> WfpNative
         end
 
-        subgraph "Phase 2: Network Interception"
-            WDM["WinDivertManager"]
+        subgraph "WinDivert (Interception)"
+            WDM["WinDivertManager (v1.4 API hook)"]
             CTX["ContextInterceptor (Socket Layer)"]
             NET["NetworkInterceptor (Network Layer)"]
             PCT["ProcessCorrelationTable"]
@@ -66,78 +89,58 @@ graph TB
             WDM --> NET
         end
 
-        subgraph "Phase 3: Transparent Proxy"
+        subgraph "Proxy System"
             PM["ProxyManager (Titanium MITM)"]
             PR["ProxyRouter (Reverse NAT)"]
-            NET -->|"MutateToProxy"| PR
+            DNS["DnsProxyManager (Sinkhole)"]
+            NET -->|"Mutate TCP to Proxy"| PR
+            NET -->|"Mutate UDP 53 to DNS"| DNS
             PR --> PM
         end
-
-        subgraph "Phase 4: Process Analysis"
-            PA["ProcessAnalyzer (WinEvent push + EnumWindows)"]
-            CTX -->|"HasVisibleWindow"| PA
-        end
-
-        subgraph "Phase 5: Survivability"
-            HB["HeartbeatEmitter"]
-            IPC["IpcCommandListener (Admin Configs)"]
-            Core_WMI["WMI Monitor (Watchdog)"]
-            Core_SDDL["SDDL Hardening"]
-        end
-
-        subgraph "Phase 6 & 8: Pipeline & Rewriter (TDL)"
-            PIPE["PipelineManager (Orchestrator)"]
-            SRW["StreamingRewriter (HTML Lexical Parser)"]
-            SDE["StatisticalDecisionEngine"]
-            PM --> PIPE
-            PIPE --> SDE
-            SDE -->|"Directive"| SRW
-            SRW --> PM
-        end
-
-        subgraph "Phase 7: DNS Sinkhole"
-            DNS["DnsProxyManager"]
-            NET -->|"MutateUdpToProxy"| DNS
-        end
-
-        subgraph "Phase 9: IPC to AI"
-            IPC_Prod["IpcProducer"]
-            PIPE <-->|"FCO / HTML"| IPC_Prod
-        end
-
-        Worker --> WfpManager
-        Worker --> WDM
-        Worker --> PM
-        Worker --> DNS
-        Worker --> HB
-        Worker --> IPC
     end
 
-    %% Cross-service relationships
-    HB -.->|"Named Pipe heartbeat"| WD_HB
+    subgraph "Magen.CoreService (Host Root)"
+        Worker["Worker (BackgroundService)"]
+        
+        subgraph "SystemLayer"
+            PA["ProcessAnalyzer (implements IProcessAnalyzer)"]
+            HB["HeartbeatEmitter"]
+            IPC["IpcCommandListener (Named Pipe)"]
+        end
+
+        Worker -->|"Start"| WfpManager
+        Worker -->|"Start"| WDM
+        Worker -->|"Start"| PM
+        Worker -->|"Start"| DNS
+        Worker -->|"Start"| HB
+        Worker -->|"Start"| IPC
+    end
+
+    %% Contract Inversion Dependencies
+    PM -.->|"Calls"| IPipelineOrchestrator
+    PIPE -.->|"Implements"| IPipelineOrchestrator
+
+    CTX -.->|"Calls"| IProcessAnalyzer
+    PA -.->|"Implements"| IProcessAnalyzer
+
+    HB -.->|"Named Pipe telemetry"| WD_HB
     WD_WMI -.->|"WMI Win32_ProcessStopTrace"| Worker
-    Core_WMI -.->|"WMI Win32_ProcessStopTrace"| WD_Worker
-    
-    %% Analytics
-    IPC_Prod <-->|"Zero-Copy RAM"| RingBuffer
-    RingBuffer <-->|"Zero-Copy RAM"| IPC_Cons
 
     %% External
-    Internet["Internet"] <-->|"WinDivert"| NET
+    Internet["Internet Context"] <-->|"WinDivert"| NET
     Kernel["Windows Kernel (WFP BFE)"] <--> WfpNative
 ```
 
 ---
 
-## Key Design Decisions (Current Phase)
+## Key Design Decisions
 
 | Decision | Rationale |
 | --- | --- |
-| **SafeHandle for WFP** | Guarantees `FwpmEngineClose0` even on crash — critical for Fail-Closed |
-| **NatKey record struct** | Prevents collisions from ephemeral port reuse across PIDs |
-| **Push-based ProcessAnalyzer** | `SetWinEventHook` invalidates cache instantly, `EnumWindows` only on miss |
-| **Zero-Copy IPC** | Shared memory blocks prevent local TCP bottleneck during AI ML evaluation |
-| **Magen.Shared library** | Decouples WatchdogService from CoreService, eliminates transitive deps |
-| **Timer-based eviction** | All ConcurrentDictionary caches (NAT, PID, Process) prevent unbounded growth |
-| **Integer Pixel Math** | BT.601 integer expansion replaces double-precision floats in PixelUtilities (Audit Fix) |
-| **2-Channel HIL** | Optimized HIL stage running Text and Link analyzers (Vision/Video channels inert/disabled) |
+| **Strict Modular Monolith** | Single deployment with strict compile-time enforced boundaries (`internal` classes, interface-based DI) via `ArchUnitNET`. |
+| **Complete Elimination of Zero-Copy IPC** | Replaced complex unsafe memory-mapped buffers with clean, isolated in-process dependencies. Radically simplifies testing and stability. |
+| **Domain-Oriented Modules** | Modules are defined strictly by logical business questions ("Is it mathematically safe?" vs "How do we intercept traffic"), avoiding technical-layer coupling. |
+| **Interface-Based Inversion** | `Traffic` has entirely zero knowledge of how `Inspection` works, and only communicates through primitive `IPipelineOrchestrator` contracts. |
+| **SafeHandle for WFP** | Guarantees `FwpmEngineClose0` even on fatal crash — absolutely critical for the Fail-Closed directive. |
+| **NatKey Record Struct** | Prevents structural collisions from ephemeral port reuse across PIDs during socket interception. |
+| **Push-based ProcessAnalyzer** | `SetWinEventHook` invalidates headless/GUI caches instantly, while `EnumWindows` gracefully triggers only on cache misses. |

@@ -5,49 +5,38 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
-using Magen.CoreService.Wfp;
-using Magen.CoreService.Network;
-using Magen.CoreService.Proxy;
+using Magen.Traffic.Wfp;
+using Magen.Traffic;
+using Magen.Traffic.Proxy;
 using Magen.CoreService.SystemLayer;
 using Magen.Shared.SystemLayer;
+using Magen.Shared.Traffic;
 
 public class Worker : BackgroundService
 {
     private readonly ILogger<Worker> _logger;
-    private readonly WfpManager _wfpManager;
-    private readonly WinDivertManager _winDivertManager;
-    private readonly ProxyManager _proxyManager;
-    private readonly DnsProxyManager _dnsProxyManager;
+    private readonly ITrafficManager _trafficManager;
     private readonly SecurityDescriptorHelper _securityHelper;
     private readonly HeartbeatEmitter _heartbeatEmitter;
     private readonly WmiProcessMonitor _wmiProcessMonitor;
     private readonly IpcCommandListener _ipcCommandListener;
-    private readonly ProcessCorrelationTable _correlationTable;
     private readonly ProcessAnalyzer _processAnalyzer;
 
     public Worker(
         ILogger<Worker> logger, 
-        WfpManager wfpManager, 
-        WinDivertManager winDivertManager, 
-        ProxyManager proxyManager,
-        DnsProxyManager dnsProxyManager,
+        ITrafficManager trafficManager,
         SecurityDescriptorHelper securityHelper,
         HeartbeatEmitter heartbeatEmitter,
         WmiProcessMonitor wmiProcessMonitor,
         IpcCommandListener ipcCommandListener,
-        ProcessCorrelationTable correlationTable,
         ProcessAnalyzer processAnalyzer)
     {
         _logger = logger;
-        _wfpManager = wfpManager;
-        _winDivertManager = winDivertManager;
-        _proxyManager = proxyManager;
-        _dnsProxyManager = dnsProxyManager;
+        _trafficManager = trafficManager;
         _securityHelper = securityHelper;
         _heartbeatEmitter = heartbeatEmitter;
         _wmiProcessMonitor = wmiProcessMonitor;
         _ipcCommandListener = ipcCommandListener;
-        _correlationTable = correlationTable;
         _processAnalyzer = processAnalyzer;
     }
 
@@ -74,17 +63,8 @@ public class Worker : BackgroundService
             // Phase 6: Start IPC Command Listener (external commands, uninstall)
             _ipcCommandListener.Start(stoppingToken);
 
-            // Phase 1: Fail-Closed WFP logic
-            _wfpManager.Initialize();
-            
-            // Start Local MITM Proxy (Phase 3)
-            _proxyManager.Start();
-            
-            // Start Local DNS Proxy (Phase 7)
-            _dnsProxyManager.Start();
-            
-            // Start packet interception and correlation (Phase 2 & routing)
-            _winDivertManager.Start();
+            // Phase 1, 2, 3, 7: Start all Traffic Interception
+            _trafficManager.Start();
         }
         catch (Exception ex)
         {
@@ -117,20 +97,10 @@ public class Worker : BackgroundService
         _ipcCommandListener.Dispose();
         _wmiProcessMonitor.Stop();
         _heartbeatEmitter.Dispose();
-
-        // Stop packet interception cleanly (also disposes child interceptors)
-        _winDivertManager.Stop();
-        
-        // Stop the proxies
-        _proxyManager.Stop();
-        _dnsProxyManager.Stop();
-
-        // Dispose correlation table and process analyzer timers
-        _correlationTable.Dispose();
         _processAnalyzer.Dispose();
-        
-        // Let the dynamic session close cleanly, dropping permit filters
-        _wfpManager.Dispose();
+
+        // Stop all traffic interception cleanly
+        _trafficManager.Stop();
         
         await base.StopAsync(cancellationToken);
     }

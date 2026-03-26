@@ -1,44 +1,60 @@
 # Magen.CoreService
 
-The primary Windows Service for the Magen network security system. Implements a **Fail-Closed** architecture where internet access is blocked by default and only permitted while this service is actively running.
+The **composition root** and host for the Magen network security system. After the modular monolith refactoring, CoreService is slimmed down to host-level concerns only — it no longer contains the Pipeline, Network, or Proxy implementations directly.
+
+## Role
+
+CoreService is the **DI composition root** that wires together the domain modules and manages lifecycle:
+
+```csharp
+builder.Services.AddInspectionModule();  // Magen.Inspection — Pipeline, HIL, TDL
+builder.Services.AddTrafficModule();     // Magen.Traffic — WFP, WinDivert, Proxy, DNS
+```
 
 ## Architecture
 
 ```
 Magen.CoreService
-├── Network/          ← Packet interception (WinDivert dual-handle)
-│   ├── ContextInterceptor.cs     — Socket-layer PID correlation
-│   ├── NetworkInterceptor.cs     — Packet mutation, QUIC kill, DNS redirect, Reverse NAT
-│   ├── ProcessCorrelationTable.cs — Thread-safe PID↔tuple mapping with TTL eviction
-│   ├── ProxyRouter.cs            — Header mutation engine (BinaryPrimitives endianness)
-│   ├── NetworkTuple.cs           — High-perf readonly struct for network 5-tuple
-│   └── WinDivertManager.cs       — Orchestrator for dual-handle lifecycle
-├── Proxy/            ← SSL termination & DNS sinkhole
-│   ├── ProxyManager.cs           — Titanium.Web.Proxy MITM transparent proxy
-│   └── DnsProxyManager.cs        — Raw UDP DNS proxy with sinkhole blacklist
-├── SystemLayer/      ← Process analysis & IPC (Core-specific)
-│   ├── ProcessAnalyzer.cs        — Push-based (SetWinEventHook) + pull (EnumWindows) UI detection
-│   ├── HeartbeatEmitter.cs       — Named Pipe heartbeat to Watchdog
-│   └── IpcCommandListener.cs     — Named Pipe command interface (DPAPI password-protected uninstall)
-└── Wfp/              ← Windows Filtering Platform (Fail-Closed core)
-    ├── WfpNative.cs              — P/Invoke, SafeHandle (WfpEngineHandle), struct definitions
-    └── WfpManager.cs             — Dual-session (persistent block + dynamic permit) lifecycle
+├── Program.cs               ← DI composition root (AddInspectionModule + AddTrafficModule)
+├── Worker.cs                ← Lifecycle orchestrator (startup/shutdown)
+├── DummyLinkDatabase.cs     ← Stub ILinkDatabase implementation
+├── Ipc/                     ← Zero-Copy shared memory for AI out-of-process
+│   ├── SharedMemoryManager.cs
+│   ├── IpcProducer.cs
+│   ├── IpcConsumer.cs
+│   ├── SharedRingBuffer.cs
+│   └── Models/
+├── Pipeline/Tdl/
+│   └── FilteringContext.cs  ← Bridge: connects IPC (FCO*) to Pipeline verdicts
+└── SystemLayer/             ← Host-level OS integration
+    ├── ProcessAnalyzer.cs   ← Push-based UI visibility detection (implements IProcessAnalyzer)
+    ├── HeartbeatEmitter.cs  ← Named Pipe heartbeat to Watchdog
+    └── IpcCommandListener.cs ← DPAPI password-protected uninstall commands
 ```
+
+## What Moved Where
+
+| Former Location | New Module | Why |
+|---|---|---|
+| `Pipeline/` | **Magen.Inspection** | Content analysis is its own domain |
+| `Network/` | **Magen.Traffic** | Packet interception is its own domain |
+| `Proxy/` | **Magen.Traffic** | HTTP/DNS proxying is part of traffic handling |
+| `Wfp/` | **Magen.Traffic** | Firewall management is part of traffic handling |
+| `Pipeline/Models/` | **Magen.Shared** | DTOs shared across module boundaries |
+| Interfaces | **Magen.Shared** | Cross-module contracts |
+
+## What Stays Here
+
+- **IPC:** Unsafe memory-mapped structures, `IpcProducer`/`IpcConsumer` — too tightly coupled to the host process.
+- **SystemLayer:** `ProcessAnalyzer` (P/Invoke WinEvent hooks), `HeartbeatEmitter`, `IpcCommandListener` — all depend directly on OS features.
+- **FilteringContext bridge:** Connects IPC's `FCO*` pointers to the Pipeline — host-level glue.
 
 ## Dependencies
 
 | Package | Purpose |
 |---|---|
 | `Microsoft.Extensions.Hosting.WindowsServices` | Windows Service hosting |
-| `WinDivertSharp` | Packet interception |
-| `Titanium.Web.Proxy` | MITM transparent proxy |
 | `System.Security.Cryptography.ProtectedData` | DPAPI for password-protected uninstall |
-| **`Magen.Shared`** (project ref) | `WmiProcessMonitor`, `SecurityDescriptorHelper` |
-
-## Key Design Decisions
-
-- **SafeHandle for WFP**: `WfpEngineHandle` guarantees engine cleanup even during crashes — critical because a leaked dynamic session keeps PERMIT filters alive.
-- **NatKey record struct**: Reverse NAT uses `(SrcAddr, SrcPort, Protocol)` as key, preventing port collision on ephemeral port reuse.
-- **BinaryPrimitives**: All byte-order conversions use `ReverseEndianness` (compiles to single BSWAP instruction).
-- **Push-based ProcessAnalyzer**: `SetWinEventHook` for EVENT_OBJECT_SHOW/HIDE eliminates polling overhead.
-- **DPAPI password**: Uninstall password stored as PBKDF2 hash encrypted via DPAPI in registry — not hardcoded.
+| **`Magen.Shared`** (project ref) | Contracts, `WmiProcessMonitor`, `SecurityDescriptorHelper` |
+| **`Magen.Inspection`** (project ref) | Content analysis module |
+| **`Magen.Traffic`** (project ref) | Network interception module |

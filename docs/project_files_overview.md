@@ -1,68 +1,112 @@
-# סקירת קבצי פרויקט Magen – מדריך מקיף
+# Magen Project Files Overview – Comprehensive Guide
 
-פרויקט Magen בנוי מארכיטקטורה של 3 תתי-פרויקטים מרכזיים. להלן הסבר מפורט על תפקידו של כל קובץ במערכת:
+The Magen project is structured as a **Strict Modular Monolith** — a single deployable unit with rigid structural boundaries. Below is a detailed explanation of every file's role in the architecture:
 
-## קבצים ראשיים
+## Core Project Files
 
-- **`Magen.sln`** – קובץ ה-Solution של Visual Studio שמאגד את כל תתי-הפרויקטים יחדיו.
-- **`README.md`** – קובץ התיעוד הראשי של הפרויקט, הכולל הוראות התקנה, בניה והסבר על ארכיטקטורת המערכת (Fail-Closed).
-- **`docs/system_design.md`** – מסמך התיעוד הגרפי (Mermaid) של ארכיטקטורת המערכת והקשרים בין המודולים השונים.
-- **`docs/system_architecture_documentation.md`** – מסמך הנדסי מורחב המסביר את הרציונל שמאחורי כל שלב בתכנון (Phase 1 עד 7).
-
----
-
-## 1. Magen.Shared (ספרייה משותפת)
-
-קוד שמשותף גם לשירות המרכזי וגם לשירות ה-Watchdog, כדי למנוע כפילויות ולשמור על ה-Watchdog קל-משקל.
-
-- **`Magen.Shared.csproj`** – קובץ ההגדרות של הפרויקט.
-- **`SystemLayer/SecurityDescriptorHelper.cs`** – אחראי על הגנת השירותים (Services) ברמת מערכת ההפעלה. הוא משנה את ההרשאות (SDDL / DACL) כך שגם משתמש שהוא Administrator לא יוכל לעצור או למחוק את השירותים דרך שורת הפקודה.
-- **`SystemLayer/WmiProcessMonitor.cs`** – מאזין לאירועי ליבה (WMI `Win32_ProcessStopTrace`) כדי לזהות בשבריר שנייה אם תהליך מסוים נסגר או קרס (למשל אם ה-Watchdog נהרג, ה-Core מזהה זאת מיד ולהפך).
+- **`Magen.sln`** – The Visual Studio Solution binding the 4 modules and tests together.
+- **`README.md`** – Primary instructions, build steps, and basic context.
+- **`docs/system_design.md`** – High-level diagram and boundary logic for the system.
+- **`docs/system_architecture_documentation.md`** – The extended engineering explainer of the Modular Monolith principles.
+- **`docs/ADRs/`** – Architectural Decision Records documenting core choices (WFP, WinDivert).
 
 ---
 
-## 2. Magen.WatchdogService (שירות השמירה)
+## 1. Magen.Shared (Contracts & Models)
 
-שירות קל-משקל שכל מטרתו היא לוודא שהשירות המרכזי (`MagenCore`) תמיד רץ.
+The absolute interface layer. Contains ONLY abstractions (`interfaces`, `enums`, `records`, `classes` as DTOs).
 
-- **`Magen.WatchdogService.csproj`** – קובץ הפרויקט.
-- **`Program.cs`** – נקודת ההתחלה של התוכנית. מגדירה את השירות ואת ה-Dependency Injection.
-- **`Worker.cs`** – הלולאה המרכזית. היא מאזינה ל"פעימות לב" (Heartbeats) שמגיעות מה-Core. אם הפעימות פוסקות או אם מתקבל אירוע WMI שה-Core נסגר, ה-Worker מפעיל את ה-Core מחדש מיד באמצעות `sc.exe start`.
+### Inspection Contracts (`Inspection/`)
+- **`IPipelineOrchestrator.cs`** – Single entry point into the `Magen.Inspection` black-box.
+- **`IFilteringStage.cs`** – Pluggable analysis stage structure.
+- **`IStatisticalDecisionEngine.cs`** – Bayesian engine interface.
+- **`ITtlCacheManager.cs`** – High-speed TTL verification cache.
+- **`IHilChannel.cs`** – Interface for HIL media channels (text, links, vision).
+- **`ILinkDatabase.cs`** – Interface for malicious link validation.
+
+### Models (`Inspection/Models/`)
+- **`FilteringContextObject.cs`** – Context of the request (PID, URL, Headless state).
+- **`UnifiedVerdictDataModel.cs`** – Protocol struct for actions (`Allow`, `Block`, `Remove`).
+- **`ScoringContext.cs`** – Log-odds dual-scoring state (Page vs Object).
+- **`StageResult.cs`** / **`ObjectEvidence.cs`** – Evidence packages yielded by stages.
+- **`FilteringThresholds.cs`** – Adjustable boundary policies.
+- **`ActionableDirective.cs`** – Enforcement orders for `StreamingRewriter`.
+- **`DomNode.cs`** – Lightweight memory-efficient representation of an HTML element.
+- **`ChannelAnalysisResult.cs`** – Summarized output from HIL channels.
+
+### Traffic Contracts (`Traffic/`)
+- **`IProcessCorrelation.cs`** – Access interface to map UDP/TCP sockets to PIDs.
+- **`ITrafficManager.cs`** – Traffic module orchestrator.
+- **`IProcessAnalyzer.cs`** – System-level analyzer to detect GUI-less (headless) background tasks.
+
+### SystemLayer
+- **`SecurityDescriptorHelper.cs`** – Enforces SDDL DACL permissions so `Administrators` cannot terminate the service.
+- **`WmiProcessMonitor.cs`** – Uses WMI to instantly detect Watchdog crash.
 
 ---
 
-## 3. Magen.CoreService (השירות המרכזי - ה"מוח")
+## 2. Magen.Inspection (Content Analysis)
 
-הלב של המערכת. אחראי על יירוט רשת, סינון, ופיקוח.
+The Content Analysis module. Answers: **"Is this snippet of HTML/Network traffic safe?"**
+> **Rule:** All classes are `internal`. The module is injected via `services.AddInspectionModule()`.
 
-### קבצי בסיס והפעלה
+### Pipeline
+- **`PipelineManager.cs`** – Orchestrator (implements `IPipelineOrchestrator`). Routes data across internal stages.
+- **`StatisticalDecisionEngine.cs`** – Bayesian log-odds threshold calculator (implements `IStatisticalDecisionEngine`).
+- **`PipelineCache.cs`** – In-memory hot verdict caching (implements `ITtlCacheManager`).
 
-- **`Magen.CoreService.csproj`** – קובץ הפרויקט, כולל את התלויות הכבדות (Titanium Proxy, WinDivertSharp).
-- **`Program.cs`** – נקודת הכניסה. מגדיר ורושם את כל עשרות המערכות הפנימיות לפעולה.
-- **`Worker.cs`** – מנהל את מחזור החיים של כל המערכת. מפעיל ומכבה באופן מסודר את מערכות ה-WFP, יירוט הרשת, הפרוקסי, ומנגנוני ההגנה וה-IPC.
-- **`Install-Shielding.ps1`** – סקריפט PowerShell נלווה. נועל את תיקיות ההתקנה (NTFS ACLs) ומגדיר את השירותים לרוץ גם ב-Safe Mode ("מצב בטוח").
+### HIL (Heuristic Intermediate Layer)
+- **`HilStage.cs`** – Orchestrates channels (implements `IFilteringStage`).
+- **`DomParser.cs`** – Reconstructs HTML DOM via AngleSharp.
+- **`HilAggregator.cs`** – Merges probabilities from multiple HIL processors.
+- **HIL Channels**: `TextAnalyzer.cs`, `LinkAnalyzer.cs`, `ImageAnalyzer.cs`, `VideoAnalyzer.cs`.
+- **HIL Algorithms**: `AhoCorasickMatcher.cs`, `NaiveBayesClassifier.cs`, `BloomFilter.cs`, `SkinDetector.cs`, `PerceptualHasher.cs`, `FrameDifferencer.cs`.
+- **`DummyLinkDatabase.cs`** – Stub DB implementation of `ILinkDatabase`.
 
-### תיקיית `Wfp` (Windows Filtering Platform) – חומת האש
+### TDL (Traffic Defense Layer)
+- **`StreamingRewriter.cs`** – Rebuilds raw HTML on-the-fly to execute `Remove` or `Blur` directives without breaking page functionality.
+- **`CssInjector.cs`** – Employs CSS overlays for SPA application filtering.
 
-- **`WfpNative.cs`** – קוד נמוך (P/Invoke) שמתקשר ישירות עם ה-C-API של מערכת ההפעלה כדי לדבר עם מנוע ה-WFP של חלונות. כולל גם את ה-`WfpEngineHandle` שמוודא שחרור זיכרון נכון.
-- **`WfpManager.cs`** – מנהל את חסימת הרשת בגישת "Fail-Closed". אוטומטית מטיל חסימה הרמטית על כל האינטרנט, ורק כשהשירות פועל הוא מזריק "אישורי מעבר" (Permit filters) דינמיים שמובילים למערכת היירוט שלנו.
+---
 
-### תיקיית `Network` (WinDivert ליירוט וניתוב חבילות)
+## 3. Magen.Traffic (Network Interception)
 
-- **`WinDivertManager.cs`** – מנצח על שתי זרועות היירוט (Context ו-Network) ומוודא שהן נדלקות ונכבות בסדר ובתזמון הנכון.
-- **`ContextInterceptor.cs`** – מיירט ב"שכבת ה-Socket". לא נוגע בתוכן החבילות, אלא רק מזהה *איזה תהליך (PID)* במחשב עומד מאחורי כל חיבור רשת שנוצר.
-- **`NetworkInterceptor.cs`** – מיירט ב"שכבת הרשת". חוטף את חבילות הנתונים ומבצע להן ניתוב מחדש (למשל מעביר תעבורת HTTP/S לפרוקסי שלנו, חבילות DNS ל-DNS המקומי שלנו, וחוסם חבילות QUIC מודרניות כדי להכריח דפדפנים להשתמש ב-TCP שניתן ליירט). משתמש בטבלאות כדי לעשות Reverse-NAT לתשובות שחוזרות מהאינטרנט.
-- **`ProxyRouter.cs`** – ספריית עזר מהירה שמבצעת זיוף (Mutation) של כתובות IP ופורטים על גבי חבילות נתונים ברמת הבתים (Bytes).
-- **`NetworkTuple.cs`** – מבנה נתונים קטן ומהיר (readonly struct) שמייצג "חיבור" ספציפי: כתובת ופורט מקור, כתובת ופורט יעד, ופרוטוקול.
-- **`ProcessCorrelationTable.cs`** – טבלה מהירה (מילון מבוסס זמן - TTL) שמתאימה בין חיבורי הרשת (`NetworkTuple`) לבין זהות התוכנה שיצרה אותם (PID), וזוכרת האם התוכנה הזו "נסתרת" או לא.
+The Network Router. Extracts raw bytes from the kernel and injects them back.
+> **Rule:** All classes are `internal`. The module is injected via `services.AddTrafficModule()`.
 
-### תיקיית `Proxy` (פיצוח SSL ו-DNS)
+### WFP (Windows Filtering Platform)
+- **`WfpManager.cs`** – Responsible for the Fail-Closed kernel network lockout.
+- **`WfpNative.cs`** – Safe P/Invoke wrappers locking the C++ FWPM structs.
 
-- **`ProxyManager.cs`** – מארח את מנוע ה-Titanium Web Proxy. מחזיק תעודת SSL מג'ונרטת שמיירטת תעבורה מוצפנת (MITM). מפענח דפי HTML ובנוסף מחיל מנגנון Fast-Path: אם הקובץ כבד מדי או שזו התקשרות של תהליך רקע בלי ממשק משתמש, הוא פשוט מעביר את המידע דרכו (Stream Passthrough) כדי לחסוך מעבד וזיכרון.
-- **`DnsProxyManager.cs`** – שרת DNS מקומי שלנו. חוטף כמעט את כל שאילתות ה-DNS. אם אתה מבקש אתר שברשימה השחורה (Pornhub וכו'), הוא משקר למשב (Sinkhole) ומחזיר כתובת `0.0.0.0`. אם האתר תקין, הוא מעביר את השאילתה לשרת אמיתי (כמו 1.1.1.1).
+### WinDivert Interception
+- **`WinDivertManager.cs`** – Invokes and shuts down the core WinDivert 1.4 API hook.
+- **`NetworkInterceptor.cs`** – Blocks malicious QUIC/UDP, performs rapid IP mutative NAT to `localhost`.
 
-### תיקיית `SystemLayer` (אינטראקציה עמוקה עם חלונות)
+### Proxy Flow
+- **`ProxyManager.cs`** – MITM Engine via Titanium Web Proxy. Evaluates exceptions (Large Files, Binary), breaks SSL, extracts HTML, and asks `IPipelineOrchestrator` for a verdict.
+- **`DnsProxyManager.cs`** – Local DNS Server hijacking UDP 53 to block arbitrary domain overrides.
 
-- **`ProcessAnalyzer.cs`** – "הבלש החזותי". בודק האם לתוכנה (PID) מסוימת יש חלון שמוצג למשתמש על המסך (GUI) או שזה תהליך רקע שקוף. הוא מסתמך על Event Hooks ברמת מערכת ההפעלה, ועוזר להחליט איזו תעבורה פרוקסי צריך לנתח ואיזו להעביר הלאה (Load Management).
-- **`HeartbeatEmitter.cs`** – "קוצב הלב". משדר אות חיים קבוע כל חצי שנייה (דרך Named Pipes) ל-Watchdog. אם ה-Core יקרוס, השידור ייפסק וה-Watchdog יציל את המצב.
-- **`IpcCommandListener.cs`** – צינור פקודות חשאי ובטוח שמאזין לבקשות הסרה (Uninstall) או סטטוס ממערך הניהול החיצוני. כדי להסיר את המערכת צריך לספק סיסמה. הסיסמה הזו מוצפנת באמצעות DPAPI ו-PBKDF2 מול ה-Registry, כך שרק הפעלת המסיר הלגיטימי (שרץ כ-SYSTEM) עם הסיסמה הנכונה תאפשר להסיר את פילטרי החסימה, לפתוח את הנעילות ולכבות את השירותים.
+### Helpers
+- **`ProcessCorrelationTable.cs`** – High-speed `ConcurrentDictionary` TTL store mapping active open ephemeral ports to Windows PIDs (implements `IProcessCorrelation`).
+- **`NetworkTuple.cs`** – Read-only optimized 5-tuple struct.
+- **`ProxyRouter.cs`** – Endian-safe packet manipulation calculator for IPv4 Checksums.
+
+---
+
+## 4. Magen.CoreService (Composition Root)
+
+The `Host`. It contains zero domain logic, only `DependencyInjection` glue and OS interactions.
+
+- **`Program.cs`** – The standard .NET Worker bootstrapper. Calls `AddTrafficModule()` and `AddInspectionModule()`.
+- **`Worker.cs`** – Coordinates lifecycle: Starts Traffic → Start Watchdog connection.
+- **`SystemLayer/ProcessAnalyzer.cs`** – Uses pure `P/Invoke` (EnumWindows) to detect if a specific process has an active UI. (implements `IProcessAnalyzer`).
+- **`SystemLayer/IpcCommandListener.cs`** – Named Pipe endpoint to receive commands (`PING`, `STATUS`, `UNINSTALL`). Ensures strict uninstallation sequence using DPAPI password logic.
+
+---
+
+## 5. Magen.Tests
+
+Centralized xUnit testing and architectural enforcement project.
+
+- **`ArchitectureTests.cs`** – Employs `ArchUnitNET`. Mathematically proves that `Traffic` and `Inspection` contain strictly 0 cross-dependencies and only communicate via `Shared` contracts.
+- **Unit Tests (`Pipeline/`, `Wfp/`)** – Code-coverage and algorithmic correctness verifiers for individual modules.

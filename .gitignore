@@ -1,0 +1,17 @@
+# .gitignore for .NET
+[Bb]in/
+[Oo]bj/
+.vs/
+*.user
+*.userosscache
+*.sln.doccache
+.idea/
+.vscode/
+*.suo
+*.user
+*.userosscache
+*.sln.doccache
+*.pfx
+*.publishsettings
+node_modules/
+.DS_Store

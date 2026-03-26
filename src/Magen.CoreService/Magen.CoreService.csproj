@@ -10,16 +10,13 @@
 
   <ItemGroup>
     <PackageReference Include="Microsoft.Extensions.Hosting.WindowsServices" Version="8.0.0" />
-    <PackageReference Include="WinDivertSharp" Version="1.4.3.3" />
-    <PackageReference Include="Titanium.Web.Proxy" Version="3.2.0" />
     <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="8.0.0" />
-    <PackageReference Include="Microsoft.Extensions.Caching.Memory" Version="8.0.0" />
-    <PackageReference Include="AngleSharp" Version="1.1.0" />
-    <PackageReference Include="System.IO.Hashing" Version="8.0.0" />
   </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\Magen.Shared\Magen.Shared.csproj" />
+    <ProjectReference Include="..\Magen.Inspection\Magen.Inspection.csproj" />
+    <ProjectReference Include="..\Magen.Traffic\Magen.Traffic.csproj" />
   </ItemGroup>
 
 </Project>

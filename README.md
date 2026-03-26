@@ -6,7 +6,36 @@ A Windows kernel-level network filtering system built on WFP and WinDivert. It i
 
 ## 2. Architecture Overview
 
-The system relies on a dual-service architecture: `Magen.CoreService` (Network Brain) and `Magen.WatchdogService` (Guardian). It uses the Windows Filtering Platform (WFP) to enforce kernel-level default-deny rules, while WinDivert intercepts allowed traffic for HTTP/HTTPS MITM inspection and DNS filtering.
+The system is built as a **modular monolith** — a single deployable unit with strict internal module boundaries. It uses a dual-service architecture: `Magen.CoreService` (Composition Root) and `Magen.WatchdogService` (Guardian), backed by domain-oriented modules for content analysis and traffic interception.
+
+### Project Structure
+
+```
+Magen.sln
+├── Magen.Shared             Contracts: interfaces, DTOs, enums (public API for all modules)
+├── Magen.Inspection         Content analysis: Pipeline, HIL, TDL (all internal)
+├── Magen.Traffic            Network interception: WFP, WinDivert, Proxy, DNS (all internal)
+├── Magen.CoreService        Host: DI composition root, IPC, SystemLayer
+└── Magen.WatchdogService    Guardian: heartbeat monitor, process resurrection
+```
+
+### Dependency Graph
+
+```
+CoreService → Inspection → Shared
+CoreService → Traffic    → Shared
+                Traffic  → Inspection
+WatchdogService → Shared
+```
+
+No cycles. Inspection and Traffic have no dependency on each other's internals.
+
+### Module Boundaries
+
+- **Magen.Shared:** All public interfaces (`IPipelineOrchestrator`, `IFilteringStage`, `IProcessCorrelation`, etc.) and DTOs (`FilteringContextObject`, `UnifiedVerdictDataModel`, `ScoringContext`, etc.).
+- **Magen.Inspection:** All implementation classes are `internal`. Single public entry point: `services.AddInspectionModule()`.
+- **Magen.Traffic:** All implementation classes are `internal`. Single public entry point: `services.AddTrafficModule()`.
+- **Magen.CoreService:** Composition root — calls `AddInspectionModule()` + `AddTrafficModule()`, registers host-level services (IPC, SystemLayer).
 
 ## 3. Data/Execution Flow
 
@@ -20,16 +49,16 @@ The system relies on a dual-service architecture: `Magen.CoreService` (Network B
 
 ## 4. Key Components
 
-- **Magen.CoreService:** WFP Manager, WinDivert Router, Titanium Web Proxy, DNS Manager, DOM Pipeline.
+- **Magen.Inspection:** PipelineManager, StatisticalDecisionEngine, HIL (Text/Link/Image/Video channels), TDL (StreamingRewriter, CssInjector).
+- **Magen.Traffic:** WfpManager, WinDivert dual-handle, Titanium Web Proxy, DNS sinkhole, ProcessCorrelationTable.
+- **Magen.CoreService:** Worker lifecycle, IPC ring buffer, ProcessAnalyzer, HeartbeatEmitter, IpcCommandListener.
 - **Magen.WatchdogService:** Monitors the Core mechanism and handles native Service recovery.
-- **Magen.Shared:** Common models, IPC ring buffer definition, SDDL hardening scripts.
-- **ProcessAnalyzer:** Push/Pull cache for UI visibility tracking.
-- **StatisticalDecisionEngine:** Bayesian log-odds engine for filtering verdicts.
+- **Magen.Shared:** Module contracts (interfaces + DTOs), WmiProcessMonitor, SecurityDescriptorHelper.
 
 ## 5. Dependencies
 
 - **External:** Windows 10/11 x64, .NET 8.0 SDK, WinDivert (driver), Titanium.Web.Proxy, AngleSharp.
-- **Internal:** Magen.Shared, Magen.CoreService, Magen.WatchdogService.
+- **Internal:** Magen.Shared, Magen.Inspection, Magen.Traffic, Magen.CoreService, Magen.WatchdogService.
 
 ## 6. Security Posture
 

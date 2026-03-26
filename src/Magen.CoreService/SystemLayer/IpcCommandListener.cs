@@ -10,7 +10,7 @@ using System.Threading.Tasks;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Win32;
-using Magen.CoreService.Wfp;
+using Magen.Shared.Traffic;
 using Magen.Shared.SystemLayer;
 
 /// <summary>
@@ -26,7 +26,7 @@ using Magen.Shared.SystemLayer;
 public sealed class IpcCommandListener : IDisposable
 {
     private readonly ILogger<IpcCommandListener> _logger;
-    private readonly WfpManager _wfpManager;
+    private readonly ITrafficManager _trafficManager;
     private readonly SecurityDescriptorHelper _securityHelper;
     private readonly IHostApplicationLifetime _appLifetime;
     private CancellationTokenSource? _cts;
@@ -41,12 +41,12 @@ public sealed class IpcCommandListener : IDisposable
 
     public IpcCommandListener(
         ILogger<IpcCommandListener> logger,
-        WfpManager wfpManager,
+        ITrafficManager trafficManager,
         SecurityDescriptorHelper securityHelper,
         IHostApplicationLifetime appLifetime)
     {
         _logger = logger;
-        _wfpManager = wfpManager;
+        _trafficManager = trafficManager;
         _securityHelper = securityHelper;
         _appLifetime = appLifetime;
     }
@@ -167,7 +167,7 @@ public sealed class IpcCommandListener : IDisposable
             _securityHelper.RestoreServiceSecurity("MagenCore");
             _securityHelper.RestoreServiceSecurity("MagenWatchdog");
 
-            _wfpManager.CleanupPersistentFilters();
+            _trafficManager.CleanupPersistentFilters();
 
             var stopInfo = new System.Diagnostics.ProcessStartInfo
             {

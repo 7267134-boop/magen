@@ -25,7 +25,7 @@ using Microsoft.Extensions.Logging;
 ///   - Installs a global WinEvent hooks on a dedicated background thread.
 ///   - Maintains a concurrent dictionary cache of PID visibility states.
 /// </summary>
-public class ProcessAnalyzer : IDisposable
+public class ProcessAnalyzer : Magen.Shared.Traffic.IProcessAnalyzer, IDisposable
 {
     private readonly ILogger<ProcessAnalyzer> _logger;
     private readonly ConcurrentDictionary<uint, ProcessState> _cache = new();
