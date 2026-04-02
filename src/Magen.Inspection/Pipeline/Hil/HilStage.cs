@@ -1,4 +1,4 @@
-﻿namespace Magen.Inspection.Pipeline.Hil;
+namespace Magen.Inspection.Pipeline.Hil;
 
 using System;
 using Magen.Shared.Inspection;
@@ -8,7 +8,6 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
-using Magen.Shared.Inspection.Models;
 
 /// <summary>
 /// The HIL (Heuristic Intermediate Layer) filtering stage.

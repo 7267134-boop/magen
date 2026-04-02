@@ -1,7 +1,6 @@
 namespace Magen.WatchdogService;
 
 using System;
-using System.Diagnostics;
 using System.IO.Pipes;
 using System.Threading;
 using System.Threading.Tasks;
@@ -97,30 +96,28 @@ public class Worker : BackgroundService
     {
         try
         {
-            // Use SCM stop+start instead of GetProcessesByName to avoid process name squatting.
-            // An attacker could spawn instances matching "MagenCore" to distract the watchdog.
-            var stopInfo = new ProcessStartInfo
+            using var controller = new System.ServiceProcess.ServiceController("MagenCore");
+            
+            if (controller.Status != System.ServiceProcess.ServiceControllerStatus.Stopped && 
+                controller.Status != System.ServiceProcess.ServiceControllerStatus.StopPending)
             {
-                FileName = @"C:\Windows\System32\sc.exe", // Absolute path prevents PATH hijacking
-                Arguments = "stop MagenCore",
-                CreateNoWindow = true,
-                UseShellExecute = false
-            };
-            using (var stopProc = Process.Start(stopInfo))
-            {
-                stopProc?.WaitForExit(5000);
+                _logger.LogInformation("Issuing Stop to MagenCore service...");
+                controller.Stop();
             }
 
-            // Start via Windows Service Control Manager (SCM)
-            var startInfo = new ProcessStartInfo
-            {
-                FileName = @"C:\Windows\System32\sc.exe", // Absolute path prevents PATH hijacking
-                Arguments = "start MagenCore",
-                CreateNoWindow = true,
-                UseShellExecute = false
-            };
-            using var proc = Process.Start(startInfo);
-            _logger.LogInformation("Service restart command issued via SCM.");
+            _logger.LogInformation("Waiting for MagenCore to fully stop (high-stability mode)...");
+            // Generous timeout because MagenCore might need to shut down cleanly to lift WFP
+            controller.WaitForStatus(System.ServiceProcess.ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(30));
+
+            _logger.LogInformation("Starting MagenCore service...");
+            controller.Start();
+            controller.WaitForStatus(System.ServiceProcess.ServiceControllerStatus.Running, TimeSpan.FromSeconds(15));
+            
+            _logger.LogInformation("Service restarted via SCM successfully.");
+        }
+        catch (System.ServiceProcess.TimeoutException)
+        {
+            _logger.LogError("Timeout while waiting for MagenCore to transition states.");
         }
         catch (Exception ex)
         {

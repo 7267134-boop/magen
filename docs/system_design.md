@@ -1,6 +1,6 @@
 # Magen System Architecture Diagram
 
-**Last Updated:** March 26, 2026
+**Last Updated:** April 2, 2026
 
 This document provides a visual overview of the Magen filtering system architecture.
 For comprehensive engineering documentation, see [`system_architecture_documentation.md`](system_architecture_documentation.md).
@@ -142,5 +142,7 @@ graph TB
 | **Domain-Oriented Modules** | Modules are defined strictly by logical business questions ("Is it mathematically safe?" vs "How do we intercept traffic"), avoiding technical-layer coupling. |
 | **Interface-Based Inversion** | `Traffic` has entirely zero knowledge of how `Inspection` works, and only communicates through primitive `IPipelineOrchestrator` contracts. |
 | **SafeHandle for WFP** | Guarantees `FwpmEngineClose0` even on fatal crash — absolutely critical for the Fail-Closed directive. |
+| **Deterministic Service Management** | Uses `ServiceController` API instead of shell-based `sc.exe` for reliable, atomic service state transitions and lifecycle management. |
+| **Zero-Allocation Process Correlation** | Leverages `unsafe` pointer access to native TCP tables and atomic `TryAdd` patterns to eliminate heap allocations and TOCTOU races in the high-frequency packet interception path. |
 | **NatKey Record Struct** | Prevents structural collisions from ephemeral port reuse across PIDs during socket interception. |
 | **Push-based ProcessAnalyzer** | `SetWinEventHook` invalidates headless/GUI caches instantly, while `EnumWindows` gracefully triggers only on cache misses. |

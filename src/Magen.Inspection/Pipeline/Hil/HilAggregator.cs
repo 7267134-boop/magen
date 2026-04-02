@@ -1,10 +1,9 @@
-﻿namespace Magen.Inspection.Pipeline.Hil;
+namespace Magen.Inspection.Pipeline.Hil;
 
 using System;
 using Magen.Shared.Inspection;
 using Magen.Shared.Inspection.Models;
 using System.Collections.Generic;
-using Magen.Shared.Inspection.Models;
 
 /// <summary>
 /// Aggregates all channel evidences into a single page-level Likelihood

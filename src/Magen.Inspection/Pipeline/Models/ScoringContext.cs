@@ -1,10 +1,9 @@
-﻿namespace Magen.Inspection.Pipeline.Models;
+namespace Magen.Inspection.Pipeline.Models;
 
 using System;
 using Magen.Shared.Inspection;
 using Magen.Shared.Inspection.Models;
 using System.Collections.Generic;
-using Magen.Shared.Inspection.Models;
 
 /// <summary>
 /// Dual-track scoring state that flows through the filtering pipeline.

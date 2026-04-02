@@ -34,16 +34,14 @@ internal class ProcessCorrelationTable : IProcessCorrelation, IDisposable
     [System.Runtime.InteropServices.DllImport("iphlpapi.dll", SetLastError = true)]
     private static extern uint GetExtendedTcpTable(IntPtr pTcpTable, ref int pdwSize, bool bOrder, int ulAf, int tableClass, uint reserved);
 
-    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
-    private struct MIB_TCPROW_OWNER_PID
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential, Pack = 4)]
+    private unsafe struct MIB_TCPROW_OWNER_PID
     {
         public uint state;
         public uint localAddr;
-        [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.ByValArray, SizeConst = 4)]
-        public byte[] localPort;
+        public fixed byte localPort[4];
         public uint remoteAddr;
-        [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.ByValArray, SizeConst = 4)]
-        public byte[] remotePort;
+        public fixed byte remotePort[4];
         public uint owningPid;
     }
 
@@ -93,39 +91,31 @@ internal class ProcessCorrelationTable : IProcessCorrelation, IDisposable
                 int numberOfEntries = System.Runtime.InteropServices.Marshal.ReadInt32(tcpTable);
                 IntPtr rowPtr = tcpTable + 4; // Skip dwNumEntries
 
-                for (int i = 0; i < numberOfEntries; i++)
+                unsafe
                 {
-                    var row = System.Runtime.InteropServices.Marshal.PtrToStructure<MIB_TCPROW_OWNER_PID>(rowPtr);
-                    rowPtr += System.Runtime.InteropServices.Marshal.SizeOf<MIB_TCPROW_OWNER_PID>();
-
-                    if (row.owningPid == 0 || row.owningPid == 4) continue; // Skip System
-                    if (row.localAddr == 0x0100007F || row.remoteAddr == 0x0100007F) continue; // Skip localhost
-
-                    // Port bytes: Windows network order places the port in the first two bytes
-                    ushort srcPort = (ushort)((row.localPort[0] << 8) | row.localPort[1]);
-                    ushort dstPort = (ushort)((row.remotePort[0] << 8) | row.remotePort[1]);
-                    // But wait, the bytes are returned directly as network byte order bytes
-                    // Actually Windows API returns a DWORD where high chars are 0 and low chars are the port in network byte order.
-                    // To be completely safe and avoid byte shifting layout issues, let's just parse the span.
-                    srcPort = System.Buffers.Binary.BinaryPrimitives.ReadUInt16BigEndian(row.localPort);
-                    dstPort = System.Buffers.Binary.BinaryPrimitives.ReadUInt16BigEndian(row.remotePort);
-                    
-                    // We must store the NetworkTuple in big-endian network byte order.
-                    // BinaryPrimitives.ReadUInt16BigEndian treats the memory exactly as-is!
-                    // No need to ReverseEndianness here because it's ALREADY network byte order in memory!
-                    // So we must cast identically to however WinDivert network layer feeds us:
-                    // WinDivert feeds us network-byte-order `ushort`s where ushort memory bytes are swapped.
-                    // To get an identical matching ushort key for NetworkTuple:
-                    ushort localPortNet = BitConverter.ToUInt16(row.localPort, 0);
-                    ushort remotePortNet = BitConverter.ToUInt16(row.remotePort, 0);
-
-                    var tuple = new NetworkTuple(row.localAddr, row.remoteAddr, localPortNet, remotePortNet, 6); // 6 = TCP
-                    
-                    // Register if not exist
-                    if (!_table.ContainsKey(tuple))
+                    for (int i = 0; i < numberOfEntries; i++)
                     {
-                        bool isHeadless = !_processAnalyzer.HasVisibleWindow(row.owningPid);
-                        RegisterProcess(tuple, row.owningPid, isHeadless);
+                        MIB_TCPROW_OWNER_PID* row = (MIB_TCPROW_OWNER_PID*)rowPtr;
+                        rowPtr += sizeof(MIB_TCPROW_OWNER_PID);
+
+                        if (row->owningPid == 0 || row->owningPid == 4) continue; // Skip System
+                        if (row->localAddr == 0x0100007F || row->remoteAddr == 0x0100007F) continue; // Skip localhost
+
+                        // WinDivert feeds us network-byte-order `ushort`s where ushort memory bytes are swapped.
+                        // Because row->localPort is a fixed byte array (which internally lives as contiguous memory), 
+                        // we can cast its address to get exactly the first two bytes in memory as a ushort.
+                        ushort localPortNet = *(ushort*)row->localPort;
+                        ushort remotePortNet = *(ushort*)row->remotePort;
+
+                        var tuple = new NetworkTuple(row->localAddr, row->remoteAddr, localPortNet, remotePortNet, 6); // 6 = TCP
+                        
+                        // Register if not exist — use TryAdd to avoid TOCTOU race
+                        if (!_table.ContainsKey(tuple))
+                        {
+                            bool isHeadless = !_processAnalyzer.HasVisibleWindow(row->owningPid);
+                            _table.TryAdd(tuple, (row->owningPid, isHeadless, DateTime.UtcNow));
+                            _sourceIndex.TryAdd((tuple.SourceAddress, tuple.SourcePort, tuple.Protocol), tuple);
+                        }
                     }
                 }
             }
@@ -149,6 +139,9 @@ internal class ProcessCorrelationTable : IProcessCorrelation, IDisposable
         {
             processId = info.ProcessId;
             isHeadless = info.IsHeadless;
+            // Touch LastSeen to prevent eviction of active connections.
+            // ConcurrentDictionary uses fine-grained per-bucket locking, not a global lock,
+            // so the write contention here is minimal.
             _table[tuple] = (processId, isHeadless, DateTime.UtcNow);
             return true;
         }

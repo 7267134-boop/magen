@@ -1,4 +1,4 @@
-﻿namespace Magen.Inspection.Pipeline;
+namespace Magen.Inspection.Pipeline;
 
 using System;
 using Magen.Shared.Inspection;
@@ -6,7 +6,6 @@ using Magen.Shared.Inspection.Models;
 using System.Collections.Generic;
 using System.Linq;
 using Microsoft.Extensions.Logging;
-using Magen.Shared.Inspection.Models;
 
 /// <summary>
 /// The mathematical brain of the Magen filtering pipeline.

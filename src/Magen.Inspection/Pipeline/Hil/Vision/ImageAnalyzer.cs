@@ -1,4 +1,4 @@
-﻿namespace Magen.Inspection.Pipeline.Hil.Vision;
+namespace Magen.Inspection.Pipeline.Hil.Vision;
 
 using System;
 using Magen.Shared.Inspection;
@@ -7,7 +7,6 @@ using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
-using Magen.Shared.Inspection.Models;
 
 /// <summary>
 /// The Image analysis channel of the HIL pipeline.

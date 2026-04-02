@@ -169,14 +169,21 @@ public sealed class IpcCommandListener : IDisposable
 
             _trafficManager.CleanupPersistentFilters();
 
-            var stopInfo = new System.Diagnostics.ProcessStartInfo
+            try
             {
-                FileName = "sc.exe",
-                Arguments = "stop MagenWatchdog",
-                CreateNoWindow = true,
-                UseShellExecute = false
-            };
-            using var stopProc = System.Diagnostics.Process.Start(stopInfo);
+                using var watchdogController = new System.ServiceProcess.ServiceController("MagenWatchdog");
+                if (watchdogController.Status != System.ServiceProcess.ServiceControllerStatus.Stopped)
+                {
+                    watchdogController.Stop();
+                    watchdogController.WaitForStatus(
+                        System.ServiceProcess.ServiceControllerStatus.Stopped,
+                        TimeSpan.FromSeconds(15));
+                }
+            }
+            catch (Exception stopEx)
+            {
+                _logger.LogWarning(stopEx, "Could not stop MagenWatchdog cleanly during uninstall.");
+            }
 
             await writer.WriteLineAsync("OK|UNINSTALL_COMPLETE");
             _logger.LogWarning("Uninstall sequence complete. Services can now be deleted.");

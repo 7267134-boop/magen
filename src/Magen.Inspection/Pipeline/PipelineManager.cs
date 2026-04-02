@@ -1,4 +1,4 @@
-﻿namespace Magen.Inspection.Pipeline;
+namespace Magen.Inspection.Pipeline;
 
 using System;
 using Magen.Shared.Inspection;
@@ -10,7 +10,6 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
-using Magen.Shared.Inspection.Models;
 
 /// <summary>
 /// The central orchestrator of the Magen Filtering Pipeline.

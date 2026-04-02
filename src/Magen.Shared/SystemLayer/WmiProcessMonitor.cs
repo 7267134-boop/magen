@@ -1,7 +1,6 @@
 namespace Magen.Shared.SystemLayer;
 
 using System;
-using System.Diagnostics;
 using System.Management;
 using Microsoft.Extensions.Logging;
 
@@ -94,15 +93,30 @@ public class WmiProcessMonitor : IDisposable
     {
         try
         {
-            var startInfo = new ProcessStartInfo
+            using var controller = new System.ServiceProcess.ServiceController(_serviceToRestart);
+            
+            // Only issue start if the service is fully stopped.
+            // If it's in any other state (Running, StartPending, etc.), skip —
+            // the service is either already alive or in transition.
+            controller.Refresh();
+            if (controller.Status == System.ServiceProcess.ServiceControllerStatus.Stopped)
             {
-                FileName = @"C:\Windows\System32\sc.exe", // Absolute path prevents PATH hijacking
-                Arguments = $"start {_serviceToRestart}",
-                CreateNoWindow = true,
-                UseShellExecute = false
-            };
-            Process.Start(startInfo);
-            _logger.LogInformation("Service start command issued for {Service}.", _serviceToRestart);
+                controller.Start();
+                controller.WaitForStatus(
+                    System.ServiceProcess.ServiceControllerStatus.Running,
+                    TimeSpan.FromSeconds(15));
+                _logger.LogInformation("Service {Service} restarted via SCM successfully.", _serviceToRestart);
+            }
+            else
+            {
+                _logger.LogInformation(
+                    "Service {Service} is in state {State} — skipping restart.",
+                    _serviceToRestart, controller.Status);
+            }
+        }
+        catch (System.ServiceProcess.TimeoutException)
+        {
+            _logger.LogError("Timeout waiting for {Service} to start.", _serviceToRestart);
         }
         catch (Exception ex)
         {

@@ -1,4 +1,4 @@
-﻿namespace Magen.Inspection.Pipeline.Hil.Video;
+namespace Magen.Inspection.Pipeline.Hil.Video;
 
 using System;
 using Magen.Shared.Inspection;
@@ -8,7 +8,6 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 using Magen.Inspection.Pipeline.Hil.Vision;
-using Magen.Shared.Inspection.Models;
 
 /// <summary>
 /// The Video analysis channel of the HIL pipeline.

@@ -1,4 +1,4 @@
-﻿namespace Magen.Inspection.Pipeline.Hil.Link;
+namespace Magen.Inspection.Pipeline.Hil.Link;
 
 using System;
 using Magen.Shared.Inspection;
@@ -7,7 +7,6 @@ using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
-using Magen.Shared.Inspection.Models;
 
 /// <summary>
 /// The Link analysis channel of the HIL pipeline.
