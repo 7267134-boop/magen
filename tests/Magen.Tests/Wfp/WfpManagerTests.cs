@@ -1,4 +1,4 @@
-﻿namespace Magen.CoreService.Tests.Wfp;
+namespace Magen.CoreService.Tests.Wfp;
 
 using System;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -23,9 +23,9 @@ public class WfpManagerTests : IDisposable
         {
             _wfpManager.Initialize();
         }
-        catch (Exception ex) when (ex.Message.Contains("Failed to open") || ex is UnauthorizedAccessException)
+        catch (Exception ex) when (ex.Message.Contains("Failed to open") || ex.Message.Contains("0x00000005") || ex is UnauthorizedAccessException)
         {
-            // Skip the test if WFP engine cannot be opened due to lack of Administrator privileges.
+            // Skip the test if WFP engine cannot be opened or filters cannot be added due to lack of Administrator privileges.
             return;
         }
 

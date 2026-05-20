@@ -30,13 +30,13 @@ internal class WfpManager : IDisposable
     private bool _isDisposed;
 
     // Deterministic GUIDs ensure idempotent filter registration.
-    // FwpmFilterAdd0 returns FWP_E_ALREADY_EXISTS (0x8032001A) if the filter is already present,
+    // FwpmFilterAdd0 returns FWP_E_ALREADY_EXISTS (0x80320009) if the filter is already present,
     // preventing duplicate accumulation across restarts.
     private static readonly Guid MAGEN_SUBLAYER_GUID = new("ab3e9f4d-1111-4444-8888-000000000000");
     private static readonly Guid MAGEN_BLOCK_V4_GUID = new("ab3e9f4d-2222-4444-8888-000000000001");
     private static readonly Guid MAGEN_BLOCK_V6_GUID = new("ab3e9f4d-2222-4444-8888-000000000002");
 
-    private const uint FWP_E_ALREADY_EXISTS = 0x8032001A;
+    private const uint FWP_E_ALREADY_EXISTS = 0x80320009;
 
     public WfpManager(ILogger<WfpManager> logger)
     {
@@ -132,7 +132,7 @@ internal class WfpManager : IDisposable
                 name = $"Magen Fail-Closed Block {label}",
                 description = $"Blocks all IP{label} outside of Magen"
             },
-            flags = WfpNative.FWPM_FILTER_FLAG_BOOTTIME | WfpNative.FWPM_FILTER_FLAG_PERSISTENT,
+            flags = WfpNative.FWPM_FILTER_FLAG_PERSISTENT,
             layerKey = layerKey,
             subLayerKey = MAGEN_SUBLAYER_GUID,
             weight = new WfpNative.FWP_VALUE0 { type = WfpNative.FWP_UINT8, value = 1 },

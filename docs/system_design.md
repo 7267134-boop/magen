@@ -1,6 +1,6 @@
 # Magen System Architecture Diagram
 
-**Last Updated:** April 2, 2026
+**Last Updated:** May 20, 2026
 
 This document provides a visual overview of the Magen filtering system architecture.
 For comprehensive engineering documentation, see [`system_architecture_documentation.md`](system_architecture_documentation.md).
