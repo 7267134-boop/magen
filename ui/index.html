@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="he" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>מגן 3.2 מאוחד — לוח בקרה, ניטור וכיול 7 דרגות</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <img src="/magen-shield.svg" alt="סמל מגן" class="logo" width="36" height="36">
+      <div>
+        <h1>מגן 3.2 מאוחד <span class="badge">Fail-Closed · Zero-Driver</span></h1>
+        <p class="subtitle">סינון תוכן והגנת רשת מקומית · 100% אופליין · 7 דרגות הלכתיות (0–100)</p>
+      </div>
+    </div>
+    <div class="status-strip">
+      <span id="healthPill" class="pill pill-ok">בודק מצב שירות...</span>
+      <span id="unlockPill" class="pill pill-locked">נעול בסיסמה</span>
+      <button id="openUnlockBtn" class="btn btn-outline" type="button">פתיחה עם סיסמת מגן</button>
+    </div>
+  </header>
+
+  <nav class="tabs" role="tablist">
+    <button class="tab active" data-tab="policy" type="button">בקרת סינון (7 דרגות)</button>
+    <button class="tab" data-tab="audit" type="button">יומן אירועים וביקורת חתומה</button>
+    <button class="tab" data-tab="health" type="button">בריאות שכבות L0–L4</button>
+    <button class="tab" data-tab="dryrun" type="button">מעבדת אבחון (Dry-Run)</button>
+    <button class="tab" data-tab="recovery" type="button">סיסמה ושחזור MAGEN-R2</button>
+  </nav>
+
+  <main class="container">
+    <!-- TAB 1: 7-Tier Policy Control -->
+    <section id="tab-policy" class="panel active">
+      <div class="card">
+        <div class="card-head">
+          <h2>ספקטרום ההגנה ההלכתי (0–100)</h2>
+          <div class="intensity-readout">
+            <span id="intensityValue" class="big-num">50</span>
+            <span id="tierNameBadge" class="tier-badge">טוען פרופיל כיול...</span>
+          </div>
+        </div>
+        <input id="intensitySlider" type="range" min="0" max="100" value="50" aria-label="עוצמת סינון 0 עד 100">
+        <p id="tierDescription" class="muted"></p>
+        <div id="tierGrid" class="tier-grid" aria-label="7 דרגות ההלכה"></div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h3>עקומת סף חומרה (SVG דינמי)</h3>
+          <svg id="curveSvg" viewBox="0 0 420 140" class="curve-svg" role="img" aria-label="עקומת רגישות 0 עד 100"></svg>
+          <p class="muted small">מקור אמת יחיד: <code>GET /api/calibration-profile</code> (<code>modesty-calibration-0-100.json</code>).</p>
+        </div>
+
+        <div class="card">
+          <h3>רשימות אישיות ותקרת מטמון דיסק (0–4 GB)</h3>
+          <label for="diskCacheSlider">תקרת מטמון מוצפן (AES-256-GCM): <strong id="diskCacheLabel">1024 MB</strong></label>
+          <input id="diskCacheSlider" type="range" min="0" max="4096" step="128" value="1024">
+          <div class="grid-2 mt-sm">
+            <div>
+              <label for="whitelistInput">רשימה לבנה (דומיין בשורה — דורש סיסמה)</label>
+              <textarea id="whitelistInput" rows="4" placeholder="example.co.il"></textarea>
+            </div>
+            <div>
+              <label for="blacklistInput">רשימה שחורה (דומיין בשורה)</label>
+              <textarea id="blacklistInput" rows="4" placeholder="blocked.example"></textarea>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="actions-bar">
+        <button id="saveConfigBtn" class="btn btn-primary" type="button">שמור מדיניות מוצפנת (MGC2)</button>
+        <span id="saveStatus" class="status-msg" role="status"></span>
+      </div>
+    </section>
+
+    <!-- TAB 2: Live Audit & Tamper-Evident Chain -->
+    <section id="tab-audit" class="panel">
+      <div class="card">
+        <div class="card-head">
+          <h2>חסימות אחרונות ושרשרת ביקורת חתומה (HMAC-SHA256)</h2>
+          <button id="refreshAuditBtn" class="btn btn-outline" type="button">רענן יומן</button>
+        </div>
+        <p id="auditChainBanner" class="muted">מאמת שלמות שרשרת HMAC...</p>
+        <h3>אירועי אבטחה ושינויי מדיניות (Tamper-Evident Chain)</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>#</th><th>זמן (UTC)</th><th>קטגוריה</th><th>פעולה</th><th>פירוט</th><th>חתימה</th></tr>
+            </thead>
+            <tbody id="auditChainBody"></tbody>
+          </table>
+        </div>
+        <h3 class="mt-md">דומיינים שנחסמו לאחרונה (<code>/api/audit/recent</code>)</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>דומיין</th><th>הוראה</th><th>סיבה</th><th>זמן (UTC)</th></tr>
+            </thead>
+            <tbody id="auditRecentBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: L0-L4 Layer Health -->
+    <section id="tab-health" class="panel">
+      <div class="card">
+        <h2>בריאות שכבות ההגנה (`L0`–`L4`)</h2>
+        <div id="healthGrid" class="health-grid"></div>
+      </div>
+    </section>
+
+    <!-- TAB 4: Read-Only Diagnostic Dry-Run Inspector -->
+    <section id="tab-dryrun" class="panel">
+      <div class="card">
+        <h2>מעבדת אבחון (קריאה בלבד — Read-Only Dry-Run)</h2>
+        <p class="muted">בדיקה יבשה שאינה משנה מדיניות ואינה פותחת חסימות (`POST /api/diagnostics/dry-run`).</p>
+        <label for="dryUrl">כתובת URL לבדיקה</label>
+        <input id="dryUrl" type="text" placeholder="https://example.co.il/article">
+        <label for="drySample">טקסט לדוגמה (אופציונלי)</label>
+        <textarea id="drySample" rows="3" placeholder="הדבק טקסט לבדיקת שכבת L2/L4..."></textarea>
+        <button id="runDryBtn" class="btn btn-primary mt-sm" type="button">הרץ אבחון יבש</button>
+        <pre id="dryOutput" class="code-box"></pre>
+      </div>
+    </section>
+
+    <!-- TAB 5: Password & MAGEN-R2 Recovery -->
+    <section id="tab-recovery" class="panel">
+      <div class="card">
+        <h2>סיסמת מגן ושחזור נאמן מאובטח (`MAGEN-R2`)</h2>
+        <p id="authStatusLine" class="muted"></p>
+        <div class="grid-2">
+          <div>
+            <h3>הפקת אתגר שחזור לנאמן (`RSA-OAEP`)</h3>
+            <button id="issueChallengeBtn" class="btn btn-outline" type="button">הפק אתגר MAGEN-R2</button>
+            <textarea id="challengeOut" rows="3" readonly placeholder="קוד MAGEN-R2 יופיע כאן..."></textarea>
+          </div>
+          <div>
+            <h3>אימות קוד איפוס חתום מהנאמן</h3>
+            <input id="resetTokenInput" type="text" placeholder="הדבק קוד איפוס חתום...">
+            <input id="resetNewPassword" type="password" placeholder="סיסמה חדשה (מינימום 8 תווים)" class="mt-sm">
+            <button id="verifyResetBtn" class="btn btn-primary mt-sm" type="button">אפס סיסמה</button>
+            <p id="recoveryMsg" class="status-msg"></p>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Password Unlock Modal -->
+  <div id="unlockModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="unlockTitle">
+    <div class="modal-card">
+      <h2 id="unlockTitle">אימות סיסמת מגן</h2>
+      <p class="muted">הנמכת רמת סינון, הוספה לרשימה הלבנה או הסרה מהרשימה השחורה דורשות אימות סיסמה (סשן בזיכרון ל-5 דקות בלבד).</p>
+      <input id="unlockPasswordInput" type="password" placeholder="הזן סיסמת מגן..." autocomplete="current-password">
+      <div class="modal-actions">
+        <button id="confirmUnlockBtn" class="btn btn-primary" type="button">פתח נעילה</button>
+        <button id="cancelUnlockBtn" class="btn btn-outline" type="button">ביטול</button>
+      </div>
+      <p id="unlockError" class="status-msg err"></p>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

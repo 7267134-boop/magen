@@ -1,0 +1,19 @@
+{
+  "$schema_note": "MAGEN 2.1 DYNAMIC FILTERING PROFILE (schema: magen-dynamic-profile/1)",
+  "schemaVersion": 1,
+  "doc": "docs/DYNAMIC-INTENSITY.md",
+  "intensity": 50,
+  "failsafe": "closed",
+  "note_intensity": "0..100 continuous. Derived: thresholds, AI budget, hold bytes, sampling depth, retention defaults. Out-of-range values are clamped and flagged.",
+  "note_failsafe": "closed = block/hold unverified traffic on AI worker or proxy fault; open = pass-through (never default).",
+  "storage_overrides": {
+    "historyBudgetMb": 32,
+    "historyRetentionDays": 45,
+    "whitelistBudgetKb": 256,
+    "whitelistTtlDays": 30,
+    "blacklistBudgetKb": 1024,
+    "blacklistTtlDays": 90,
+    "scoreCacheBudgetMb": 64
+  },
+  "migration_note": "v1 flat-threshold configs map to intensity=50, failsafe='closed' via DynamicProfileConfig.MigrateFromV1(). Schema tag matches DynamicProfileLoader.KnownSchemaTag ('magen-dynamic-profile/1'). Unknown schema tags retain the last-known-good config."
+}

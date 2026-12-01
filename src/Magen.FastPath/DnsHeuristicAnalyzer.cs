@@ -1,0 +1,428 @@
+namespace Magen.FastPath;
+
+using System.Globalization;
+using Magen.Shared;
+
+/// <summary>
+/// ZERO-DAY DNS HEURISTIC ANALYZER (Magen 3.2 Hardened — Scunthorpe-Safe Token Boundary Matching).
+/// Runs in sub-microsecond time ONLY for unknown domains that missed static/categorized lists.
+/// Defends against brand-new clones, DGA botnets, explicit TLDs, and IDN/Punycode homographs.
+/// </summary>
+/// <remarks>
+/// Iron Documentation Rule (What/How/Why):
+/// - What: Fixes [R10-P1-01] (Scunthorpe Problem) where substring Contains() matched short tokens like
+///   "horny" inside benign words like "thorny-problems.org".
+/// - How: Splits domain labels on real separators ('.' and '-') in zero-allocation Span&lt;char&gt; loops.
+///   Short tokens (&lt;= 5 chars) require exact whole-token equality; free substring match is permitted
+///   ONLY for unambiguous long tokens (&gt;= 7 chars such as "pornhub", "xvideos", "onlyfans", "chaturbate").
+/// - Why: Eliminates false-positive blocking of benign academic, medical, and technical domains while
+///   preserving zero-day detection of adult/gambling/bypass clones.
+/// </remarks>
+internal static class DnsHeuristicAnalyzer
+{
+    private static readonly IdnMapping Idn = new();
+
+    private static readonly string[] ExplicitAdultTlds =
+    [
+        ".xxx", ".porn", ".adult", ".sex", ".sexy", ".tube", ".cam", ".cams"
+    ];
+
+    private static readonly string[] ExplicitGamblingTlds =
+    [
+        ".casino", ".bet", ".poker", ".bingo", ".lotto"
+    ];
+
+    private static readonly string[] AbusedCheapTlds =
+    [
+        ".top", ".xyz", ".click", ".gq", ".tk", ".ml", ".cf", ".ga", ".buzz", ".icu", ".cfd", ".sbs"
+    ];
+
+    // Exact-token-only adult words (<= 6 chars): MUST match a full dot/hyphen-delimited token!
+    // Prevents "horny" matching "thorny-problems.org" or "porno" matching innocent substrings.
+    private static readonly string[] ExactTokenAdultWords =
+    [
+        "xnxx", "tube8", "cam4", "hentai", "rule34", "porno", "horny", "sexil", "pornil"
+    ];
+
+    // Unambiguous long adult substrings (>= 7 chars): zero benign English/Hebrew superstrings.
+    private static readonly string[] LongSubstringAdultTokens =
+    [
+        "pornhub", "xvideos", "xhamster", "redtube", "youporn", "spankbang",
+        "chaturbate", "stripchat", "bongacams", "livejasmin", "onlyfans",
+        "brazzers", "bangbros", "naughtyamerica", "sexvideo", "sexcam",
+        "livecam", "escortil", "milfporn", "hardcoreporn", "freeporn",
+        "gayporn", "analporn"
+    ];
+
+    private static readonly string[] ExactTokenGamblingWords =
+    [
+        "bet365", "1xbet", "betway", "unibet", "bwin"
+    ];
+
+    private static readonly string[] LongSubstringGamblingTokens =
+    [
+        "888casino", "pokerstars", "betfair", "williamhill", "draftkings", "fanduel",
+        "onlinecasino", "freespins", "slotsonline", "livecasino", "casinobonus",
+        "sportbet", "bettingonline", "himurim"
+    ];
+
+    private static readonly string[] LongSubstringBypassTokens =
+    [
+        "unblockproxy", "hideproxy", "croxyproxy", "blockaway", "plainproxies",
+        "webproxy", "freevpn", "doh-resolver", "dns-over-https", "torproxy"
+    ];
+
+    private static readonly string[] SensitiveBrands =
+    [
+        "google", "paypal", "microsoft", "apple", "leumi", "hapoalim",
+        "discount", "clalit", "maccabi", "gov", "btl", "taxes", "whatsapp", "bank"
+    ];
+
+    public static DnsDecision Analyze(string canonical, double intensity)
+    {
+        if (string.IsNullOrEmpty(canonical) || canonical.Length < 4)
+            return DnsDecision.Unclear;
+
+        // 1. Explicit Adult TLDs — ALWAYS BLOCK (0..100).
+        for (var i = 0; i < ExplicitAdultTlds.Length; i++)
+        {
+            if (canonical.EndsWith(ExplicitAdultTlds[i], StringComparison.Ordinal))
+            {
+                return new DnsDecision(
+                    VerdictKind.Block,
+                    DnsCategory.Adult,
+                    $"tld:{ExplicitAdultTlds[i]}",
+                    DnsDecisionSource.HeuristicAnalyzer,
+                    0.98);
+            }
+        }
+
+        // 2. Explicit Gambling TLDs — BLOCK at intensity >= 15.
+        if (intensity >= 15.0)
+        {
+            for (var i = 0; i < ExplicitGamblingTlds.Length; i++)
+            {
+                if (canonical.EndsWith(ExplicitGamblingTlds[i], StringComparison.Ordinal))
+                {
+                    return new DnsDecision(
+                        VerdictKind.Block,
+                        DnsCategory.Gambling,
+                        $"tld:{ExplicitGamblingTlds[i]}",
+                        DnsDecisionSource.HeuristicAnalyzer,
+                        0.95);
+                }
+            }
+        }
+
+        // 3. Scunthorpe-Safe Zero-Day Lexical Detection ([R10-P1-01]):
+        //    a) Short tokens require whole dot/hyphen-delimited label token equality.
+        //    b) Long unambiguous tokens (>= 7 chars) allow substring matching.
+        ReadOnlySpan<char> span = canonical.AsSpan();
+        if (TryMatchExactToken(span, ExactTokenAdultWords, out var matchedAdultExact))
+        {
+            return new DnsDecision(
+                VerdictKind.Block,
+                DnsCategory.Adult,
+                $"lex-adult-tok:{matchedAdultExact}",
+                DnsDecisionSource.HeuristicAnalyzer,
+                0.96);
+        }
+
+        for (var i = 0; i < LongSubstringAdultTokens.Length; i++)
+        {
+            if (canonical.Contains(LongSubstringAdultTokens[i], StringComparison.Ordinal))
+            {
+                return new DnsDecision(
+                    VerdictKind.Block,
+                    DnsCategory.Adult,
+                    $"lex-adult:{LongSubstringAdultTokens[i]}",
+                    DnsDecisionSource.HeuristicAnalyzer,
+                    0.96);
+            }
+        }
+
+        if (intensity >= 15.0)
+        {
+            if (TryMatchExactToken(span, ExactTokenGamblingWords, out var matchedGambleExact))
+            {
+                return new DnsDecision(
+                    VerdictKind.Block,
+                    DnsCategory.Gambling,
+                    $"lex-gambling-tok:{matchedGambleExact}",
+                    DnsDecisionSource.HeuristicAnalyzer,
+                    0.92);
+            }
+
+            for (var i = 0; i < LongSubstringGamblingTokens.Length; i++)
+            {
+                if (canonical.Contains(LongSubstringGamblingTokens[i], StringComparison.Ordinal))
+                {
+                    return new DnsDecision(
+                        VerdictKind.Block,
+                        DnsCategory.Gambling,
+                        $"lex-gambling:{LongSubstringGamblingTokens[i]}",
+                        DnsDecisionSource.HeuristicAnalyzer,
+                        0.92);
+                }
+            }
+        }
+
+        for (var i = 0; i < LongSubstringBypassTokens.Length; i++)
+        {
+            if (canonical.Contains(LongSubstringBypassTokens[i], StringComparison.Ordinal))
+            {
+                return new DnsDecision(
+                    VerdictKind.Block,
+                    DnsCategory.DohVpnBypass,
+                    $"lex-bypass:{LongSubstringBypassTokens[i]}",
+                    DnsDecisionSource.HeuristicAnalyzer,
+                    0.94);
+            }
+        }
+
+        // 4. IDN / Punycode (xn--) mixed-script homograph spoofing detection.
+        if (canonical.Contains("xn--", StringComparison.Ordinal))
+        {
+            var homograph = CheckIdnHomograph(canonical);
+            if (homograph.Verdict == VerdictKind.Block)
+                return homograph;
+        }
+
+        // 5. DGA Shannon-entropy + structural anomaly check (intensity >= 45).
+        if (intensity >= 45.0)
+        {
+            var sld = ExtractSecondLevelLabel(span);
+            if (sld.Length >= 12)
+            {
+                var entropy = ComputeShannonEntropy(sld);
+                var digitCount = 0;
+                var vowelCount = 0;
+                var maxConsonantRun = 0;
+                var curConsonantRun = 0;
+
+                for (var i = 0; i < sld.Length; i++)
+                {
+                    var c = sld[i];
+                    if (c is >= '0' and <= '9')
+                    {
+                        digitCount++;
+                        curConsonantRun = 0;
+                    }
+                    else if (c is 'a' or 'e' or 'i' or 'o' or 'u' or 'y')
+                    {
+                        vowelCount++;
+                        curConsonantRun = 0;
+                    }
+                    else if (c is >= 'a' and <= 'z')
+                    {
+                        curConsonantRun++;
+                        if (curConsonantRun > maxConsonantRun)
+                            maxConsonantRun = curConsonantRun;
+                    }
+                    else
+                    {
+                        curConsonantRun = 0;
+                    }
+                }
+
+                var hasAbusedTld = EndsWithAny(canonical, AbusedCheapTlds);
+                var vowelRatio = (double)vowelCount / sld.Length;
+                var digitRatio = (double)digitCount / sld.Length;
+
+                var dgaScore = 0.0;
+                if (entropy >= 3.85 && sld.Length >= 14) dgaScore += 0.45;
+                if (maxConsonantRun >= 6) dgaScore += 0.30;
+                if (vowelRatio < 0.12 && sld.Length >= 14) dgaScore += 0.25;
+                if (digitRatio >= 0.30 && entropy >= 3.5) dgaScore += 0.25;
+                if (hasAbusedTld) dgaScore += 0.25;
+
+                var threshold = intensity >= 75.0 ? 0.75 : 0.90;
+                if (dgaScore >= threshold)
+                {
+                    return new DnsDecision(
+                        VerdictKind.Block,
+                        DnsCategory.MalwarePhishing,
+                        $"dga:H={entropy:F2},cr={maxConsonantRun}",
+                        DnsDecisionSource.HeuristicAnalyzer,
+                        Math.Min(0.99, dgaScore));
+                }
+            }
+        }
+
+        return DnsDecision.Unclear;
+    }
+
+    /// <summary>
+    /// Zero-allocation token-boundary matcher splitting domain labels ONLY on '.' and '-'.
+    /// </summary>
+    internal static bool TryMatchExactToken(ReadOnlySpan<char> canonical, string[] exactTokens, out string matched)
+    {
+        matched = string.Empty;
+        int cursor = 0;
+        while (cursor < canonical.Length)
+        {
+            while (cursor < canonical.Length && (canonical[cursor] == '.' || canonical[cursor] == '-'))
+                cursor++;
+            if (cursor >= canonical.Length)
+                break;
+
+            int start = cursor;
+            while (cursor < canonical.Length && canonical[cursor] != '.' && canonical[cursor] != '-')
+                cursor++;
+
+            ReadOnlySpan<char> token = canonical[start..cursor];
+            for (int i = 0; i < exactTokens.Length; i++)
+            {
+                if (token.Equals(exactTokens[i].AsSpan(), StringComparison.Ordinal))
+                {
+                    matched = exactTokens[i];
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static DnsDecision CheckIdnHomograph(string canonical)
+    {
+        try
+        {
+            var unicode = Idn.GetUnicode(canonical);
+            var hasCyrillic = false;
+            var hasGreek = false;
+            var hasHebrew = false;
+
+            for (var i = 0; i < unicode.Length; i++)
+            {
+                var c = unicode[i];
+                if (c is >= '\u0400' and <= '\u04FF') hasCyrillic = true;
+                else if (c is >= '\u0370' and <= '\u03FF') hasGreek = true;
+                else if (c is >= '\u0590' and <= '\u05FF') hasHebrew = true;
+            }
+
+            var labels = unicode.Split('.');
+            foreach (var label in labels)
+            {
+                var lLatin = false;
+                var lCyr = false;
+                var lGrk = false;
+                foreach (var c in label)
+                {
+                    if (c is >= 'a' and <= 'z') lLatin = true;
+                    else if (c is >= '\u0400' and <= '\u04FF') lCyr = true;
+                    else if (c is >= '\u0370' and <= '\u03FF') lGrk = true;
+                }
+
+                if (lLatin && (lCyr || lGrk))
+                {
+                    return new DnsDecision(
+                        VerdictKind.Block,
+                        DnsCategory.MalwarePhishing,
+                        "idn:mixed-script-homograph",
+                        DnsDecisionSource.HeuristicAnalyzer,
+                        0.97);
+                }
+            }
+
+            if ((hasCyrillic || hasGreek) && !hasHebrew)
+            {
+                var skeleton = FoldConfusables(unicode);
+                for (var i = 0; i < SensitiveBrands.Length; i++)
+                {
+                    if (skeleton.Contains(SensitiveBrands[i], StringComparison.Ordinal))
+                    {
+                        return new DnsDecision(
+                            VerdictKind.Block,
+                            DnsCategory.MalwarePhishing,
+                            $"idn:confusable-brand:{SensitiveBrands[i]}",
+                            DnsDecisionSource.HeuristicAnalyzer,
+                            0.95);
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // Invalid Punycode label -> ignore safely.
+        }
+
+        return DnsDecision.Unclear;
+    }
+
+    private static string FoldConfusables(string unicode)
+    {
+        Span<char> buf = unicode.Length <= 256 ? stackalloc char[unicode.Length] : new char[unicode.Length];
+        for (var i = 0; i < unicode.Length; i++)
+        {
+            buf[i] = unicode[i] switch
+            {
+                '\u0430' or '\u03B1' => 'a',
+                '\u0435' or '\u03B5' => 'e',
+                '\u043E' or '\u03BF' => 'o',
+                '\u0440' or '\u03C1' => 'p',
+                '\u0441' => 'c',
+                '\u0443' => 'y',
+                '\u0445' or '\u03C7' => 'x',
+                '\u0456' or '\u03B9' => 'i',
+                '\u043A' or '\u03BA' => 'k',
+                '\u043C' => 'm',
+                '\u0442' => 't',
+                var c => c
+            };
+        }
+        return new string(buf);
+    }
+
+    internal static ReadOnlySpan<char> ExtractSecondLevelLabel(ReadOnlySpan<char> canonical)
+    {
+        var lastDot = canonical.LastIndexOf('.');
+        if (lastDot <= 0) return ReadOnlySpan<char>.Empty;
+
+        var withoutTld = canonical[..lastDot];
+        var prevDot = withoutTld.LastIndexOf('.');
+        if (prevDot < 0) return withoutTld;
+
+        var secondLabel = withoutTld[(prevDot + 1)..];
+        if (canonical.Length - lastDot - 1 == 2 &&
+            secondLabel.Length <= 3 &&
+            prevDot > 0)
+        {
+            var beforeSecond = withoutTld[..prevDot];
+            var thirdDot = beforeSecond.LastIndexOf('.');
+            return thirdDot >= 0 ? beforeSecond[(thirdDot + 1)..] : beforeSecond;
+        }
+
+        return secondLabel;
+    }
+
+    internal static double ComputeShannonEntropy(ReadOnlySpan<char> label)
+    {
+        if (label.IsEmpty) return 0.0;
+        Span<int> freq = stackalloc int[128];
+        for (var i = 0; i < label.Length; i++)
+        {
+            var c = label[i];
+            if (c < 128) freq[c]++;
+        }
+
+        double entropy = 0.0;
+        double invLen = 1.0 / label.Length;
+        for (var i = 0; i < 128; i++)
+        {
+            if (freq[i] == 0) continue;
+            double p = freq[i] * invLen;
+            entropy -= p * Math.Log2(p);
+        }
+        return entropy;
+    }
+
+    private static bool EndsWithAny(string canonical, string[] suffixes)
+    {
+        for (var i = 0; i < suffixes.Length; i++)
+        {
+            if (canonical.EndsWith(suffixes[i], StringComparison.Ordinal))
+                return true;
+        }
+        return false;
+    }
+}

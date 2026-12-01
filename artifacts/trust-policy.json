@@ -1,0 +1,154 @@
+{
+  "$schema_note": "MAGEN 3.2 TRUST POLICY (schema: magen-trust-policy/2; aligned with TrustPolicyLoader & TrustClassifier — LOLBins hardened [R08-P1-02])",
+  "schemaVersion": 2,
+  "safety_rules": [
+    "trustEnabled=false disables ALL bypass rules (everything inspects) - fail-safe master switch.",
+    "requireSignature=true (mandatory for TrustedSystem/KnownApplication) demands valid Authenticode or Windows Catalog verification via IProcessReputationProvider.",
+    "Only fields supported by TrustPolicyLoader (id, matchType, pattern, grantedTrust, requireSignature) are emitted; unsupported keys are omitted.",
+    "Browsers (chrome.exe, msedge.exe, firefox.exe) AND Microsoft-signed dual-use LOLBins (curl.exe, powershell.exe, pwsh.exe, certutil.exe, bitsadmin.exe, mshta.exe, rundll32.exe, regsvr32.exe, winget.exe, wsl.exe, wslhost.exe, hh.exe) are explicitly pinned to UntrustedWeb (full MITM + AI inspection) BEFORE any System32/Publisher TrustedSystem rules.",
+    "Unknown/unmatched processes ALWAYS inspect - absence of evidence is never evidence of trust."
+  ],
+  "trustEnabled": true,
+  "rules": [
+    {
+      "id": "browser-chrome-inspect",
+      "matchType": "fileNameExact",
+      "pattern": "chrome.exe",
+      "grantedTrust": "UntrustedWeb",
+      "requireSignature": false
+    },
+    {
+      "id": "browser-edge-inspect",
+      "matchType": "fileNameExact",
+      "pattern": "msedge.exe",
+      "grantedTrust": "UntrustedWeb",
+      "requireSignature": false
+    },
+    {
+      "id": "browser-firefox-inspect",
+      "matchType": "fileNameExact",
+      "pattern": "firefox.exe",
+      "grantedTrust": "UntrustedWeb",
+      "requireSignature": false
+    },
+    {
+      "id": "lolbin-curl-inspect",
+      "matchType": "fileNameExact",
+      "pattern": "curl.exe",
+      "grantedTrust": "UntrustedWeb",
+      "requireSignature": false
+    },
+    {
+      "id": "lolbin-powershell-inspect",
+      "matchType": "fileNameExact",
+      "pattern": "powershell.exe",
+      "grantedTrust": "UntrustedWeb",
+      "requireSignature": false
+    },
+    {
+      "id": "lolbin-pwsh-inspect",
+      "matchType": "fileNameExact",
+      "pattern": "pwsh.exe",
+      "grantedTrust": "UntrustedWeb",
+      "requireSignature": false
+    },
+    {
+      "id": "lolbin-certutil-inspect",
+      "matchType": "fileNameExact",
+      "pattern": "certutil.exe",
+      "grantedTrust": "UntrustedWeb",
+      "requireSignature": false
+    },
+    {
+      "id": "lolbin-bitsadmin-inspect",
+      "matchType": "fileNameExact",
+      "pattern": "bitsadmin.exe",
+      "grantedTrust": "UntrustedWeb",
+      "requireSignature": false
+    },
+    {
+      "id": "lolbin-mshta-inspect",
+      "matchType": "fileNameExact",
+      "pattern": "mshta.exe",
+      "grantedTrust": "UntrustedWeb",
+      "requireSignature": false
+    },
+    {
+      "id": "lolbin-rundll32-inspect",
+      "matchType": "fileNameExact",
+      "pattern": "rundll32.exe",
+      "grantedTrust": "UntrustedWeb",
+      "requireSignature": false
+    },
+    {
+      "id": "lolbin-regsvr32-inspect",
+      "matchType": "fileNameExact",
+      "pattern": "regsvr32.exe",
+      "grantedTrust": "UntrustedWeb",
+      "requireSignature": false
+    },
+    {
+      "id": "lolbin-winget-inspect",
+      "matchType": "fileNameExact",
+      "pattern": "winget.exe",
+      "grantedTrust": "UntrustedWeb",
+      "requireSignature": false
+    },
+    {
+      "id": "lolbin-wsl-inspect",
+      "matchType": "fileNameExact",
+      "pattern": "wsl.exe",
+      "grantedTrust": "UntrustedWeb",
+      "requireSignature": false
+    },
+    {
+      "id": "lolbin-wslhost-inspect",
+      "matchType": "fileNameExact",
+      "pattern": "wslhost.exe",
+      "grantedTrust": "UntrustedWeb",
+      "requireSignature": false
+    },
+    {
+      "id": "lolbin-hh-inspect",
+      "matchType": "fileNameExact",
+      "pattern": "hh.exe",
+      "grantedTrust": "UntrustedWeb",
+      "requireSignature": false
+    },
+    {
+      "id": "os-windows-servicing",
+      "matchType": "pathPrefix",
+      "pattern": "c:\\windows\\servicing\\",
+      "grantedTrust": "TrustedSystem",
+      "requireSignature": true
+    },
+    {
+      "id": "os-defender-platform",
+      "matchType": "pathPrefix",
+      "pattern": "c:\\programdata\\microsoft\\windows defender platform\\",
+      "grantedTrust": "TrustedSystem",
+      "requireSignature": true
+    },
+    {
+      "id": "os-windows-system32",
+      "matchType": "pathPrefix",
+      "pattern": "c:\\windows\\system32\\",
+      "grantedTrust": "TrustedSystem",
+      "requireSignature": true
+    },
+    {
+      "id": "os-windows-syswow64",
+      "matchType": "pathPrefix",
+      "pattern": "c:\\windows\\syswow64\\",
+      "grantedTrust": "TrustedSystem",
+      "requireSignature": true
+    },
+    {
+      "id": "os-update-publisher",
+      "matchType": "publisherExact",
+      "pattern": "Microsoft Windows",
+      "grantedTrust": "TrustedSystem",
+      "requireSignature": true
+    }
+  ]
+}

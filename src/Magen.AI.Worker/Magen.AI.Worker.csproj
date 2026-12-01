@@ -1,0 +1,42 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    MAGEN.AI.WORKER — sandboxed inference process (Magen 2.4 - AV-Safe Hardened).
+    Runs inside an AppContainer: no network, no disk writes, no COM.
+    Sole I/O channel: the shared-memory ring (Magen.AI.Ipc.RingProtocol),
+    compiled here as a LINKED source so core and worker share one layout.
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>Magen.AI.Worker</RootNamespace>
+    <AssemblyName>Magen.AI.Worker</AssemblyName>
+    <AssemblyTitle>Magen Content Protection Isolated AI Worker</AssemblyTitle>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="..\Magen.AI\Ipc\RingProtocol.cs" Link="Ipc\RingProtocol.cs" />
+    <Compile Include="..\Magen.AI\Ipc\NativeRingAtomics.cs" Link="Ipc\NativeRingAtomics.cs" />
+    <ProjectReference Include="..\Magen.Shared\Magen.Shared.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <!--
+      QA FIX (Agent 8): Removed duplicate Microsoft.ML.OnnxRuntime (1.32.0) reference.
+      Microsoft.ML.OnnxRuntime.DirectML already bundles native onnxruntime.dll with BOTH
+      DirectML and CPU execution providers. Referencing both packages causes native DLL
+      collisions (NETSDK1152) and Managed/Native ABI version mismatch (1.32.0 vs 1.24.4).
+      Pin Microsoft.ML.OnnxRuntime.Managed to 1.24.4 so transitive refs cannot float it upward.
+    -->
+    <PackageReference Include="Microsoft.ML.OnnxRuntime.DirectML" Version="1.24.4" />
+    <PackageReference Include="Microsoft.ML.OnnxRuntime.Managed" Version="1.24.4" />
+    <PackageReference Include="SkiaSharp" Version="4.148.0" />
+  </ItemGroup>
+  <ItemGroup>
+    <Content Include="models\**" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Magen.Tests" />
+  </ItemGroup>
+</Project>

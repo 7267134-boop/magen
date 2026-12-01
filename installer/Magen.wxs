@@ -1,0 +1,263 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Magen 3.2 Unified — Modern WiX Toolset v7 MSI Authoring File
+  What/How/Why (Round 2 Hardened Fix 03 — [R2-P1-01], [R2-P0-07]):
+    1. Version 3.2.0.0; consumes unified ..\artifacts\publish-staging\ produced by build.ps1 publish.
+    2. Packages 100% of signed production assets:
+       - artifacts\dns\magen-dns-v3.2-categorized.tsv.gz + .sig + .sha256 + magen-dns-signing.pub
+       - artifacts\modesty-calibration-0-100.json + .sig + .sha256
+       - models\dictionary_v2.mdic + .sha256 + dictionary_v2.manifest.json + magen-dict-signing.pub
+       - models\vision_mobilenetv3_v4_1_qa_int8.onnx (+ .sig/.sha256) and all AI worker models
+    3. Enforces MANDATORY credential seeding BEFORE StartServices via native Magen.Core.exe
+       (- -seed-install-credentials reading from STDIN — zero CLI-arg passwords, zero PowerShell!).
+       Provides interactive UI dialog (MagenCredentialsDlg) and silent MSI property check
+       (MAGEN_SEED_CONFIRMED / Return="check" on CA_SeedInstallCredentials).
+    4. Runs signed native Magen.Core.exe CLI verbs: install-ca, grant-sandbox-acls,
+       seed-install-credentials, prepare-uninstall, uninstall-ca.
+    5. Zero hidden PowerShell, zero script policy-bypass flags, zero safe-mode registry writes.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
+
+  <?define ProductName = "Magen 3.2 Unified" ?>
+  <?define ProductVersion = "3.2.0.0" ?>
+  <?define Manufacturer = "Magen Security Project" ?>
+  <?define UpgradeCode = "7E3F9C2A-5B14-4E8D-9A60-4D4147454E32" ?>
+  <?define StagingDir = "..\artifacts\publish-staging" ?>
+
+  <Package Name="$(var.ProductName)"
+           Manufacturer="$(var.Manufacturer)"
+           Version="$(var.ProductVersion)"
+           UpgradeCode="$(var.UpgradeCode)"
+           Language="1033"
+           Scope="perMachine"
+           InstallerVersion="500"
+           Compressed="yes">
+
+    <SummaryInformation Description="Magen 3.2 Unified Local Content Protection &amp; Network Filtering Service"
+                        Manufacturer="$(var.Manufacturer)" />
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of $(var.ProductName) is already installed."
+                  Schedule="afterInstallInitialize" />
+
+    <MediaTemplate EmbedCab="yes" CompressionLevel="medium" />
+
+    <Launch Condition="Privileged"
+            Message="$(var.ProductName) requires Administrator privileges to install." />
+    <Launch Condition="VersionNT64 &gt;= 603"
+            Message="$(var.ProductName) requires 64-bit Windows 10 or Windows 11." />
+
+    <PropertyRef Id="WIX_ACCOUNT_LOCALSYSTEM" />
+    <PropertyRef Id="WIX_ACCOUNT_ADMINISTRATORS" />
+
+    <!-- Protected MSI Properties (Hidden="yes" prevents plaintext logging in msiexec /L*v logs) -->
+    <Property Id="MAGEN_INSTALL_PASSWORD" Hidden="yes" Secure="yes" />
+    <Property Id="MAGEN_TRUSTEE_EMAIL" Secure="yes" />
+    <Property Id="MAGEN_INITIAL_INTENSITY" Value="50" Secure="yes" />
+
+    <Property Id="INSTALLFOLDER">
+      <RegistrySearch Id="RegSearchInstallDir"
+                      Root="HKLM"
+                      Key="SOFTWARE\Magen"
+                      Name="InstallDir"
+                      Type="raw" />
+    </Property>
+
+    <SetProperty Id="SCEXE"
+                 Value="[System64Folder]sc.exe"
+                 Before="AppSearch"
+                 Sequence="execute" />
+
+    <Icon Id="MagenIcon" SourceFile="$(var.StagingDir)\Magen.Core.exe" />
+    <Property Id="ARPPRODUCTICON" Value="MagenIcon" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/magen-project/magen" />
+    <Property Id="ARPNOREPAIR" Value="yes" />
+    <Property Id="ARPNOMODIFY" Value="yes" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Magen">
+        <Directory Id="MODELSFOLDER" Name="models" />
+        <Directory Id="ARTIFACTSFOLDER" Name="artifacts">
+          <Directory Id="ARTIFACTSDNSFOLDER" Name="dns" />
+        </Directory>
+        <Directory Id="UIFOLDER" Name="ui" />
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="CommonAppDataFolder">
+      <Directory Id="MAGENDATAFOLDER" Name="Magen">
+        <Directory Id="MAGENCONFIGFOLDER" Name="config" />
+        <Directory Id="MAGENMODELSFOLDER" Name="bundles" />
+        <Directory Id="MAGENCERTSFOLDER" Name="certs" />
+        <Directory Id="MAGENLOGSFOLDER" Name="logs" />
+      </Directory>
+    </StandardDirectory>
+
+    <ComponentGroup Id="MagenCoreComponents" Directory="INSTALLFOLDER">
+      <Component Id="CmpMagenWatchdogService" Guid="{A1B2C3D4-1102-4E8D-9A60-4D4147454E32}">
+        <File Id="FileMagenWatchdogExe" Source="$(var.StagingDir)\Magen.Watchdog.exe" KeyPath="yes" />
+        <ServiceInstall Id="SvcInstallMagenWatchdog"
+                        Name="MagenWatchdog"
+                        DisplayName="Magen 3.2 - Guardian Watchdog Service"
+                        Description="Monitors MagenCore health and restores service availability via Windows SCM."
+                        Type="ownProcess" Start="auto" Account="LocalSystem" ErrorControl="normal" Vital="yes" Interactive="no">
+          <util:ServiceConfig FirstFailureActionType="restart" SecondFailureActionType="restart"
+                              ThirdFailureActionType="restart" ResetPeriodInDays="1" RestartServiceDelayInSeconds="5" />
+        </ServiceInstall>
+        <ServiceControl Id="SvcCtrlMagenWatchdog" Name="MagenWatchdog" Start="install" Stop="both" Remove="uninstall" Wait="yes" />
+      </Component>
+
+      <Component Id="CmpMagenCoreService" Guid="{A1B2C3D4-1101-4E8D-9A60-4D4147454E32}">
+        <File Id="FileMagenCoreExe" Source="$(var.StagingDir)\Magen.Core.exe" KeyPath="yes" />
+        <ServiceInstall Id="SvcInstallMagenCore"
+                        Name="MagenCore"
+                        DisplayName="Magen 3.2 - Core Filtering Service"
+                        Description="Local high-speed content protection and network filtering service."
+                        Type="ownProcess" Start="auto" Account="LocalSystem" ErrorControl="normal" Vital="yes" Interactive="no">
+          <util:ServiceConfig FirstFailureActionType="restart" SecondFailureActionType="restart"
+                              ThirdFailureActionType="restart" ResetPeriodInDays="1" RestartServiceDelayInSeconds="5" />
+        </ServiceInstall>
+        <ServiceControl Id="SvcCtrlMagenCore" Name="MagenCore" Start="install" Stop="both" Remove="uninstall" Wait="yes" />
+      </Component>
+
+      <Component Id="CmpMagenAiWorker" Guid="{A1B2C3D4-1103-4E8D-9A60-4D4147454E32}">
+        <File Id="FileMagenAiWorkerExe" Source="$(var.StagingDir)\Magen.AI.Worker.exe" KeyPath="yes" />
+      </Component>
+
+      <Component Id="CmpAppSettingsProd" Guid="{A1B2C3D4-1105-4E8D-9A60-4D4147454E32}">
+        <File Id="FileAppSettingsJson" Source="appsettings.prod.json" Name="appsettings.json" KeyPath="yes" />
+      </Component>
+
+      <Component Id="CmpProductMetadataRegistry" Guid="{A1B2C3D4-1106-4E8D-9A60-4D4147454E32}">
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Magen">
+          <RegistryValue Name="InstallDir" Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
+          <RegistryValue Name="DataDir" Type="string" Value="[MAGENDATAFOLDER]" />
+          <RegistryValue Name="Version" Type="string" Value="$(var.ProductVersion)" />
+        </RegistryKey>
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="MagenRuntimeDependencies" Directory="INSTALLFOLDER">
+      <Files Include="$(var.StagingDir)\*.dll" />
+      <Files Include="$(var.StagingDir)\*.deps.json" />
+      <Files Include="$(var.StagingDir)\*.runtimeconfig.json" />
+    </ComponentGroup>
+
+    <!-- All signed AI models + explicit fail-fast packaging of signed dictionary_v2.mdic [R2-P1-01] -->
+    <ComponentGroup Id="MagenModelComponents" Directory="MODELSFOLDER">
+      <Files Include="$(var.StagingDir)\models\**">
+        <Exclude Files="$(var.StagingDir)\models\dictionary_v2.mdic" />
+        <Exclude Files="$(var.StagingDir)\models\dictionary_v2.mdic.sha256" />
+        <Exclude Files="$(var.StagingDir)\models\dictionary_v2.manifest.json" />
+        <Exclude Files="$(var.StagingDir)\models\magen-dict-signing.pub" />
+      </Files>
+      <Component Id="CmpDictionaryV2Mdic" Guid="{A1B2C3D4-1401-4E8D-9A60-4D4147454E32}">
+        <File Id="FileDictionaryV2Mdic" Source="$(var.StagingDir)\models\dictionary_v2.mdic" KeyPath="yes" />
+        <File Id="FileDictionaryV2Sha256" Source="$(var.StagingDir)\models\dictionary_v2.mdic.sha256" />
+        <File Id="FileDictionaryV2Manifest" Source="$(var.StagingDir)\models\dictionary_v2.manifest.json" />
+        <File Id="FileMagenDictSigningPub" Source="$(var.StagingDir)\models\magen-dict-signing.pub" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="MagenUiComponents" Directory="UIFOLDER">
+      <Files Include="..\ui\index.html" />
+      <Files Include="..\ui\app.js" />
+      <Files Include="..\ui\styles.css" />
+      <Files Include="..\ui\magen-shield.svg" />
+    </ComponentGroup>
+
+    <ComponentGroup Id="MagenDataComponents">
+      <Component Id="CmpTrustPolicy" Directory="ARTIFACTSFOLDER" Guid="{A1B2C3D4-1302-4E8D-9A60-4D4147454E32}">
+        <File Id="FileTrustPolicyJson" Source="..\artifacts\trust-policy.json" KeyPath="yes" />
+      </Component>
+      <Component Id="CmpSniBypassIl" Directory="ARTIFACTSFOLDER" Guid="{A1B2C3D4-1303-4E8D-9A60-4D4147454E32}">
+        <File Id="FileSniBypassIlJson" Source="..\artifacts\sni-bypass-il.json" KeyPath="yes" />
+      </Component>
+      <!-- Signed 7-tier modesty calibration profile + Ed25519 signature + SHA-256 [R2-P1-01] -->
+      <Component Id="CmpModestyCalibration" Directory="ARTIFACTSFOLDER" Guid="{A1B2C3D4-1304-4E8D-9A60-4D4147454E32}">
+        <File Id="FileModestyCalibrationJson" Source="..\artifacts\modesty-calibration-0-100.json" KeyPath="yes" />
+        <File Id="FileModestyCalibrationSig" Source="..\artifacts\modesty-calibration-0-100.json.sig" />
+        <File Id="FileModestyCalibrationSha256" Source="..\artifacts\modesty-calibration-0-100.json.sha256" />
+      </Component>
+      <!-- Signed 793K categorized DNS v3.2 database + Ed25519 signature + public key [R2-P1-01] -->
+      <Component Id="CmpDnsDatasetV32Signed" Directory="ARTIFACTSDNSFOLDER" Guid="{A1B2C3D4-1310-4E8D-9A60-4D4147454E32}">
+        <File Id="FileDnsV32TsvGz" Source="..\artifacts\dns\magen-dns-v3.2-categorized.tsv.gz" KeyPath="yes" />
+        <File Id="FileDnsV32Sig" Source="..\artifacts\dns\magen-dns-v3.2-categorized.tsv.gz.sig" />
+        <File Id="FileDnsV32Sha256" Source="..\artifacts\dns\magen-dns-v3.2-categorized.tsv.gz.sha256" />
+        <File Id="FileDnsSigningPub" Source="..\artifacts\dns\magen-dns-signing.pub" />
+      </Component>
+      <Component Id="CmpProgramDataConfigDir" Directory="MAGENCONFIGFOLDER" Guid="{A1B2C3D4-1301-4E8D-9A60-4D4147454E32}">
+        <CreateFolder>
+          <util:PermissionEx User="[WIX_ACCOUNT_LOCALSYSTEM]" GenericAll="yes" />
+        </CreateFolder>
+      </Component>
+      <Component Id="CmpProgramDataCertsDir" Directory="MAGENCERTSFOLDER" Guid="{A1B2C3D4-1305-4E8D-9A60-4D4147454E32}">
+        <CreateFolder>
+          <util:PermissionEx User="[WIX_ACCOUNT_LOCALSYSTEM]" GenericAll="yes" />
+          <util:PermissionEx User="[WIX_ACCOUNT_ADMINISTRATORS]" GenericRead="yes" />
+        </CreateFolder>
+      </Component>
+      <Component Id="CmpProgramDataLogsDir" Directory="MAGENLOGSFOLDER" Guid="{A1B2C3D4-1306-4E8D-9A60-4D4147454E32}">
+        <CreateFolder>
+          <util:PermissionEx User="[WIX_ACCOUNT_LOCALSYSTEM]" GenericAll="yes" />
+          <util:PermissionEx User="[WIX_ACCOUNT_ADMINISTRATORS]" GenericRead="yes" />
+        </CreateFolder>
+      </Component>
+    </ComponentGroup>
+
+    <!-- Signed Native CLI Custom Actions (Zero PowerShell, Zero CLI-arg passwords) -->
+    <CustomAction Id="CA_InstallRootCA" Directory="INSTALLFOLDER"
+                  ExeCommand="&quot;[INSTALLFOLDER]Magen.Core.exe&quot; --install-ca"
+                  Execute="deferred" Impersonate="no" Return="check" />
+
+    <CustomAction Id="CA_GrantSandboxAcls" Directory="INSTALLFOLDER"
+                  ExeCommand="&quot;[INSTALLFOLDER]Magen.Core.exe&quot; --grant-sandbox-acls"
+                  Execute="deferred" Impersonate="no" Return="check" />
+
+    <!--
+      MANDATORY Initial Credential Seeding BEFORE StartServices [R2-P1-01]:
+      Invokes signed Magen.Core.exe with - -seed-install-credentials (reads password, trusteeEmail,
+      and initialIntensity strictly from STDIN — NEVER command-line arguments!).
+      Return="check" aborts MSI installation cleanly if seeding fails or is canceled,
+      guaranteeing MagenCore NEVER starts unseeded.
+    -->
+    <CustomAction Id="CA_SeedInstallCredentials" Directory="INSTALLFOLDER"
+                  ExeCommand="&quot;[INSTALLFOLDER]Magen.Core.exe&quot; --seed-install-credentials"
+                  Execute="deferred" Impersonate="no" Return="check" />
+
+    <CustomAction Id="CA_UninstallRootCA" Directory="INSTALLFOLDER"
+                  ExeCommand="&quot;[INSTALLFOLDER]Magen.Core.exe&quot; --uninstall-ca"
+                  Execute="deferred" Impersonate="no" Return="ignore" />
+
+    <CustomAction Id="CA_DisableWatchdogFirst" Property="SCEXE"
+                  ExeCommand="config MagenWatchdog start= disabled"
+                  Execute="deferred" Impersonate="no" Return="ignore" />
+
+    <CustomAction Id="CA_StopWatchdogFirst" Property="SCEXE"
+                  ExeCommand="stop MagenWatchdog"
+                  Execute="deferred" Impersonate="no" Return="ignore" />
+
+    <!-- Safe uninstall verifier (prepare-uninstall): supports password, offline recovery key, or clean unseeded removal -->
+    <CustomAction Id="CA_VerifyUninstallPassword" Directory="INSTALLFOLDER"
+                  ExeCommand="&quot;[INSTALLFOLDER]Magen.Core.exe&quot; --prepare-uninstall"
+                  Execute="immediate" Impersonate="yes" Return="check" />
+
+    <InstallExecuteSequence>
+      <Custom Action="CA_VerifyUninstallPassword" Before="InstallValidate" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="CA_DisableWatchdogFirst" Before="CA_StopWatchdogFirst" Condition="REMOVE=&quot;ALL&quot; OR UPGRADINGPRODUCTCODE" />
+      <Custom Action="CA_StopWatchdogFirst" Before="StopServices" Condition="REMOVE=&quot;ALL&quot; OR UPGRADINGPRODUCTCODE" />
+      <Custom Action="CA_InstallRootCA" After="InstallFiles" Condition="NOT Installed" />
+      <Custom Action="CA_GrantSandboxAcls" After="CA_InstallRootCA" Condition="NOT Installed" />
+      <Custom Action="CA_SeedInstallCredentials" After="CA_GrantSandboxAcls" Before="StartServices" Condition="NOT Installed" />
+      <Custom Action="CA_UninstallRootCA" After="StopServices" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+    </InstallExecuteSequence>
+
+    <Feature Id="MainFeature" Title="Magen 3.2 Unified Content Protection Suite" Level="1" AllowAbsent="no">
+      <ComponentGroupRef Id="MagenCoreComponents" />
+      <ComponentGroupRef Id="MagenRuntimeDependencies" />
+      <ComponentGroupRef Id="MagenModelComponents" />
+      <ComponentGroupRef Id="MagenUiComponents" />
+      <ComponentGroupRef Id="MagenDataComponents" />
+    </Feature>
+  </Package>
+</Wix>

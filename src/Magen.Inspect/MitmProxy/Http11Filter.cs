@@ -1,0 +1,1667 @@
+namespace Magen.Inspect.MitmProxy;
+
+using System.Buffers;
+using System.IO.Compression;
+using System.Text;
+using Magen.Shared;
+
+/// <summary>
+/// HTTP/1.1 AWARENESS LAYER for the MITM proxy (Magen 2.1 QA-Verified + Security Hardened).
+/// Span-based state-machine pieces, zero allocation on the hot path:
+///
+/// • ALPN DOWNGRADE happens in MitmProxyCore (HTTP/1.1 only) so all traffic
+///   below this layer is plain-text framed HTTP.
+/// • ANTI-SMUGGLING (RFC 9112 §5 &amp; §6.3): ValidateRequestFraming / ValidateResponseFraming
+///   strictly reject CL+TE conflicts (CL.TE / TE.CL), invalid/conflicting Content-Length (CL.CL),
+///   non-final/duplicate/unknown Transfer-Encoding (TE.TE), whitespace before ':' in header names,
+///   obs-fold line continuation, bare CR/LF, and duplicate Host headers.
+/// • REQUEST rewrite strips Accept-Encoding/Connection/Proxy-Connection and forces
+///   identity + Connection: close — trimming BOTH \r and \n to prevent double CRLF corruption.
+/// • RESPONSE gate parses Content-Type / Transfer-Encoding / Content-Length strictly on
+///   header-name boundaries (never substring-scanning the whole header block).
+/// • ChunkedDecoder enforces checked arithmetic, max chunk cap (16 MB), chunk-extension cap
+///   (4 KB), strict CRLF validation (Phase.SizeCr), and bounded buffer flushing (64 KB).
+/// • HtmlBodyInspector uses stateful UTF-8 decoding, CountFlaggedWordsStreaming, and raw byte
+///   counts passed once to TextScoringEngine.PageDensityPoints (fixing double-counting bug).
+/// Fail-safe: malformed headers or chunk framing => caller closes the flow (fail-closed, ADR-001).
+/// </summary>
+internal delegate void SpanEmit(ReadOnlySpan<byte> data);
+
+internal enum HttpFramingKind
+{
+    None,
+    ContentLength,
+    Chunked,
+    Invalid
+}
+
+internal enum SniffedMediaKind : byte
+{
+    None = 0,
+    RasterImage = 1,
+    Svg = 2,
+    Video = 3
+}
+
+internal readonly record struct HttpFramingResult(
+    HttpFramingKind Kind,
+    long ContentLength,
+    string? RejectionReason);
+
+internal static class Http11
+{
+    /// <summary>Index just past the \r\n\r\n terminator, or -1.</summary>
+    public static int FindHeaderEnd(ReadOnlySpan<byte> buf)
+    {
+        for (var i = 0; i + 4 <= buf.Length; i++)
+            if (buf[i] == 13 && buf[i + 1] == 10 && buf[i + 2] == 13 && buf[i + 3] == 10)
+                return i + 4;
+        return -1;
+    }
+
+    /// <summary>ASCII case-insensitive containment (headers only, never UTF-8 bodies).</summary>
+    public static bool ContainsIgnoreCase(ReadOnlySpan<byte> hay, ReadOnlySpan<byte> needle)
+    {
+        if (needle.Length > hay.Length) return false;
+        for (var i = 0; i <= hay.Length - needle.Length; i++)
+        {
+            var match = true;
+            for (var j = 0; j < needle.Length; j++)
+            {
+                if (AsciiLower(hay[i + j]) != AsciiLower(needle[j]))
+                {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) return true;
+        }
+        return false;
+    }
+
+    /// <summary>ASCII case-insensitive exact span equality.</summary>
+    public static bool EqualsIgnoreCase(ReadOnlySpan<byte> a, ReadOnlySpan<byte> b)
+    {
+        if (a.Length != b.Length) return false;
+        for (var i = 0; i < a.Length; i++)
+            if (AsciiLower(a[i]) != AsciiLower(b[i])) return false;
+        return true;
+    }
+
+    /// <summary>ASCII case-insensitive prefix check.</summary>
+    public static bool StartsWithIgnoreCase(ReadOnlySpan<byte> span, ReadOnlySpan<byte> prefix)
+    {
+        if (span.Length < prefix.Length) return false;
+        for (var i = 0; i < prefix.Length; i++)
+            if (AsciiLower(span[i]) != AsciiLower(prefix[i])) return false;
+        return true;
+    }
+
+    /// <summary>
+    /// Strict RFC 9112 HTTP/1.1 request framing &amp; anti-smuggling validator.
+    /// Rejects:
+    /// • Bare CR or bare LF inside the header block
+    /// • obs-fold (line starting with SP or HTAB)
+    /// • Whitespace between header field-name and ':' (RFC 9112 §5.1)
+    /// • Duplicate Host headers (RFC 9112 §3.2)
+    /// • Simultaneous Transfer-Encoding and Content-Length headers (CL.TE / TE.CL)
+    /// • Non-final, duplicate, empty, or unsupported Transfer-Encoding tokens (TE.TE)
+    /// • Invalid, negative, overflowing, or conflicting Content-Length headers (CL.CL)
+    /// </summary>
+    public static HttpFramingResult ValidateRequestFraming(ReadOnlySpan<byte> headers)
+        => ValidateFramingCore(headers, isRequest: true);
+
+    /// <summary>
+    /// Strict RFC 9112 HTTP/1.1 response framing validator (blocks response splitting/smuggling).
+    /// </summary>
+    public static HttpFramingResult ValidateResponseFraming(ReadOnlySpan<byte> headers)
+        => ValidateFramingCore(headers, isRequest: false);
+
+    private static HttpFramingResult ValidateFramingCore(ReadOnlySpan<byte> headers, bool isRequest)
+    {
+        if (headers.Length < 4)
+            return new HttpFramingResult(HttpFramingKind.Invalid, 0, "Truncated header block.");
+
+        // 1) Verify strict CRLF line delimiters: reject bare CR or bare LF anywhere in head.
+        for (var i = 0; i < headers.Length; i++)
+        {
+            var b = headers[i];
+            if (b == 13)
+            {
+                if (i + 1 >= headers.Length || headers[i + 1] != 10)
+                    return new HttpFramingResult(HttpFramingKind.Invalid, 0, "Bare CR in HTTP header block.");
+                i++; // skip paired LF
+            }
+            else if (b == 10)
+            {
+                return new HttpFramingResult(HttpFramingKind.Invalid, 0, "Bare LF in HTTP header block.");
+            }
+            else if (b == 0)
+            {
+                return new HttpFramingResult(HttpFramingKind.Invalid, 0, "NUL byte in HTTP header block.");
+            }
+        }
+
+        var hasTe = false;
+        var teLastWasChunked = false;
+        var teChunkedCount = 0;
+        var teInvalid = false;
+        string? teError = null;
+
+        var hasCl = false;
+        var clInvalid = false;
+        long clValue = 0;
+        string? clError = null;
+
+        var hostCount = 0;
+        var syntaxInvalid = false;
+        string? syntaxError = null;
+
+        var lineIndex = 0;
+        ForEachLine(headers, line =>
+        {
+            if (syntaxInvalid) return;
+            var currentIndex = lineIndex++;
+            if (currentIndex == 0)
+            {
+                if (line.IsEmpty)
+                {
+                    syntaxInvalid = true;
+                    syntaxError = "Empty HTTP start-line.";
+                }
+                return;
+            }
+
+            if (line.IsEmpty) return; // final CRLF terminator
+
+            // RFC 9112 §5.2: Reject obs-fold (lines starting with SP or HTAB).
+            if (line[0] == (byte)' ' || line[0] == (byte)'\t')
+            {
+                syntaxInvalid = true;
+                syntaxError = "Obsolete line folding (obs-fold) rejected.";
+                return;
+            }
+
+            var colon = line.IndexOf((byte)':');
+            if (colon <= 0)
+            {
+                syntaxInvalid = true;
+                syntaxError = "Malformed header line without field-name colon.";
+                return;
+            }
+
+            var rawName = line[..colon];
+            // RFC 9112 §5.1: No whitespace allowed in or after field-name before ':'.
+            if (!IsValidHeaderFieldName(rawName))
+            {
+                syntaxInvalid = true;
+                syntaxError = "Invalid header field-name or whitespace before colon.";
+                return;
+            }
+
+            var value = TrimOws(line[(colon + 1)..]);
+
+            if (isRequest && EqualsIgnoreCase(rawName, "host"u8))
+            {
+                hostCount++;
+            }
+            else if (EqualsIgnoreCase(rawName, "transfer-encoding"u8))
+            {
+                hasTe = true;
+                if (value.IsEmpty)
+                {
+                    teInvalid = true;
+                    teError = "Empty Transfer-Encoding header.";
+                    return;
+                }
+
+                var remaining = value;
+                while (!remaining.IsEmpty)
+                {
+                    var comma = remaining.IndexOf((byte)',');
+                    ReadOnlySpan<byte> token;
+                    if (comma < 0)
+                    {
+                        token = TrimOws(remaining);
+                        remaining = ReadOnlySpan<byte>.Empty;
+                    }
+                    else
+                    {
+                        token = TrimOws(remaining[..comma]);
+                        remaining = remaining[(comma + 1)..];
+                    }
+
+                    if (token.IsEmpty)
+                    {
+                        teInvalid = true;
+                        teError = "Empty token in Transfer-Encoding header.";
+                        return;
+                    }
+
+                    if (EqualsIgnoreCase(token, "chunked"u8))
+                    {
+                        teChunkedCount++;
+                        teLastWasChunked = true;
+                    }
+                    else
+                    {
+                        teLastWasChunked = false;
+                        // MITM-06: Only 'chunked' transfer-coding is accepted on both requests and responses
+                        // (prevents TE.TE smuggling and stacked Transfer-Encoding: gzip, chunked bypasses).
+                        teInvalid = true;
+                        teError = "Unsupported Transfer-Encoding token.";
+                        return;
+                    }
+                }
+            }
+            else if (EqualsIgnoreCase(rawName, "content-length"u8))
+            {
+                hasCl = true;
+                if (value.IsEmpty)
+                {
+                    clInvalid = true;
+                    clError = "Empty Content-Length header.";
+                    return;
+                }
+
+                // Parse comma-separated Content-Length values if present (RFC 9110 §8.6),
+                // requiring all values to be identical valid non-negative integers.
+                var remaining = value;
+                while (!remaining.IsEmpty)
+                {
+                    var comma = remaining.IndexOf((byte)',');
+                    ReadOnlySpan<byte> part;
+                    if (comma < 0)
+                    {
+                        part = TrimOws(remaining);
+                        remaining = ReadOnlySpan<byte>.Empty;
+                    }
+                    else
+                    {
+                        part = TrimOws(remaining[..comma]);
+                        remaining = remaining[(comma + 1)..];
+                    }
+
+                    if (!TryParseNonNegativeInt64(part, out _))
+                    {
+                        clInvalid = true;
+                        clError = "Malformed or overflowing Content-Length value.";
+                        return;
+                    }
+
+                }
+            }
+        });
+
+        if (syntaxInvalid)
+            return new HttpFramingResult(HttpFramingKind.Invalid, 0, syntaxError);
+
+        // [R11-P0-02] RFC 9112 §3.2: HTTP/1.1 requests MUST include exactly one Host header (hostCount == 1).
+        if (isRequest && hostCount == 0)
+            return new HttpFramingResult(HttpFramingKind.Invalid, 0, "Missing required Host header (RFC 9112 §3.2).");
+        if (isRequest && hostCount > 1)
+            return new HttpFramingResult(HttpFramingKind.Invalid, 0, "Duplicate Host headers rejected.");
+
+        // RFC 9112 §6.3: Message with BOTH Transfer-Encoding and Content-Length MUST be rejected.
+        if (hasTe && hasCl)
+            return new HttpFramingResult(HttpFramingKind.Invalid, 0,
+                "Conflicting Transfer-Encoding and Content-Length headers (CL.TE/TE.CL smuggling defense).");
+
+        if (hasTe)
+        {
+            if (teInvalid)
+                return new HttpFramingResult(HttpFramingKind.Invalid, 0, teError);
+            if (teChunkedCount > 1)
+                return new HttpFramingResult(HttpFramingKind.Invalid, 0, "Duplicate chunked transfer-coding.");
+            if (isRequest && !teLastWasChunked)
+                return new HttpFramingResult(HttpFramingKind.Invalid, 0,
+                    "Transfer-Encoding in request must terminate with chunked.");
+            return teLastWasChunked
+                ? new HttpFramingResult(HttpFramingKind.Chunked, 0, null)
+                : new HttpFramingResult(HttpFramingKind.None, 0, null);
+        }
+
+        if (hasCl)
+        {
+            if (clInvalid)
+                return new HttpFramingResult(HttpFramingKind.Invalid, 0, clError);
+
+            if (!TryGetContentLength(headers, out clValue))
+                return new HttpFramingResult(HttpFramingKind.Invalid, 0,
+                    "Invalid or conflicting Content-Length headers (CL.CL smuggling defense).");
+
+            return new HttpFramingResult(HttpFramingKind.ContentLength, clValue, null);
+        }
+
+        return new HttpFramingResult(HttpFramingKind.None, 0, null);
+    }
+
+    private static bool IsValidHeaderFieldName(ReadOnlySpan<byte> name)
+    {
+        if (name.IsEmpty) return false;
+        foreach (var b in name)
+        {
+            // RFC 9110 §5.6.2 tchar: ALPHA / DIGIT / ! # $ % & ' * + - . ^ _ ` | ~
+            var ok = (b is >= (byte)'a' and <= (byte)'z') ||
+                     (b is >= (byte)'A' and <= (byte)'Z') ||
+                     (b is >= (byte)'0' and <= (byte)'9') ||
+                     b is (byte)'!' or (byte)'#' or (byte)'$' or (byte)'%' or (byte)'&' or (byte)'\''
+                         or (byte)'*' or (byte)'+' or (byte)'-' or (byte)'.' or (byte)'^' or (byte)'_'
+                         or (byte)'`' or (byte)'|' or (byte)'~';
+            if (!ok) return false;
+        }
+        return true;
+    }
+
+    private static bool TryParseNonNegativeInt64(ReadOnlySpan<byte> trimmed, out long value)
+    {
+        value = 0;
+        if (trimmed.IsEmpty) return false;
+        long acc = 0;
+        for (var i = 0; i < trimmed.Length; i++)
+        {
+            var b = trimmed[i];
+            if (b is < (byte)'0' or > (byte)'9') return false;
+            try
+            {
+                acc = checked(acc * 10 + (b - (byte)'0'));
+            }
+            catch (OverflowException)
+            {
+                return false;
+            }
+        }
+        value = acc;
+        return true;
+    }
+
+    /// <summary>
+    /// Returns true if the response Content-Type header (parsed strictly on header-name boundary)
+    /// specifies text/html or application/xhtml+xml.
+    /// </summary>
+    public static bool IsHtmlResponse(ReadOnlySpan<byte> headers)
+    {
+        var found = false;
+        ForEachHeaderField(headers, "content-type"u8, value =>
+        {
+            var mediaType = ExtractMediaType(value);
+            if (EqualsIgnoreCase(mediaType, "text/html"u8) ||
+                EqualsIgnoreCase(mediaType, "application/xhtml+xml"u8))
+            {
+                found = true;
+            }
+        });
+        return found;
+    }
+
+    /// <summary>
+    /// Returns true if the response Content-Type header (parsed strictly on header-name boundary)
+    /// specifies an image/* media type.
+    /// </summary>
+    public static bool IsImageResponse(ReadOnlySpan<byte> headers)
+    {
+        var found = false;
+        ForEachHeaderField(headers, "content-type"u8, value =>
+        {
+            var mediaType = ExtractMediaType(value);
+            if (StartsWithIgnoreCase(mediaType, "image/"u8))
+                found = true;
+        });
+        return found;
+    }
+
+    /// <summary>
+    /// Magen 2.4 Fix 2: Smart image pre-filter that fast-exits SVG, favicons (image/x-icon),
+    /// and tiny non-skin tracking pixels/icons (&lt; 2 KB) BEFORE SkiaSharp/AI buffering.
+    /// </summary>
+    public static bool IsInspectableRasterImage(ReadOnlySpan<byte> headers, long contentLength, out bool isSvg)
+    {
+        bool foundSvg = false;
+        bool isRaster = false;
+        ForEachHeaderField(headers, "content-type"u8, value =>
+        {
+            var mt = ExtractMediaType(value);
+            if (EqualsIgnoreCase(mt, "image/svg+xml"u8))
+            {
+                foundSvg = true;
+                return;
+            }
+            if (EqualsIgnoreCase(mt, "image/x-icon"u8) ||
+                EqualsIgnoreCase(mt, "image/vnd.microsoft.icon"u8))
+            {
+                return;
+            }
+            if (StartsWithIgnoreCase(mt, "image/"u8))
+                isRaster = true;
+        });
+
+        isSvg = foundSvg;
+        if (!isRaster)
+            return false;
+
+        // [R11-P0-04] Never fast-exit compressed images (gzip/br/deflate) based on wire Content-Length,
+        // because a large/repetitive image can compress below 2 KB on the wire. Decompressed length is checked post-decode.
+        if (contentLength > 0 && contentLength < Magen.Shared.Constants.TinyImageMaxBytesFastExit &&
+            !TryGetContentEncoding(headers, out _))
+            return false;
+
+        return true;
+    }
+
+    /// <summary>
+    /// Returns true if a Transfer-Encoding header (parsed strictly on header-name boundary)
+    /// contains the exact comma-delimited token "chunked".
+    /// </summary>
+    public static bool IsChunked(ReadOnlySpan<byte> headers)
+    {
+        var found = false;
+        ForEachHeaderField(headers, "transfer-encoding"u8, value =>
+        {
+            var remaining = value;
+            while (!remaining.IsEmpty)
+            {
+                var comma = remaining.IndexOf((byte)',');
+                ReadOnlySpan<byte> token;
+                if (comma < 0)
+                {
+                    token = TrimOws(remaining);
+                    remaining = ReadOnlySpan<byte>.Empty;
+                }
+                else
+                {
+                    token = TrimOws(remaining[..comma]);
+                    remaining = remaining[(comma + 1)..];
+                }
+
+                if (EqualsIgnoreCase(token, "chunked"u8))
+                    found = true;
+            }
+        });
+        return found;
+    }
+
+    /// <summary>
+    /// Parses the Content-Length header strictly on header-name boundaries.
+    /// Rejects negative values, non-digit characters, overflows, or conflicting duplicate/comma headers.
+    /// </summary>
+    public static bool TryGetContentLength(ReadOnlySpan<byte> headers, out long contentLength)
+    {
+        var found = false;
+        var invalid = false;
+        long parsedValue = 0;
+
+        ForEachHeaderField(headers, "content-length"u8, value =>
+        {
+            if (invalid) return;
+            var remaining = TrimOws(value);
+            if (remaining.IsEmpty)
+            {
+                invalid = true;
+                return;
+            }
+
+            while (!remaining.IsEmpty)
+            {
+                var comma = remaining.IndexOf((byte)',');
+                ReadOnlySpan<byte> part;
+                if (comma < 0)
+                {
+                    part = TrimOws(remaining);
+                    remaining = ReadOnlySpan<byte>.Empty;
+                }
+                else
+                {
+                    part = TrimOws(remaining[..comma]);
+                    remaining = remaining[(comma + 1)..];
+                }
+
+                if (!TryParseNonNegativeInt64(part, out var val))
+                {
+                    invalid = true;
+                    return;
+                }
+
+                if (found && val != parsedValue)
+                {
+                    // Conflicting Content-Length headers -> smuggling defense (fail-closed).
+                    invalid = true;
+                    return;
+                }
+
+                parsedValue = val;
+                found = true;
+            }
+        });
+
+        if (found && !invalid)
+        {
+            contentLength = parsedValue;
+            return true;
+        }
+
+        contentLength = 0;
+        return false;
+    }
+
+    /// <summary>Extracts the Host header value on exact header-name boundary, or null (fails if duplicate Host).</summary>
+    public static bool TryGetHostHeader(ReadOnlySpan<byte> headers, out string? host)
+    {
+        string? result = null;
+        var duplicate = false;
+        ForEachHeaderField(headers, "host"u8, value =>
+        {
+            if (value.IsEmpty) return;
+            if (result is not null)
+            {
+                duplicate = true;
+                return;
+            }
+            result = Encoding.ASCII.GetString(value);
+        });
+
+        if (duplicate)
+        {
+            host = null;
+            return false;
+        }
+
+        host = result;
+        return !string.IsNullOrEmpty(result);
+    }
+
+    /// <summary>Extracts HTTP method and request target from the first request line.</summary>
+    public static bool TryGetRequestTarget(ReadOnlySpan<byte> headers, out string method, out string target)
+    {
+        method = string.Empty;
+        target = "/";
+        var eol = headers.IndexOf((byte)10);
+        var firstLine = TrimCrLf(eol < 0 ? headers : headers[..eol]);
+        if (firstLine.IsEmpty) return false;
+
+        var sp1 = firstLine.IndexOf((byte)' ');
+        if (sp1 <= 0) return false;
+        var rest = firstLine[(sp1 + 1)..];
+        var sp2 = rest.IndexOf((byte)' ');
+        var targetSpan = sp2 < 0 ? rest : rest[..sp2];
+
+        method = Encoding.ASCII.GetString(firstLine[..sp1]);
+        target = targetSpan.IsEmpty ? "/" : Encoding.ASCII.GetString(targetSpan);
+        return true;
+    }
+
+    private static ReadOnlySpan<byte> ExtractMediaType(ReadOnlySpan<byte> contentTypeValue)
+    {
+        var semi = contentTypeValue.IndexOf((byte)';');
+        var raw = semi < 0 ? contentTypeValue : contentTypeValue[..semi];
+        return TrimOws(raw);
+    }
+
+    private static byte AsciiLower(byte b) => b is >= (byte)'A' and <= (byte)'Z'
+        ? (byte)(b + ('a' - 'A')) : b;
+
+    /// <summary>Trims BOTH trailing \r (13) and \n (10) from a header line.</summary>
+    internal static ReadOnlySpan<byte> TrimCrLf(ReadOnlySpan<byte> line)
+    {
+        while (line.Length > 0 && (line[^1] == 13 || line[^1] == 10))
+            line = line[..^1];
+        return line;
+    }
+
+    /// <summary>Trims leading and trailing optional whitespace (SP / HTAB).</summary>
+    private static ReadOnlySpan<byte> TrimOws(ReadOnlySpan<byte> span)
+    {
+        var start = 0;
+        var end = span.Length;
+        while (start < end && (span[start] == (byte)' ' || span[start] == (byte)'\t'))
+            start++;
+        while (end > start && (span[end - 1] == (byte)' ' || span[end - 1] == (byte)'\t'))
+            end--;
+        return span[start..end];
+    }
+
+    /// <summary>
+    /// Enumerates header lines from the head section with BOTH \r (13) and \n (10) trimmed.
+    /// </summary>
+    private static void ForEachLine(ReadOnlySpan<byte> head, SpanEmit visit)
+    {
+        var start = 0;
+        while (start < head.Length)
+        {
+            var eol = head.Slice(start).IndexOf((byte)10);
+            var end = eol < 0 ? head.Length : start + eol + 1;
+            var line = TrimCrLf(head.Slice(start, end - start));
+            visit(line);
+            if (eol < 0) break;
+            start = end;
+        }
+    }
+
+    /// <summary>
+    /// Iterates header fields matching <paramref name="headerName"/> strictly on the
+    /// exact header-name boundary (start of line up to ':', no whitespace before ':'),
+    /// skipping the request/status line.
+    /// </summary>
+    private static void ForEachHeaderField(ReadOnlySpan<byte> head, ReadOnlySpan<byte> headerName, SpanEmit onValue)
+    {
+        var lineIndex = 0;
+        var start = 0;
+        while (start < head.Length)
+        {
+            var eol = head[start..].IndexOf((byte)'\n');
+            var end = eol < 0 ? head.Length : start + eol + 1;
+            var line = TrimCrLf(head[start..end]);
+
+            var currentIndex = lineIndex++;
+            if (currentIndex > 0 && !line.IsEmpty)
+            {
+                var colon = line.IndexOf((byte)':');
+                if (colon > 0)
+                {
+                    var name = line[..colon]; // RFC 9112 §5.1: exact field-name, no whitespace before ':'
+                    if (EqualsIgnoreCase(name, headerName))
+                    {
+                        var value = TrimOws(line[(colon + 1)..]);
+                        onValue(value);
+                    }
+                }
+            }
+
+            if (eol < 0) break;
+            start = end;
+        }
+    }
+
+    private static bool LineIs(ReadOnlySpan<byte> line, ReadOnlySpan<byte> token)
+    {
+        line = TrimCrLf(line);
+        if (line.Length < token.Length) return false;
+        for (var j = 0; j < token.Length; j++)
+            if (AsciiLower(line[j]) != AsciiLower(token[j])) return false;
+        return true;
+    }
+
+    /// <summary>
+    /// Rewrites CLIENT request headers before upstream relay: drops
+    /// Accept-Encoding / Connection / Proxy-Connection / Keep-Alive lines, appends
+    /// `Accept-Encoding: identity` + `Connection: close`.
+    /// Properly trims BOTH \r and \n so headers never receive double \r\n\r\n corruption.
+    /// </summary>
+    /// <summary>Extracts HTTP response status code (e.g., 200, 204, 304, 101) from status line (BUG-03).</summary>
+    public static bool TryGetStatusCode(ReadOnlySpan<byte> headPart, out int statusCode)
+    {
+        statusCode = 0;
+        var eol = headPart.IndexOf((byte)'\n');
+        var statusLine = TrimCrLf(eol < 0 ? headPart : headPart[..eol]);
+        var sp1 = statusLine.IndexOf((byte)' ');
+        if (sp1 <= 0 || sp1 + 4 > statusLine.Length) return false;
+        var codeSpan = statusLine.Slice(sp1 + 1, 3);
+        if (codeSpan[0] is < (byte)'1' or > (byte)'5' ||
+            codeSpan[1] is < (byte)'0' or > (byte)'9' ||
+            codeSpan[2] is < (byte)'0' or > (byte)'9')
+            return false;
+        statusCode = (codeSpan[0] - '0') * 100 + (codeSpan[1] - '0') * 10 + (codeSpan[2] - '0');
+        return true;
+    }
+
+    /// <summary>True when HTTP response MUST NOT carry a message body (RFC 9112 §6.3: HEAD, 1xx, 204, 304).</summary>
+    public static bool IsBodylessResponse(string? requestMethod, int statusCode)
+    {
+        if (string.Equals(requestMethod, "HEAD", StringComparison.OrdinalIgnoreCase))
+            return true;
+        return statusCode is (>= 100 and < 200) or 204 or 304;
+    }
+
+    /// <summary>True when request asks for WebSocket / protocol Upgrade (BUG-03).</summary>
+    public static bool IsWebSocketUpgradeRequest(ReadOnlySpan<byte> headPart)
+    {
+        bool hasUpgradeHeader = false;
+        bool hasConnectionUpgrade = false;
+        ForEachLine(headPart, line =>
+        {
+            var clean = TrimCrLf(line);
+            if (LineIs(clean, "upgrade:"u8))
+                hasUpgradeHeader = true;
+            else if (LineIs(clean, "connection:"u8))
+            {
+                var val = Encoding.ASCII.GetString(clean);
+                if (val.Contains("upgrade", StringComparison.OrdinalIgnoreCase))
+                    hasConnectionUpgrade = true;
+            }
+        });
+        return hasUpgradeHeader && hasConnectionUpgrade;
+    }
+
+    /// <summary>
+    /// True when response media type is strictly <c>text/event-stream</c> (BUG-03 + MITM-03).
+    /// Uses exact media-type extraction so parameter substrings like <c>text/html; x=text/event-stream</c>
+    /// cannot bypass HTML inspection.
+    /// </summary>
+    public static bool IsSseResponse(ReadOnlySpan<byte> headPart)
+    {
+        bool sse = false;
+        ForEachHeaderField(headPart, "content-type"u8, value =>
+        {
+            var mediaType = ExtractMediaType(value);
+            if (EqualsIgnoreCase(mediaType, "text/event-stream"u8))
+                sse = true;
+        });
+        return sse;
+    }
+
+    /// <summary>
+    /// True when response media type is strictly <c>video/*</c>, HLS (<c>.m3u8</c>), or MPEG-DASH (<c>.mpd</c>)
+    /// (BUG-01 + MITM-03). Prevents Content-Type parameter spoofing (<c>text/html; x=video/mp4</c>).
+    /// </summary>
+    public static bool IsVideoResponse(ReadOnlySpan<byte> headPart)
+    {
+        bool video = false;
+        ForEachHeaderField(headPart, "content-type"u8, value =>
+        {
+            var mediaType = ExtractMediaType(value);
+            if (StartsWithIgnoreCase(mediaType, "video/"u8) ||
+                EqualsIgnoreCase(mediaType, "application/vnd.apple.mpegurl"u8) ||
+                EqualsIgnoreCase(mediaType, "application/x-mpegurl"u8) ||
+                EqualsIgnoreCase(mediaType, "application/dash+xml"u8))
+            {
+                video = true;
+            }
+        });
+        return video;
+    }
+
+    /// <summary>Extracts Content-Encoding header value (gzip, deflate, br) if present (BUG-02).</summary>
+    public static bool TryGetContentEncoding(ReadOnlySpan<byte> headPart, out string encoding)
+    {
+        string? found = null;
+        ForEachLine(headPart, line =>
+        {
+            var clean = TrimCrLf(line);
+            if (LineIs(clean, "content-encoding:"u8))
+            {
+                var colon = clean.IndexOf((byte)':');
+                if (colon >= 0 && colon + 1 < clean.Length)
+                    found = Encoding.ASCII.GetString(clean[(colon + 1)..]).Trim().ToLowerInvariant();
+            }
+        });
+        if (!string.IsNullOrEmpty(found) && found != "identity")
+        {
+            encoding = found;
+            return true;
+        }
+        encoding = string.Empty;
+        return false;
+    }
+
+    /// <summary>True when headers request Connection: close.</summary>
+    public static bool HasConnectionClose(ReadOnlySpan<byte> headPart)
+    {
+        bool close = false;
+        ForEachLine(headPart, line =>
+        {
+            var clean = TrimCrLf(line);
+            if (LineIs(clean, "connection:"u8))
+            {
+                var val = Encoding.ASCII.GetString(clean);
+                if (val.Contains("close", StringComparison.OrdinalIgnoreCase))
+                    close = true;
+            }
+        });
+        return close;
+    }
+
+    /// <summary>
+    /// Decompresses gzip, deflate (RFC 9110 ZLib with raw-deflate fallback), or br payloads safely with
+    /// an 8 MB default cap and up to 2 stacked comma-separated encodings in reverse order (BUG-02 + MITM-05).
+    /// Throws <see cref="NotSupportedException"/> for unknown encodings so callers never strip Content-Encoding on raw bytes.
+    /// </summary>
+    public static byte[] DecompressContentEncoding(ReadOnlySpan<byte> compressed, string encoding, int maxOutputBytes = 8 * 1024 * 1024)
+    {
+        if (compressed.IsEmpty || string.IsNullOrWhiteSpace(encoding))
+            return compressed.ToArray();
+
+        var tokens = encoding.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (tokens.Length == 0)
+            return compressed.ToArray();
+        if (tokens.Length > 2)
+            throw new NotSupportedException($"Unsupported stacked Content-Encoding depth ({tokens.Length}): '{encoding}'.");
+
+        byte[] current = compressed.ToArray();
+        for (int i = tokens.Length - 1; i >= 0; i--)
+        {
+            var tok = tokens[i].ToLowerInvariant();
+            if (tok == "identity")
+                continue;
+            current = DecompressSingleEncoding(current, tok, maxOutputBytes);
+        }
+        return current;
+    }
+
+    private static byte[] DecompressSingleEncoding(byte[] data, string encoding, int maxOutputBytes)
+    {
+        if (encoding == "deflate")
+        {
+            try
+            {
+                return DecompressWithStream(data, static s => new ZLibStream(s, CompressionMode.Decompress, leaveOpen: false), maxOutputBytes);
+            }
+            catch (InvalidDataException)
+            {
+                // Fallback for legacy non-RFC servers emitting raw deflate without zlib wrapper.
+                return DecompressWithStream(data, static s => new DeflateStream(s, CompressionMode.Decompress, leaveOpen: false), maxOutputBytes);
+            }
+        }
+
+        return encoding switch
+        {
+            "gzip" or "x-gzip" => DecompressWithStream(data, static s => new GZipStream(s, CompressionMode.Decompress, leaveOpen: false), maxOutputBytes),
+            "br" => DecompressWithStream(data, static s => new BrotliStream(s, CompressionMode.Decompress, leaveOpen: false), maxOutputBytes),
+            _ => throw new NotSupportedException($"Unsupported HTTP Content-Encoding: '{encoding}'.")
+        };
+    }
+
+    private static byte[] DecompressWithStream(byte[] data, Func<Stream, Stream> factory, int maxOutputBytes)
+    {
+        using var input = new MemoryStream(data, writable: false);
+        using var decompressor = factory(input);
+        using var output = new MemoryStream();
+        var buf = ArrayPool<byte>.Shared.Rent(8192);
+        try
+        {
+            int read;
+            while ((read = decompressor.Read(buf, 0, buf.Length)) > 0)
+            {
+                if (output.Length + read > maxOutputBytes)
+                    throw new InvalidDataException("Decompressed HTTP body exceeded safety cap.");
+                output.Write(buf, 0, read);
+            }
+            return output.ToArray();
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buf);
+        }
+    }
+
+    public static byte[] RewriteRequestHeaders(ReadOnlySpan<byte> headPart)
+        => RewriteRequestHeaders(headPart, preserveKeepAlive: false);
+
+    public static byte[] RewriteRequestHeaders(ReadOnlySpan<byte> headPart, bool preserveKeepAlive)
+    {
+        bool isUpgrade = IsWebSocketUpgradeRequest(headPart);
+        using var ms = new MemoryStream(headPart.Length + 64);
+        ForEachLine(headPart, line =>
+        {
+            var clean = TrimCrLf(line);
+            if (clean.IsEmpty) return; // skip bare CRLF terminator
+            // BUG-03 fix: preserve Connection: Upgrade for WebSockets instead of forcing Connection: close!
+            var keep = !LineIs(clean, "accept-encoding:"u8) &&
+                       !LineIs(clean, "proxy-connection:"u8) &&
+                       !LineIs(clean, "keep-alive:"u8) &&
+                       (isUpgrade || !LineIs(clean, "connection:"u8));
+            if (keep)
+            {
+                ms.Write(clean);
+                ms.Write("\r\n"u8);
+            }
+        });
+        if (isUpgrade)
+            ms.Write("Accept-Encoding: identity\r\n\r\n"u8);
+        else if (preserveKeepAlive)
+            ms.Write("Accept-Encoding: identity\r\nConnection: keep-alive\r\n\r\n"u8);
+        else
+            ms.Write("Accept-Encoding: identity\r\nConnection: close\r\n\r\n"u8);
+        return ms.ToArray();
+    }
+
+    /// <summary>
+    /// Rewrites SERVER response headers for INSPECTED HTML bodies: removes
+    /// Content-Length / Transfer-Encoding / Connection / Keep-Alive (rewriting changes
+    /// length), adds Connection: close => close-delimited framing.
+    /// Properly trims BOTH \r and \n so headers never receive double \r\n\r\n corruption.
+    /// </summary>
+    public static byte[] RewriteResponseHeadersForInspection(
+        ReadOnlySpan<byte> headPart,
+        bool stripContentEncoding = true,
+        int? exactContentLength = null,
+        string? cspNonce = null)
+    {
+        bool rewriteCsp = !string.IsNullOrWhiteSpace(cspNonce);
+        using var ms = new MemoryStream(headPart.Length + (rewriteCsp ? 160 : 48));
+        ForEachLine(headPart, line =>
+        {
+            var trimmed = TrimCrLf(line);
+            if (trimmed.IsEmpty) return; // skip final bare CRLF
+            if (LineIs(trimmed, "content-length:"u8) ||
+                LineIs(trimmed, "transfer-encoding:"u8) ||
+                LineIs(trimmed, "connection:"u8) ||
+                LineIs(trimmed, "keep-alive:"u8) ||
+                (stripContentEncoding && LineIs(trimmed, "content-encoding:"u8)))
+            {
+                return;
+            }
+
+            // [R2-P0-05] Rewrite Content-Security-Policy (and Report-Only) headers to authorize Magen's per-page nonce.
+            if (rewriteCsp && LineIs(trimmed, "content-security-policy:"u8))
+            {
+                var valStr = Encoding.ASCII.GetString(trimmed.Slice("content-security-policy:".Length)).Trim();
+                var patched = DomTreeSurgicalFilter.RewriteCspHeaderForNonce(valStr, cspNonce!);
+                ms.Write(Encoding.ASCII.GetBytes($"Content-Security-Policy: {patched}\r\n"));
+                return;
+            }
+
+            if (rewriteCsp && LineIs(trimmed, "content-security-policy-report-only:"u8))
+            {
+                var valStr = Encoding.ASCII.GetString(trimmed.Slice("content-security-policy-report-only:".Length)).Trim();
+                var patched = DomTreeSurgicalFilter.RewriteCspHeaderForNonce(valStr, cspNonce!);
+                ms.Write(Encoding.ASCII.GetBytes($"Content-Security-Policy-Report-Only: {patched}\r\n"));
+                return;
+            }
+
+            ms.Write(trimmed);
+            ms.Write("\r\n"u8);
+        });
+        if (exactContentLength.HasValue)
+        {
+            ms.Write(Encoding.ASCII.GetBytes($"Content-Length: {exactContentLength.Value}\r\nConnection: keep-alive\r\n\r\n"));
+        }
+        else
+        {
+            ms.Write("Connection: close\r\n\r\n"u8);
+        }
+        return ms.ToArray();
+    }
+
+    /// <summary>
+    /// [R2-P0-06] Parses the starting byte offset from an HTTP 206 <c>Content-Range: bytes &lt;start&gt;-&lt;end&gt;/&lt;total&gt;</c>
+    /// response header (zero heap allocation). Returns false when absent or malformed.
+    /// </summary>
+    public static bool TryParseContentRangeStart(ReadOnlySpan<byte> headPart, out long rangeStart)
+    {
+        long parsedStart = -1;
+        ForEachLine(headPart, line =>
+        {
+            if (parsedStart >= 0) return;
+            var trimmed = TrimCrLf(line);
+            if (!LineIs(trimmed, "content-range:"u8)) return;
+            var val = trimmed.Slice("content-range:".Length);
+            int i = 0;
+            while (i < val.Length && (val[i] == (byte)' ' || val[i] == (byte)'\t')) i++;
+            if (i + 6 <= val.Length && StartsWithIgnoreCase(val.Slice(i), "bytes"u8))
+            {
+                i += 5;
+                while (i < val.Length && (val[i] == (byte)' ' || val[i] == (byte)'\t')) i++;
+                long acc = 0;
+                bool anyDigit = false;
+                while (i < val.Length && val[i] >= (byte)'0' && val[i] <= (byte)'9')
+                {
+                    anyDigit = true;
+                    acc = (acc * 10) + (val[i] - (byte)'0');
+                    if (acc < 0) return;
+                    i++;
+                }
+                if (anyDigit)
+                    parsedStart = acc;
+            }
+        });
+        rangeStart = parsedStart >= 0 ? parsedStart : 0;
+        return parsedStart >= 0;
+    }
+
+    /// <summary>
+    /// W3-MED-01: Rewrites response headers for chunked streaming passthrough when a compressed or
+    /// DOM-filtered HTML body exceeds the 4 MB buffer cap, preserving Content-Encoding when requested.
+    /// </summary>
+    public static byte[] RewriteResponseHeadersForChunkedStreaming(
+        ReadOnlySpan<byte> headPart,
+        bool stripContentEncoding = false,
+        bool preserveKeepAlive = true)
+    {
+        using var ms = new MemoryStream(headPart.Length + 64);
+        ForEachLine(headPart, line =>
+        {
+            var trimmed = TrimCrLf(line);
+            if (trimmed.IsEmpty) return;
+            var keep = !LineIs(trimmed, "content-length:"u8) &&
+                       !LineIs(trimmed, "transfer-encoding:"u8) &&
+                       !LineIs(trimmed, "connection:"u8) &&
+                       !LineIs(trimmed, "keep-alive:"u8) &&
+                       (!stripContentEncoding || !LineIs(trimmed, "content-encoding:"u8));
+            if (keep)
+            {
+                ms.Write(trimmed);
+                ms.Write("\r\n"u8);
+            }
+        });
+        ms.Write("Transfer-Encoding: chunked\r\n"u8);
+        ms.Write(preserveKeepAlive ? "Connection: keep-alive\r\n\r\n"u8 : "Connection: close\r\n\r\n"u8);
+        return ms.ToArray();
+    }
+
+    /// <summary>
+    /// [R11-P0-04] Zero-allocation Magic-Byte media sniffer over the initial response payload bytes.
+    /// Detects JPEG, PNG, GIF, WebP, BMP, AVIF, SVG, MP4, and WebM even when served as
+    /// <c>application/octet-stream</c>, <c>text/plain</c>, or with a missing Content-Type header.
+    /// </summary>
+    public static SniffedMediaKind SniffMagicMediaKind(ReadOnlySpan<byte> payload)
+    {
+        if (payload.Length < 4)
+            return SniffedMediaKind.None;
+
+        // JPEG: FF D8 FF
+        if (payload[0] == 0xFF && payload[1] == 0xD8 && payload[2] == 0xFF)
+            return SniffedMediaKind.RasterImage;
+
+        // PNG: 89 50 4E 47 0D 0A 1A 0A
+        if (payload.Length >= 8 &&
+            payload[0] == 0x89 && payload[1] == 0x50 && payload[2] == 0x4E && payload[3] == 0x47 &&
+            payload[4] == 0x0D && payload[5] == 0x0A && payload[6] == 0x1A && payload[7] == 0x0A)
+            return SniffedMediaKind.RasterImage;
+
+        // GIF: GIF87a / GIF89a
+        if (payload.Length >= 6 &&
+            payload[0] == (byte)'G' && payload[1] == (byte)'I' && payload[2] == (byte)'F' &&
+            payload[3] == (byte)'8' && (payload[4] == (byte)'7' || payload[4] == (byte)'9') && payload[5] == (byte)'a')
+            return SniffedMediaKind.RasterImage;
+
+        // WebP: RIFF....WEBP
+        if (payload.Length >= 12 &&
+            payload[0] == (byte)'R' && payload[1] == (byte)'I' && payload[2] == (byte)'F' && payload[3] == (byte)'F' &&
+            payload[8] == (byte)'W' && payload[9] == (byte)'E' && payload[10] == (byte)'B' && payload[11] == (byte)'P')
+            return SniffedMediaKind.RasterImage;
+
+        // BMP: BM + plausible file size
+        if (payload.Length >= 14 && payload[0] == (byte)'B' && payload[1] == (byte)'M' && payload[6] == 0 && payload[7] == 0)
+            return SniffedMediaKind.RasterImage;
+
+        // ISO BMFF (AVIF / HEIC vs MP4): ....ftyp<brand>
+        if (payload.Length >= 12 &&
+            payload[4] == (byte)'f' && payload[5] == (byte)'t' && payload[6] == (byte)'y' && payload[7] == (byte)'p')
+        {
+            var brand = payload.Slice(8, 4);
+            if (EqualsIgnoreCase(brand, "avif"u8) || EqualsIgnoreCase(brand, "avis"u8) ||
+                EqualsIgnoreCase(brand, "mif1"u8) || EqualsIgnoreCase(brand, "heic"u8))
+                return SniffedMediaKind.RasterImage;
+            return SniffedMediaKind.Video;
+        }
+
+        // WebM / Matroska EBML header: 1A 45 DF A3
+        if (payload[0] == 0x1A && payload[1] == 0x45 && payload[2] == 0xDF && payload[3] == 0xA3)
+            return SniffedMediaKind.Video;
+
+        // SVG: skip leading UTF-8 BOM / ASCII whitespace, look for <svg or <?xml ... <svg
+        var trimmed = payload;
+        if (trimmed.Length >= 3 && trimmed[0] == 0xEF && trimmed[1] == 0xBB && trimmed[2] == 0xBF)
+            trimmed = trimmed[3..];
+        int ws = 0;
+        while (ws < trimmed.Length && (trimmed[ws] == (byte)' ' || trimmed[ws] == (byte)'\t' || trimmed[ws] == 13 || trimmed[ws] == 10))
+            ws++;
+        trimmed = trimmed[ws..];
+        if (StartsWithIgnoreCase(trimmed, "<svg"u8))
+            return SniffedMediaKind.Svg;
+        if (StartsWithIgnoreCase(trimmed, "<?xml"u8))
+        {
+            var probeWindow = trimmed[..Math.Min(trimmed.Length, 512)];
+            if (ContainsIgnoreCase(probeWindow, "<svg"u8))
+                return SniffedMediaKind.Svg;
+        }
+
+        return SniffedMediaKind.None;
+    }
+
+    /// <summary>
+    /// [R11-P0-01] Parses and strictly validates an explicit HTTP proxy <c>CONNECT authority HTTP/1.1</c> request.
+    /// Rejects malformed authority, invalid port, or smuggled Content-Length / Transfer-Encoding on CONNECT.
+    /// </summary>
+    public static bool TryParseConnectRequest(
+        ReadOnlySpan<byte> head,
+        out string targetHost,
+        out int targetPort,
+        out string? error)
+    {
+        targetHost = string.Empty;
+        targetPort = 0;
+        error = null;
+
+        var framing = ValidateRequestFraming(head);
+        if (framing.Kind == HttpFramingKind.Invalid)
+        {
+            error = framing.RejectionReason ?? "Malformed CONNECT headers.";
+            return false;
+        }
+        if (framing.Kind != HttpFramingKind.None)
+        {
+            error = "CONNECT request must not carry Content-Length or Transfer-Encoding.";
+            return false;
+        }
+
+        if (!TryGetRequestTarget(head, out var method, out var authority) ||
+            !string.Equals(method, "CONNECT", StringComparison.OrdinalIgnoreCase))
+        {
+            error = "Not a CONNECT request.";
+            return false;
+        }
+
+        if (!TrySplitHostPort(authority, defaultPort: -1, out targetHost, out targetPort) || targetPort <= 0)
+        {
+            error = "Invalid CONNECT authority host:port.";
+            return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>Splits host[:port] or [ipv6]:port safely.</summary>
+    public static bool TrySplitHostPort(string authority, int defaultPort, out string host, out int port)
+    {
+        host = string.Empty;
+        port = defaultPort;
+        if (string.IsNullOrWhiteSpace(authority))
+            return false;
+
+        var s = authority.Trim();
+        if (s.StartsWith('['))
+        {
+            int close = s.IndexOf(']');
+            if (close <= 1) return false;
+            host = s[1..close];
+            if (close + 1 < s.Length)
+            {
+                if (s[close + 1] != ':') return false;
+                if (!int.TryParse(s[(close + 2)..], out port) || port is <= 0 or > 65535)
+                    return false;
+            }
+            return host.Length > 0;
+        }
+
+        int colon = s.LastIndexOf(':');
+        if (colon > 0 && s.IndexOf(':') == colon)
+        {
+            host = s[..colon].TrimEnd('.');
+            if (!int.TryParse(s[(colon + 1)..], out port) || port is <= 0 or > 65535)
+                return false;
+            return host.Length > 0;
+        }
+
+        host = s.TrimEnd('.');
+        return host.Length > 0 && port is > 0 and <= 65535;
+    }
+
+    /// <summary>
+    /// [R11-P0-01] Detects explicit-proxy plain HTTP absolute-form requests (<c>GET http://host/path HTTP/1.1</c>)
+    /// and rewrites the start-line to RFC 9112 origin-form (<c>GET /path HTTP/1.1</c>).
+    /// </summary>
+    public static bool TryRewriteAbsoluteFormRequest(
+        ReadOnlySpan<byte> reqHead,
+        out byte[] rewrittenHead,
+        out string targetHost,
+        out int targetPort)
+    {
+        rewrittenHead = Array.Empty<byte>();
+        targetHost = string.Empty;
+        targetPort = 80;
+
+        var eol = reqHead.IndexOf((byte)'\n');
+        if (eol <= 0) return false;
+        var firstLine = TrimCrLf(reqHead[..eol]);
+        var sp1 = firstLine.IndexOf((byte)' ');
+        if (sp1 <= 0) return false;
+        var rest = firstLine[(sp1 + 1)..];
+        var sp2 = rest.IndexOf((byte)' ');
+        if (sp2 <= 0) return false;
+
+        var targetSpan = rest[..sp2];
+        if (!StartsWithIgnoreCase(targetSpan, "http://"u8))
+            return false;
+
+        var uriText = Encoding.ASCII.GetString(targetSpan);
+        if (!Uri.TryCreate(uriText, UriKind.Absolute, out var uri) ||
+            !string.Equals(uri.Scheme, "http", StringComparison.OrdinalIgnoreCase) ||
+            string.IsNullOrWhiteSpace(uri.Host))
+            return false;
+
+        targetHost = uri.IdnHost;
+        targetPort = uri.Port is > 0 and <= 65535 ? uri.Port : 80;
+        var originTarget = string.IsNullOrEmpty(uri.PathAndQuery) ? "/" : uri.PathAndQuery;
+
+        using var ms = new MemoryStream(reqHead.Length);
+        ms.Write(firstLine[..sp1]);
+        ms.Write(" "u8);
+        ms.Write(Encoding.ASCII.GetBytes(originTarget));
+        ms.Write(rest[sp2..]); // " HTTP/1.1"
+        ms.Write("\r\n"u8);
+        ms.Write(reqHead[(eol + 1)..]);
+        rewrittenHead = ms.ToArray();
+        return true;
+    }
+
+    /// <summary>True when an HTTP request is a DNS-over-HTTPS (DoH) query (/dns-query or application/dns-message).</summary>
+    public static bool IsDohRequest(ReadOnlySpan<byte> reqHead, string requestTarget)
+    {
+        if (!string.IsNullOrEmpty(requestTarget) &&
+            requestTarget.Contains("/dns-query", StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        bool isDoh = false;
+        ForEachHeaderField(reqHead, "content-type"u8, val =>
+        {
+            var mt = ExtractMediaType(val);
+            if (EqualsIgnoreCase(mt, "application/dns-message"u8) ||
+                EqualsIgnoreCase(mt, "application/dns-json"u8))
+                isDoh = true;
+        });
+        if (isDoh) return true;
+
+        ForEachHeaderField(reqHead, "accept"u8, val =>
+        {
+            if (ContainsIgnoreCase(val, "application/dns-message"u8) ||
+                ContainsIgnoreCase(val, "application/dns-json"u8))
+                isDoh = true;
+        });
+        return isDoh;
+    }
+
+    /// <summary>True when response has missing or generic octet-stream/text-plain Content-Type eligible for magic-byte sniffing.</summary>
+    public static bool ShouldSniffResponseBodyMagicBytes(ReadOnlySpan<byte> headPart)
+    {
+        bool hasAnyCt = false;
+        bool isGeneric = false;
+        ForEachHeaderField(headPart, "content-type"u8, val =>
+        {
+            hasAnyCt = true;
+            var mt = ExtractMediaType(val);
+            if (EqualsIgnoreCase(mt, "application/octet-stream"u8) ||
+                EqualsIgnoreCase(mt, "binary/octet-stream"u8) ||
+                EqualsIgnoreCase(mt, "text/plain"u8) ||
+                mt.IsEmpty)
+            {
+                isGeneric = true;
+            }
+        });
+        return !hasAnyCt || isGeneric;
+    }
+
+    /// <summary>Passthrough response headers verbatim (non-inspected bodies).</summary>
+    public static byte[] CopyHead(ReadOnlySpan<byte> headPart)
+    {
+        var final = new byte[headPart.Length];
+        headPart.CopyTo(final);
+        return final;
+    }
+}
+
+/// <summary>
+/// Incremental Transfer-Encoding: chunked DECODER (strict state machine).
+/// Feed raw upstream bytes; decoded payload emitted via callback slices.
+/// Callback runs synchronously - copy out if retaining. Done = terminal
+/// zero-size chunk consumed including any trailer section.
+/// Hardened with checked arithmetic, max chunk size cap (16 MB), chunk-extension
+/// cap (4 KB), strict CR->LF validation, and bounded streaming accumulator flushing (64 KB).
+/// </summary>
+internal sealed class ChunkedDecoder
+{
+    public const long MaxChunkSize = 16L * 1024 * 1024; // 16 MB per chunk cap
+    public const int MaxAccBufferSize = 64 * 1024;      // 64 KB bounded streaming buffer
+    public const int MaxSizeExtBytes = 4 * 1024;        // 4 KB chunk-extension cap (DoS guard)
+    public const int MaxTrailerBytes = 16 * 1024;       // 16 KB trailer cap
+    private const int MaxSizeHexDigits = 8;             // up to 0xFFFFFFFF, further capped by MaxChunkSize
+
+    private enum Phase { Size, SizeExt, SizeCr, Data, DataCr, DataLf, Trailer }
+    private Phase _phase = Phase.Size;
+    private long _remaining;
+    private int _sizeDigits;
+    private int _sizeExtBytes;
+    private int _trailerBytes;
+    private byte[] _acc = new byte[4096];
+    private int _accLen;
+    private readonly byte[] _win = new byte[4];
+    private int _winLen;
+
+    public bool Done { get; private set; }
+
+    public bool Feed(ReadOnlySpan<byte> data, SpanEmit emit)
+        => Feed(data, emit, out _);
+
+    /// <summary>
+    /// Feeds raw chunked wire bytes and reports exact <paramref name="bytesConsumed"/> up to and including
+    /// the terminal 0-chunk trailer so callers never forward trailing smuggled bytes (MITM-01).
+    /// </summary>
+    public bool Feed(ReadOnlySpan<byte> data, SpanEmit emit, out int bytesConsumed)
+    {
+        bytesConsumed = 0;
+        for (int idx = 0; idx < data.Length; idx++)
+        {
+            if (Done) break;
+            var b = data[idx];
+            bytesConsumed = idx + 1;
+            switch (_phase)
+            {
+                case Phase.Size:
+                    if (b == 13)
+                    {
+                        if (_sizeDigits == 0)
+                            throw new InvalidDataException("Malformed chunked framing: empty chunk size.");
+                        _phase = Phase.SizeCr;
+                    }
+                    else if (b == (byte)';' || b == (byte)' ' || b == (byte)'\t')
+                    {
+                        if (_sizeDigits == 0)
+                            throw new InvalidDataException("Malformed chunked framing: missing chunk size digits.");
+                        _sizeExtBytes = 1;
+                        _phase = Phase.SizeExt;
+                    }
+                    else if (TryHexValue(b, out var hex))
+                    {
+                        if (++_sizeDigits > MaxSizeHexDigits)
+                            throw new InvalidDataException("Malformed chunked framing: chunk size hex length exceeded.");
+                        try
+                        {
+                            _remaining = checked(_remaining * 16L + hex);
+                        }
+                        catch (OverflowException ex)
+                        {
+                            throw new InvalidDataException("Malformed chunked framing: chunk size integer overflow.", ex);
+                        }
+                        if (_remaining > MaxChunkSize)
+                            throw new InvalidDataException($"Chunk size {_remaining} exceeds maximum cap ({MaxChunkSize} bytes).");
+                    }
+                    else
+                    {
+                        throw new InvalidDataException($"Malformed chunked framing: unexpected byte 0x{b:X2} in chunk size.");
+                    }
+                    break;
+
+                case Phase.SizeExt:
+                    if (b == 13)
+                    {
+                        _phase = Phase.SizeCr;
+                    }
+                    else if (b == 10)
+                    {
+                        throw new InvalidDataException("Malformed chunked framing: bare LF in chunk extension.");
+                    }
+                    else if (++_sizeExtBytes > MaxSizeExtBytes)
+                    {
+                        throw new InvalidDataException("Malformed chunked framing: chunk extension exceeded maximum cap.");
+                    }
+                    break;
+
+                case Phase.SizeCr:
+                    if (b != 10)
+                        throw new InvalidDataException($"Malformed chunked framing: expected LF after CR in chunk size line, got 0x{b:X2}.");
+
+                    if (_remaining == 0)
+                    {
+                        _phase = Phase.Trailer;
+                        _trailerBytes = 0;
+                        // The zero-line CRLF is the FIRST CRLF of the trailer
+                        // terminator - pre-seed so a bare final CRLF closes.
+                        _win[0] = 13; _win[1] = 10; _winLen = 2;
+                    }
+                    else
+                    {
+                        _phase = Phase.Data;
+                    }
+                    break;
+
+                case Phase.Data:
+                    Append(b, emit);
+                    if (--_remaining == 0) _phase = Phase.DataCr;
+                    break;
+
+                case Phase.DataCr:
+                    if (b != 13)
+                        throw new InvalidDataException($"Malformed chunked framing: expected CR after chunk data, got 0x{b:X2}.");
+                    _phase = Phase.DataLf;
+                    break;
+
+                case Phase.DataLf:
+                    if (b != 10)
+                        throw new InvalidDataException($"Malformed chunked framing: expected LF after CR, got 0x{b:X2}.");
+                    Flush(emit);
+                    _phase = Phase.Size;
+                    _remaining = 0;
+                    _sizeDigits = 0;
+                    _sizeExtBytes = 0;
+                    break;
+
+                case Phase.Trailer:
+                    if (++_trailerBytes > MaxTrailerBytes)
+                        throw new InvalidDataException("Malformed chunked framing: trailer section exceeded maximum cap.");
+                    Shift(b);
+                    if (_winLen == 4 && _win[0] == 13 && _win[1] == 10 && _win[2] == 13 && _win[3] == 10)
+                        Done = true;
+                    break;
+            }
+        }
+        Flush(emit);
+        return Done;
+    }
+
+    private static bool TryHexValue(byte b, out int value)
+    {
+        if (b is >= (byte)'0' and <= (byte)'9') { value = b - (byte)'0'; return true; }
+        if (b is >= (byte)'a' and <= (byte)'f') { value = b - (byte)'a' + 10; return true; }
+        if (b is >= (byte)'A' and <= (byte)'F') { value = b - (byte)'A' + 10; return true; }
+        value = 0;
+        return false;
+    }
+
+    private void Shift(byte b)
+    {
+        if (_winLen < 4) _win[_winLen++] = b;
+        else { _win[0] = _win[1]; _win[1] = _win[2]; _win[2] = _win[3]; _win[3] = b; }
+    }
+
+    private void Append(byte b, SpanEmit emit)
+    {
+        if (_accLen >= MaxAccBufferSize)
+            Flush(emit);
+        Ensure(_accLen + 1);
+        _acc[_accLen++] = b;
+    }
+
+    private void Ensure(int needed)
+    {
+        if (needed <= _acc.Length) return;
+        var nextSize = Math.Min(MaxAccBufferSize, Math.Max(_acc.Length * 2, needed));
+        var bigger = new byte[nextSize];
+        Array.Copy(_acc, bigger, _accLen);
+        _acc = bigger;
+    }
+
+    private void Flush(SpanEmit emit)
+    {
+        if (_accLen == 0) return;
+        emit(_acc.AsSpan(0, _accLen));
+        _accLen = 0;
+    }
+}
+
+/// <summary>
+/// PER-RESPONSE HTML BODY INSPECTOR - wires the inspection engines into the
+/// proxy data path (Magen 2.1 QA-Verified):
+/// • Stateful Encoding.UTF8.GetDecoder() preserves split multi-byte UTF-8 (Hebrew) across chunks.
+/// • TextScoringEngine.CountFlaggedWordsStreaming tracks boundary-straddling terms accurately.
+/// • PageDensityPoints receives raw bytes and returns basePts + densityBonus (no double-counting).
+/// • StreamingRewriter performs surgical suppression when targets exist.
+/// • Enforces BlockConnection (Tripped) and flags GrayEscalation cleanly.
+/// </summary>
+internal sealed class HtmlBodyInspector
+{
+    private readonly TextScoringEngine _scoring;
+    private readonly StreamingRewriter _rewriter;
+    private readonly bool _headless;
+    private readonly Decoder _utf8Decoder = Encoding.UTF8.GetDecoder();
+    private string _carry = string.Empty;
+    private readonly HashSet<int> _seenPatterns = new();
+    private long _bytesSeen;
+    private int _hits;
+
+    public HtmlBodyInspector(TextScoringEngine scoring, StreamingRewriter rewriter,
+        bool headless = false)
+    {
+        _scoring = scoring;
+        _rewriter = rewriter;
+        _headless = headless;
+    }
+
+    /// <summary>True once the intensity verdict demands fail-closed blocking.</summary>
+    public bool Tripped { get; private set; }
+
+    /// <summary>True when accumulated score enters the gray band for L4/pipeline escalation.</summary>
+    public bool GrayEscalated { get; private set; }
+
+    /// <summary>Most recent evaluated probability from TextScoringEngine.Decide.</summary>
+    public double LastProbability { get; private set; }
+
+    public long BytesSeen => _bytesSeen;
+    public int TotalHits => _hits;
+
+    /// <summary>Processes one decoded UTF-8 body chunk; returns possibly-rewritten bytes.</summary>
+    public byte[] ProcessChunk(ReadOnlySpan<byte> utf8Chunk)
+    {
+        if (utf8Chunk.IsEmpty)
+            return Array.Empty<byte>();
+
+        _bytesSeen += utf8Chunk.Length;
+
+        // Stateful UTF-8 decode: preserves multi-byte Hebrew sequences split across TCP/chunk boundaries.
+        var maxChars = _utf8Decoder.GetCharCount(utf8Chunk, flush: false);
+        string text;
+        if (maxChars > 0)
+        {
+            var chars = ArrayPool<char>.Shared.Rent(maxChars);
+            try
+            {
+                var written = _utf8Decoder.GetChars(utf8Chunk, chars, flush: false);
+                text = written > 0 ? new string(chars, 0, written) : string.Empty;
+            }
+            finally
+            {
+                ArrayPool<char>.Shared.Return(chars);
+            }
+        }
+        else
+        {
+            text = string.Empty;
+        }
+
+        // BUG-10 fix: pass persistent _seenPatterns so repeated words across TCP chunks are counted once.
+        if (text.Length > 0)
+            _hits += _scoring.CountFlaggedWordsStreaming(text, ref _carry, _seenPatterns);
+
+        // MITM-16: Never call EvaluateVerdict(isFinal: true) mid-stream when a multi-byte UTF-8 sequence splits across chunks.
+        EvaluateVerdict(isFinal: false);
+
+        if (_rewriter.HasTargets && !Tripped)
+            return text.Length > 0 ? Encoding.UTF8.GetBytes(_rewriter.ProcessChunk(text)) : Array.Empty<byte>();
+
+        return utf8Chunk.ToArray();
+    }
+
+    /// <summary>Flushes any buffered partial UTF-8 bytes and pending rewriter tags at EOF.</summary>
+    public byte[] Flush()
+    {
+        var maxChars = _utf8Decoder.GetCharCount(ReadOnlySpan<byte>.Empty, flush: true);
+        var tailText = string.Empty;
+        if (maxChars > 0)
+        {
+            var chars = ArrayPool<char>.Shared.Rent(maxChars);
+            try
+            {
+                var written = _utf8Decoder.GetChars(ReadOnlySpan<byte>.Empty, chars, flush: true);
+                if (written > 0)
+                {
+                    tailText = new string(chars, 0, written);
+                    _hits += _scoring.CountFlaggedWordsStreaming(tailText, ref _carry, _seenPatterns);
+                }
+            }
+            finally
+            {
+                ArrayPool<char>.Shared.Return(chars);
+            }
+            EvaluateVerdict(isFinal: true);
+        }
+
+        if (maxChars == 0 && !Tripped) EvaluateVerdict(isFinal: true);
+
+        if (_rewriter.HasTargets && !Tripped)
+        {
+            var rewritten = (tailText.Length > 0 ? _rewriter.ProcessChunk(tailText) : string.Empty)
+                            + _rewriter.Flush();
+            return rewritten.Length > 0 ? Encoding.UTF8.GetBytes(rewritten) : Array.Empty<byte>();
+        }
+
+        return Array.Empty<byte>();
+    }
+
+    private void EvaluateVerdict(bool isFinal = false)
+    {
+        if (Tripped || _bytesSeen == 0) return;
+
+        // BUG-10 fix: require >= 8 KB or EOF before applying +50 density bonus to avoid premature
+        // false-positive 403 on small initial TCP segments of clean long articles.
+        var rawBytes = (int)Math.Min(int.MaxValue, _bytesSeen);
+        var totalPts = _scoring.PageDensityPoints(_hits, rawBytes, allowDensityBonus: isFinal || _bytesSeen >= 8192);
+        var decision = _scoring.Decide(totalPts, _headless);
+        LastProbability = decision.Probability;
+
+        if (decision.Directive == ActionDirective.BlockConnection)
+        {
+            Tripped = true; // fail-closed enforcement
+            GrayEscalated = false;
+        }
+        else if (decision.Gray == GrayBand.Yes || decision.Directive is null)
+        {
+            GrayEscalated = true; // signal proxy to escalate cleanly to pipeline/L4
+        }
+    }
+}
+
+/// <summary>Minimal local block / rejection pages served when a verdict trips or framing fails.</summary>
+internal static class BlockPage
+{
+    public static byte[] Render(string host)
+    {
+        const string fmt =
+            "HTTP/1.1 403 Forbidden\r\nContent-Type: text/html; charset=utf-8\r\n" +
+            "Connection: close\r\n\r\n" +
+            "<html><body><h1>403 - Blocked</h1>" +
+            "<p>This page was blocked by Magen filtering (host: {HOST}).</p></body></html>";
+        return Encoding.UTF8.GetBytes(fmt.Replace("{HOST}",
+            System.Net.WebUtility.HtmlEncode(host)));
+    }
+
+    public static byte[] RenderImageBlock()
+    {
+        const string resp =
+            "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\n" +
+            "Content-Length: 23\r\nConnection: close\r\n\r\n" +
+            "Image blocked by Magen.";
+        return Encoding.ASCII.GetBytes(resp);
+    }
+
+    public static byte[] RenderBadRequest()
+    {
+        const string resp =
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\n" +
+            "Content-Length: 12\r\nConnection: close\r\n\r\n" +
+            "Bad Request.";
+        return Encoding.ASCII.GetBytes(resp);
+    }
+
+    public static byte[] RenderForbidden(string reason)
+    {
+        var body = string.IsNullOrWhiteSpace(reason) ? "Forbidden by Magen." : reason;
+        var bodyBytes = Encoding.UTF8.GetBytes(body);
+        var head = $"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {bodyBytes.Length}\r\nConnection: close\r\n\r\n";
+        var headBytes = Encoding.ASCII.GetBytes(head);
+        var combined = new byte[headBytes.Length + bodyBytes.Length];
+        Buffer.BlockCopy(headBytes, 0, combined, 0, headBytes.Length);
+        Buffer.BlockCopy(bodyBytes, 0, combined, headBytes.Length, bodyBytes.Length);
+        return combined;
+    }
+
+    public static byte[] RenderConnectEstablished()
+        => "HTTP/1.1 200 Connection Established\r\n\r\n"u8.ToArray();
+}

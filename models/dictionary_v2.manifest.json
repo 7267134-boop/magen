@@ -1,0 +1,16 @@
+{
+  "format": "MDIC v2",
+  "output": "models/dictionary_v2.mdic",
+  "bytes": 5890,
+  "sha256": "1e906206bfe1b372a0bb6a8f3bb9f4ca4a1ae0d1f4fc23c768c432dd33b5c532",
+  "signed_ed25519": true,
+  "obfuscated_sha256_ctr": true,
+  "total_entries": 381,
+  "severity_counts": {
+    "0_safe_allowlist": 121,
+    "1_mild": 27,
+    "2_moderate": 89,
+    "3_severe_explicit": 144
+  },
+  "public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAkVTPe7YOqjh/lACbCeefvIO2PztYN+2cEvPDSoh5kss=\n-----END PUBLIC KEY-----"
+}

@@ -1,0 +1,71 @@
+{
+  "schema_version": "1.0.0",
+  "ruling_id": "SCR-20261129-01",
+  "created_at": "2026-11-29T15:22:00+02:00",
+  "canonical_trunk": {
+    "name": "Magen-3.2-Unified-Production",
+    "folder_id": "1Kl6KQscOCl-CdLZ63x637hiZacgxRhFc",
+    "parent_magen_folder_id": "1ukFHwpE_30ffW4qGW7fFeHuxhzAy0LQ4",
+    "base_archive_source_id": "1arcmtfdammUJw4EctVYYU0JWa2-3su5A",
+    "base_archive_name": "Magen-2.6.2-HARDENED-QA-AUDITED-AND-DOCUMENTED-REPO.zip"
+  },
+  "global_skills_folders": {
+    "my_drive_root": {
+      "folder_id": "1b1GgOTp5cIjhEkZpMJq74Lf3vHVzIiox",
+      "skills": {
+        "shabbat-council-deliberation": {
+          "folder_id": "1a-qNZOoFoKkZY0RnP4r9ijHchDg1gPf4",
+          "skill_md_id": "1shbz6pwqtzpR6oNhO_8TPwEnx2cmtjZiOqK09L9z17U"
+        },
+        "seam-first-zero-stub-qa": {
+          "folder_id": "1FMgKtfT1xVZwfqEaAIeIJAzRV1OeRWoE",
+          "skill_md_id": "1I5asSJRwxABXQuM5yFvPZTmUGp5y6niYe5vl19e0ljQ"
+        },
+        "drive-canonical-trunk-governance": {
+          "folder_id": "1rt_p887E0Z6ijGg-5yiHbbdhFvLBxtWn",
+          "skill_md_id": "1v9M7xUzCCPNriZi7FkJUxI8KkN9IKjUJucjrn2a-224"
+        }
+      }
+    },
+    "magen_root": {
+      "folder_id": "15u-ZpRhWYhmqK9uHBgl7KJwnagGyjOLl",
+      "skills": {
+        "shabbat-council-deliberation": {
+          "folder_id": "1qBjv4KfJDDowZUmZ-c11XFJ-E3rbT9tN",
+          "skill_md_id": "1pBNi_GxS8eNWT48bulnYFMfYK3btdMvOfEsFSGI2mXo"
+        },
+        "seam-first-zero-stub-qa": {
+          "folder_id": "1XacAkZuxLwEvRqNcmYDrFjZ0H9ckX_JW",
+          "skill_md_id": "1-PvdP1IHRm1-WsuhBMMc8yXP3zQdSPUhw9NnFJFaQZY"
+        },
+        "drive-canonical-trunk-governance": {
+          "folder_id": "1PZYF1OOmSFQqqpDCAm2UYZh_gFh9vzia",
+          "skill_md_id": "1F7G3aV94t88s8NgVimmN70Nf8iUB-iHLsFCSGWTaDTU"
+        }
+      }
+    }
+  },
+  "trunk_files_and_folders": {
+    "FILE-OWNERSHIP-MANIFEST.md": "1qKYDoiwclOdkWd_ZxrfvSe1bqwuDiN1FDkx3eo81cas",
+    ".agent": "10TmGaN8Nm-7U24ttkSIZPhOatzBsb6f7",
+    ".agent/skills": "1rI-yenD_Sp4WkdTAQqDA5BRoR7jMEh3O",
+    ".agent/skills/shabbat-council-deliberation/SKILL.md": "199LzNdRzRy_fMIPrnQQjBM8LgKc8FhHzdWYUiebSSB8",
+    ".agent/skills/seam-first-zero-stub-qa/SKILL.md": "12pJOppZBbnzJEd4iC1oS440k2OJ_pbeel5cmOTziIrM",
+    ".agent/skills/drive-canonical-trunk-governance/SKILL.md": "1smoMupLsKBQZbhYT5z59_jzOYYYhzBBEdnz0-SUyJvA",
+    "docs": "1sU0qgFQrI5d2YRq1weVrRz6i6X_QSW1r",
+    "docs/IRON-DOCUMENTATION-RULE.md": "1X2mzxIn0oWzBwHgtOEAZ9MNKc8_uZDb8WFcRA-Csouo",
+    "docs/adr": "1F_WNUr9s644TJeZ1pjULhk3RxWDtd7AD",
+    "docs/adr/SCR-20261129-01-Governance-Iron-Rules-And-Unified-Trunk.md": "1RtxFaTozG7N9dpqQ4ViG5l1ZSAwYg1dC4UHMjLdSXgI",
+    "docs/changelog": "132dNoyW3wccdBgEx0t5SwoE4tmwDN1TY",
+    "docs/changelog/task-01.md": "1Wrj0L64OBP9dXmcbvPlyk6j2DPKthGUyPnTRNkMqHDY",
+    "tests": "1t1oADIdQQkD8FLa6r_mgh7F8kSWOKAkZ",
+    "tests/Magen.Tests": "1sepVoSmNDeGruIXrQA7F1KoXwXT2OiHI"
+  },
+  "governance_rules": {
+    "single_canonical_trunk": true,
+    "historical_folders_read_only": true,
+    "forbid_duplicate_branch_folders": true,
+    "require_update_by_file_id": true,
+    "ownership_manifest": "FILE-OWNERSHIP-MANIFEST.md"
+  }
+}

@@ -1,0 +1,81 @@
+{
+  "schema": "magen-production-manifest/3.2",
+  "release": "Magen 3.2 Unified Production FINAL (Round 2 Hardened + Lab 10 Control-Plane Refinements REF-01..03)",
+  "dateUtc": "2026-11-30T20:39:00Z",
+  "folderPolicy": "01-Production-Final-Release (STRICT PRODUCTION-ONLY: zero docs, zero READMEs, zero tests, zero training/scaffolding, zero starter/v2 models)",
+  "totalProductionFiles": 175,
+  "packages": [
+    {
+      "fileName": "Magen-3.2-Production-Code-And-Config.zip",
+      "fileCount": 158,
+      "sizeBytes": 627758,
+      "sha256": "a6d28a3f7d231a7fe0be5cf387bc05c73adab01243505c04c6c602e3031ac83a"
+    },
+    {
+      "fileName": "Magen-3.2-Production-AI-Models-Signed.zip",
+      "fileCount": 13,
+      "sizeBytes": 4144303,
+      "sha256": "c4c89b60eda74b09d61f790ead359b6483e7ce08ca1a4020c33ceacb3fcee31a",
+      "externalLargeModels": [
+        {
+          "fileName": "text_dictabert_int8.onnx",
+          "sizeBytes": 165346425,
+          "sha256": "0eeb90693c9e7d0719e60a35ae6e2a9fe51b38d06618c0110ecb18592e9bd85f",
+          "ed25519SigIncluded": "src/Magen.AI.Worker/models/text_dictabert_int8.onnx.sig",
+          "reassembleScript": "src/Magen.AI.Worker/models/reassemble_model.ps1",
+          "driveSourceFolderId": "1g2h59F4CZhCDaZhia3RMqx05B9l3Irrh"
+        }
+      ]
+    },
+    {
+      "fileName": "Magen-3.2-Production-DNS-793K-Signed.zip",
+      "fileCount": 4,
+      "sizeBytes": 4810483,
+      "sha256": "144cfe1f44e8daf3311231147dcceb91b08c530d8c5c08ed1250a8d5c0009f0d"
+    }
+  ],
+  "fullSourceArchiveIn02": {
+    "fileName": "Magen-3.2-Unified-Full-Source-With-Tests-Tools-Training.zip",
+    "fileCount": 264,
+    "sizeBytes": 10085709,
+    "sha256": "3e612e96f85f395b7e138108bca65c1d6ba7645f406d9f9c4483ebd800dbc53a"
+  },
+  "mergedDivisions": [
+    "Task-01-Base-Repo-And-Governance",
+    "Division-01-Core-Shared-Bayesian-Watchdog",
+    "Division-02-Network-L0-WFP-MitmProxy-CA-SNI",
+    "Division-03-FastPath-EncryptedCache-DNS-793K",
+    "Division-04-L2-DOM-CSP-Unicode-MDIC-v2",
+    "Division-05-L3-Pixel-pHash-Video-MMF-AppContainer",
+    "Division-06-L4-AI-Worker-Vision-7Tier-Calibration-Ed25519",
+    "Division-07-LoopbackAuth-RecoveryPortal-MAGEN-R2-7TierUI-Installers",
+    "Round2-Fix01-L4-IPC-RingProtocolV2-And-Models",
+    "Round2-Fix02-CSP-Nonce-MediaFoundation-Video-And-pHash-MIH",
+    "Round2-Fix03-RSA-OAEP-BigInt-CodeGs-And-Hardened-Installers",
+    "Round2-Fix04-Complete-16-Hebrew-Engineering-Guides-And-Skills",
+    "Round2-Fix05-Canonical-Trunk-Unification-DotNet10-Build-And-Test-Gate",
+    "Lab10-ControlPlane-Hardening-REF01-REF02-REF03"
+  ],
+  "pendingExternalIntegration": [],
+  "buildAndTestGate": {
+    "sdkVersion": "10.0.404",
+    "command": "dotnet build src/Magen.sln -c Release -p:Platform=x64",
+    "projectsBuilt": 9,
+    "errors": 0,
+    "warnings": 0,
+    "xunitTotal": 469,
+    "managedPassed": 456,
+    "managedFailed": 0,
+    "architectureTestsPassed": "28/28 (Rule0..Rule12 + Div7 Rules 6..8)",
+    "windowsNativeOnlySkippedOnLinuxHost": 13
+  },
+  "staticQaChecks": {
+    "markdownClutter": 0,
+    "pycacheClutter": 0,
+    "fill128SilentStubs": 0,
+    "starterModelsRemoved": true,
+    "legacyV2ModelsRemoved": true,
+    "legacyDns341kRemoved": true,
+    "shabbatCouncilConsensus": "5/5 (100% Unanimous)"
+  }
+}

@@ -1,0 +1,104 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-labelledby="magenShieldTitle magenShieldDesc">
+  <title id="magenShieldTitle">Magen 2.1 Security Shield</title>
+  <desc id="magenShieldDesc">Official Magen 2.1 cybersecurity emblem featuring a layered cobalt and deep slate shield with an emerald Fail-Closed core.</desc>
+  <defs>
+    <linearGradient id="magenRimGrad" x1="16" y1="8" x2="112" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#60A5FA"/>
+      <stop offset="50%" stop-color="#3B82F6"/>
+      <stop offset="100%" stop-color="#1D4ED8"/>
+    </linearGradient>
+    <linearGradient id="magenBodyGrad" x1="64" y1="12" x2="64" y2="116" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E293B"/>
+      <stop offset="55%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#0B1120"/>
+    </linearGradient>
+    <linearGradient id="magenInnerGlow" x1="64" y1="22" x2="64" y2="104" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3B82F6" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#10B981" stop-opacity="0.06"/>
+    </linearGradient>
+    <linearGradient id="magenEmeraldGrad" x1="44" y1="42" x2="84" y2="86" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34D399"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+    <filter id="magenSoftGlow" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="2.5" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- Outer Precision Shield Silhouette -->
+  <path
+    d="M64 8 L110 24 C112.2 24.8 113.6 26.8 113.6 29.1 V60.5 C113.6 89.2 93.4 111.8 66.2 120.4 C64.8 120.8 63.2 120.8 61.8 120.4 C34.6 111.8 14.4 89.2 14.4 60.5 V29.1 C14.4 26.8 15.8 24.8 18 24 Z"
+    fill="url(#magenBodyGrad)"
+    stroke="url(#magenRimGrad)"
+    stroke-width="4"
+    stroke-linejoin="round"
+  />
+
+  <!-- Inner Tactical Bevel -->
+  <path
+    d="M64 17.5 L103 31.2 V60.5 C103 84.1 86.4 103 64 110.6 C41.6 103 25 84.1 25 60.5 V31.2 Z"
+    fill="url(#magenInnerGlow)"
+    stroke="#60A5FA"
+    stroke-opacity="0.32"
+    stroke-width="1.5"
+    stroke-linejoin="round"
+  />
+
+  <!-- Subtle Split Facet Highlight (Left-Right Symmetry) -->
+  <path
+    d="M64 17.5 L103 31.2 V60.5 C103 84.1 86.4 103 64 110.6 Z"
+    fill="#3B82F6"
+    fill-opacity="0.07"
+  />
+
+  <!-- Geometric Defense Chevron / Circuit Frame -->
+  <path
+    d="M40 44 L64 34 L88 44 V62 C88 76.5 77.6 88.5 64 93.8 C50.4 88.5 40 76.5 40 62 Z"
+    fill="none"
+    stroke="#3B82F6"
+    stroke-opacity="0.48"
+    stroke-width="1.6"
+    stroke-linejoin="round"
+  />
+
+  <!-- Fail-Closed Lock & Verified Check Core -->
+  <g filter="url(#magenSoftGlow)">
+    <!-- Lock Shackle -->
+    <path
+      d="M54 58 V51.5 C54 46 58.5 41.5 64 41.5 C69.5 41.5 74 46 74 51.5 V58"
+      fill="none"
+      stroke="#93C5FD"
+      stroke-width="4"
+      stroke-linecap="round"
+    />
+    <!-- Lock Body -->
+    <rect
+      x="47"
+      y="57"
+      width="34"
+      height="26"
+      rx="6"
+      fill="#0F172A"
+      stroke="url(#magenEmeraldGrad)"
+      stroke-width="3"
+    />
+    <!-- Verified Core Checkmark -->
+    <path
+      d="M56.5 70 L61.8 75.2 L72 64.8"
+      fill="none"
+      stroke="url(#magenEmeraldGrad)"
+      stroke-width="3.6"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    />
+  </g>
+
+  <!-- Top Telemetry Accent Dots -->
+  <circle cx="64" cy="24" r="2.2" fill="#60A5FA"/>
+  <circle cx="54" cy="27.5" r="1.4" fill="#3B82F6" fill-opacity="0.65"/>
+  <circle cx="74" cy="27.5" r="1.4" fill="#3B82F6" fill-opacity="0.65"/>
+</svg>

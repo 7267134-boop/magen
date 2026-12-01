@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>Magen.Core</RootNamespace>
+    <AssemblyTitle>Magen Content Protection Core Service</AssemblyTitle>
+    <OutputType>Exe</OutputType>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Magen.Shared\Magen.Shared.csproj" />
+    <ProjectReference Include="..\Magen.Interception\Magen.Interception.csproj" />
+    <ProjectReference Include="..\Magen.FastPath\Magen.FastPath.csproj" />
+    <ProjectReference Include="..\Magen.Inspect\Magen.Inspect.csproj" />
+    <ProjectReference Include="..\Magen.AI\Magen.AI.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Magen.Tests" />
+    <InternalsVisibleTo Include="Magen.Watchdog" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="10.0.0" />
+    <PackageReference Include="Microsoft.Extensions.Hosting" Version="10.0.0" />
+    <PackageReference Include="Microsoft.Extensions.Hosting.WindowsServices" Version="10.0.0" />
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="10.0.0" />
+    <PackageReference Include="System.ServiceProcess.ServiceController" Version="10.0.0" />
+    <PackageReference Include="MessagePack" Version="3.1.12" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="appsettings.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

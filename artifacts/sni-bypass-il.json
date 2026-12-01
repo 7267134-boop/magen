@@ -1,0 +1,76 @@
+{
+  "$schema_note": "MAGEN 3.2 ISRAEL SNI BYPASS ALLOWLIST (schema: magen-sni-bypass/2 — tightened against shared-CDN /24 spoofing [R12-P1-01])",
+  "schemaVersion": 2,
+  "region": "IL",
+  "purpose": "Strictly scoped TLS MITM bypass ONLY for certificate-pinned Israeli banking/payment apps, regulated HMO/hospital portals, and explicit authenticated government login portals. Broad CDN-shared wildcards (*.muni.il, unrestricted *.gov.il) are intentionally excluded and require exact /32 or /128 IP verification.",
+  "policy": {
+    "matchMode": "suffix_or_exact",
+    "caseInsensitive": true,
+    "allowSubdomains": true,
+    "exactIpMatchRequired": true,
+    "logBypassDecision": true
+  },
+  "categories": [
+    {
+      "id": "il.government_auth_and_regulated",
+      "description": "Explicit authenticated Israeli government portals (narrowed from broad gov.il / muni.il wildcards)",
+      "domains": [
+        "login.gov.il",
+        "my.gov.il",
+        "forms.gov.il",
+        "taxes.gov.il",
+        "btl.gov.il",
+        "court.gov.il",
+        "health.gov.il"
+      ]
+    },
+    {
+      "id": "il.banking_and_finance",
+      "description": "Israeli retail/digital banks, credit card issuers, clearing houses, and Bank of Israel",
+      "domains": [
+        "boi.org.il",
+        "leumi.co.il",
+        "bankleumi.co.il",
+        "bankhapoalim.co.il",
+        "poalim.co.il",
+        "bitpay.co.il",
+        "discountbank.co.il",
+        "telebank.co.il",
+        "payboxapp.com",
+        "mizrahi-tefahot.co.il",
+        "fibi.co.il",
+        "bankotsar.co.il",
+        "bankmassad.co.il",
+        "u-bank.co.il",
+        "bank-yahav.co.il",
+        "bankjerusalem.co.il",
+        "mercantile.co.il",
+        "onezerobank.com",
+        "isracard.co.il",
+        "cal-online.co.il",
+        "max.co.il",
+        "shva.co.il",
+        "masav.co.il"
+      ]
+    },
+    {
+      "id": "il.healthcare_kupot_holim",
+      "description": "Israeli HMOs (Kupot Holim: Clalit, Maccabi, Meuhedet, Leumit), major hospitals, and EMS",
+      "domains": [
+        "clalit.co.il",
+        "clalit.org.il",
+        "maccabi4u.co.il",
+        "maccabident.co.il",
+        "meuhedet.co.il",
+        "leumit.co.il",
+        "sheba.co.il",
+        "tasmc.org.il",
+        "hadassah.org.il",
+        "rambam.org.il",
+        "assuta.co.il",
+        "szmc.org.il",
+        "mdais.org"
+      ]
+    }
+  ]
+}

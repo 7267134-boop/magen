@@ -1,0 +1,380 @@
+namespace Magen.FastPath;
+
+using System.Collections.Concurrent;
+using Magen.Shared;
+
+/// <summary>
+/// MAGEN 3.2 HARDENED ADAPTIVE DNS LEARNING ENGINE.
+/// </summary>
+/// <remarks>
+/// Iron Documentation Rule (What/How/Why):
+/// - What: Hardens DnsAdaptiveLearningEngine per Shabbat Council Division-3 Verdict ([R10-P0-02], [R10-P0-03], [R01-P0-03]):
+///   1. NEVER writes adaptive clean promotions into DynamicListStore (which is strictly reserved for
+///      password-authenticated Admin/User rules so adaptive learning can NEVER bypass DNS categories or WhitelistOnlyMode).
+///   2. Clean performance-hint promotion requires &gt;= 50 distinct content URLs (ignoring static assets .css/.js/.woff2/
+///      favicon.ico/robots.txt/manifest.json) across &gt;= 3 distinct 10-minute time windows, and records ONLY a
+///      tier-scoped SiteReputationStore hint (never a DNS category bypass!).
+///   3. Uses keyed 128-bit ComputeBlindKey(VerdictNamespace.Domain, canonical) everywhere instead of unkeyed
+///      HashStringKey ([R01-P0-03]), eliminating 100% cache-miss disconnect with ShardedDiskVerdictStore.
+///   4. Fixes SharedHostingGuard with hierarchical suffix matching (IsSharedHostingOrPublicSuffix) so deep cloud
+///      hosts like bucket1.s3.eu-central-1.amazonaws.com NEVER escalate to block s3.eu-central-1.amazonaws.com.
+///   5. Bounds _tracker to 16,384 domains and _blockedSubdomainsByParent to 4,096 parents with oldest-entry eviction,
+///      eliminating unbounded 24/7 RAM leaks.
+/// - How: Uses ConcurrentDictionary with bounded eviction, hierarchical suffix checks, and Blind-Indexed disk writes.
+/// - Why: Closes [R10-P0-02] (3-request whitelist bypass), [R10-P0-03] (cloud-wide S3 blocking + RAM leak), and
+///   [R01-P0-03] (HMAC-128 vs XxHash64 key mismatch).
+/// </remarks>
+internal sealed class DnsAdaptiveLearningEngine
+{
+    public static readonly int CleanPromotionQuorum = 50;
+    public static readonly int CleanPromotionMinTimeWindows = 3;
+    public static readonly long CleanTimeWindowTicks = TimeSpan.FromMinutes(10).Ticks;
+    public static readonly int BlockPromotionQuorum = 2;
+    public static readonly int ParentEscalationSubdomainQuorum = 3;
+    public static readonly int MaxTrackedDomains = 16_384;
+    public static readonly int MaxTrackedParents = 4_096;
+
+    // Hierarchical PSL + Multi-Tenant Cloud Hosting suffixes that MUST NEVER be parent-escalated.
+    private static readonly string[] SharedHostingAndPublicSuffixes =
+    [
+        "amazonaws.com", "cloudfront.net", "github.io", "gitlab.io", "pages.dev",
+        "workers.dev", "vercel.app", "netlify.app", "web.app", "firebaseapp.com",
+        "azurewebsites.net", "herokuapp.com", "googleapis.com", "googleusercontent.com",
+        "githubusercontent.com", "appspot.com", "blogspot.com", "wordpress.com",
+        "wixsite.com", "squarespace.com", "shopify.com", "tumblr.com", "medium.com",
+        "substack.com", "cloudflare.net", "fastly.net", "akamaiedge.net", "edgekey.net",
+        "co.il", "org.il", "net.il", "gov.il", "ac.il", "muni.il", "idf.il", "k12.il",
+        "co.uk", "org.uk", "gov.uk", "ac.uk", "com.au", "com.br", "co.jp"
+    ];
+
+    private static readonly string[] IgnoredAssetSuffixes =
+    [
+        ".css", ".js", ".mjs", ".map", ".woff", ".woff2", ".ttf", ".otf", ".eot",
+        ".ico", ".svg", "/favicon.ico", "/robots.txt", "/manifest.json", "/site.webmanifest"
+    ];
+
+    private sealed class DomainTrackState
+    {
+        public readonly object Sync = new();
+        public int CleanHits;
+        public int BlockHits;
+        public long LastUpdatedTicks;
+        public readonly HashSet<int> UniqueContentUrlHashes = new();
+        public readonly HashSet<long> DistinctTimeWindows = new();
+        public bool HintPromoted;
+    }
+
+    private readonly ConcurrentDictionary<string, DomainTrackState> _tracker = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, byte>> _blockedSubdomainsByParent =
+        new(StringComparer.Ordinal);
+
+    private readonly DnsFeedbackCache _feedbackCache;
+    private readonly DynamicListStore? _dynamicLists;
+    private readonly IShardedVerdictStore? _diskStore;
+    private readonly IUnifiedPolicyProvider? _policyProvider;
+    private readonly ISiteReputationStore? _reputationStore;
+
+    private long _cleanPromotions;
+    private long _blockPromotions;
+    private long _parentEscalations;
+    private long _regressionDemotions;
+
+    public DnsAdaptiveLearningEngine(
+        DnsFeedbackCache feedbackCache,
+        DynamicListStore? dynamicLists = null,
+        IShardedVerdictStore? diskStore = null,
+        IUnifiedPolicyProvider? policyProvider = null,
+        ISiteReputationStore? reputationStore = null)
+    {
+        _feedbackCache = feedbackCache ?? throw new ArgumentNullException(nameof(feedbackCache));
+        _dynamicLists = dynamicLists;
+        _diskStore = diskStore;
+        _policyProvider = policyProvider;
+        _reputationStore = reputationStore;
+    }
+
+    public long CleanPromotions => Volatile.Read(ref _cleanPromotions);
+    public long BlockPromotions => Volatile.Read(ref _blockPromotions);
+    public long ParentEscalations => Volatile.Read(ref _parentEscalations);
+    public long RegressionDemotions => Volatile.Read(ref _regressionDemotions);
+    public int TrackedDomainCount => _tracker.Count;
+
+    /// <summary>
+    /// Returns true if the given parent domain equals or ends with a protected multi-tenant cloud
+    /// or public suffix (e.g., "s3.eu-central-1.amazonaws.com" matches "amazonaws.com").
+    /// </summary>
+    internal static bool IsSharedHostingOrPublicSuffix(string parent)
+    {
+        if (string.IsNullOrEmpty(parent))
+            return true;
+
+        for (int i = 0; i < SharedHostingAndPublicSuffixes.Length; i++)
+        {
+            string suffix = SharedHostingAndPublicSuffixes[i];
+            if (parent.Equals(suffix, StringComparison.Ordinal))
+                return true;
+            if (parent.Length > suffix.Length &&
+                parent.EndsWith(suffix, StringComparison.Ordinal) &&
+                parent[parent.Length - suffix.Length - 1] == '.')
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    internal static bool IsIgnoredStaticAssetPath(string? pathAndQuery)
+    {
+        if (string.IsNullOrWhiteSpace(pathAndQuery))
+            return false;
+
+        string p = pathAndQuery.Trim();
+        int q = p.IndexOfAny(['?', '#']);
+        if (q >= 0) p = p[..q];
+
+        for (int i = 0; i < IgnoredAssetSuffixes.Length; i++)
+        {
+            if (p.EndsWith(IgnoredAssetSuffixes[i], StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Records a downstream verdict (from MITM/DOM/Vision/AI) and updates RAM feedback,
+    /// Blind-Indexed L0.5 disk store, tier-scoped reputation hints, and parent escalation.
+    /// </summary>
+    public void RecordDownstreamVerdict(
+        string domain,
+        ActionDirective directive,
+        double confidence = 0.85,
+        string reason = "downstream-inspection",
+        long? nowTicksOverride = null,
+        string? observedPath = null)
+    {
+        var canonical = DomainVerdictEngine.Normalize(domain);
+        if (canonical.Length == 0)
+            return;
+
+        var nowTicks = nowTicksOverride ?? DateTime.UtcNow.Ticks;
+        var nowUtc = new DateTimeOffset(nowTicks, TimeSpan.Zero);
+        byte intensityBucket = _policyProvider is not null
+            ? (byte)Math.Clamp((int)Math.Round(_policyProvider.Current.Intensity), 0, 100)
+            : (byte)50;
+
+        if (_tracker.Count >= MaxTrackedDomains && !_tracker.ContainsKey(canonical))
+        {
+            EvictOldestTrackedDomain();
+        }
+
+        var state = _tracker.GetOrAdd(canonical, static _ => new DomainTrackState());
+        Volatile.Write(ref state.LastUpdatedTicks, nowTicks);
+
+        if (directive == ActionDirective.BlockConnection)
+        {
+            int blocks;
+            int priorCleans;
+            lock (state.Sync)
+            {
+                blocks = ++state.BlockHits;
+                priorCleans = state.CleanHits;
+                state.CleanHits = 0;
+                state.UniqueContentUrlHashes.Clear();
+                state.DistinctTimeWindows.Clear();
+                state.HintPromoted = false;
+            }
+
+            // 1. Immediate RAM feedback + Blind-Indexed L0.5 Disk persistence ([R01-P0-03]).
+            _feedbackCache.Report(canonical, VerdictKind.Block, nowTicks);
+            PersistBlindDomainVerdict(canonical, ActionDirective.BlockConnection, intensityBucket, Constants.DiskCacheTtlDomainBlock);
+
+            // 2. Instant Regression Demotion: record strong negative evidence in SiteReputationStore.
+            if (priorCleans > 0)
+            {
+                Interlocked.Increment(ref _regressionDemotions);
+            }
+
+            if (_reputationStore is SiteReputationStore concreteRep)
+            {
+                concreteRep.RecordObservationForIntensity(
+                    canonical, observedPath ?? "/", isSafe: false, ComputeCostTier.L4OnnxText, Math.Clamp(confidence, 0.85, 1.0), intensityBucket);
+            }
+            else
+            {
+                _reputationStore?.RecordObservation(canonical, observedPath ?? "/", isSafe: false, ComputeCostTier.L4OnnxText, Math.Clamp(confidence, 0.85, 1.0));
+            }
+
+            // 3. Repeat-Offender or High-Confidence Promotion to DynamicListStore Blacklist (Block only — safe fail-closed).
+            if (_dynamicLists is not null && (blocks >= BlockPromotionQuorum || confidence >= 0.90))
+            {
+                var entry = new DynamicListStore.DynamicEntry(
+                    Domain: canonical,
+                    IsBlock: true,
+                    Priority: DynamicListStore.PriorityCloud,
+                    Source: "adaptive-learning",
+                    AddedUtc: nowUtc,
+                    ExpiresUtc: nowUtc.AddDays(30),
+                    Reason: $"{reason} (blocks={blocks}, conf={confidence:F2})");
+                if (_dynamicLists.Add(ListKind.Blacklist, entry, nowTicks))
+                    Interlocked.Increment(ref _blockPromotions);
+            }
+
+            // 4. Parent-Domain Risk Escalation (strictly guarded by hierarchical SharedHostingGuard!).
+            TryEscalateParentDomain(canonical, intensityBucket, nowTicks, nowUtc, reason);
+        }
+        else
+        {
+            // Clean downstream pass: ignore static boilerplate assets (.css/.js/favicon.ico/robots.txt).
+            if (IsIgnoredStaticAssetPath(observedPath))
+                return;
+
+            bool shouldPromoteHint = false;
+            lock (state.Sync)
+            {
+                if (state.BlockHits > 0)
+                    return;
+
+                state.CleanHits++;
+                if (!string.IsNullOrEmpty(observedPath))
+                {
+                    if (state.UniqueContentUrlHashes.Count < 128)
+                        state.UniqueContentUrlHashes.Add(StringComparer.OrdinalIgnoreCase.GetHashCode(observedPath));
+                }
+                else
+                {
+                    // If caller omitted path, count unique calls bounded by CleanHits only when time windows advance.
+                    if (state.UniqueContentUrlHashes.Count < 128)
+                        state.UniqueContentUrlHashes.Add(state.CleanHits);
+                }
+
+                long windowBucket = nowTicks / CleanTimeWindowTicks;
+                if (state.DistinctTimeWindows.Count < 16)
+                    state.DistinctTimeWindows.Add(windowBucket);
+
+                // [R10-P0-02]: Require >= 50 unique content pages across >= 3 distinct time windows,
+                // AND NEVER write to DynamicListStore! Emit ONLY a tier-scoped SiteReputationStore hint.
+                if (!state.HintPromoted &&
+                    confidence >= 0.80 &&
+                    state.UniqueContentUrlHashes.Count >= CleanPromotionQuorum &&
+                    state.DistinctTimeWindows.Count >= CleanPromotionMinTimeWindows)
+                {
+                    state.HintPromoted = true;
+                    shouldPromoteHint = true;
+                }
+            }
+
+            if (shouldPromoteHint)
+            {
+                Interlocked.Increment(ref _cleanPromotions);
+                if (!IsSharedHostingOrPublicSuffix(canonical))
+                {
+                    if (_reputationStore is SiteReputationStore concreteRep)
+                    {
+                        concreteRep.RecordObservationForIntensity(
+                            canonical, "/", isSafe: true, ComputeCostTier.L2DomText, 1.0 - Math.Clamp(confidence, 0.80, 0.99), intensityBucket);
+                    }
+                    else
+                    {
+                        _reputationStore?.RecordObservation(canonical, "/", isSafe: true, ComputeCostTier.L2DomText, 1.0 - Math.Clamp(confidence, 0.80, 0.99));
+                    }
+                }
+            }
+        }
+    }
+
+    private void PersistBlindDomainVerdict(string canonical, ActionDirective directive, byte intensityBucket, TimeSpan ttl)
+    {
+        if (_diskStore is null)
+            return;
+
+        // [R01-P0-03]: Always use 128-bit keyed ComputeBlindKey consistently with DomainVerdictEngine & UnifiedFastAccessGate.
+        var (lo, hi) = _diskStore.ComputeBlindKey(VerdictNamespace.Domain, canonical);
+        if (lo == 0UL)
+            return;
+
+        _diskStore.PutCostAware(
+            VerdictNamespace.Domain,
+            lo,
+            directive,
+            intensityBucket,
+            ComputeCostTier.L2DomText,
+            ContentVolatility.SemiStatic,
+            isGraylist: false,
+            baseTtlOverride: ttl,
+            secondaryHash64: hi);
+    }
+
+    private void TryEscalateParentDomain(
+        string canonical,
+        byte intensityBucket,
+        long nowTicks,
+        DateTimeOffset nowUtc,
+        string reason)
+    {
+        var firstDot = canonical.IndexOf('.');
+        if (firstDot <= 0) return;
+
+        var parent = canonical[(firstDot + 1)..];
+        var nextDot = parent.IndexOf('.');
+        if (nextDot <= 0) return; // Parent would be a bare TLD
+
+        // [R10-P0-03]: Hierarchical suffix check prevents blocking s3.eu-central-1.amazonaws.com, cloudfront.net, etc.!
+        if (IsSharedHostingOrPublicSuffix(parent))
+            return;
+
+        if (_blockedSubdomainsByParent.Count >= MaxTrackedParents && !_blockedSubdomainsByParent.ContainsKey(parent))
+        {
+            foreach (var kv in _blockedSubdomainsByParent)
+            {
+                _blockedSubdomainsByParent.TryRemove(kv.Key, out _);
+                break;
+            }
+        }
+
+        var subs = _blockedSubdomainsByParent.GetOrAdd(parent, static _ => new ConcurrentDictionary<string, byte>(StringComparer.Ordinal));
+        if (subs.Count < 32)
+            subs[canonical] = 1;
+
+        if (subs.Count >= ParentEscalationSubdomainQuorum)
+        {
+            _feedbackCache.Report(parent, VerdictKind.Block, nowTicks);
+            PersistBlindDomainVerdict(parent, ActionDirective.BlockConnection, intensityBucket, Constants.DiskCacheTtlDomainBlock);
+
+            if (_dynamicLists is not null)
+            {
+                var entry = new DynamicListStore.DynamicEntry(
+                    Domain: parent,
+                    IsBlock: true,
+                    Priority: DynamicListStore.PriorityCloud,
+                    Source: "adaptive-parent-escalation",
+                    AddedUtc: nowUtc,
+                    ExpiresUtc: nowUtc.AddDays(14),
+                    Reason: $"parent-escalation ({subs.Count} blocked subdomains; {reason})");
+                if (_dynamicLists.Add(ListKind.Blacklist, entry, nowTicks))
+                    Interlocked.Increment(ref _parentEscalations);
+            }
+        }
+    }
+
+    private void EvictOldestTrackedDomain()
+    {
+        string? oldestKey = null;
+        long oldestTicks = long.MaxValue;
+        int inspected = 0;
+
+        foreach (var kv in _tracker)
+        {
+            long ts = Volatile.Read(ref kv.Value.LastUpdatedTicks);
+            if (ts < oldestTicks)
+            {
+                oldestTicks = ts;
+                oldestKey = kv.Key;
+            }
+            if (++inspected >= 32)
+                break;
+        }
+
+        if (oldestKey is not null)
+            _tracker.TryRemove(oldestKey, out _);
+    }
+}

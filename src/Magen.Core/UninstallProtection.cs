@@ -1,0 +1,950 @@
+namespace Magen.Core;
+
+using System.Buffers.Binary;
+using System.Collections.Concurrent;
+using System.Security.AccessControl;
+using System.Security.Cryptography;
+using System.Security.Principal;
+using System.Text;
+using System.Text.Json;
+using Magen.Shared;
+
+/// <summary>
+/// UNINSTALL password verification (v2.1 Fixed Release):
+/// • Storage: PBKDF2-SHA256 using Constants.Pbkdf2Iterations (600,000), 32B hash,
+///   16B per-install random salt, each DPAPI LocalMachine wrapped.
+/// • Comparison: CryptographicOperations.FixedTimeEquals (timing-safe).
+/// </summary>
+internal static class UninstallVerifier
+{
+    /// <summary>Installer-side seeding (SetUninstallPassword semantics).</summary>
+    public static (byte[] protectedHash, byte[] protectedSalt) SeedPassword(
+        string password,
+        Func<byte[], DataProtectionScope, byte[]>? protect = null)
+    {
+        protect ??= StaticProtectForTests;
+        var salt = RandomNumberGenerator.GetBytes(Constants.Pbkdf2SaltSizeBytes);
+        var hash = Rfc2898DeriveBytes.Pbkdf2(
+            Encoding.UTF8.GetBytes(password),
+            salt,
+            Constants.Pbkdf2Iterations,
+            HashAlgorithmName.SHA256,
+            Constants.Pbkdf2HashSizeBytes);
+
+        return (protect(hash, DataProtectionScope.LocalMachine),
+                protect(salt, DataProtectionScope.LocalMachine));
+    }
+
+    /// <summary>Timing-safe verification. Never throws on bad input — returns false.</summary>
+    public static bool Verify(
+        string password,
+        byte[] storedHash,
+        byte[] salt,
+        Func<byte[], DataProtectionScope, byte[]>? unprotect = null,
+        bool applyAcl = true)
+    {
+        try
+        {
+            if (string.IsNullOrEmpty(password)
+                || storedHash.Length != Constants.Pbkdf2HashSizeBytes
+                || salt.Length < 8)
+            {
+                return false;
+            }
+
+            var computed = Rfc2898DeriveBytes.Pbkdf2(
+                Encoding.UTF8.GetBytes(password),
+                salt,
+                Constants.Pbkdf2Iterations,
+                HashAlgorithmName.SHA256,
+                Constants.Pbkdf2HashSizeBytes);
+
+            return CryptographicOperations.FixedTimeEquals(storedHash, computed);
+        }
+        catch (CryptographicException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Test double standing in for DPAPI (which needs a real machine context).</summary>
+    private static byte[] StaticProtectForTests(byte[] input, DataProtectionScope scope)
+        => (byte[])input.Clone();
+
+    /// <summary>Big-endian port writer used by control-plane framing tests.</summary>
+    public static void WriteU16BigEndian(Span<byte> dst, ushort value)
+        => BinaryPrimitives.WriteUInt16BigEndian(dst, value);
+}
+
+/// <summary>
+/// PRODUCTION secret store for the uninstall credential (v2.6.2 Hardened).
+/// • DPAPI LocalMachine + build-pinned entropy.
+/// • Stored under %ProgramData%\Magen\secrets with SYSTEM-only FullControl ACL when running as LocalSystem
+///   (and SYSTEM + Administrators write access during interactive elevated installer CLI, CORE-05).
+/// • Persisted exponential backoff lockout after consecutive failed attempts.
+/// • Single-use offline recovery key invalidated after successful reset (CORE-11).
+/// • DPAPI-wrapped 32-byte AES-256 config encryption key provisioning (CORE-02).
+/// </summary>
+internal sealed class DpapiMachineSecretStore
+{
+    public const string HashFileName = "uninstall.hash.bin";
+    public const string SaltFileName = "uninstall.salt.bin";
+    public const string LockoutFileName = "uninstall.lockout.bin";
+    public const string RecoveryEmailFileName = "recovery.email.bin";
+    public const string RecoveryKeyHashFileName = "recovery.key.hash.bin";
+    public const string RecoveryKeySaltFileName = "recovery.key.salt.bin";
+    public const string ConfigKeyFileName = "config.key.bin";
+    public const int MinPasswordLength = 8;
+
+    public const int FreeAttemptsBeforeBackoff = 3;
+    public const int BaseBackoffSeconds = 5;
+    public const int MaxBackoffSeconds = 3600;
+
+    private static readonly byte[] Entropy =
+        "Magen2.1::Uninstall::v2::entropy"u8.ToArray();
+
+    private readonly string _dir;
+    private readonly Func<byte[], DataProtectionScope, byte[]> _protect;
+    private readonly Func<byte[], DataProtectionScope, byte[]> _unprotect;
+    private readonly Func<DateTimeOffset> _clock;
+    private readonly object _lockoutGate = new();
+
+    public bool ApplyAcl { get; }
+
+    public DpapiMachineSecretStore(
+        string? dir = null,
+        Func<byte[], DataProtectionScope, byte[]>? protect = null,
+        Func<byte[], DataProtectionScope, byte[]>? unprotect = null,
+        bool applyAcl = true,
+        Func<DateTimeOffset>? clock = null)
+    {
+        ApplyAcl = applyAcl;
+        _dir = dir ?? Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+            "Magen", "secrets");
+        _protect = protect ?? ((data, scope)
+            => ProtectedData.Protect(data, Entropy, scope));
+        _unprotect = unprotect ?? ((data, scope)
+            => ProtectedData.Unprotect(data, Entropy, scope));
+        _clock = clock ?? (() => DateTimeOffset.UtcNow);
+    }
+
+    /// <summary>
+    /// Loads or provisions the persistent 32-byte AES-256-GCM config encryption key wrapped with DPAPI LocalMachine.
+    /// </summary>
+    /// <remarks>
+    /// What/How/Why (CORE-02): Enables MGC2 AES-256-GCM encryption at rest in production DI while
+    /// returning null safely in restricted/non-Windows test environments where DPAPI or directory writes fail.
+    /// </remarks>
+    private static readonly byte[] HkdfInfoConfigMgc2 = "magen-mgc2-config-v2"u8.ToArray();
+    private static readonly byte[] HkdfInfoAuditHmac  = "magen-audit-hmac-v2"u8.ToArray();
+
+    private byte[]? TryGetOrCreateMasterSecret32()
+    {
+        lock (_lockoutGate)
+        {
+            var path = Path.Combine(_dir, ConfigKeyFileName);
+            try
+            {
+                if (File.Exists(path))
+                {
+                    var existing = _unprotect(File.ReadAllBytes(path), DataProtectionScope.LocalMachine);
+                    if (existing.Length == 32)
+                        return existing;
+                }
+
+                if (ApplyAcl) SecureDirectoryAcl.EnsureSystemOnlyDirectory(_dir, allowAdminDuringInstaller: true);
+                else Directory.CreateDirectory(_dir);
+                var key = RandomNumberGenerator.GetBytes(32);
+                var protectedKey = _protect(key, DataProtectionScope.LocalMachine);
+                WriteAtomic(path, protectedKey);
+                return key;
+            }
+            catch (Exception ex) when (ex is IOException or CryptographicException
+                                           or UnauthorizedAccessException or PlatformNotSupportedException)
+            {
+                return null;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Derives the 32-byte MGC2 AES-256-GCM config key via HKDF-SHA256 domain separation ("magen-mgc2-config-v2") [R07-P1-01].
+    /// </summary>
+    public byte[]? TryGetOrCreateConfigEncryptionKey32()
+    {
+        var master = TryGetOrCreateMasterSecret32();
+        if (master is null) return null;
+        return HKDF.DeriveKey(HashAlgorithmName.SHA256, master, 32, salt: Entropy, info: HkdfInfoConfigMgc2);
+    }
+
+    /// <summary>
+    /// Derives a cryptographically separate 32-byte HMAC-SHA256 key for the tamper-evident audit chain ("magen-audit-hmac-v2") [R07-P1-01].
+    /// </summary>
+    public byte[]? TryGetOrCreateAuditHmacKey32()
+    {
+        var master = TryGetOrCreateMasterSecret32();
+        if (master is null) return null;
+        return HKDF.DeriveKey(HashAlgorithmName.SHA256, master, 32, salt: Entropy, info: HkdfInfoAuditHmac);
+    }
+
+    /// <summary>
+    /// Returns the decrypted recovery/trustee email strictly for local RSA-OAEP sealing inside MAGEN-R2 challenges.
+    /// </summary>
+    internal string? GetRecoveryEmailPlaintext()
+    {
+        try
+        {
+            var path = Path.Combine(_dir, RecoveryEmailFileName);
+            if (!File.Exists(path)) return null;
+            var plain = Encoding.UTF8.GetString(_unprotect(File.ReadAllBytes(path), DataProtectionScope.LocalMachine));
+            return string.IsNullOrWhiteSpace(plain) ? null : NormalizeEmail(plain);
+        }
+        catch (Exception ex) when (ex is IOException or CryptographicException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>Derive + protect + persist at installer boundary.</summary>
+    public void SavePassword(string password)
+    {
+        // BUG-15: Lock down directory BEFORE writing any secret files (eliminates ACL TOCTOU).
+        Directory.CreateDirectory(_dir);
+        if (ApplyAcl) LockDownDirectory(_dir);
+        var (hash, salt) = UninstallVerifier.SeedPassword(password, (d, s) => _protect(d, s));
+        WriteAtomic(Path.Combine(_dir, HashFileName), hash);
+        WriteAtomic(Path.Combine(_dir, SaltFileName), salt);
+        SaveLockoutState(new LockoutState(0, DateTimeOffset.MinValue));
+    }
+
+    /// <summary>Returns true once an uninstall/admin password has been provisioned on this machine.</summary>
+    public bool HasPassword() =>
+        File.Exists(Path.Combine(_dir, HashFileName)) &&
+        File.Exists(Path.Combine(_dir, SaltFileName));
+
+    /// <summary>Normalizes a recovery email address (trim + lowercase ASCII/UTF-8).</summary>
+    public static string NormalizeEmail(string email) =>
+        (email ?? string.Empty).Trim().ToLowerInvariant();
+
+    /// <summary>Computes the lowercase SHA-256 hex digest of a normalized recovery email.</summary>
+    public static string HashEmailHex(string email)
+    {
+        var norm = NormalizeEmail(email);
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(norm))).ToLowerInvariant();
+    }
+
+    /// <summary>
+    /// Initial setup: stores PBKDF2-600K password, DPAPI-encrypted recovery email (never leaves the PC),
+    /// and generates a one-time printable offline recovery key (PBKDF2-600K stored).
+    /// </summary>
+    /// <remarks>
+    /// What/How/Why (CORE-07): Guards HasPassword() check and initial credential persistence under
+    /// _lockoutGate to eliminate concurrent /api/auth/setup TOCTOU races.
+    /// </remarks>
+    public (bool Ok, string? Error, string? OfflineRecoveryKey) SetupPassword(string password, string recoveryEmail)
+    {
+        if (string.IsNullOrWhiteSpace(password) || password.Length < MinPasswordLength)
+            return (false, $"Password must be at least {MinPasswordLength} characters.", null);
+
+        var normEmail = NormalizeEmail(recoveryEmail);
+        if (string.IsNullOrWhiteSpace(normEmail) || !normEmail.Contains('@') || !normEmail.Contains('.'))
+            return (false, "A valid recovery email address is required.", null);
+
+        lock (_lockoutGate)
+        {
+            if (HasPassword())
+                return (false, "Password already configured.", null);
+
+            SavePassword(password);
+            SaveRecoveryEmail(normEmail);
+            var offlineKey = GenerateAndSaveOfflineRecoveryKey();
+            return (true, null, offlineKey);
+        }
+    }
+
+    /// <summary>
+    /// Changes the existing password after timing-safe verification of the current password
+    /// (enforcing persisted exponential backoff lockout). Optionally updates recovery email.
+    /// </summary>
+    public (bool Ok, string? Error) ChangePassword(string currentPassword, string newPassword, string? newRecoveryEmail = null)
+    {
+        if (string.IsNullOrWhiteSpace(newPassword) || newPassword.Length < MinPasswordLength)
+            return (false, $"New password must be at least {MinPasswordLength} characters.");
+
+        if (!VerifyPassword(currentPassword))
+            return (false, "Current password is incorrect or account is temporarily locked out.");
+
+        if (!string.IsNullOrWhiteSpace(newRecoveryEmail))
+        {
+            var normEmail = NormalizeEmail(newRecoveryEmail);
+            if (!normEmail.Contains('@') || !normEmail.Contains('.'))
+                return (false, "Invalid recovery email address.");
+            SaveRecoveryEmail(normEmail);
+        }
+
+        SavePassword(newPassword);
+        return (true, null);
+    }
+
+    /// <summary>Persists the user's recovery email encrypted at rest via DPAPI LocalMachine + SYSTEM ACL.</summary>
+    public void SaveRecoveryEmail(string recoveryEmail)
+    {
+        var norm = NormalizeEmail(recoveryEmail);
+        Directory.CreateDirectory(_dir);
+        if (ApplyAcl) LockDownDirectory(_dir);
+        var protectedBytes = _protect(Encoding.UTF8.GetBytes(norm), DataProtectionScope.LocalMachine);
+        WriteAtomic(Path.Combine(_dir, RecoveryEmailFileName), protectedBytes);
+    }
+
+    /// <summary>Returns the SHA-256 hex digest of the stored recovery email, or null if not configured.</summary>
+    public string? GetRecoveryEmailHashHex()
+    {
+        var raw = TryLoadRecoveryEmail();
+        return raw is null ? null : HashEmailHex(raw);
+    }
+
+    /// <summary>Returns a privacy-masked view of the stored recovery email (e.g. y***n@gmail.com).</summary>
+    public string? GetMaskedRecoveryEmail()
+    {
+        var email = TryLoadRecoveryEmail();
+        if (string.IsNullOrEmpty(email)) return null;
+        var at = email.IndexOf('@');
+        if (at <= 1) return "***" + (at >= 0 ? email[at..] : string.Empty);
+        var local = email[..at];
+        var domain = email[at..];
+        return local.Length <= 2
+            ? $"{local[0]}***{domain}"
+            : $"{local[0]}***{local[^1]}{domain}";
+    }
+
+    private string? TryLoadRecoveryEmail()
+    {
+        var path = Path.Combine(_dir, RecoveryEmailFileName);
+        if (!File.Exists(path)) return null;
+        try
+        {
+            var raw = _unprotect(File.ReadAllBytes(path), DataProtectionScope.LocalMachine);
+            return Encoding.UTF8.GetString(raw);
+        }
+        catch (Exception ex) when (ex is IOException or CryptographicException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>Generates a 20-char random offline recovery key (MAGEN-XXXX-XXXX-XXXX-XXXX) and stores its PBKDF2 hash.</summary>
+    public string GenerateAndSaveOfflineRecoveryKey()
+    {
+        const string alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // unambiguous Base32
+        Span<byte> rnd = stackalloc byte[16];
+        RandomNumberGenerator.Fill(rnd);
+        var sb = new StringBuilder("MAGEN-");
+        for (int i = 0; i < 16; i++)
+        {
+            if (i > 0 && i % 4 == 0) sb.Append('-');
+            sb.Append(alphabet[rnd[i] % alphabet.Length]);
+        }
+        var key = sb.ToString();
+
+        Directory.CreateDirectory(_dir);
+        if (ApplyAcl) LockDownDirectory(_dir);
+        var (hash, salt) = UninstallVerifier.SeedPassword(key, (d, s) => _protect(d, s));
+        WriteAtomic(Path.Combine(_dir, RecoveryKeyHashFileName), hash);
+        WriteAtomic(Path.Combine(_dir, RecoveryKeySaltFileName), salt);
+        return key;
+    }
+
+    /// <summary>
+    /// Verifies the one-time offline backup recovery key (under exponential lockout), resets the password,
+    /// and invalidates the consumed recovery key so it cannot be reused (CORE-11).
+    /// </summary>
+    public (bool Ok, string? Error) VerifyOfflineRecoveryKeyAndResetPassword(string offlineRecoveryKey, string newPassword)
+    {
+        if (string.IsNullOrWhiteSpace(newPassword) || newPassword.Length < MinPasswordLength)
+            return (false, $"New password must be at least {MinPasswordLength} characters.");
+
+        lock (_lockoutGate)
+        {
+            var now = _clock();
+            var state = LoadLockoutState();
+            if (state.LockoutUntilUtc > now)
+                return (false, "Too many failed attempts; please wait before retrying.");
+
+            var normalizedKey = (offlineRecoveryKey ?? string.Empty).Trim().ToUpperInvariant();
+            bool matched = false;
+            var hashPath = Path.Combine(_dir, RecoveryKeyHashFileName);
+            var saltPath = Path.Combine(_dir, RecoveryKeySaltFileName);
+            try
+            {
+                if (File.Exists(hashPath) && File.Exists(saltPath))
+                {
+                    var hash = _unprotect(File.ReadAllBytes(hashPath), DataProtectionScope.LocalMachine);
+                    var salt = _unprotect(File.ReadAllBytes(saltPath), DataProtectionScope.LocalMachine);
+                    matched = UninstallVerifier.Verify(normalizedKey, hash, salt, (d, _) => d);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or CryptographicException or UnauthorizedAccessException)
+            {
+                matched = false;
+            }
+
+            if (!matched)
+            {
+                var nextFailures = state.FailedAttempts + 1;
+                var lockoutUntil = DateTimeOffset.MinValue;
+                if (nextFailures >= FreeAttemptsBeforeBackoff)
+                {
+                    var exponent = Math.Min(nextFailures - FreeAttemptsBeforeBackoff, 10);
+                    var delaySeconds = Math.Min(MaxBackoffSeconds, BaseBackoffSeconds * (1 << exponent));
+                    lockoutUntil = now.AddSeconds(delaySeconds);
+                }
+                SaveLockoutState(new LockoutState(nextFailures, lockoutUntil));
+                return (false, "Invalid offline recovery key.");
+            }
+
+            SavePassword(newPassword);
+
+            // CORE-11: Invalidate the single-use offline recovery key immediately after reset.
+            try { if (File.Exists(hashPath)) File.Delete(hashPath); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            try { if (File.Exists(saltPath)) File.Delete(saltPath); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            return (true, null);
+        }
+    }
+
+    /// <summary>Checks whether password verification is currently locked out.</summary>
+    public bool IsLockedOut(out TimeSpan remaining)
+    {
+        lock (_lockoutGate)
+        {
+            var state = LoadLockoutState();
+            var now = _clock();
+            if (state.LockoutUntilUtc > now)
+            {
+                remaining = state.LockoutUntilUtc - now;
+                return true;
+            }
+            remaining = TimeSpan.Zero;
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Load + unwrap + timing-safe verify with persisted exponential backoff lockout.
+    /// Any failure or active lockout returns false.
+    /// </summary>
+    public bool VerifyPassword(string password)
+    {
+        lock (_lockoutGate)
+        {
+            var now = _clock();
+            var state = LoadLockoutState();
+            if (state.LockoutUntilUtc > now)
+            {
+                MagenTelemetry.Tamper("uninstall-lockout-active");
+                return false;
+            }
+
+            bool matched;
+            try
+            {
+                var hash = _unprotect(
+                    File.ReadAllBytes(Path.Combine(_dir, HashFileName)),
+                    DataProtectionScope.LocalMachine);
+                var salt = _unprotect(
+                    File.ReadAllBytes(Path.Combine(_dir, SaltFileName)),
+                    DataProtectionScope.LocalMachine);
+                matched = UninstallVerifier.Verify(password, hash, salt, (d, _) => d);
+            }
+            catch (Exception ex) when (ex is IOException or CryptographicException
+                                           or UnauthorizedAccessException)
+            {
+                MagenTelemetry.Tamper("uninstall-secret read failed");
+                matched = false;
+            }
+
+            if (matched)
+            {
+                if (state.FailedAttempts > 0 || state.LockoutUntilUtc > DateTimeOffset.MinValue)
+                    SaveLockoutState(new LockoutState(0, DateTimeOffset.MinValue));
+                return true;
+            }
+
+            var nextFailures = state.FailedAttempts + 1;
+            var lockoutUntil = DateTimeOffset.MinValue;
+            if (nextFailures >= FreeAttemptsBeforeBackoff)
+            {
+                var exponent = Math.Min(nextFailures - FreeAttemptsBeforeBackoff, 10);
+                var delaySeconds = Math.Min(MaxBackoffSeconds, BaseBackoffSeconds * (1 << exponent));
+                lockoutUntil = now.AddSeconds(delaySeconds);
+            }
+
+            SaveLockoutState(new LockoutState(nextFailures, lockoutUntil));
+            return false;
+        }
+    }
+
+    private LockoutState LoadLockoutState()
+    {
+        var path = Path.Combine(_dir, LockoutFileName);
+        if (!File.Exists(path)) return new LockoutState(0, DateTimeOffset.MinValue);
+
+        try
+        {
+            var raw = _unprotect(File.ReadAllBytes(path), DataProtectionScope.LocalMachine);
+            return JsonSerializer.Deserialize<LockoutState>(raw)
+                   ?? new LockoutState(0, DateTimeOffset.MinValue);
+        }
+        catch (Exception ex) when (ex is IOException or CryptographicException
+                                       or JsonException or UnauthorizedAccessException)
+        {
+            // Tampered or unreadable lockout state: fail safe with temporary cooldown.
+            MagenTelemetry.Tamper("uninstall-lockout-state-corrupted");
+            return new LockoutState(FreeAttemptsBeforeBackoff, _clock().AddSeconds(BaseBackoffSeconds));
+        }
+    }
+
+    private void SaveLockoutState(LockoutState state)
+    {
+        try
+        {
+            Directory.CreateDirectory(_dir);
+            if (ApplyAcl) LockDownDirectory(_dir);
+            var raw = JsonSerializer.SerializeToUtf8Bytes(state);
+            var protectedBytes = _protect(raw, DataProtectionScope.LocalMachine);
+            WriteAtomic(Path.Combine(_dir, LockoutFileName), protectedBytes);
+        }
+        catch (Exception ex) when (ex is IOException or CryptographicException
+                                       or UnauthorizedAccessException)
+        {
+            MagenTelemetry.Tamper("uninstall-lockout-persist-failed");
+        }
+    }
+
+    private static void WriteAtomic(string path, byte[] bytes)
+    {
+        var tmp = $"{path}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            File.WriteAllBytes(tmp, bytes);
+            if (File.Exists(path))
+                File.Replace(tmp, path, destinationBackupFileName: null);
+            else
+                File.Move(tmp, path);
+        }
+        catch
+        {
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { /* best-effort */ }
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Applies directory ACL on %ProgramData%\Magen\secrets using locale-independent WellKnownSidType SIDs.
+    /// </summary>
+    /// <remarks>
+    /// What/How/Why (CORE-05): When running as LocalSystem (MagenCore service), applies SYSTEM-only
+    /// FullControl (removing BuiltinAdministrators to prevent local admin tampering). When invoked
+    /// interactively by an elevated Administrator installer CLI (--set-uninstall-password), grants
+    /// LocalSystem FullControl + BuiltinAdministrators Modify so the installer does not lock itself out
+    /// before WriteAtomic; MagenCore service then tightens the directory to SYSTEM-only at boot.
+    /// </remarks>
+    internal static void LockDownDirectory(string dir)
+    {
+        try
+        {
+            var di = new DirectoryInfo(dir);
+            var sec = new DirectorySecurity();
+            sec.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+
+            var systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+            sec.AddAccessRule(new FileSystemAccessRule(
+                systemSid,
+                FileSystemRights.FullControl,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                PropagationFlags.None,
+                AccessControlType.Allow));
+
+            bool isSystem = false;
+            if (OperatingSystem.IsWindows())
+            {
+                using var id = WindowsIdentity.GetCurrent();
+                isSystem = id.IsSystem;
+            }
+
+            if (!isSystem)
+            {
+                var adminsSid = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+                sec.AddAccessRule(new FileSystemAccessRule(
+                    adminsSid,
+                    FileSystemRights.Modify,
+                    InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                    PropagationFlags.None,
+                    AccessControlType.Allow));
+            }
+
+            di.SetAccessControl(sec);
+        }
+        catch (UnauthorizedAccessException)
+        {
+            MagenTelemetry.Tamper("secret-dir acl lockdown denied");
+        }
+    }
+
+    internal sealed record LockoutState(int FailedAttempts, DateTimeOffset LockoutUntilUtc);
+}
+
+/// <summary>
+/// v2.1 OFFLINE CHALLENGE-RESPONSE VERIFIER SEAM (Ed25519).
+/// Issues single-use, time-bounded cryptographic challenges for offline
+/// administrative recovery/uninstall tokens signed by an offline Ed25519
+/// authority key. Fail-closed when no Ed25519 verifier or public key is configured.
+/// </summary>
+internal sealed class OfflineChallengeResponseVerifier
+{
+    public const int Ed25519PublicKeyBytes = 32;
+    public const int Ed25519SignatureBytes = 64;
+    public static readonly TimeSpan DefaultChallengeTtl = TimeSpan.FromMinutes(10);
+    private static readonly int MaxPendingChallenges = 32;
+
+    private readonly byte[]? _authorityPublicKey;
+    private readonly Func<byte[], byte[], byte[], bool>? _ed25519Verify;
+    private readonly Func<DateTimeOffset> _clock;
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _pendingChallenges = new(StringComparer.Ordinal);
+
+    public OfflineChallengeResponseVerifier(
+        byte[]? authorityPublicKey = null,
+        Func<byte[], byte[], byte[], bool>? ed25519Verify = null,
+        Func<DateTimeOffset>? clock = null)
+    {
+        if (authorityPublicKey is not null && authorityPublicKey.Length != Ed25519PublicKeyBytes)
+            throw new ArgumentException($"Ed25519 public key must be {Ed25519PublicKeyBytes} bytes.", nameof(authorityPublicKey));
+
+        _authorityPublicKey = authorityPublicKey is not null ? (byte[])authorityPublicKey.Clone() : null;
+        _ed25519Verify = ed25519Verify;
+        _clock = clock ?? (() => DateTimeOffset.UtcNow);
+    }
+
+    public bool IsConfigured => _authorityPublicKey is not null && _ed25519Verify is not null;
+
+    /// <summary>Issues a single-use challenge token (256-bit nonce) bound to a short TTL and bounded map capacity (CORE-07).</summary>
+    public string IssueChallenge(TimeSpan? ttl = null)
+    {
+        PruneExpired();
+        EvictOldestIfAtCapacity(_pendingChallenges, MaxPendingChallenges);
+        var nonce = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32))
+            .TrimEnd('=').Replace('+', '-').Replace('/', '_');
+        var expiresAt = _clock().Add(ttl ?? DefaultChallengeTtl);
+        _pendingChallenges[nonce] = expiresAt;
+        return nonce;
+    }
+
+    /// <summary>
+    /// Verifies an Ed25519 signature over a previously issued challenge and consumes
+    /// the challenge atomically (replay-resistant). Fail-closed when unconfigured.
+    /// </summary>
+    public bool VerifySignedChallenge(string challenge, ReadOnlySpan<byte> signature)
+    {
+        if (!IsConfigured || string.IsNullOrWhiteSpace(challenge) || signature.Length != Ed25519SignatureBytes)
+            return false;
+
+        if (!_pendingChallenges.TryRemove(challenge, out var expiresAt))
+            return false;
+
+        if (_clock() > expiresAt)
+            return false;
+
+        try
+        {
+            var payload = Encoding.UTF8.GetBytes($"magen:v2.1:uninstall:{challenge}");
+            return _ed25519Verify!(_authorityPublicKey!, payload, signature.ToArray());
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    private void PruneExpired()
+    {
+        var now = _clock();
+        foreach (var kv in _pendingChallenges)
+        {
+            if (kv.Value <= now)
+                _pendingChallenges.TryRemove(kv.Key, out _);
+        }
+    }
+
+    internal static void EvictOldestIfAtCapacity(ConcurrentDictionary<string, DateTimeOffset> map, int maxEntries)
+    {
+        while (map.Count >= maxEntries)
+        {
+            string? oldestKey = null;
+            DateTimeOffset oldestExp = DateTimeOffset.MaxValue;
+            foreach (var kv in map)
+            {
+                if (kv.Value < oldestExp)
+                {
+                    oldestExp = kv.Value;
+                    oldestKey = kv.Key;
+                }
+            }
+            if (oldestKey is null || !map.TryRemove(oldestKey, out _))
+                break;
+        }
+    }
+}
+
+/// <summary>
+/// Magen 2.6.2 ZERO-KNOWLEDGE RSA-2048 CHALLENGE-RESPONSE RECOVERY VERIFIER (MAGEN-R1).
+/// Iron Documentation Rule (What/How/Why):
+/// - What: Issues single-use, time-bounded recovery challenge codes bound to the SHA-256 hash of the
+///   user's locally stored recovery email, and verifies RSA-SHA256 (PKCS#1 v1.5) signatures returned
+///   by the user's zero-budget Google Apps Script recovery responder.
+/// - How: Uses 100% native .NET 10 System.Security.Cryptography.RSA.ImportFromPem + VerifyData
+///   (zero external packages, zero unmanaged DLLs), pre-validating key size &gt;= 2048 bits once in the
+///   constructor (CORE-03/CORE-08) and loading default keys exclusively from SYSTEM-only secrets\.
+/// - Why: Prevents local admin key-substitution, rejects weak RSA keys and malformed PEMs up front,
+///   enforces optional email-hash binding at verification time, and caps pending challenges to prevent DoS.
+/// </summary>
+internal sealed class RsaRecoveryChallengeVerifier
+{
+    public const string ProtocolPrefix = "MAGEN-R1.";
+    public static readonly TimeSpan DefaultChallengeTtl = TimeSpan.FromMinutes(15);
+    private static readonly int MaxPendingChallenges = 32;
+    private static readonly int MinRsaKeyBits = 2048;
+
+    private readonly RSAParameters? _validatedKeyParams;
+    private readonly Func<DateTimeOffset> _clock;
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _pendingChallenges = new(StringComparer.Ordinal);
+
+    public RsaRecoveryChallengeVerifier(
+        string? publicKeyPem = null,
+        Func<DateTimeOffset>? clock = null)
+    {
+        var pem = !string.IsNullOrWhiteSpace(publicKeyPem)
+            ? publicKeyPem.Trim()
+            : TryLoadDefaultPublicKeyPem();
+        _validatedKeyParams = TryParseAndValidateRsaPublicKey(pem);
+        _clock = clock ?? (() => DateTimeOffset.UtcNow);
+    }
+
+    public bool IsConfigured => _validatedKeyParams.HasValue;
+
+    /// <summary>
+    /// Issues a single-use challenge code bound to the first 16 hex chars of SHA-256(recoveryEmail)
+    /// and a short expiry timestamp, capped at MaxPendingChallenges entries (CORE-07).
+    /// Format: MAGEN-R1.&lt;base64url("MAGEN-R1|nonce|emailHash16|expUnix")&gt;
+    /// </summary>
+    public const string ProtocolPrefixV2 = "MAGEN-R2.";
+    public const int MaxAttemptsPerChallenge = 5;
+    private readonly ConcurrentDictionary<string, int> _challengeAttempts = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, string> _challengeEmailHashes = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// Issues a MAGEN-R2 challenge where the registered trustee email is RSA-OAEP-SHA256 encrypted
+    /// inside the challenge token itself using the recovery server's public key [R07-P0-05].
+    /// Format: MAGEN-R2.&lt;base64url(RSA-OAEP-SHA256("MAGEN-R2|nonce|deviceId|trusteeEmail|expUnix"))&gt;
+    /// </summary>
+    public string IssueChallengeV2(string trusteeEmail, string deviceId, TimeSpan? ttl = null)
+    {
+        if (!_validatedKeyParams.HasValue)
+            throw new InvalidOperationException("Recovery RSA public key is not configured.");
+        var normEmail = DpapiMachineSecretStore.NormalizeEmail(trusteeEmail);
+        if (string.IsNullOrWhiteSpace(normEmail) || !normEmail.Contains('@'))
+            throw new ArgumentException("Valid trustee email is required.", nameof(trusteeEmail));
+        var cleanDevice = string.IsNullOrWhiteSpace(deviceId) ? "local-device" : deviceId.Trim();
+
+        PruneExpired();
+        OfflineChallengeResponseVerifier.EvictOldestIfAtCapacity(_pendingChallenges, MaxPendingChallenges);
+        var nonce = Base64UrlEncode(RandomNumberGenerator.GetBytes(16));
+        var expiresAt = _clock().Add(ttl ?? DefaultChallengeTtl);
+        var inner = $"MAGEN-R2|{nonce}|{cleanDevice}|{normEmail}|{expiresAt.ToUnixTimeSeconds()}";
+
+        using var rsa = RSA.Create();
+        rsa.ImportParameters(_validatedKeyParams.Value);
+        var sealedBytes = rsa.Encrypt(Encoding.UTF8.GetBytes(inner), RSAEncryptionPadding.OaepSHA256);
+        var challengeCode = ProtocolPrefixV2 + Base64UrlEncode(sealedBytes);
+        _pendingChallenges[challengeCode] = expiresAt;
+        _challengeAttempts[challengeCode] = 0;
+        _challengeEmailHashes[challengeCode] = DpapiMachineSecretStore.HashEmailHex(normEmail);
+        return challengeCode;
+    }
+
+    public string IssueChallenge(string recoveryEmailHashHex, TimeSpan? ttl = null)
+    {
+        if (string.IsNullOrWhiteSpace(recoveryEmailHashHex) || recoveryEmailHashHex.Length < 16)
+            throw new ArgumentException("Recovery email hash must be at least 16 hex characters.", nameof(recoveryEmailHashHex));
+
+        PruneExpired();
+        OfflineChallengeResponseVerifier.EvictOldestIfAtCapacity(_pendingChallenges, MaxPendingChallenges);
+        var nonce = Base64UrlEncode(RandomNumberGenerator.GetBytes(16));
+        var emailHash16 = recoveryEmailHashHex[..16].ToLowerInvariant();
+        var expiresAt = _clock().Add(ttl ?? DefaultChallengeTtl);
+        var payload = $"MAGEN-R1|{nonce}|{emailHash16}|{expiresAt.ToUnixTimeSeconds()}";
+        var challengeCode = ProtocolPrefix + Base64UrlEncode(Encoding.UTF8.GetBytes(payload));
+        _pendingChallenges[challengeCode] = expiresAt;
+        _challengeAttempts[challengeCode] = 0;
+        _challengeEmailHashes[challengeCode] = recoveryEmailHashHex.ToLowerInvariant();
+        return challengeCode;
+    }
+
+    /// <summary>
+    /// Verifies an RSA-SHA256 signature (Base64 or Base64Url) over the exact challengeCode string
+    /// (supports MAGEN-R2 and legacy MAGEN-R1).
+    /// What/How/Why (QA-07 [R07-P0-04]): Uses TryGetValue + bounded attempt counter (MaxAttemptsPerChallenge = 5)
+    /// and removes the challenge via TryRemove ONLY after cryptographic verification succeeds, expires,
+    /// or reaches 5 failed attempts — preventing a single paste typo from destroying a valid 15-minute challenge.
+    /// </summary>
+    public bool VerifySignedResetToken(
+        string challengeCode,
+        string signatureBase64OrUrl,
+        string? expectedEmailHashHex = null)
+    {
+        if (!_validatedKeyParams.HasValue || string.IsNullOrWhiteSpace(challengeCode) || string.IsNullOrWhiteSpace(signatureBase64OrUrl))
+            return false;
+
+        var cleanChallenge = challengeCode.Trim();
+        if (!_pendingChallenges.TryGetValue(cleanChallenge, out var expiresAt))
+            return false;
+
+        if (_clock() > expiresAt)
+        {
+            RemoveChallengeState(cleanChallenge);
+            return false;
+        }
+
+        var attempt = _challengeAttempts.AddOrUpdate(cleanChallenge, 1, (_, prev) => prev + 1);
+        if (attempt > MaxAttemptsPerChallenge)
+        {
+            RemoveChallengeState(cleanChallenge);
+            return false;
+        }
+
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(expectedEmailHashHex))
+            {
+                if (expectedEmailHashHex.Length < 16)
+                    return false;
+
+                if (cleanChallenge.StartsWith(ProtocolPrefixV2, StringComparison.Ordinal))
+                {
+                    if (!_challengeEmailHashes.TryGetValue(cleanChallenge, out var boundHash) ||
+                        !string.Equals(boundHash[..16], expectedEmailHashHex[..16], StringComparison.OrdinalIgnoreCase))
+                    {
+                        return false;
+                    }
+                }
+                else if (cleanChallenge.StartsWith(ProtocolPrefix, StringComparison.Ordinal))
+                {
+                    var decodedPayload = Encoding.UTF8.GetString(Base64UrlDecode(cleanChallenge[ProtocolPrefix.Length..]));
+                    var parts = decodedPayload.Split('|');
+                    if (parts.Length != 4 || parts[0] != "MAGEN-R1" ||
+                        !string.Equals(parts[2], expectedEmailHashHex[..16], StringComparison.OrdinalIgnoreCase))
+                    {
+                        return false;
+                    }
+                }
+                else
+                {
+                    return false;
+                }
+            }
+
+            var sigBytes = Base64UrlDecode(signatureBase64OrUrl.Trim());
+            using var rsa = RSA.Create();
+            rsa.ImportParameters(_validatedKeyParams.Value);
+            var verified = rsa.VerifyData(
+                Encoding.UTF8.GetBytes(cleanChallenge),
+                sigBytes,
+                HashAlgorithmName.SHA256,
+                RSASignaturePadding.Pkcs1);
+
+            if (verified)
+            {
+                // Atomic single-use consumption ONLY after cryptographic verification succeeds.
+                var consumed = _pendingChallenges.TryRemove(cleanChallenge, out _);
+                _challengeAttempts.TryRemove(cleanChallenge, out _);
+                _challengeEmailHashes.TryRemove(cleanChallenge, out _);
+                return consumed;
+            }
+
+            if (attempt >= MaxAttemptsPerChallenge)
+                RemoveChallengeState(cleanChallenge);
+
+            return false;
+        }
+        catch (Exception)
+        {
+            if (attempt >= MaxAttemptsPerChallenge)
+                RemoveChallengeState(cleanChallenge);
+            return false;
+        }
+    }
+
+    private void RemoveChallengeState(string cleanChallenge)
+    {
+        _pendingChallenges.TryRemove(cleanChallenge, out _);
+        _challengeAttempts.TryRemove(cleanChallenge, out _);
+        _challengeEmailHashes.TryRemove(cleanChallenge, out _);
+    }
+
+    private static RSAParameters? TryParseAndValidateRsaPublicKey(string? pem)
+    {
+        if (string.IsNullOrWhiteSpace(pem))
+            return null;
+        try
+        {
+            using var rsa = RSA.Create();
+            rsa.ImportFromPem(pem.AsSpan());
+            if (rsa.KeySize < MinRsaKeyBits)
+                return null;
+            return rsa.ExportParameters(includePrivateParameters: false);
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    private static string? TryLoadDefaultPublicKeyPem()
+    {
+        try
+        {
+            // CORE-03: Load recovery public key exclusively from SYSTEM-only %ProgramData%\Magen\secrets\.
+            var path = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                "Magen", "secrets", "recovery_public.pem");
+            if (File.Exists(path))
+                return File.ReadAllText(path, Encoding.UTF8).Trim();
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        return null;
+    }
+
+    private void PruneExpired()
+    {
+        var now = _clock();
+        foreach (var kv in _pendingChallenges)
+        {
+            if (kv.Value <= now)
+                _pendingChallenges.TryRemove(kv.Key, out _);
+        }
+    }
+
+    private static string Base64UrlEncode(byte[] bytes) =>
+        Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+
+    private static byte[] Base64UrlDecode(string input)
+    {
+        var s = input.Replace('-', '+').Replace('_', '/');
+        switch (s.Length % 4)
+        {
+            case 2: s += "=="; break;
+            case 3: s += "="; break;
+        }
+        return Convert.FromBase64String(s);
+    }
+}

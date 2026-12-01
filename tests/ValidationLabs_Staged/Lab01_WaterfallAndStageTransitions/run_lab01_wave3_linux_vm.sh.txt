@@ -1,0 +1,120 @@
+﻿#!/usr/bin/env bash
+# ==============================================================================
+# Magen 3.2 Unified — Lab 01 Wave 3 Turnkey Linux VM Runner (Hardened)
+# Fixes BUG-LAB01-RUNBOOK-01 (net10.0-windows + Platform=x64 + vstest + .so)
+# and BUG-LAB01-RUNBOOK-02 (UTF-8 BOM stripping from Google Docs text/plain exports).
+#
+# Expected pre-downloaded inputs in $INPUT_DIR (default: ./downloads):
+#   1. Magen-3.2-Unified-Full-Source-With-Tests-Tools-Training.zip (1rDoE9MRuwgax8xiL6XPMqjjlKaklybro)
+#   2. Magen-3.2-Production-AI-Models-Signed.zip                  (1o7kgdww_pVRfUTW3fPbSAJ5SWe8M9u-s)
+#   3. Magen-3.2-Production-DNS-793K-Signed.zip                   (1T-Qcg8waQYG_aXxm6ogyw4HFKpA9UZVw)
+#   4. All 5 Lab01 .cs files exported as text/plain from folder 1B2o8t14P8FliS3_Ze6A5tyAOR63_4Wol
+# ==============================================================================
+set -euo pipefail
+
+
+export DOTNET_ROOT="${DOTNET_ROOT:-$HOME/.dotnet}"
+export PATH="$DOTNET_ROOT:$DOTNET_ROOT/tools:$PATH"
+export DOTNET_CLI_TELEMETRY_OPTOUT=1
+export DOTNET_NOLOGO=1
+
+
+INPUT_DIR="${1:-./downloads}"
+if [ -w /var/tmp ]; then
+  WORK_DIR="/var/tmp/magen-lab01-wave3"
+else
+  WORK_DIR="./magen-lab01-wave3"
+fi
+
+
+NATIVE_DIR="/tmp/magen_linux_natives/lib"
+TEST_REL_DIR="tests/Magen.Tests/ValidationLabs/Lab01_WaterfallAndStageTransitions"
+OUT_DIR="$WORK_DIR/wave3_outputs"
+
+
+echo "=== [1/7] Checking disk space & .NET 10 SDK ==="
+df -h /var/tmp .
+dotnet --list-sdks
+
+
+mkdir -p "$WORK_DIR/src_root" "$OUT_DIR"
+
+
+echo "=== [2/7] Extracting Magen 3.2 source, signed models & DNS 793K ==="
+unzip -qo "$INPUT_DIR/Magen-3.2-Unified-Full-Source-With-Tests-Tools-Training.zip" -d "$WORK_DIR/src_root"
+if [ -f "$INPUT_DIR/Magen-3.2-Production-AI-Models-Signed.zip" ]; then
+  mkdir -p "$WORK_DIR/src_root/src/Magen.AI.Worker/models"
+  unzip -qo "$INPUT_DIR/Magen-3.2-Production-AI-Models-Signed.zip" -d "$WORK_DIR/src_root/src/Magen.AI.Worker/models"
+fi
+if [ -f "$INPUT_DIR/Magen-3.2-Production-DNS-793K-Signed.zip" ]; then
+  mkdir -p "$WORK_DIR/src_root/artifacts/dns"
+  unzip -qo "$INPUT_DIR/Magen-3.2-Production-DNS-793K-Signed.zip" -d "$WORK_DIR/src_root/artifacts/dns"
+fi
+
+
+echo "=== [3/7] Staging 5 Lab01 test files (stripping Google Docs UTF-8 BOM) ==="
+mkdir -p "$WORK_DIR/src_root/$TEST_REL_DIR"
+SUITES=(
+  "StageWaterfallDistributionAndFunnelTests.cs"
+  "BayesianLogOddsPropagationAndCalibrationTests.cs"
+  "ContextSplicingAndPageLaunderingAdversarialTests.cs"
+  "ResourceBudgetOverloadAndBatteryControlTests.cs"
+  "MidFlightPolicyTransitionConsistencyTests.cs"
+)
+for f in "${SUITES[@]}"; do
+  if [ ! -f "$INPUT_DIR/$f" ]; then
+    echo "ERROR: Missing staged test file: $INPUT_DIR/$f" >&2
+    exit 1
+  fi
+  python3 -c "
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+raw = p.read_bytes()
+if raw.startswith(b'\xef\xbb\xbf'):
+    raw = raw[3:]
+text = raw.decode('utf-8').replace('\r\n', '\n')
+pathlib.Path(sys.argv[2]).write_text(text, encoding='utf-8')
+" "$INPUT_DIR/$f" "$WORK_DIR/src_root/$TEST_REL_DIR/$f"
+done
+
+
+echo "=== [4/7] Building Magen.Tests (Release|x64, EnableWindowsTargeting, UseAppHost=false) ==="
+cd "$WORK_DIR/src_root"
+dotnet build tests/Magen.Tests/Magen.Tests.csproj \
+  -c Release \
+  -p:Platform=x64 \
+  -p:EnableWindowsTargeting=true \
+  -p:UseAppHost=false \
+  -m:2 \
+  --disable-build-servers
+
+
+BIN_DIR="$WORK_DIR/src_root/tests/Magen.Tests/bin/x64/Release/net10.0-windows"
+if [ -d "$NATIVE_DIR" ]; then
+  cp -f "$NATIVE_DIR"/libSkiaSharp.so* "$NATIVE_DIR"/libonnxruntime*.so* "$BIN_DIR/" 2>/dev/null || true
+  export LD_LIBRARY_PATH="$NATIVE_DIR:$BIN_DIR:${LD_LIBRARY_PATH:-}"
+fi
+
+
+echo "=== [5/7] Executing Lab 01 Wave 3 via dotnet vstest ==="
+export MAGEN_LAB01_TELEMETRY_PATH="$OUT_DIR/Lab01-Waterfall-Telemetry-Scorecard.json"
+dotnet vstest "$BIN_DIR/Magen.Tests.dll" \
+  --TestCaseFilter:"FullyQualifiedName~Lab01" \
+  --ResultsDirectory:"$OUT_DIR" \
+  --logger:"trx;LogFileName=Lab01-WaterfallAndStageTransitions-TestResults.xml" \
+  --logger:"html;LogFileName=Lab01-WaterfallAndStageTransitions-TestResults.html"
+
+
+echo "=== [6/7] Packaging Lab01-WaterfallAndStageTransitions-Tests.zip ==="
+(
+  cd "$WORK_DIR/src_root/tests/Magen.Tests/ValidationLabs"
+  zip -qr "$OUT_DIR/Lab01-WaterfallAndStageTransitions-Tests.zip" "Lab01_WaterfallAndStageTransitions"
+)
+
+
+echo "=== [7/7] Verifying outputs & SHA-256 ==="
+ls -lh "$OUT_DIR"
+sha256sum "$OUT_DIR"/Lab01-*
+echo "READY FOR UPLOAD:"
+echo "  -> Folder 02 (1QbjnWQpc-elb_vEvWpancAeFUzCpACMZ): Lab01-WaterfallAndStageTransitions-Tests.zip"
+echo "  -> Folder 03 (12g4EryYSLuOXTOGDQOL-lDk5pFr52eyT): Lab01-WaterfallAndStageTransitions-TestResults.xml, Lab01-Waterfall-Telemetry-Scorecard.json"

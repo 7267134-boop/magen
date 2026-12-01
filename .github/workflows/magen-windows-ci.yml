@@ -1,0 +1,241 @@
+name: Magen 3.2 Windows CI & Full Test Suite
+
+on:
+  workflow_dispatch:
+    inputs:
+      test_scope:
+        description: 'Test suite scope to run on windows-latest'
+        type: choice
+        required: true
+        default: 'all'
+        options:
+          - all
+          - core-and-windows-native
+          - lab10-only
+          - build-only
+      run_publish_staging:
+        description: 'Run build.ps1 publish & verify 20/20 signed production assets'
+        type: boolean
+        required: true
+        default: true
+      build_installers:
+        description: 'Compile Inno Setup x64 installer (MagenSetup.iss)'
+        type: boolean
+        required: true
+        default: false
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+env:
+  MAGEN_VM_VERIFIED: '1'
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: '1'
+  DOTNET_NOLOGO: '1'
+
+jobs:
+  windows-build-and-test:
+    name: Build, Verify & Test (windows-latest | x64 Release)
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Setup Node.js 20 (for Lab 10 Crypto & UI checks)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Verify toolchain
+        shell: pwsh
+        run: |
+          dotnet --info
+          node --version
+
+      - name: Reassemble DictaBERT v2 INT8 ONNX & Verify SHA-256
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $chunksDir = Join-Path $env:GITHUB_WORKSPACE 'models-chunks\dictabert'
+          $targetPath = Join-Path $env:GITHUB_WORKSPACE 'src\Magen.AI.Worker\models\text_dictabert_int8.onnx'
+
+          $parts = Get-ChildItem -LiteralPath $chunksDir -Filter 'text_dictabert_v2_int8.onnx.part*' | Sort-Object Name
+          if ($parts.Count -ne 24) {
+            throw "Expected 24 DictaBERT chunks in $chunksDir, found $($parts.Count)."
+          }
+
+          $outStream = [System.IO.File]::Create($targetPath)
+          try {
+            foreach ($p in $parts) {
+              $bytes = [System.IO.File]::ReadAllBytes($p.FullName)
+              $outStream.Write($bytes, 0, $bytes.Length)
+            }
+          } finally {
+            $outStream.Close()
+          }
+
+          $len = (Get-Item -LiteralPath $targetPath).Length
+          if ($len -ne 165346425) {
+            throw "DictaBERT size mismatch! Expected 165346425 bytes, got $len."
+          }
+
+          $actualSha = (Get-FileHash -LiteralPath $targetPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $expectedSha = '0eeb90693c9e7d0719e60a35ae6e2a9fe51b38d06618c0110ecb18592e9bd85f'
+          if ($actualSha -ne $expectedSha) {
+            throw "DictaBERT SHA-256 mismatch! Expected $expectedSha, got $actualSha."
+          }
+
+          Write-Host "[OK] Reassembled text_dictabert_int8.onnx ($len B, SHA-256 $actualSha)" -ForegroundColor Green
+
+      - name: Build Magen.sln (Release | x64, TreatWarningsAsErrors)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          .\build.ps1 build -Configuration Release -VMOnly
+
+      - name: Run Magen xUnit v3 Test Suite (Core + Windows-Native + Lab10)
+        if: ${{ inputs.test_scope != 'build-only' }}
+        shell: pwsh
+        env:
+          MAGEN_LAB10_PROD01_DIR: ${{ github.workspace }}\release-bundle
+          TEST_SCOPE: ${{ inputs.test_scope || 'all' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $resultsDir = Join-Path $env:GITHUB_WORKSPACE 'TestResults'
+          New-Item -ItemType Directory -Force -Path $resultsDir | Out-Null
+
+          $exeCandidates = @(
+            (Join-Path $env:GITHUB_WORKSPACE 'tests\Magen.Tests\bin\x64\Release\net10.0-windows\Magen.Tests.exe'),
+            (Join-Path $env:GITHUB_WORKSPACE 'tests\Magen.Tests\bin\Release\net10.0-windows\Magen.Tests.exe')
+          )
+          $testExe = $exeCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          if (-not $testExe) {
+            $found = Get-ChildItem -Path (Join-Path $env:GITHUB_WORKSPACE 'tests\Magen.Tests\bin') -Filter 'Magen.Tests.exe' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($found) { $testExe = $found.FullName }
+          }
+          if (-not $testExe) {
+            throw "Could not locate built Magen.Tests.exe under tests\Magen.Tests\bin!"
+          }
+          Write-Host "Using test executable: $testExe"
+
+          $xmlOut   = Join-Path $resultsDir 'magen-xunit.xml'
+          $junitOut = Join-Path $resultsDir 'magen-junit.xml'
+          $logOut   = Join-Path $resultsDir 'test-console.log'
+
+          $testArgs = @('-xml', $xmlOut, '-junit', $junitOut, '-nologo')
+          if ($env:TEST_SCOPE -eq 'lab10-only') {
+            $testArgs += @('-namespace', 'Magen.Tests.ValidationLabs.Lab10_ControlStateMachineAndCryptoRecovery')
+          }
+
+          Write-Host "Executing: $testExe $($testArgs -join ' ')"
+          $ErrorActionPreference = 'Continue'
+          & $testExe @testArgs 2>&1 | Tee-Object -FilePath $logOut
+          $exitCode = $LASTEXITCODE
+          Write-Host "xUnit v3 exit code: $exitCode"
+          exit $exitCode
+
+      - name: Generate Test Summary Report
+        if: always() && inputs.test_scope != 'build-only'
+        shell: pwsh
+        run: |
+          $resultsDir = Join-Path $env:GITHUB_WORKSPACE 'TestResults'
+          $xmlOut = Join-Path $resultsDir 'magen-xunit.xml'
+          $logOut = Join-Path $resultsDir 'test-console.log'
+
+          $lines = @("## Magen 3.2 Windows CI Test Summary", "")
+          if (Test-Path -LiteralPath $xmlOut) {
+            [xml]$doc = [System.IO.File]::ReadAllText($xmlOut, [System.Text.Encoding]::UTF8)
+            $asm = $doc.assemblies.assembly
+            $total   = [int]$asm.total
+            $passed  = [int]$asm.passed
+            $failed  = [int]$asm.failed
+            $skipped = [int]$asm.skipped
+            $timeSec = $asm.time
+
+            $lines += "| Metric | Value |"
+            $lines += "|---|---:|"
+            $lines += "| Total Tests | **$total** |"
+            $lines += "| Passed | **$passed** |"
+            $lines += "| Failed | **$failed** |"
+            $lines += "| Skipped | $skipped |"
+            $lines += "| Duration (s) | $timeSec |"
+            $lines += ""
+
+            $failedNodes = $doc.SelectNodes("//test[@result='Fail']")
+            if ($failedNodes.Count -gt 0) {
+              $lines += "### Failed Tests ($($failedNodes.Count))"
+              foreach ($fn in $failedNodes) {
+                $msg = if ($fn.failure -and $fn.failure.message) { ($fn.failure.message -replace "\s+", " ") } else { "No message" }
+                $lines += "- **$($fn.name)**: ``$msg``"
+              }
+            } else {
+              $lines += "✅ **All $passed executed tests passed with 0 failures!**"
+            }
+          } elseif (Test-Path -LiteralPath $logOut) {
+            $lines += "⚠️ XML report not generated; last 40 lines of console log:"
+            $lines += '```text'
+            $lines += (Get-Content -LiteralPath $logOut -Tail 40)
+            $lines += '```'
+          } else {
+            $lines += "⚠️ No test output found."
+          }
+
+          $lines -join "`n" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - name: Publish Staging & Verify 20/20 Signed Production Assets
+        if: ${{ github.event_name == 'push' || inputs.run_publish_staging }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          .\build.ps1 publish -Configuration Release -VMOnly
+
+      - name: Build Inno Setup x64 Installer (Optional)
+        if: ${{ inputs.build_installers == true && (github.event_name == 'push' || inputs.run_publish_staging) }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            $candidates = @(
+              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+              "${env:ProgramFiles(x86)}\Inno Setup 7\ISCC.exe",
+              "C:\ProgramData\chocolatey\bin\ISCC.exe"
+            )
+            $isccPath = $candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+            if (-not $isccPath) {
+              choco install innosetup -y --no-progress
+              $isccPath = $candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+            }
+          } else {
+            $isccPath = $iscc.Source
+          }
+          if (-not $isccPath) { throw "Could not locate ISCC.exe after installation." }
+          # Compile without /S signtool wrapper in unsigned CI smoke mode
+          $issRaw = Get-Content -LiteralPath 'installer\MagenSetup.iss' -Raw -Encoding UTF8
+          $issCi  = $issRaw -replace '(?m)^SignTool=.*$', '; SignTool disabled in unsigned CI smoke build' -replace '(?m)^SignedUninstaller=.*$', 'SignedUninstaller=no'
+          $ciIssPath = Join-Path $env:GITHUB_WORKSPACE 'installer\MagenSetup.ci.iss'
+          [System.IO.File]::WriteAllText($ciIssPath, $issCi, [System.Text.Encoding]::UTF8)
+          & $isccPath $ciIssPath
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+          Remove-Item -LiteralPath $ciIssPath -Force -ErrorAction SilentlyContinue
+
+      - name: Upload TestResults & Artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: magen-3.2-windows-ci-results
+          path: |
+            TestResults/
+            installer-output/
+          if-no-files-found: ignore
+          retention-days: 30

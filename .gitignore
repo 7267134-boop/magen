@@ -1,17 +1,21 @@
-# .gitignore for .NET
-[Bb]in/
-[Oo]bj/
+# Magen 3.2 Unified — Git Ignore Rules
+bin/
+obj/
 .vs/
-*.user
-*.userosscache
-*.sln.doccache
-.idea/
 .vscode/
-*.suo
+.dotnet_local/
+TestResults/
+artifacts/publish-staging/
+artifacts/publish/
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
 *.user
-*.userosscache
-*.sln.doccache
-*.pfx
-*.publishsettings
-node_modules/
-.DS_Store
+*.suo
+*.trx
+*.coverage
+
+# Reassembled >100 MB DictaBERT ONNX binary (reassembled in CI/build from models-chunks/dictabert/)
+src/Magen.AI.Worker/models/text_dictabert_int8.onnx
+models-chunks/dictabert/text_dictabert_v2_int8.onnx

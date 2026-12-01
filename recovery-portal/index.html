@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="he" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>מגן 3.2 מאוחד — פורטל שחזור סיסמה מאובטח (MAGEN-R2)</title>
+  <style>
+    :root {
+      --bg: #f8fafc; --card: #ffffff; --ink: #0f172a; --muted: #475569;
+      --accent: #0f766e; --accent-dark: #115e59; --border: #e2e8f0;
+      --ok-bg: #f0fdf4; --ok-ink: #166534; --err-bg: #fef2f2; --err-ink: #991b1b;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg); color: var(--ink); line-height: 1.55;
+      min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px;
+    }
+    .wrap { width: 100%; max-width: 660px; }
+    .card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 16px;
+      padding: 28px; box-shadow: 0 8px 28px rgba(15,23,42,.06);
+    }
+    .hdr { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 16px; }
+    h1 { margin: 0; font-size: 22px; }
+    .pill {
+      font-size: 12px; font-weight: 700; padding: 4px 10px; border-radius: 999px;
+      background: #ccfbf1; color: var(--accent-dark); white-space: nowrap;
+    }
+    p.sub { margin: 0 0 18px; color: var(--muted); font-size: 14px; }
+    label { display: block; font-size: 13px; font-weight: 700; margin: 12px 0 6px; }
+    input, textarea {
+      width: 100%; padding: 11px 13px; border: 1px solid var(--border); border-radius: 10px;
+      font-size: 14px; font-family: inherit; background: #fff;
+    }
+    textarea { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; resize: vertical; }
+    .btn {
+      width: 100%; margin-top: 16px; padding: 12px 16px; border: 0; border-radius: 10px;
+      background: var(--accent); color: #fff; font-size: 15px; font-weight: 700; cursor: pointer;
+    }
+    .btn:hover { background: var(--accent-dark); }
+    .btn:disabled { opacity: .6; cursor: wait; }
+    .msg {
+      margin-top: 14px; padding: 12px 14px; border-radius: 10px; font-size: 13.5px; display: none;
+    }
+    .msg.ok { display: block; background: var(--ok-bg); color: var(--ok-ink); border: 1px solid #bbf7d0; }
+    .msg.err { display: block; background: var(--err-bg); color: var(--err-ink); border: 1px solid #fecaca; }
+    .alt {
+      margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--border);
+      font-size: 13px; color: var(--muted);
+    }
+    .alt a { color: var(--accent-dark); font-weight: 700; }
+    .foot { text-align: center; margin-top: 14px; font-size: 12px; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <section class="card">
+      <div class="hdr">
+        <h1>מגן 3.2 — שחזור סיסמה מאובטח</h1>
+        <span class="pill">MAGEN-R2 · RSA-OAEP + RSA-2048</span>
+      </div>
+      <p class="sub">
+        הזן את כתובת אימייל הנאמן הרשומה ואת <strong>קוד האתגר המוצפן (MAGEN-R2...)</strong> שהופק בתוכנת מגן.
+        כתובת הנאמן מוצפנת בתוך האתגר ב-RSA-OAEP כך שאף גורם אינו יכול להחליף כתובת יעד.
+      </p>
+
+      <form id="recoveryForm">
+        <label for="email">כתובת אימייל הנאמן (כפי שהוגדרה בהתקנת מגן)</label>
+        <input id="email" type="email" required placeholder="trustee@example.com" autocomplete="email">
+
+        <label for="challenge">קוד האתגר מתוכנת מגן (MAGEN-R2...)</label>
+        <textarea id="challenge" rows="4" required placeholder="MAGEN-R2...."></textarea>
+
+        <button class="btn" id="submitBtn" type="submit">שלח קוד איפוס חתום לנאמן</button>
+      </form>
+
+      <div id="statusBox" class="msg" role="status"></div>
+
+      <div class="alt">
+        <strong>חלופת מייל ישיר מהנאמן (מומלץ ללא Web App):</strong>
+        ניתן לשלוח את קוד ה-<code>MAGEN-R2</code> ישירות מתיבת הנאמן הרשומה אל
+        <a id="mailtoLink" href="mailto:magen.recovery@gmail.com?subject=MAGEN-RESET">magen.recovery@gmail.com</a>
+        ולקבל תשובה חתומה תוך 1–5 דקות (או להשתמש ב-Offline Recovery Key במצב אופליין מלא).
+      </div>
+    </section>
+    <p class="foot">מגן 3.2 מאוחד · LockService + הגנת מכסה יומית · ללא שמירת סיסמאות בענן</p>
+  </main>
+
+  <script>
+    const APPS_SCRIPT_WEBAPP_URL = "https://script.google.com/macros/s/REPLACE_WITH_YOUR_DEPLOYMENT_ID/exec";
+    const RECOVERY_INBOX_EMAIL = "magen.recovery@gmail.com";
+
+    document.getElementById("mailtoLink").textContent = RECOVERY_INBOX_EMAIL;
+    const box = document.getElementById("statusBox");
+    const showMsg = (ok, text) => {
+      box.className = "msg " + (ok ? "ok" : "err");
+      box.textContent = text;
+    };
+
+    document.getElementById("challenge").addEventListener("input", (e) => {
+      const c = e.target.value.trim();
+      document.getElementById("mailtoLink").href =
+        `mailto:${RECOVERY_INBOX_EMAIL}?subject=${encodeURIComponent("MAGEN-RESET")}&body=${encodeURIComponent(c)}`;
+    });
+
+    document.getElementById("recoveryForm").addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const btn = document.getElementById("submitBtn");
+      const email = document.getElementById("email").value.trim().toLowerCase();
+      const challengeCode = document.getElementById("challenge").value.trim();
+
+      if (!challengeCode.startsWith("MAGEN-R2.")) {
+        return showMsg(false, "קוד האתגר חייב להתחיל ב-MAGEN-R2. (פרוטוקול MAGEN-R1 הישן הושבת למניעת אורקל חתימה).");
+      }
+      if (APPS_SCRIPT_WEBAPP_URL.includes("REPLACE_WITH_YOUR_DEPLOYMENT_ID")) {
+        return showMsg(false, "יש להגדיר את APPS_SCRIPT_WEBAPP_URL בקובץ index.html (ראה recovery-portal/README.md).");
+      }
+
+      btn.disabled = true;
+      showMsg(true, "מאמת את מעטפת MAGEN-R2 ושולח קוד איפוס חתום לתיבת הנאמן...");
+      try {
+        const resp = await fetch(APPS_SCRIPT_WEBAPP_URL, {
+          method: "POST",
+          headers: { "Content-Type": "text/plain;charset=utf-8" },
+          body: JSON.stringify({ email, challengeCode })
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (resp.ok && data.ok) {
+          showMsg(true, "קוד האיפוס החתום נשלח בהצלחה ל-" + email + "! הדבק אותו בתוכנת מגן (עד 5 ניסיונות הדבקה ב-15 דקות).");
+        } else {
+          showMsg(false, "שגיאה: " + (data.error || "לא ניתן היה לשלוח את קוד האיפוס כרגע."));
+        }
+      } catch (err) {
+        showMsg(false, "שגיאת תקשורת מול שירות השחזור. ניתן להשתמש בחלופת המייל הישיר או ב-Offline Recovery Key.");
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>

@@ -1,0 +1,399 @@
+namespace Magen.FastPath;
+
+using System.Collections.Concurrent;
+using Magen.Shared;
+
+/// <summary>
+/// Magen 3.2 Intensity-Aware Continuous Site Reputation &amp; Graylist Engine (Beta-Binomial + EWMA + Multi-Tenant CDN Guard).
+/// </summary>
+/// <remarks>
+/// Iron Documentation Rule (What/How/Why):
+/// - What: Hardens SiteReputationStore per Shabbat Council Division-3 Verdict ([R09-P1-02]):
+///   1. Tracks MinEvaluatedTier (7-tier Halachic bucket 0..6) on every site state; whenever activeIntensity
+///      maps to a stricter tier than recorded (newTier &gt; MinEvaluatedTier), FastAllow is never granted
+///      and positive evidence is recalibrated/reset so lenient-tier history cannot leak into Mehadrin.
+///   2. Excludes multi-tenant CDN / shared-hosting suffixes (cloudfront.net, googleapis.com, jsdelivr.net,
+///      s3.amazonaws.com, githubusercontent.com, pages.dev, vercel.app, etc.) from ever attaining
+///      domain-wide FastAllow status.
+/// - How: Preserves 100% backward compatibility with ISiteReputationStore while exposing intensity-aware
+///   GetReputationForIntensity and RecordObservationForIntensity used by UnifiedFastAccessGate.
+/// - Why: Closes [R09-P1-02] (Intensity-Blindness + multi-tenant CDN FastAllow poisoning).
+/// </remarks>
+internal sealed class SiteReputationStore : ISiteReputationStore
+{
+    // Multi-tenant CDN, cloud storage, and shared hosting suffixes that MUST NEVER receive domain-wide FastAllow.
+    private static readonly string[] MultiTenantSharedHostSuffixes =
+    [
+        "cloudfront.net", "amazonaws.com", "googleapis.com", "googleusercontent.com",
+        "gstatic.com", "jsdelivr.net", "unpkg.com", "cdnjs.cloudflare.com",
+        "githubusercontent.com", "github.io", "gitlab.io", "pages.dev", "workers.dev",
+        "vercel.app", "netlify.app", "web.app", "firebaseapp.com", "azurewebsites.net",
+        "appspot.com", "herokuapp.com", "blogspot.com", "wordpress.com", "wixsite.com",
+        "squarespace.com", "shopify.com", "tumblr.com", "medium.com", "substack.com",
+        "dropbox.com", "dropboxusercontent.com", "notion.so", "drive.google.com"
+    ];
+
+    private sealed class MutableSiteState
+    {
+        public readonly object Sync = new();
+        public double AlphaSafe = Constants.ReputationPriorAlpha;
+        public double BetaUnsafe = Constants.ReputationPriorBeta;
+        public double EwmaRisk = 0.5;
+        public SiteReputationState State = SiteReputationState.Graylist;
+        public uint TotalVisits;
+        public uint LastUpdatedUnixSeconds;
+        public byte MinEvaluatedTier;
+        public bool HasTierObservation;
+    }
+
+    private readonly ConcurrentDictionary<string, MutableSiteState> _sites = new(StringComparer.Ordinal);
+    private readonly Func<uint> _nowUnixSeconds;
+
+    public SiteReputationStore(Func<uint>? nowUnixSeconds = null)
+    {
+        _nowUnixSeconds = nowUnixSeconds ?? (() => (uint)Math.Max(0L, DateTimeOffset.UtcNow.ToUnixTimeSeconds()));
+    }
+
+    public int TrackedSiteCount => _sites.Count;
+
+    /// <summary>Maps 0..100 Halachic intensity onto the 7 canonical tiers (0..6).</summary>
+    internal static byte MapIntensityToTier(byte intensity) => intensity switch
+    {
+        < 15 => 0,
+        < 30 => 1,
+        < 45 => 2,
+        < 60 => 3,
+        < 75 => 4,
+        < 90 => 5,
+        _ => 6,
+    };
+
+    /// <summary>Returns true if host matches or is a subdomain of a multi-tenant CDN / shared-hosting suffix.</summary>
+    internal static bool IsMultiTenantSharedHost(string canonicalHost)
+    {
+        if (string.IsNullOrEmpty(canonicalHost))
+            return false;
+
+        for (int i = 0; i < MultiTenantSharedHostSuffixes.Length; i++)
+        {
+            string suffix = MultiTenantSharedHostSuffixes[i];
+            if (canonicalHost.Equals(suffix, StringComparison.Ordinal))
+                return true;
+            if (canonicalHost.Length > suffix.Length &&
+                canonicalHost.EndsWith(suffix, StringComparison.Ordinal) &&
+                canonicalHost[canonicalHost.Length - suffix.Length - 1] == '.')
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public SiteReputationSnapshot GetReputation(string host, string pathPrefix = "/") =>
+        GetReputationForIntensity(host, pathPrefix, activeIntensity: 50);
+
+    public SiteReputationSnapshot GetReputationForIntensity(string host, string pathPrefix, byte activeIntensity)
+    {
+        string key = BuildSiteKey(host, pathPrefix);
+        if (key.Length == 0 || !_sites.TryGetValue(key, out var state))
+        {
+            return CreateDefaultSnapshot(key, _nowUnixSeconds());
+        }
+
+        string normHost = DomainVerdictEngine.Normalize(host);
+        byte activeTier = MapIntensityToTier(activeIntensity);
+        bool isMultiTenant = IsMultiTenantSharedHost(normHost);
+
+        lock (state.Sync)
+        {
+            uint now = _nowUnixSeconds();
+            ApplyTimeDecayLocked(state, now);
+
+            var snap = ToSnapshotLocked(key, state);
+
+            // [R09-P1-02] Intensity-monotonicity & multi-tenant guard:
+            // If user raised intensity above the recorded tier OR host is multi-tenant CDN,
+            // never return FastAllow (demote returned view to Graylist while preserving FastBlock).
+            if (snap.State == SiteReputationState.FastAllow &&
+                (isMultiTenant || (state.HasTierObservation && activeTier > state.MinEvaluatedTier)))
+            {
+                return snap with { State = SiteReputationState.Graylist };
+            }
+
+            return snap;
+        }
+    }
+
+    public SiteReputationSnapshot RecordObservation(
+        string host,
+        string pathPrefix,
+        bool isSafe,
+        ComputeCostTier costTier,
+        double riskScore) =>
+        RecordObservationForIntensity(host, pathPrefix, isSafe, costTier, riskScore, intensityBucket: 50);
+
+    public SiteReputationSnapshot RecordObservationForIntensity(
+        string host,
+        string pathPrefix,
+        bool isSafe,
+        ComputeCostTier costTier,
+        double riskScore,
+        byte intensityBucket)
+    {
+        string key = BuildSiteKey(host, pathPrefix);
+        uint now = _nowUnixSeconds();
+        if (key.Length == 0)
+            return CreateDefaultSnapshot(string.Empty, now);
+
+        string normHost = DomainVerdictEngine.Normalize(host);
+        bool isMultiTenant = IsMultiTenantSharedHost(normHost);
+        byte tier = MapIntensityToTier(intensityBucket);
+
+        if (_sites.Count >= Constants.ReputationMaxTrackedSites && !_sites.ContainsKey(key))
+        {
+            EvictOldestSample();
+        }
+
+        var state = _sites.GetOrAdd(key, _ => new MutableSiteState { LastUpdatedUnixSeconds = now });
+
+        double clampedRisk = double.IsFinite(riskScore) ? Math.Clamp(riskScore, 0.0, 1.0) : (isSafe ? 0.0 : 1.0);
+        double evidenceWeight = costTier switch
+        {
+            ComputeCostTier.PinnedRule => 6.0,
+            ComputeCostTier.L4OnnxVision or ComputeCostTier.L4OnnxText => 4.0,
+            ComputeCostTier.L3PixelVideo => 2.0,
+            ComputeCostTier.L2DomText => 1.0,
+            _ => 0.5,
+        };
+
+        lock (state.Sync)
+        {
+            ApplyTimeDecayLocked(state, now);
+
+            // [R09-P1-02]: If user escalated to a stricter tier, recalibrate positive Allow evidence
+            // so clean pages earned under lenient Intensity=15 never bias Mehadrin 95!
+            if (state.HasTierObservation && tier > state.MinEvaluatedTier)
+            {
+                state.AlphaSafe = Constants.ReputationPriorAlpha;
+                if (state.State == SiteReputationState.FastAllow)
+                    state.State = SiteReputationState.Graylist;
+                state.MinEvaluatedTier = tier;
+            }
+            else if (!state.HasTierObservation)
+            {
+                state.MinEvaluatedTier = tier;
+                state.HasTierObservation = true;
+            }
+            else if (isSafe && tier < state.MinEvaluatedTier)
+            {
+                // Lower-tier safe observation must not claim higher-tier clearance.
+                state.MinEvaluatedTier = tier;
+            }
+
+            if (isSafe)
+            {
+                state.AlphaSafe += evidenceWeight;
+                state.EwmaRisk = Constants.ReputationEwmaLambdaAllow * clampedRisk
+                    + (1.0 - Constants.ReputationEwmaLambdaAllow) * state.EwmaRisk;
+            }
+            else
+            {
+                state.BetaUnsafe += evidenceWeight;
+                state.EwmaRisk = Constants.ReputationEwmaLambdaBlock * Math.Max(clampedRisk, 0.85)
+                    + (1.0 - Constants.ReputationEwmaLambdaBlock) * state.EwmaRisk;
+            }
+
+            state.TotalVisits++;
+            Volatile.Write(ref state.LastUpdatedUnixSeconds, now);
+            state.State = EvaluateHysteresisState(state, isSafe, costTier, isMultiTenant);
+            return ToSnapshotLocked(key, state);
+        }
+    }
+
+    /// <summary>
+    /// Selects top-K Graylist or aging domains ranked by (visit_frequency * decay_urgency) for idle-time pre-warming.
+    /// </summary>
+    public IReadOnlyList<SiteReputationSnapshot> GetIdleRevalidationCandidates(int maxCount = 32)
+    {
+        int cap = Math.Clamp(maxCount, 1, 256);
+        uint now = _nowUnixSeconds();
+        var scored = new List<(double Priority, SiteReputationSnapshot Snapshot)>();
+
+        foreach (var kv in _sites)
+        {
+            var state = kv.Value;
+            SiteReputationSnapshot snap;
+            double ageHours;
+            lock (state.Sync)
+            {
+                ageHours = now > state.LastUpdatedUnixSeconds
+                    ? (now - state.LastUpdatedUnixSeconds) / 3600.0
+                    : 0.0;
+                snap = ToSnapshotLocked(kv.Key, state);
+            }
+
+            double stateBoost = snap.State == SiteReputationState.Graylist ? 3.0 : 1.0;
+            double priority = stateBoost * Math.Log(1.0 + snap.TotalVisits) * (1.0 + ageHours / 12.0);
+            if (snap.State == SiteReputationState.Graylist || ageHours >= 6.0)
+            {
+                scored.Add((priority, snap));
+            }
+        }
+
+        scored.Sort((a, b) => b.Priority.CompareTo(a.Priority));
+        int take = Math.Min(cap, scored.Count);
+        var result = new List<SiteReputationSnapshot>(take);
+        for (int i = 0; i < take; i++)
+            result.Add(scored[i].Snapshot);
+        return result;
+    }
+
+    private static void ApplyTimeDecayLocked(MutableSiteState state, uint nowUnixSeconds)
+    {
+        if (state.LastUpdatedUnixSeconds == 0 || nowUnixSeconds <= state.LastUpdatedUnixSeconds)
+            return;
+
+        double elapsedDays = (nowUnixSeconds - state.LastUpdatedUnixSeconds) / 86400.0;
+        if (elapsedDays < 0.04)
+            return;
+
+        double decay = Math.Pow(Constants.ReputationDailyDecayFactor, elapsedDays);
+        state.AlphaSafe = Math.Max(Constants.ReputationPriorAlpha, state.AlphaSafe * decay);
+        state.BetaUnsafe = Math.Max(Constants.ReputationPriorBeta, state.BetaUnsafe * decay);
+
+        ComputeBounds(state.AlphaSafe, state.BetaUnsafe, out _, out double l95, out double u95, out double nEff);
+        if (state.State == SiteReputationState.FastAllow &&
+            (l95 < Constants.ReputationFastAllowLowerBound || nEff < Constants.ReputationMinEffectiveObservations))
+        {
+            state.State = SiteReputationState.Graylist;
+        }
+        else if (state.State == SiteReputationState.FastBlock &&
+                 (u95 > Constants.ReputationFastBlockUpperBound || nEff < 4.0))
+        {
+            state.State = SiteReputationState.Graylist;
+        }
+    }
+
+    private static SiteReputationState EvaluateHysteresisState(
+        MutableSiteState state,
+        bool lastObservationSafe,
+        ComputeCostTier costTier,
+        bool isMultiTenant)
+    {
+        ComputeBounds(state.AlphaSafe, state.BetaUnsafe, out _, out double l95, out double u95, out double nEff);
+
+        if (!lastObservationSafe && costTier >= ComputeCostTier.L4OnnxText)
+        {
+            return (u95 <= Constants.ReputationFastBlockUpperBound || state.EwmaRisk >= 0.78)
+                ? SiteReputationState.FastBlock
+                : SiteReputationState.Graylist;
+        }
+
+        if (u95 <= Constants.ReputationFastBlockUpperBound && nEff >= 4.0)
+            return SiteReputationState.FastBlock;
+
+        // Multi-tenant CDNs and shared hosting platforms can NEVER attain domain-wide FastAllow.
+        if (!isMultiTenant &&
+            l95 >= Constants.ReputationFastAllowLowerBound &&
+            nEff >= Constants.ReputationMinEffectiveObservations &&
+            state.EwmaRisk <= 0.25)
+        {
+            return SiteReputationState.FastAllow;
+        }
+
+        return SiteReputationState.Graylist;
+    }
+
+    private static void ComputeBounds(
+        double alpha,
+        double beta,
+        out double mean,
+        out double l95,
+        out double u95,
+        out double nEff)
+    {
+        nEff = alpha + beta;
+        mean = alpha / nEff;
+        double variance = (alpha * beta) / (nEff * nEff * (nEff + 1.0));
+        double margin = 1.96 * Math.Sqrt(Math.Max(0.0, variance));
+        l95 = Math.Clamp(mean - margin, 0.0, 1.0);
+        u95 = Math.Clamp(mean + margin, 0.0, 1.0);
+    }
+
+    private static SiteReputationSnapshot ToSnapshotLocked(string key, MutableSiteState state)
+    {
+        ComputeBounds(state.AlphaSafe, state.BetaUnsafe, out double mean, out double l95, out double u95, out _);
+        return new SiteReputationSnapshot(
+            key,
+            state.AlphaSafe,
+            state.BetaUnsafe,
+            mean,
+            l95,
+            u95,
+            state.EwmaRisk,
+            state.State,
+            state.TotalVisits,
+            state.LastUpdatedUnixSeconds);
+    }
+
+    private static SiteReputationSnapshot CreateDefaultSnapshot(string key, uint now)
+    {
+        ComputeBounds(Constants.ReputationPriorAlpha, Constants.ReputationPriorBeta, out double mean, out double l95, out double u95, out _);
+        return new SiteReputationSnapshot(
+            key,
+            Constants.ReputationPriorAlpha,
+            Constants.ReputationPriorBeta,
+            mean,
+            l95,
+            u95,
+            0.5,
+            SiteReputationState.Graylist,
+            0,
+            now);
+    }
+
+    private void EvictOldestSample()
+    {
+        string? oldestKey = null;
+        uint oldestTs = uint.MaxValue;
+        int inspected = 0;
+
+        foreach (var kv in _sites)
+        {
+            uint ts = Volatile.Read(ref kv.Value.LastUpdatedUnixSeconds);
+            if (ts < oldestTs)
+            {
+                oldestTs = ts;
+                oldestKey = kv.Key;
+            }
+            if (++inspected >= 32)
+                break;
+        }
+
+        if (oldestKey is not null)
+            _sites.TryRemove(oldestKey, out _);
+    }
+
+    private static string BuildSiteKey(string host, string pathPrefix)
+    {
+        string normHost = DomainVerdictEngine.Normalize(host);
+        if (normHost.Length == 0)
+            return string.Empty;
+
+        if (string.IsNullOrWhiteSpace(pathPrefix) || pathPrefix == "/")
+            return normHost + "/";
+
+        string trimmed = pathPrefix.Trim();
+        int q = trimmed.IndexOfAny(['?', '#']);
+        if (q >= 0) trimmed = trimmed[..q];
+        if (trimmed.Length == 0 || trimmed == "/")
+            return normHost + "/";
+
+        int start = trimmed[0] == '/' ? 1 : 0;
+        int nextSlash = trimmed.IndexOf('/', start);
+        string firstSeg = nextSlash > start ? trimmed[start..nextSlash] : trimmed[start..];
+        return firstSeg.Length == 0
+            ? normHost + "/"
+            : $"{normHost}/{firstSeg.ToLowerInvariant()}/";
+    }
+}

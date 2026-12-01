@@ -1,32 +1,44 @@
 <Project Sdk="Microsoft.NET.Sdk">
-
+  <!--
+    Unified test project — TEST-MASTER-PLAN.md implementation (Magen 2.1 QA-Verified).
+    Non-removable directive: CI asserts per-suite test-count monotonicity;
+    deleting a passing test requires an ADR.
+    QA fixes:
+    - Added Platforms/PlatformTarget x64, LangVersion 14, TreatWarningsAsErrors, and Deterministic
+      because tests\Magen.Tests sits outside src\Directory.Build.props while build.ps1 passes -p:Platform=x64.
+    - Replaced TngTech.ArchUnitNET.xUnit (pulls xUnit v2, colliding with xunit.v3) with TngTech.ArchUnitNET.
+    - Retained <OutputType>Exe</OutputType> required by xunit.v3 4.0.3.
+  -->
   <PropertyGroup>
-    <TargetFramework>net8.0-windows</TargetFramework>
-    <AssemblyName>Magen.CoreService.Tests</AssemblyName>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <LangVersion>14</LangVersion>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <Deterministic>true</Deterministic>
+    <Platforms>x64</Platforms>
+    <PlatformTarget>x64</PlatformTarget>
     <IsPackable>false</IsPackable>
-    <IsTestProject>true</IsTestProject>
   </PropertyGroup>
-
   <ItemGroup>
-    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.9.0" />
-    <PackageReference Include="TngTech.ArchUnitNET.xUnit" Version="0.13.3" />
-    <PackageReference Include="xunit" Version="2.7.0" />
-    <PackageReference Include="xunit.runner.visualstudio" Version="2.5.7">
-      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
-      <PrivateAssets>all</PrivateAssets>
-    </PackageReference>
-    <PackageReference Include="coverlet.collector" Version="6.0.0">
-      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
-      <PrivateAssets>all</PrivateAssets>
-    </PackageReference>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.13.0" />
+    <PackageReference Include="xunit.v3" Version="4.0.3" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="3.0.2" />
+    <PackageReference Include="CsCheck" Version="4.1.0" />
+    <PackageReference Include="TngTech.ArchUnitNET" Version="0.13.4" />
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="10.0.0" />
   </ItemGroup>
-
   <ItemGroup>
-    <ProjectReference Include="..\..\src\Magen.CoreService\Magen.CoreService.csproj" />
-    <ProjectReference Include="..\..\src\Magen.Inspection\Magen.Inspection.csproj" />
-    <ProjectReference Include="..\..\src\Magen.Traffic\Magen.Traffic.csproj" />
+    <ProjectReference Include="..\..\src\Magen.Shared\Magen.Shared.csproj" />
+    <ProjectReference Include="..\..\src\Magen.Interception\Magen.Interception.csproj" />
+    <ProjectReference Include="..\..\src\Magen.FastPath\Magen.FastPath.csproj" />
+    <ProjectReference Include="..\..\src\Magen.Inspect\Magen.Inspect.csproj" />
+    <ProjectReference Include="..\..\src\Magen.AI\Magen.AI.csproj" />
+    <ProjectReference Include="..\..\src\Magen.AI.Worker\Magen.AI.Worker.csproj">
+      <Aliases>aiworker</Aliases>
+    </ProjectReference>
+    <ProjectReference Include="..\..\src\Magen.Core\Magen.Core.csproj" />
+    <ProjectReference Include="..\..\src\Magen.Watchdog\Magen.Watchdog.csproj" />
   </ItemGroup>
-
 </Project>

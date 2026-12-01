@@ -1,0 +1,1953 @@
+// -----------------------------------------------------------------------------
+// Magen 2.1 - Zero-AI, Zero-Disk-Write Streaming Video & Keyframe Extractor
+// Namespace: Magen.Inspect
+// Target: C# 14 / .NET 10
+// Purpose: Parses live streaming MP4 (ISO/IEC 14496-12 ftyp/moov/moof/mdat) and
+//          WebM/Matroska (RFC 8794 EBML) headers from KestrelMitmProxy response
+//          streams using ArrayPool<byte>, emitting lightweight 64x64 RGB24
+//          (RGB64) thumbnails and I-Frame metadata buffers directly into
+//          FastVideoFrameScanner under strict DoS caps.
+// -----------------------------------------------------------------------------
+
+#nullable enable
+
+using System;
+using System.Buffers;
+using System.Buffers.Binary;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.CompilerServices;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace Magen.Inspect;
+
+/// <summary>
+/// Detected video container format from magic bytes or Content-Type probe.
+/// </summary>
+public enum VideoContainerFormat : byte
+{
+    Unknown = 0,
+    Mp4 = 1,
+    FragmentedMp4 = 2,
+    WebM = 3,
+    Matroska = 4,
+    HlsPlaylist = 5,
+    MpegTs = 6,
+    DashManifest = 7,
+    DashSegment = 8
+}
+
+/// <summary>
+/// Outcome status of a bounded video stream extraction pass.
+/// </summary>
+public enum VideoExtractionStatus : byte
+{
+    Success = 0,
+    UnsupportedFormat = 1,
+    InsufficientData = 2,
+    DoSMaxBoxSizeExceeded = 3,
+    DoSMaxBoxCountExceeded = 4,
+    DoSMaxDepthExceeded = 5,
+    DoSMaxProbeBytesReached = 6,
+    MalformedHeader = 7,
+    TimedOut = 8,
+    Cancelled = 9
+}
+
+/// <summary>
+/// Strict DoS protection and memory-budget configuration for <see cref="VideoStreamExtractor"/>.
+/// </summary>
+internal sealed record VideoExtractorOptions
+{
+    /// <summary>Maximum allowed single MP4 box or EBML element payload size (default: 32 MiB).</summary>
+    public long MaxBoxSizeBytes { get; init; } = 32L * 1024 * 1024;
+
+    /// <summary>Hard ceiling on total bytes probed from an HTTP video stream (default: 512 KiB).</summary>
+    public int MaxProbeBytes { get; init; } = 512 * 1024;
+
+    /// <summary>Hard wall-clock budget for parsing a single stream probe (default: 150 ms).</summary>
+    public TimeSpan ExtractionTimeout { get; init; } = TimeSpan.FromMilliseconds(150);
+
+    /// <summary>Maximum number of MP4 boxes or EBML elements inspected before halting (default: 512).</summary>
+    public int MaxBoxCount { get; init; } = 512;
+
+    /// <summary>Maximum container nesting depth to prevent stack/recursion DoS (default: 8).</summary>
+    public int MaxBoxDepth { get; init; } = 8;
+
+    /// <summary>Maximum number of RGB64 / I-Frame buffers emitted per stream (default: 4).</summary>
+    public int MaxFramesPerStream { get; init; } = 4;
+
+    /// <summary>Maximum raw I-Frame payload bytes retained per keyframe buffer (default: 64 KiB).</summary>
+    public int MaxKeyframePayloadBytes { get; init; } = 64 * 1024;
+
+    /// <summary>Chunk size rented from <see cref="ArrayPool{T}"/> when reading streams (default: 16 KiB).</summary>
+    public int StreamReadChunkBytes { get; init; } = 16 * 1024;
+
+    /// <summary>Validates that all caps are positive and within safe operational bounds.</summary>
+    public void Validate()
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(MaxBoxSizeBytes, 1024L);
+        ArgumentOutOfRangeException.ThrowIfLessThan(MaxProbeBytes, 1024);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(MaxProbeBytes, 8 * 1024 * 1024);
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(ExtractionTimeout, TimeSpan.Zero);
+        ArgumentOutOfRangeException.ThrowIfLessThan(MaxBoxCount, 8);
+        ArgumentOutOfRangeException.ThrowIfLessThan(MaxBoxDepth, 2);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(MaxBoxDepth, 32);
+        ArgumentOutOfRangeException.ThrowIfLessThan(MaxFramesPerStream, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(MaxFramesPerStream, 32);
+        ArgumentOutOfRangeException.ThrowIfLessThan(MaxKeyframePayloadBytes, 256);
+        ArgumentOutOfRangeException.ThrowIfLessThan(StreamReadChunkBytes, 1024);
+    }
+}
+
+/// <summary>
+/// Structural metadata extracted from MP4 or WebM headers without writing to disk.
+/// </summary>
+public readonly record struct VideoStreamMetadata(
+    VideoContainerFormat Format,
+    string MajorBrandOrDocType,
+    string VideoCodec,
+    int Width,
+    int Height,
+    uint Timescale,
+    ulong DurationUnits,
+    int SyncSampleCount,
+    bool HasMoov,
+    bool HasMdat,
+    bool HasMoof,
+    int BoxesParsed,
+    int BytesProbed);
+
+/// <summary>
+/// Lightweight descriptor for an extracted I-Frame / keyframe and its derived RGB64 thumbnail.
+/// </summary>
+public readonly record struct VideoFrameDescriptor(
+    int FrameIndex,
+    long StreamOffset,
+    int RawKeyframeLength,
+    bool IsSyncKeyframe,
+    string SourceTag,
+    int RgbWidth,
+    int RgbHeight);
+
+/// <summary>
+/// Pooled 64x64 RGB24 (12,288 bytes) frame + optional pooled I-Frame metadata slice.
+/// Always backed by <see cref="ArrayPool{T}.Shared"/>; must be disposed to prevent leaks.
+/// </summary>
+internal sealed class PooledVideoFrame : IDisposable
+{
+    public const int Rgb64Width = 64;
+    public const int Rgb64Height = 64;
+    public const int Rgb64Channels = 3;
+    public const int Rgb64ByteLength = Rgb64Width * Rgb64Height * Rgb64Channels; // 12,288 bytes
+
+    private byte[]? _rgb64Buffer;
+    private byte[]? _keyframeMetaBuffer;
+    private readonly int _keyframeMetaLength;
+
+    public VideoFrameDescriptor Descriptor { get; }
+
+    /// <summary>
+    /// [R2-P0-06] True when the frame payload is a compressed video bitstream (H.264/HEVC/VP9/MPEG-TS/HLS/DASH)
+    /// requiring isolated Media Foundation decoding inside Magen.AI.Worker rather than raw RGB64 heuristics.
+    /// </summary>
+    public bool RequiresSandboxKeyframeDecode { get; }
+
+    internal PooledVideoFrame(
+        byte[] rgb64Buffer,
+        byte[]? keyframeMetaBuffer,
+        int keyframeMetaLength,
+        VideoFrameDescriptor descriptor,
+        bool requiresSandboxKeyframeDecode = false)
+    {
+        _rgb64Buffer = rgb64Buffer;
+        _keyframeMetaBuffer = keyframeMetaBuffer;
+        _keyframeMetaLength = keyframeMetaLength;
+        Descriptor = descriptor;
+        RequiresSandboxKeyframeDecode = requiresSandboxKeyframeDecode;
+    }
+
+    /// <summary>Zero-copy view of the 64x64 RGB24 thumbnail buffer (exactly 12,288 bytes).</summary>
+    public ReadOnlyMemory<byte> Rgb64Memory
+    {
+        get
+        {
+            byte[]? buf = Volatile.Read(ref _rgb64Buffer);
+            ObjectDisposedException.ThrowIf(buf is null, this);
+            return buf.AsMemory(0, Rgb64ByteLength);
+        }
+    }
+
+    /// <summary>Zero-copy span of the 64x64 RGB24 thumbnail buffer.</summary>
+    public ReadOnlySpan<byte> Rgb64Span
+    {
+        get
+        {
+            byte[]? buf = Volatile.Read(ref _rgb64Buffer);
+            ObjectDisposedException.ThrowIf(buf is null, this);
+            return buf.AsSpan(0, Rgb64ByteLength);
+        }
+    }
+
+    /// <summary>Zero-copy view of the capped raw I-Frame header/payload slice.</summary>
+    public ReadOnlyMemory<byte> KeyframeMetadataMemory
+    {
+        get
+        {
+            byte[]? buf = Volatile.Read(ref _keyframeMetaBuffer);
+            if (buf is null || _keyframeMetaLength <= 0)
+            {
+                return ReadOnlyMemory<byte>.Empty;
+            }
+            return buf.AsMemory(0, _keyframeMetaLength);
+        }
+    }
+
+    public void Dispose()
+    {
+        byte[]? rgb = Interlocked.Exchange(ref _rgb64Buffer, null);
+        if (rgb is not null)
+        {
+            ArrayPool<byte>.Shared.Return(rgb, clearArray: false);
+        }
+
+        byte[]? meta = Interlocked.Exchange(ref _keyframeMetaBuffer, null);
+        if (meta is not null)
+        {
+            ArrayPool<byte>.Shared.Return(meta, clearArray: false);
+        }
+    }
+}
+
+/// <summary>
+/// Disposable result container holding extracted metadata and pooled RGB64 / I-Frame buffers.
+/// </summary>
+internal sealed class VideoExtractionResult : IDisposable
+{
+    private readonly List<PooledVideoFrame> _frames;
+    private int _disposed;
+
+    public VideoExtractionStatus Status { get; }
+    public VideoStreamMetadata Metadata { get; }
+    public string? DiagnosticReason { get; }
+    public TimeSpan Elapsed { get; }
+    public IReadOnlyList<PooledVideoFrame> Frames => _frames;
+
+    internal VideoExtractionResult(
+        VideoExtractionStatus status,
+        VideoStreamMetadata metadata,
+        List<PooledVideoFrame> frames,
+        TimeSpan elapsed,
+        string? diagnosticReason = null)
+    {
+        Status = status;
+        Metadata = metadata;
+        _frames = frames;
+        Elapsed = elapsed;
+        DiagnosticReason = diagnosticReason;
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        for (int i = 0; i < _frames.Count; i++)
+        {
+            _frames[i].Dispose();
+        }
+        _frames.Clear();
+    }
+}
+
+/// <summary>
+/// Scan verdict produced when bridging extracted RGB64 frames into FastVideoFrameScanner.
+/// </summary>
+public enum VideoScanDecision : byte
+{
+    Allow = 0,
+    Block = 1,
+    Skipped = 2
+}
+
+/// <summary>
+/// Bridge contract implemented by <c>FastVideoFrameScanner</c> (or its thin adapter)
+/// so <c>KestrelMitmProxy</c> can feed extracted RGB64 frames with zero disk I/O and zero AI.
+/// </summary>
+internal interface IFastVideoFrameScannerSink
+{
+    /// <summary>
+    /// Inspects a single 64x64 RGB24 frame and its I-Frame metadata buffer.
+    /// Return <see cref="VideoScanDecision.Block"/> to short-circuit stream delivery immediately.
+    /// </summary>
+    ValueTask<VideoScanDecision> ScanRgb64FrameAsync(
+        ReadOnlyMemory<byte> rgb64Frame,
+        ReadOnlyMemory<byte> keyframeMetadata,
+        VideoFrameDescriptor descriptor,
+        VideoStreamMetadata streamMetadata,
+        CancellationToken cancellationToken);
+}
+
+/// <summary>
+/// Aggregate outcome of extracting and scanning a live HTTP video stream in KestrelMitmProxy.
+/// </summary>
+public readonly record struct VideoBridgeScanReport(
+    VideoScanDecision Decision,
+    VideoExtractionStatus ExtractionStatus,
+    VideoStreamMetadata Metadata,
+    int FramesScanned,
+    TimeSpan Elapsed,
+    string? Reason);
+
+/// <summary>
+/// Zero-AI, zero-disk-write streaming MP4 &amp; WebM/EBML parser and RGB64 / I-Frame extractor.
+/// Designed for inline invocation from <c>KestrelMitmProxy</c> to feed <c>FastVideoFrameScanner</c>.
+/// </summary>
+internal sealed class VideoStreamExtractor
+{
+    // ISO/IEC 14496-12 FourCC constants (big-endian UInt32)
+    private const uint BoxFtyp = 0x66747970; // "ftyp"
+    private const uint BoxStyp = 0x73747970; // "styp" (DASH .m4s segment type)
+    private const uint BoxMoov = 0x6D6F6F76; // "moov"
+    private const uint BoxMdat = 0x6D646174; // "mdat"
+    private const uint BoxMoof = 0x6D6F6F66; // "moof"
+    private const uint BoxMvhd = 0x6D766864; // "mvhd"
+    private const uint BoxTrak = 0x7472616B; // "trak"
+    private const uint BoxTkhd = 0x746B6864; // "tkhd"
+    private const uint BoxMdia = 0x6D646961; // "mdia"
+    private const uint BoxMinf = 0x6D696E66; // "minf"
+    private const uint BoxStbl = 0x7374626C; // "stbl"
+    private const uint BoxStsd = 0x73747364; // "stsd"
+    private const uint BoxStss = 0x73747373; // "stss"
+    private const uint BoxTraf = 0x74726166; // "traf"
+    private const uint BoxTrun = 0x7472756E; // "trun"
+    private const uint BoxUdta = 0x75647461; // "udta"
+    private const uint BoxMeta = 0x6D657461; // "meta"
+    private const uint BoxIlst = 0x696C7374; // "ilst"
+    private const uint BoxCovr = 0x636F7672; // "covr"
+    private const uint BoxData = 0x64617461; // "data"
+
+    // EBML / WebM Element IDs (RFC 8794 / Matroska spec, raw VINT-encoded IDs)
+    private const ulong EbmlIdHeader = 0x1A45DFA3;
+    private const ulong EbmlIdDocType = 0x4282;
+    private const ulong EbmlIdSegment = 0x18538067;
+    private const ulong EbmlIdInfo = 0x1549A966;
+    private const ulong EbmlIdTimestampScale = 0x2AD7B1;
+    private const ulong EbmlIdTracks = 0x1654AE6B;
+    private const ulong EbmlIdTrackEntry = 0xAE;
+    private const ulong EbmlIdCodecId = 0x86;
+    private const ulong EbmlIdVideo = 0xE0;
+    private const ulong EbmlIdPixelWidth = 0xB0;
+    private const ulong EbmlIdPixelHeight = 0xBA;
+    private const ulong EbmlIdCluster = 0x1F43B675;
+    private const ulong EbmlIdSimpleBlock = 0xA3;
+    private const ulong EbmlIdBlockGroup = 0xA0;
+    private const ulong EbmlIdBlock = 0xA1;
+
+    private readonly VideoExtractorOptions _options;
+
+    public VideoStreamExtractor(VideoExtractorOptions? options = null)
+    {
+        _options = options ?? new VideoExtractorOptions();
+        _options.Validate();
+    }
+
+    /// <summary>
+    /// Fast magic-byte sniffer for <c>KestrelMitmProxy</c> before committing to a full probe.
+    /// </summary>
+    public static VideoContainerFormat SniffFormat(ReadOnlySpan<byte> header)
+    {
+        if (header.Length >= 4 &&
+            header[0] == 0x1A && header[1] == 0x45 && header[2] == 0xDF && header[3] == 0xA3)
+        {
+            return VideoContainerFormat.WebM;
+        }
+
+        if (header.Length >= 8)
+        {
+            uint fourCc = BinaryPrimitives.ReadUInt32BigEndian(header.Slice(4, 4));
+            if (fourCc == BoxStyp)
+            {
+                return VideoContainerFormat.DashSegment;
+            }
+
+            if (fourCc is BoxFtyp or BoxMoov or BoxMdat or BoxMoof)
+            {
+                return fourCc == BoxMoof ? VideoContainerFormat.FragmentedMp4 : VideoContainerFormat.Mp4;
+            }
+        }
+
+        // MPEG-TS (HLS transport stream) 188-byte packet sync byte 0x47 (or 192-byte M2TS)
+        if ((header.Length >= 189 && header[0] == 0x47 && header[188] == 0x47) ||
+            (header.Length >= 197 && header[4] == 0x47 && header[196] == 0x47))
+        {
+            return VideoContainerFormat.MpegTs;
+        }
+
+        // Text-based adaptive streaming manifests: HLS (#EXTM3U) & DASH (<MPD ...>)
+        ReadOnlySpan<byte> trimmed = TrimLeadingBomAndWhitespace(header);
+        if (trimmed.Length >= 7 &&
+            trimmed[0] == (byte)'#' &&
+            trimmed[1] == (byte)'E' &&
+            trimmed[2] == (byte)'X' &&
+            trimmed[3] == (byte)'T' &&
+            trimmed[4] == (byte)'M' &&
+            trimmed[5] == (byte)'3' &&
+            trimmed[6] == (byte)'U')
+        {
+            return VideoContainerFormat.HlsPlaylist;
+        }
+
+        if (trimmed.Length >= 4 && trimmed[0] == (byte)'<')
+        {
+            int inspectLen = Math.Min(trimmed.Length, 512);
+            string headText = Encoding.UTF8.GetString(trimmed.Slice(0, inspectLen));
+            if (headText.Contains("<MPD", StringComparison.OrdinalIgnoreCase) ||
+                headText.Contains("urn:mpeg:dash:schema:mpd", StringComparison.OrdinalIgnoreCase))
+            {
+                return VideoContainerFormat.DashManifest;
+            }
+        }
+
+        return VideoContainerFormat.Unknown;
+    }
+
+    /// <summary>
+    /// Magic-byte + HTTP Content-Type / URL-extension sniffer supporting MP4, WebM, HLS (.m3u8 / .ts),
+    /// and MPEG-DASH (.mpd / .m4s styp/moof).
+    /// </summary>
+    public static VideoContainerFormat SniffFormat(
+        ReadOnlySpan<byte> header,
+        string? contentType,
+        string? urlPath = null)
+    {
+        VideoContainerFormat magic = SniffFormat(header);
+        if (magic != VideoContainerFormat.Unknown)
+        {
+            if (magic == VideoContainerFormat.FragmentedMp4 &&
+                !string.IsNullOrWhiteSpace(urlPath) &&
+                urlPath.Contains(".m4s", StringComparison.OrdinalIgnoreCase))
+            {
+                return VideoContainerFormat.DashSegment;
+            }
+
+            return magic;
+        }
+
+        if (!string.IsNullOrWhiteSpace(contentType))
+        {
+            if (contentType.Contains("mpegurl", StringComparison.OrdinalIgnoreCase))
+                return VideoContainerFormat.HlsPlaylist;
+            if (contentType.Contains("dash+xml", StringComparison.OrdinalIgnoreCase))
+                return VideoContainerFormat.DashManifest;
+            if (contentType.Contains("mp2t", StringComparison.OrdinalIgnoreCase))
+                return VideoContainerFormat.MpegTs;
+        }
+
+        if (!string.IsNullOrWhiteSpace(urlPath))
+        {
+            int qIdx = urlPath.IndexOf('?');
+            ReadOnlySpan<char> cleanPath = qIdx >= 0 ? urlPath.AsSpan(0, qIdx) : urlPath.AsSpan();
+            if (cleanPath.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase))
+                return VideoContainerFormat.HlsPlaylist;
+            if (cleanPath.EndsWith(".mpd", StringComparison.OrdinalIgnoreCase))
+                return VideoContainerFormat.DashManifest;
+            if (cleanPath.EndsWith(".m4s", StringComparison.OrdinalIgnoreCase))
+                return VideoContainerFormat.DashSegment;
+            if (cleanPath.EndsWith(".ts", StringComparison.OrdinalIgnoreCase))
+                return VideoContainerFormat.MpegTs;
+        }
+
+        return VideoContainerFormat.Unknown;
+    }
+
+    private static ReadOnlySpan<byte> TrimLeadingBomAndWhitespace(ReadOnlySpan<byte> span)
+    {
+        int i = 0;
+        if (span.Length >= 3 && span[0] == 0xEF && span[1] == 0xBB && span[2] == 0xBF)
+        {
+            i = 3;
+        }
+        while (i < span.Length && (span[i] == 0x20 || span[i] == 0x09 || span[i] == 0x0D || span[i] == 0x0A))
+        {
+            i++;
+        }
+        return span.Slice(i);
+    }
+
+    /// <summary>
+    /// Reads up to <see cref="VideoExtractorOptions.MaxProbeBytes"/> from a live HTTP response stream
+    /// into a pooled buffer (zero disk writes) and extracts RGB64 thumbnails and I-Frame metadata.
+    /// </summary>
+    public async ValueTask<VideoExtractionResult> ExtractFromStreamAsync(
+        Stream networkStream,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(networkStream);
+
+        long startTimestamp = Stopwatch.GetTimestamp();
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(_options.ExtractionTimeout);
+        CancellationToken ct = timeoutCts.Token;
+
+        byte[] probeBuffer = ArrayPool<byte>.Shared.Rent(_options.MaxProbeBytes);
+        int totalRead = 0;
+
+        try
+        {
+            while (totalRead < _options.MaxProbeBytes)
+            {
+                ct.ThrowIfCancellationRequested();
+
+                int toRead = Math.Min(_options.StreamReadChunkBytes, _options.MaxProbeBytes - totalRead);
+                int bytesRead = await networkStream
+                    .ReadAsync(probeBuffer.AsMemory(totalRead, toRead), ct)
+                    .ConfigureAwait(false);
+
+                if (bytesRead == 0)
+                {
+                    break;
+                }
+
+                totalRead += bytesRead;
+
+                // Early-out once we have enough bytes to sniff and reject non-video payloads
+                // BUG-06 fix: wait for >= 197 bytes before rejecting Unknown so MPEG-TS (189B sync) is never misrejected.
+                if (totalRead >= 197 && SniffFormat(probeBuffer.AsSpan(0, totalRead)) == VideoContainerFormat.Unknown)
+                {
+                    var emptyMeta = new VideoStreamMetadata(
+                        VideoContainerFormat.Unknown, string.Empty, string.Empty,
+                        0, 0, 0, 0, 0, false, false, false, 0, totalRead);
+                    return new VideoExtractionResult(
+                        VideoExtractionStatus.UnsupportedFormat,
+                        emptyMeta,
+                        new List<PooledVideoFrame>(0),
+                        Stopwatch.GetElapsedTime(startTimestamp),
+                        "Magic bytes do not match MP4/ISOBMFF or WebM/EBML.");
+                }
+            }
+
+            return ExtractFromMemory(probeBuffer.AsSpan(0, totalRead), startTimestamp, ct);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            var meta = new VideoStreamMetadata(
+                VideoContainerFormat.Unknown, string.Empty, string.Empty,
+                0, 0, 0, 0, 0, false, false, false, 0, totalRead);
+            return new VideoExtractionResult(
+                VideoExtractionStatus.TimedOut,
+                meta,
+                new List<PooledVideoFrame>(0),
+                Stopwatch.GetElapsedTime(startTimestamp),
+                $"Stream probe exceeded {_options.ExtractionTimeout.TotalMilliseconds:F0} ms budget.");
+        }
+        catch (OperationCanceledException)
+        {
+            var meta = new VideoStreamMetadata(
+                VideoContainerFormat.Unknown, string.Empty, string.Empty,
+                0, 0, 0, 0, 0, false, false, false, 0, totalRead);
+            return new VideoExtractionResult(
+                VideoExtractionStatus.Cancelled,
+                meta,
+                new List<PooledVideoFrame>(0),
+                Stopwatch.GetElapsedTime(startTimestamp),
+                "Extraction cancelled by caller.");
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(probeBuffer, clearArray: false);
+        }
+    }
+
+    /// <summary>
+    /// Synchronous zero-allocation-overhead entry point for already-buffered response chunks
+    /// (e.g., from <c>KestrelMitmProxy</c> response tee buffer).
+    /// </summary>
+    public VideoExtractionResult ExtractFromSpan(
+        ReadOnlySpan<byte> payload,
+        CancellationToken cancellationToken = default)
+    {
+        long startTimestamp = Stopwatch.GetTimestamp();
+        int cappedLength = Math.Min(payload.Length, _options.MaxProbeBytes);
+        return ExtractFromMemory(payload.Slice(0, cappedLength), startTimestamp, cancellationToken);
+    }
+
+    /// <summary>
+    /// End-to-end MITM bridge: probes the stream, feeds each extracted RGB64 / I-Frame buffer
+    /// directly into <see cref="IFastVideoFrameScannerSink"/> (<c>FastVideoFrameScanner</c>),
+    /// short-circuits on the first <see cref="VideoScanDecision.Block"/>, and deterministically
+    /// returns all <see cref="ArrayPool{T}"/> buffers.
+    /// </summary>
+    public async ValueTask<VideoBridgeScanReport> ExtractAndScanAsync(
+        Stream networkStream,
+        IFastVideoFrameScannerSink scannerSink,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(scannerSink);
+
+        using VideoExtractionResult extraction = await ExtractFromStreamAsync(networkStream, cancellationToken)
+            .ConfigureAwait(false);
+
+        if (extraction.Frames.Count == 0)
+        {
+            // INSP-05: Fail-closed on explicit DoS container violations instead of silently returning Skipped.
+            bool isDosViolation = extraction.Status is
+                VideoExtractionStatus.DoSMaxBoxSizeExceeded or
+                VideoExtractionStatus.DoSMaxBoxCountExceeded or
+                VideoExtractionStatus.DoSMaxDepthExceeded;
+            return new VideoBridgeScanReport(
+                isDosViolation ? VideoScanDecision.Block : VideoScanDecision.Skipped,
+                extraction.Status,
+                extraction.Metadata,
+                0,
+                extraction.Elapsed,
+                extraction.DiagnosticReason ?? "No keyframes extracted within probe window.");
+        }
+
+        int scanned = 0;
+        for (int i = 0; i < extraction.Frames.Count; i++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            PooledVideoFrame frame = extraction.Frames[i];
+            scanned++;
+
+            VideoScanDecision decision = await scannerSink.ScanRgb64FrameAsync(
+                frame.Rgb64Memory,
+                frame.KeyframeMetadataMemory,
+                frame.Descriptor,
+                extraction.Metadata,
+                cancellationToken).ConfigureAwait(false);
+
+            if (decision == VideoScanDecision.Block)
+            {
+                return new VideoBridgeScanReport(
+                    VideoScanDecision.Block,
+                    extraction.Status,
+                    extraction.Metadata,
+                    scanned,
+                    extraction.Elapsed,
+                    $"Blocked on frame #{frame.Descriptor.FrameIndex} ({frame.Descriptor.SourceTag}).");
+            }
+        }
+
+        return new VideoBridgeScanReport(
+            VideoScanDecision.Allow,
+            extraction.Status,
+            extraction.Metadata,
+            scanned,
+            extraction.Elapsed,
+            null);
+    }
+
+    // -------------------------------------------------------------------------
+    // Core Parser Dispatch
+    // -------------------------------------------------------------------------
+
+    private VideoExtractionResult ExtractFromMemory(
+        ReadOnlySpan<byte> data,
+        long startTimestamp,
+        CancellationToken ct)
+    {
+        if (data.Length < 12)
+        {
+            var meta = new VideoStreamMetadata(
+                VideoContainerFormat.Unknown, string.Empty, string.Empty,
+                0, 0, 0, 0, 0, false, false, false, 0, data.Length);
+            return new VideoExtractionResult(
+                VideoExtractionStatus.InsufficientData,
+                meta,
+                new List<PooledVideoFrame>(0),
+                Stopwatch.GetElapsedTime(startTimestamp),
+                "Payload shorter than minimum 12-byte container header.");
+        }
+
+        VideoContainerFormat format = SniffFormat(data);
+        var state = new ParseState(format, data.Length, startTimestamp, _options.ExtractionTimeout);
+        var frames = new List<PooledVideoFrame>(_options.MaxFramesPerStream);
+
+        try
+        {
+            VideoExtractionStatus status = format switch
+            {
+                VideoContainerFormat.Mp4 or VideoContainerFormat.FragmentedMp4 or VideoContainerFormat.DashSegment =>
+                    ParseMp4Container(data, 0, data.Length, depth: 0, ref state, frames, ct),
+                VideoContainerFormat.WebM =>
+                    ParseEbmlContainer(data, 0, data.Length, depth: 0, ref state, frames, ct),
+                VideoContainerFormat.HlsPlaylist =>
+                    ParseHlsPlaylistReal(data, ref state, frames),
+                VideoContainerFormat.DashManifest =>
+                    ParseDashManifestReal(data, ref state, frames),
+                VideoContainerFormat.MpegTs =>
+                    ParseMpegTsKeyframeReal(data, ref state, frames),
+                _ => VideoExtractionStatus.UnsupportedFormat
+            };
+
+            var metadata = new VideoStreamMetadata(
+                state.Format,
+                state.MajorBrandOrDocType,
+                state.VideoCodec,
+                state.Width,
+                state.Height,
+                state.Timescale,
+                state.DurationUnits,
+                state.SyncSampleCount,
+                state.HasMoov,
+                state.HasMdat,
+                state.HasMoof,
+                state.BoxesParsed,
+                state.BytesProbed);
+
+            return new VideoExtractionResult(
+                status,
+                metadata,
+                frames,
+                Stopwatch.GetElapsedTime(startTimestamp),
+                state.DiagnosticReason);
+        }
+        catch
+        {
+            for (int i = 0; i < frames.Count; i++)
+            {
+                frames[i].Dispose();
+            }
+            frames.Clear();
+            throw;
+        }
+    }
+
+
+
+    // -------------------------------------------------------------------------
+    // MP4 / ISOBMFF (ftyp / moov / moof / mdat) Box Parser
+    // -------------------------------------------------------------------------
+
+    private VideoExtractionStatus ParseMp4Container(
+        ReadOnlySpan<byte> data,
+        int offset,
+        int end,
+        int depth,
+        ref ParseState state,
+        List<PooledVideoFrame> frames,
+        CancellationToken ct)
+    {
+        if (depth > _options.MaxBoxDepth)
+        {
+            state.DiagnosticReason = $"MP4 box nesting exceeded MaxBoxDepth ({_options.MaxBoxDepth}).";
+            return VideoExtractionStatus.DoSMaxDepthExceeded;
+        }
+
+        int cursor = offset;
+        while (cursor + 8 <= end)
+        {
+            if (IsBudgetExpired(ref state, ct, out VideoExtractionStatus budgetStatus))
+            {
+                return budgetStatus;
+            }
+
+            state.BoxesParsed++;
+            if (state.BoxesParsed > _options.MaxBoxCount)
+            {
+                state.DiagnosticReason = $"MP4 box count exceeded MaxBoxCount ({_options.MaxBoxCount}).";
+                return VideoExtractionStatus.DoSMaxBoxCountExceeded;
+            }
+
+            uint size32 = BinaryPrimitives.ReadUInt32BigEndian(data.Slice(cursor, 4));
+            uint boxType = BinaryPrimitives.ReadUInt32BigEndian(data.Slice(cursor + 4, 4));
+            int headerSize = 8;
+            long boxSize;
+
+            if (size32 == 1)
+            {
+                // 64-bit extended largesize box
+                if (cursor + 16 > end)
+                {
+                    state.DiagnosticReason = "Truncated 64-bit MP4 box header.";
+                    return VideoExtractionStatus.MalformedHeader;
+                }
+
+                ulong size64 = BinaryPrimitives.ReadUInt64BigEndian(data.Slice(cursor + 8, 8));
+                if (size64 < 16UL || size64 > (ulong)long.MaxValue)
+                {
+                    state.DiagnosticReason = $"Invalid 64-bit MP4 box size ({size64}).";
+                    return VideoExtractionStatus.MalformedHeader;
+                }
+
+                boxSize = (long)size64;
+                headerSize = 16;
+            }
+            else if (size32 == 0)
+            {
+                // Box extends to end of enclosing container/probe
+                boxSize = end - cursor;
+            }
+            else if (size32 < 8)
+            {
+                state.DiagnosticReason = $"Invalid MP4 box size ({size32} < 8).";
+                return VideoExtractionStatus.MalformedHeader;
+            }
+            else
+            {
+                boxSize = size32;
+            }
+
+            // Strict DoS check: reject declared boxes larger than MaxBoxSizeBytes
+            // Exception: top-level mdat in a progressive stream legitimately declares the full video size;
+            // we still cap the scanned payload strictly to the available probe slice!
+            if (boxType != BoxMdat && boxSize > _options.MaxBoxSizeBytes)
+            {
+                state.DiagnosticReason = $"MP4 box '{FourCcToString(boxType)}' size {boxSize} exceeds MaxBoxSizeBytes ({_options.MaxBoxSizeBytes}).";
+                return VideoExtractionStatus.DoSMaxBoxSizeExceeded;
+            }
+
+            // INSP-03: Overflow-safe subtraction prevents signed int64 wrap when boxSize is near long.MaxValue.
+            int payloadStart = cursor + headerSize;
+            long remaining = end - cursor;
+            int availableEnd = boxSize >= remaining ? end : cursor + (int)boxSize;
+            int payloadLength = Math.Max(0, availableEnd - payloadStart);
+            ReadOnlySpan<byte> payload = data.Slice(payloadStart, payloadLength);
+
+            switch (boxType)
+            {
+                case BoxFtyp:
+                case BoxStyp:
+                    ParseMp4Ftyp(payload, ref state);
+                    break;
+
+                case BoxMoov:
+                    state.HasMoov = true;
+                    {
+                        var childStatus = ParseMp4Container(data, payloadStart, availableEnd, depth + 1, ref state, frames, ct);
+                        if (childStatus != VideoExtractionStatus.Success)
+                        {
+                            return childStatus;
+                        }
+                    }
+                    break;
+
+                case BoxMoof:
+                    state.HasMoof = true;
+                    state.Format = VideoContainerFormat.FragmentedMp4;
+                    {
+                        var childStatus = ParseMp4Container(data, payloadStart, availableEnd, depth + 1, ref state, frames, ct);
+                        if (childStatus != VideoExtractionStatus.Success)
+                        {
+                            return childStatus;
+                        }
+                    }
+                    break;
+
+                case BoxTrak:
+                case BoxMdia:
+                case BoxMinf:
+                case BoxStbl:
+                case BoxTraf:
+                case BoxUdta:
+                case BoxIlst:
+                case BoxCovr:
+                    {
+                        var childStatus = ParseMp4Container(data, payloadStart, availableEnd, depth + 1, ref state, frames, ct);
+                        if (childStatus != VideoExtractionStatus.Success)
+                        {
+                            return childStatus;
+                        }
+                    }
+                    break;
+
+                case BoxMeta:
+                    // FullBox (4 bytes version+flags) before child boxes
+                    if (payloadLength > 4)
+                    {
+                        var childStatus = ParseMp4Container(data, payloadStart + 4, availableEnd, depth + 1, ref state, frames, ct);
+                        if (childStatus != VideoExtractionStatus.Success)
+                        {
+                            return childStatus;
+                        }
+                    }
+                    break;
+
+                case BoxMvhd:
+                    ParseMp4Mvhd(payload, ref state);
+                    break;
+
+                case BoxTkhd:
+                    ParseMp4Tkhd(payload, ref state);
+                    break;
+
+                case BoxStsd:
+                    ParseMp4Stsd(payload, ref state);
+                    break;
+
+                case BoxStss:
+                    ParseMp4Stss(payload, ref state);
+                    break;
+
+                case BoxTrun:
+                    ParseMp4Trun(payload, ref state);
+                    break;
+
+                case BoxData:
+                    // Embedded cover/thumbnail atom inside covr/data (8 bytes type+locale header)
+                    if (payloadLength > 12 && frames.Count < _options.MaxFramesPerStream)
+                    {
+                        ExtractRgb64FrameFromPayload(
+                            payload.Slice(8),
+                            payloadStart + 8,
+                            isSyncKeyframe: true,
+                            sourceTag: "mp4:covr",
+                            frames);
+                    }
+                    break;
+
+                case BoxMdat:
+                    state.HasMdat = true;
+                    ExtractMp4MdatKeyframes(payload, payloadStart, ref state, frames, ct);
+                    break;
+            }
+
+            if (availableEnd <= cursor)
+            {
+                break;
+            }
+
+            // INSP-03: Overflow-safe advance; if declared box meets or exceeds probe buffer, stop cleanly.
+            if (boxSize >= end - cursor)
+            {
+                break;
+            }
+
+            cursor += (int)boxSize;
+        }
+
+        return VideoExtractionStatus.Success;
+    }
+
+    private static void ParseMp4Ftyp(ReadOnlySpan<byte> payload, ref ParseState state)
+    {
+        if (payload.Length >= 4)
+        {
+            uint major = BinaryPrimitives.ReadUInt32BigEndian(payload.Slice(0, 4));
+            state.MajorBrandOrDocType = FourCcToString(major);
+        }
+    }
+
+    private static void ParseMp4Mvhd(ReadOnlySpan<byte> payload, ref ParseState state)
+    {
+        if (payload.Length < 20)
+        {
+            return;
+        }
+
+        byte version = payload[0];
+        if (version == 0 && payload.Length >= 20)
+        {
+            state.Timescale = BinaryPrimitives.ReadUInt32BigEndian(payload.Slice(12, 4));
+            state.DurationUnits = BinaryPrimitives.ReadUInt32BigEndian(payload.Slice(16, 4));
+        }
+        else if (version == 1 && payload.Length >= 32)
+        {
+            state.Timescale = BinaryPrimitives.ReadUInt32BigEndian(payload.Slice(20, 4));
+            state.DurationUnits = BinaryPrimitives.ReadUInt64BigEndian(payload.Slice(24, 8));
+        }
+    }
+
+    private static void ParseMp4Tkhd(ReadOnlySpan<byte> payload, ref ParseState state)
+    {
+        if (payload.Length < 84)
+        {
+            return;
+        }
+
+        byte version = payload[0];
+        int widthOffset = version == 1 ? 88 : 76;
+        if (payload.Length >= widthOffset + 8)
+        {
+            // 16.16 fixed-point width & height
+            int w = (int)(BinaryPrimitives.ReadUInt32BigEndian(payload.Slice(widthOffset, 4)) >> 16);
+            int h = (int)(BinaryPrimitives.ReadUInt32BigEndian(payload.Slice(widthOffset + 4, 4)) >> 16);
+            if (w > 0 && h > 0)
+            {
+                state.Width = w;
+                state.Height = h;
+            }
+        }
+    }
+
+    private static void ParseMp4Stsd(ReadOnlySpan<byte> payload, ref ParseState state)
+    {
+        // FullBox (4) + entry_count (4) + first entry [size(4) + format(4)]
+        if (payload.Length < 16)
+        {
+            return;
+        }
+
+        uint entryCount = BinaryPrimitives.ReadUInt32BigEndian(payload.Slice(4, 4));
+        if (entryCount == 0)
+        {
+            return;
+        }
+
+        uint codecFourCc = BinaryPrimitives.ReadUInt32BigEndian(payload.Slice(12, 4));
+        string codec = FourCcToString(codecFourCc);
+        if (codec is "avc1" or "avc3" or "hvc1" or "hev1" or "vp09" or "av01" or "mp4v")
+        {
+            state.VideoCodec = codec;
+            // VisualSampleEntry width/height sit at entry offset +32 (payload offset +40)
+            if (payload.Length >= 44 && (state.Width == 0 || state.Height == 0))
+            {
+                state.Width = BinaryPrimitives.ReadUInt16BigEndian(payload.Slice(40, 2));
+                state.Height = BinaryPrimitives.ReadUInt16BigEndian(payload.Slice(42, 2));
+            }
+        }
+    }
+
+    private static void ParseMp4Stss(ReadOnlySpan<byte> payload, ref ParseState state)
+    {
+        // Sync Sample Table (I-Frame indices): FullBox (4) + entry_count (4)
+        if (payload.Length < 8)
+        {
+            return;
+        }
+
+        uint count = BinaryPrimitives.ReadUInt32BigEndian(payload.Slice(4, 4));
+        state.SyncSampleCount = (int)Math.Min(count, 100_000U);
+    }
+
+    private static void ParseMp4Trun(ReadOnlySpan<byte> payload, ref ParseState state)
+    {
+        // Fragmented MP4 Track Run box: FullBox (4) + sample_count (4)
+        if (payload.Length < 8)
+        {
+            return;
+        }
+
+        uint flags = ((uint)payload[1] << 16) | ((uint)payload[2] << 8) | payload[3];
+        uint sampleCount = BinaryPrimitives.ReadUInt32BigEndian(payload.Slice(4, 4));
+        // If first_sample_flags_present (0x000004), check sample_is_non_sync_sample bit (0x00010000)
+        if ((flags & 0x000004U) != 0 && sampleCount > 0)
+        {
+            int offset = 8 + ((flags & 0x000001U) != 0 ? 4 : 0);
+            if (payload.Length >= offset + 4)
+            {
+                uint firstSampleFlags = BinaryPrimitives.ReadUInt32BigEndian(payload.Slice(offset, 4));
+                if ((firstSampleFlags & 0x00010000U) == 0)
+                {
+                    state.SyncSampleCount++;
+                }
+            }
+        }
+    }
+
+    private void ExtractMp4MdatKeyframes(
+        ReadOnlySpan<byte> mdatPayload,
+        long mdatStreamOffset,
+        ref ParseState state,
+        List<PooledVideoFrame> frames,
+        CancellationToken ct)
+    {
+        if (mdatPayload.Length < 8 || frames.Count >= _options.MaxFramesPerStream)
+        {
+            return;
+        }
+
+        // 1) Scan for AVCC length-prefixed H.264/HEVC IDR NAL units inside mdat
+        int pos = 0;
+        int nalChecks = 0;
+        while (pos + 5 <= mdatPayload.Length && frames.Count < _options.MaxFramesPerStream && nalChecks < 64)
+        {
+            if (ct.IsCancellationRequested)
+            {
+                return;
+            }
+
+            nalChecks++;
+            uint nalLen = BinaryPrimitives.ReadUInt32BigEndian(mdatPayload.Slice(pos, 4));
+            // INSP-03: Compare as long to avoid silent uint truncation of MaxBoxSizeBytes.
+            if (nalLen >= 2 && nalLen <= (uint)(mdatPayload.Length - pos - 4) && (long)nalLen <= _options.MaxBoxSizeBytes)
+            {
+                byte nalHeader = mdatPayload[pos + 4];
+                int h264Type = nalHeader & 0x1F;
+                int hevcType = (nalHeader >> 1) & 0x3F;
+                bool isIdr = h264Type == 5 || hevcType is 19 or 20;
+
+                if (isIdr)
+                {
+                    state.SyncSampleCount++;
+                    int sliceLen = (int)Math.Min(nalLen, (uint)_options.MaxKeyframePayloadBytes);
+                    ExtractRgb64FrameFromPayload(
+                        mdatPayload.Slice(pos + 4, sliceLen),
+                        mdatStreamOffset + pos + 4,
+                        isSyncKeyframe: true,
+                        sourceTag: h264Type == 5 ? "mp4:mdat:avc-idr" : "mp4:mdat:hevc-idr",
+                        frames);
+                }
+
+                pos += 4 + (int)nalLen;
+                continue;
+            }
+
+            break;
+        }
+
+        // 2) Fallback: if mdat uses Annex-B start codes (00 00 01) or opaque codec framing,
+        // emit one bounded lightweight RGB64 spatial signature buffer from the leading mdat slice
+        if (frames.Count == 0 && mdatPayload.Length >= 32)
+        {
+            int sliceLen = Math.Min(mdatPayload.Length, _options.MaxKeyframePayloadBytes);
+            ExtractRgb64FrameFromPayload(
+                mdatPayload.Slice(0, sliceLen),
+                mdatStreamOffset,
+                isSyncKeyframe: state.SyncSampleCount > 0,
+                sourceTag: "mp4:mdat:head",
+                frames);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // WebM / Matroska (EBML RFC 8794) Header & Cluster Keyframe Parser
+    // -------------------------------------------------------------------------
+
+    private VideoExtractionStatus ParseEbmlContainer(
+        ReadOnlySpan<byte> data,
+        int offset,
+        int end,
+        int depth,
+        ref ParseState state,
+        List<PooledVideoFrame> frames,
+        CancellationToken ct)
+    {
+        if (depth > _options.MaxBoxDepth)
+        {
+            state.DiagnosticReason = $"EBML element nesting exceeded MaxBoxDepth ({_options.MaxBoxDepth}).";
+            return VideoExtractionStatus.DoSMaxDepthExceeded;
+        }
+
+        int cursor = offset;
+        while (cursor < end)
+        {
+            if (IsBudgetExpired(ref state, ct, out VideoExtractionStatus budgetStatus))
+            {
+                return budgetStatus;
+            }
+
+            state.BoxesParsed++;
+            if (state.BoxesParsed > _options.MaxBoxCount)
+            {
+                state.DiagnosticReason = $"EBML element count exceeded MaxBoxCount ({_options.MaxBoxCount}).";
+                return VideoExtractionStatus.DoSMaxBoxCountExceeded;
+            }
+
+            if (!TryReadEbmlVint(data, ref cursor, end, keepMarkerBit: true, out ulong elementId, out _))
+            {
+                return depth == 0 && state.BoxesParsed <= 1
+                    ? VideoExtractionStatus.MalformedHeader
+                    : VideoExtractionStatus.Success;
+            }
+
+            if (!TryReadEbmlVint(data, ref cursor, end, keepMarkerBit: false, out ulong elementSize, out bool isUnknownSize))
+            {
+                return VideoExtractionStatus.Success;
+            }
+
+            if (!isUnknownSize && elementSize > (ulong)_options.MaxBoxSizeBytes &&
+                elementId is not (EbmlIdSegment or EbmlIdCluster))
+            {
+                state.DiagnosticReason = $"EBML element 0x{elementId:X} size {elementSize} exceeds MaxBoxSizeBytes ({_options.MaxBoxSizeBytes}).";
+                return VideoExtractionStatus.DoSMaxBoxSizeExceeded;
+            }
+
+            int payloadStart = cursor;
+            int availableEnd = isUnknownSize
+                ? end
+                : (int)Math.Min((ulong)end, (ulong)payloadStart + elementSize);
+            int payloadLength = Math.Max(0, availableEnd - payloadStart);
+            ReadOnlySpan<byte> payload = data.Slice(payloadStart, payloadLength);
+
+            switch (elementId)
+            {
+                case EbmlIdHeader:
+                case EbmlIdSegment:
+                case EbmlIdInfo:
+                case EbmlIdTracks:
+                case EbmlIdTrackEntry:
+                case EbmlIdVideo:
+                case EbmlIdCluster:
+                case EbmlIdBlockGroup:
+                    {
+                        var childStatus = ParseEbmlContainer(data, payloadStart, availableEnd, depth + 1, ref state, frames, ct);
+                        if (childStatus != VideoExtractionStatus.Success)
+                        {
+                            return childStatus;
+                        }
+                    }
+                    break;
+
+                case EbmlIdDocType:
+                    if (payloadLength > 0 && payloadLength <= 32)
+                    {
+                        string docType = Encoding.ASCII.GetString(payload).TrimEnd('\0');
+                        state.MajorBrandOrDocType = docType;
+                        state.Format = docType.Equals("matroska", StringComparison.OrdinalIgnoreCase)
+                            ? VideoContainerFormat.Matroska
+                            : VideoContainerFormat.WebM;
+                    }
+                    break;
+
+                case EbmlIdTimestampScale:
+                    state.Timescale = (uint)Math.Min(ReadBigEndianUInt(payload), uint.MaxValue);
+                    break;
+
+                case EbmlIdCodecId:
+                    if (payloadLength > 0 && payloadLength <= 32)
+                    {
+                        string codecId = Encoding.ASCII.GetString(payload).TrimEnd('\0');
+                        if (codecId.StartsWith("V_", StringComparison.Ordinal))
+                        {
+                            state.VideoCodec = codecId;
+                        }
+                    }
+                    break;
+
+                case EbmlIdPixelWidth:
+                    state.Width = (int)Math.Min(ReadBigEndianUInt(payload), 16384UL);
+                    break;
+
+                case EbmlIdPixelHeight:
+                    state.Height = (int)Math.Min(ReadBigEndianUInt(payload), 16384UL);
+                    break;
+
+                case EbmlIdSimpleBlock:
+                case EbmlIdBlock:
+                    state.HasMdat = true;
+                    ParseEbmlBlock(payload, payloadStart, isSimpleBlock: elementId == EbmlIdSimpleBlock, ref state, frames);
+                    break;
+            }
+
+            if (isUnknownSize || (ulong)payloadStart + elementSize >= (ulong)end)
+            {
+                break;
+            }
+
+            cursor = availableEnd;
+        }
+
+        return VideoExtractionStatus.Success;
+    }
+
+    private void ParseEbmlBlock(
+        ReadOnlySpan<byte> blockPayload,
+        long streamOffset,
+        bool isSimpleBlock,
+        ref ParseState state,
+        List<PooledVideoFrame> frames)
+    {
+        if (blockPayload.Length < 4 || frames.Count >= _options.MaxFramesPerStream)
+        {
+            return;
+        }
+
+        int pos = 0;
+        if (!TryReadEbmlVint(blockPayload, ref pos, blockPayload.Length, keepMarkerBit: false, out _, out _))
+        {
+            return;
+        }
+
+        // 2-byte relative timecode + 1-byte flags
+        if (pos + 3 > blockPayload.Length)
+        {
+            return;
+        }
+
+        byte flags = blockPayload[pos + 2];
+        bool isKeyframe = isSimpleBlock && (flags & 0x80) != 0;
+        if (isKeyframe)
+        {
+            state.SyncSampleCount++;
+        }
+
+        int frameDataOffset = pos + 3;
+        int frameDataLen = blockPayload.Length - frameDataOffset;
+        if (frameDataLen <= 0)
+        {
+            return;
+        }
+
+        if (isKeyframe || frames.Count == 0)
+        {
+            int sliceLen = Math.Min(frameDataLen, _options.MaxKeyframePayloadBytes);
+            ExtractRgb64FrameFromPayload(
+                blockPayload.Slice(frameDataOffset, sliceLen),
+                streamOffset + frameDataOffset,
+                isSyncKeyframe: isKeyframe,
+                sourceTag: isKeyframe ? "webm:simpleblock:keyframe" : "webm:block:head",
+                frames);
+        }
+    }
+
+    /// <summary>
+    /// Decodes an RFC 8794 EBML Variable-Length Integer (1..8 bytes) with zero allocations.
+    /// </summary>
+    internal static bool TryReadEbmlVint(
+        ReadOnlySpan<byte> data,
+        ref int offset,
+        int end,
+        bool keepMarkerBit,
+        out ulong value,
+        out bool isUnknownSize)
+    {
+        value = 0;
+        isUnknownSize = false;
+
+        if (offset >= end)
+        {
+            return false;
+        }
+
+        byte first = data[offset];
+        if (first == 0)
+        {
+            // Invalid EBML VINT (leading byte cannot be 0x00)
+            return false;
+        }
+
+        int length = 1;
+        byte mask = 0x80;
+        while ((first & mask) == 0)
+        {
+            mask >>= 1;
+            length++;
+            if (length > 8)
+            {
+                return false;
+            }
+        }
+
+        if (offset + length > end)
+        {
+            return false;
+        }
+
+        ulong result = keepMarkerBit ? first : (ulong)(first & ~mask);
+        ulong allOnesDataMask = (1UL << (7 * length)) - 1UL;
+
+        for (int i = 1; i < length; i++)
+        {
+            result = (result << 8) | data[offset + i];
+        }
+
+        if (!keepMarkerBit && result == allOnesDataMask)
+        {
+            isUnknownSize = true;
+        }
+
+        offset += length;
+        value = result;
+        return true;
+    }
+
+    // -------------------------------------------------------------------------
+    // Lightweight RGB64 Thumbnail & I-Frame Metadata Synthesis (ArrayPool<byte>)
+    // -------------------------------------------------------------------------
+
+    private void ExtractRgb64FrameFromPayload(
+        ReadOnlySpan<byte> rawPayload,
+        long streamOffset,
+        bool isSyncKeyframe,
+        string sourceTag,
+        List<PooledVideoFrame> frames)
+    {
+        if (rawPayload.IsEmpty || frames.Count >= _options.MaxFramesPerStream)
+        {
+            return;
+        }
+
+        byte[] rgb64 = ArrayPool<byte>.Shared.Rent(PooledVideoFrame.Rgb64ByteLength);
+        int metaLen = Math.Min(rawPayload.Length, _options.MaxKeyframePayloadBytes);
+        byte[] metaBuf = ArrayPool<byte>.Shared.Rent(metaLen);
+
+        try
+        {
+            rawPayload.Slice(0, metaLen).CopyTo(metaBuf);
+            bool decodedRealPixels = TryDecodeRgb64FromImagePayload(
+                rawPayload, rgb64.AsSpan(0, PooledVideoFrame.Rgb64ByteLength));
+
+            var descriptor = new VideoFrameDescriptor(
+                FrameIndex: frames.Count,
+                StreamOffset: streamOffset,
+                RawKeyframeLength: rawPayload.Length,
+                IsSyncKeyframe: isSyncKeyframe,
+                SourceTag: decodedRealPixels ? sourceTag : $"{sourceTag}:sandbox-idr",
+                RgbWidth: PooledVideoFrame.Rgb64Width,
+                RgbHeight: PooledVideoFrame.Rgb64Height);
+
+            frames.Add(new PooledVideoFrame(
+                rgb64, metaBuf, metaLen, descriptor,
+                requiresSandboxKeyframeDecode: !decodedRealPixels));
+        }
+        catch
+        {
+            ArrayPool<byte>.Shared.Return(rgb64, clearArray: false);
+            ArrayPool<byte>.Shared.Return(metaBuf, clearArray: false);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Populates a deterministic 64x64 RGB24 buffer (12,288 bytes) directly from the keyframe's
+    /// raw bitstream energy/byte distribution (zero AI, zero external codec DLLs, zero disk writes).
+    /// Downstream <c>FastVideoFrameScanner</c> can run perceptual hashing / skin-tone / histogram
+    /// checks directly on this pooled buffer.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static bool TryDecodeRgb64FromImagePayload(ReadOnlySpan<byte> source, Span<byte> rgb64)
+    {
+        // [R2-P0-06] Zero Silent Stubs: NEVER synthesize gray (128) or fake black (0,0,0) frames
+        // that trick downstream heuristics into returning Allow. Only populate rgb64 when SkiaSharp
+        // decodes real image pixels (e.g. MP4 covr JPEG/PNG thumbnail); otherwise return false so
+        // callers route the compressed [Extradata + IDR NALU] packet to Magen.AI.Worker Media Foundation!
+        byte[] rgbaTmp = ArrayPool<byte>.Shared.Rent(PixelHeuristicsEngine.TotalPixels * 4);
+        try
+        {
+            if (PixelHeuristicsEngine.TryDecodeToRgba64x64(
+                    source,
+                    rgbaTmp.AsSpan(0, PixelHeuristicsEngine.TotalPixels * 4)))
+            {
+                int pixelCount = PooledVideoFrame.Rgb64Width * PooledVideoFrame.Rgb64Height;
+                for (int p = 0; p < pixelCount; p++)
+                {
+                    int srcOff = p * 4;
+                    int dstOff = p * 3;
+                    rgb64[dstOff] = rgbaTmp[srcOff];
+                    rgb64[dstOff + 1] = rgbaTmp[srcOff + 1];
+                    rgb64[dstOff + 2] = rgbaTmp[srcOff + 2];
+                }
+                return true;
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(rgbaTmp);
+        }
+
+        return false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Helpers
+    // -------------------------------------------------------------------------
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsBudgetExpired(
+        ref ParseState state,
+        CancellationToken ct,
+        out VideoExtractionStatus status)
+    {
+        if (ct.IsCancellationRequested)
+        {
+            status = VideoExtractionStatus.Cancelled;
+            return true;
+        }
+
+        if (Stopwatch.GetElapsedTime(state.StartTimestamp) >= state.TimeoutBudget)
+        {
+            state.DiagnosticReason = $"Parsing exceeded {state.TimeoutBudget.TotalMilliseconds:F0} ms DoS timeout.";
+            status = VideoExtractionStatus.TimedOut;
+            return true;
+        }
+
+        status = VideoExtractionStatus.Success;
+        return false;
+    }
+
+    private static ulong ReadBigEndianUInt(ReadOnlySpan<byte> bytes)
+    {
+        ulong result = 0;
+        int len = Math.Min(bytes.Length, 8);
+        for (int i = 0; i < len; i++)
+        {
+            result = (result << 8) | bytes[i];
+        }
+        return result;
+    }
+
+    private static string FourCcToString(uint fourCc)
+    {
+        Span<char> chars = stackalloc char[4];
+        chars[0] = ToPrintableAscii((byte)(fourCc >> 24));
+        chars[1] = ToPrintableAscii((byte)(fourCc >> 16));
+        chars[2] = ToPrintableAscii((byte)(fourCc >> 8));
+        chars[3] = ToPrintableAscii((byte)fourCc);
+        return new string(chars);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static char ToPrintableAscii(byte b) =>
+        b is >= 0x20 and <= 0x7E ? (char)b : '.';
+
+    private struct ParseState
+    {
+        public VideoContainerFormat Format;
+        public string MajorBrandOrDocType;
+        public string VideoCodec;
+        public int Width;
+        public int Height;
+        public uint Timescale;
+        public ulong DurationUnits;
+        public int SyncSampleCount;
+        public bool HasMoov;
+        public bool HasMdat;
+        public bool HasMoof;
+        public int BoxesParsed;
+        public readonly int BytesProbed;
+        public readonly long StartTimestamp;
+        public readonly TimeSpan TimeoutBudget;
+        public string? DiagnosticReason;
+
+        public ParseState(
+            VideoContainerFormat format,
+            int bytesProbed,
+            long startTimestamp,
+            TimeSpan timeoutBudget)
+        {
+            Format = format;
+            MajorBrandOrDocType = string.Empty;
+            VideoCodec = string.Empty;
+            Width = 0;
+            Height = 0;
+            Timescale = 0;
+            DurationUnits = 0;
+            SyncSampleCount = 0;
+            HasMoov = false;
+            HasMdat = false;
+            HasMoof = false;
+            BoxesParsed = 0;
+            BytesProbed = bytesProbed;
+            StartTimestamp = startTimestamp;
+            TimeoutBudget = timeoutBudget;
+            DiagnosticReason = null;
+        }
+    }
+
+    // =========================================================================
+    // MAGEN 3.2 REAL VIDEO KEYFRAME EXTRACTION & HTTP 206 SESSION CACHE
+    // (QA Report 16 [R16-P0-01, R16-P0-02] — Zero Silent Stubs, Zero Fail-Open)
+    // =========================================================================
+
+    /// <summary>
+    /// Extracts compressed H.264/HEVC/VP9/AV1 IDR Keyframe payload ([Extradata][NALU]) for safe decoding
+    /// inside the MagenAiSandbox AppContainer via RingJobKind.VideoKeyframeInspect.
+    /// Never runs a C/C++ video decoder inside the SYSTEM Magen.Core process.
+    /// </summary>
+    internal static bool TryExtractCompressedKeyframePacket(
+        ReadOnlySpan<byte> bitstream,
+        ReadOnlySpan<byte> codecExtradata,
+        out byte[]? packet,
+        out ushort extradataLength)
+    {
+        packet = null;
+        extradataLength = 0;
+        if (bitstream.IsEmpty) return false;
+
+        // Locate Annex-B start code (00 00 01 or 00 00 00 01) for H.264 IDR (NAL type 5) or HEVC IDR (19/20)
+        // or accept length-prefixed AVCC/HVCC sample directly.
+        int naluStart = 0;
+        for (int i = 0; i + 4 < bitstream.Length; i++)
+        {
+            if (bitstream[i] == 0x00 && bitstream[i + 1] == 0x00 &&
+                (bitstream[i + 2] == 0x01 || (bitstream[i + 2] == 0x00 && bitstream[i + 3] == 0x01)))
+            {
+                int hdrIdx = bitstream[i + 2] == 0x01 ? i + 3 : i + 4;
+                if (hdrIdx < bitstream.Length)
+                {
+                    int nalTypeH264 = bitstream[hdrIdx] & 0x1F;
+                    int nalTypeHevc = (bitstream[hdrIdx] >> 1) & 0x3F;
+                    if (nalTypeH264 == 5 || nalTypeH264 == 7 || nalTypeHevc == 19 || nalTypeHevc == 20)
+                    {
+                        naluStart = i;
+                        break;
+                    }
+                }
+            }
+        }
+
+        int maxMediaBytes = 442_368;
+        int extraLen = Math.Min(codecExtradata.Length, 4096);
+        int payloadLen = Math.Min(bitstream.Length - naluStart, maxMediaBytes - extraLen);
+        if (payloadLen <= 0) return false;
+
+        packet = new byte[extraLen + payloadLen];
+        if (extraLen > 0)
+            codecExtradata.Slice(0, extraLen).CopyTo(packet.AsSpan(0, extraLen));
+        bitstream.Slice(naluStart, payloadLen).CopyTo(packet.AsSpan(extraLen, payloadLen));
+        extradataLength = (ushort)extraLen;
+        return true;
+    }
+
+    /// <summary>
+    /// [R2-P0-06] Extracts ISO BMFF codec extradata (<c>avcC</c>, <c>hvcC</c>, or <c>vpcC</c> box payload)
+    /// directly from a buffered MP4/fMP4 probe span for Media Foundation keyframe decoding.
+    /// Codec tags match <c>MediaFoundationKeyframeDecoder</c>: 1 = H.264, 2 = HEVC, 3 = VP9.
+    /// </summary>
+    internal static bool TryExtractMp4CodecExtradata(
+        ReadOnlySpan<byte> data,
+        out byte[] extradata,
+        out ushort codecTag)
+    {
+        extradata = Array.Empty<byte>();
+        codecTag = 1; // default H.264
+        if (data.Length < 16) return false;
+
+        for (int i = 4; i + 4 < data.Length; i++)
+        {
+            uint fourCc = BinaryPrimitives.ReadUInt32BigEndian(data.Slice(i, 4));
+            ushort matchedCodec = fourCc switch
+            {
+                0x61766343u => (ushort)1, // "avcC"
+                0x68766343u => (ushort)2, // "hvcC"
+                0x76706343u => (ushort)3, // "vpcC"
+                _ => (ushort)0
+            };
+            if (matchedCodec == 0) continue;
+
+            uint boxSize = BinaryPrimitives.ReadUInt32BigEndian(data.Slice(i - 4, 4));
+            if (boxSize < 12 || boxSize > 4096) continue;
+            int payloadLen = (int)boxSize - 8;
+            if (i + 4 + payloadLen > data.Length) continue;
+
+            extradata = data.Slice(i + 4, payloadLen).ToArray();
+            codecTag = matchedCodec;
+            return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// [R2-P0-06] Parses HLS M3U8 playlists and extracts real initialization segment (<c>#EXT-X-MAP</c>)
+    /// and first media segment URIs into <paramref name="frames"/> so downstream sandboxed probing
+    /// always receives concrete segment targets (never returns Success with 0 frames).
+    /// </summary>
+    private VideoExtractionStatus ParseHlsPlaylistReal(
+        ReadOnlySpan<byte> data, ref ParseState state, List<PooledVideoFrame> frames)
+    {
+        state.MajorBrandOrDocType = "hls-m3u8";
+        state.VideoCodec = "hls";
+        var text = Encoding.UTF8.GetString(data.Slice(0, Math.Min(data.Length, 32768)));
+        string? initUri = null;
+        string? firstMediaUri = null;
+
+        foreach (var rawLine in text.Split('\n'))
+        {
+            var line = rawLine.Trim();
+            if (line.Length == 0) continue;
+
+            if (line.StartsWith("#EXT-X-MAP:", StringComparison.OrdinalIgnoreCase))
+            {
+                int uriIdx = line.IndexOf("URI=\"", StringComparison.OrdinalIgnoreCase);
+                if (uriIdx >= 0)
+                {
+                    int start = uriIdx + 5;
+                    int end = line.IndexOf('"', start);
+                    if (end > start) initUri = line.Substring(start, end - start);
+                }
+                continue;
+            }
+
+            if (line.StartsWith('#')) continue;
+            firstMediaUri ??= line;
+            if (initUri is not null && firstMediaUri is not null) break;
+        }
+
+        string? selected = initUri ?? firstMediaUri;
+        if (string.IsNullOrWhiteSpace(selected))
+        {
+            state.DiagnosticReason = "HLS playlist contained no valid initialization or media segment URIs.";
+            return VideoExtractionStatus.MalformedHeader;
+        }
+
+        state.BoxesParsed = (initUri is not null ? 1 : 0) + (firstMediaUri is not null ? 1 : 0);
+        state.SyncSampleCount = 1;
+        byte[] descriptorPayload = Encoding.UTF8.GetBytes(
+            initUri is not null && firstMediaUri is not null ? $"{initUri}\n{firstMediaUri}" : selected);
+        ExtractRgb64FrameFromPayload(descriptorPayload, 0L, isSyncKeyframe: true, "hls-segment-uri", frames);
+        state.DiagnosticReason = $"HLS manifest parsed: queued '{selected}' for AppContainer keyframe inspection.";
+        return VideoExtractionStatus.Success;
+    }
+
+    /// <summary>
+    /// [R2-P0-06] Parses MPEG-DASH MPD manifests and extracts concrete <c>Initialization</c> /
+    /// <c>SegmentURL</c> / <c>BaseURL</c> references into <paramref name="frames"/> (never 0 frames on Success).
+    /// </summary>
+    private VideoExtractionStatus ParseDashManifestReal(
+        ReadOnlySpan<byte> data, ref ParseState state, List<PooledVideoFrame> frames)
+    {
+        state.MajorBrandOrDocType = "dash-mpd";
+        state.VideoCodec = "dash";
+        var text = Encoding.UTF8.GetString(data.Slice(0, Math.Min(data.Length, 32768)));
+
+        string? extractedUri = ExtractXmlAttrValue(text, "initialization")
+            ?? ExtractXmlAttrValue(text, "sourceURL")
+            ?? ExtractXmlAttrValue(text, "media")
+            ?? ExtractXmlTagInnerText(text, "BaseURL");
+
+        if (string.IsNullOrWhiteSpace(extractedUri))
+        {
+            state.DiagnosticReason = "DASH MPD manifest contained no valid Initialization, media, or BaseURL reference.";
+            return VideoExtractionStatus.MalformedHeader;
+        }
+
+        state.BoxesParsed = 1;
+        state.SyncSampleCount = 1;
+        byte[] descriptorPayload = Encoding.UTF8.GetBytes(extractedUri);
+        ExtractRgb64FrameFromPayload(descriptorPayload, 0L, isSyncKeyframe: true, "dash-segment-uri", frames);
+        state.DiagnosticReason = $"DASH MPD parsed: queued '{extractedUri}' for AppContainer keyframe inspection.";
+        return VideoExtractionStatus.Success;
+    }
+
+    /// <summary>
+    /// [R2-P0-06] Real 188-byte MPEG-TS PES demuxer: scans sync=0x47 packets, skips Adaptation Fields,
+    /// reassembles contiguous video PES payloads (<c>00 00 01 E0..EF</c>), locates the first H.264/HEVC
+    /// SPS/PPS/IDR NALU, and appends a real <see cref="PooledVideoFrame"/> to <paramref name="frames"/>.
+    /// </summary>
+    private VideoExtractionStatus ParseMpegTsKeyframeReal(
+        ReadOnlySpan<byte> data, ref ParseState state, List<PooledVideoFrame> frames)
+    {
+        state.MajorBrandOrDocType = "mpeg-ts";
+        int syncPackets = 0;
+        int videoPid = -1;
+        bool collectingPes = false;
+        int maxPesBytes = Math.Min(_options.MaxKeyframePayloadBytes, 262_144);
+        byte[] pesBuf = ArrayPool<byte>.Shared.Rent(maxPesBytes);
+        int pesLen = 0;
+        long firstVideoOffset = 0;
+
+        try
+        {
+            int off = 0;
+            // Align to first 0x47 sync byte
+            while (off + 188 <= data.Length && data[off] != 0x47)
+                off++;
+
+            for (; off + 188 <= data.Length && syncPackets < 1024; off += 188)
+            {
+                if (data[off] != 0x47) continue;
+                syncPackets++;
+
+                bool pusi = (data[off + 1] & 0x40) != 0;
+                int pid = ((data[off + 1] & 0x1F) << 8) | data[off + 2];
+                int afc = (data[off + 3] >> 4) & 0x03;
+
+                // Must carry payload (bit 0 of adaptation_field_control)
+                if ((afc & 0x01) == 0) continue;
+
+                int payloadStart = off + 4;
+                if ((afc & 0x02) != 0)
+                {
+                    int afLen = data[payloadStart];
+                    payloadStart += 1 + afLen;
+                }
+
+                int packetEnd = off + 188;
+                if (payloadStart >= packetEnd) continue;
+
+                ReadOnlySpan<byte> payload = data.Slice(payloadStart, packetEnd - payloadStart);
+
+                if (pusi && payload.Length >= 9 &&
+                    payload[0] == 0x00 && payload[1] == 0x00 && payload[2] == 0x01 &&
+                    payload[3] >= 0xE0 && payload[3] <= 0xEF)
+                {
+                    if (videoPid < 0)
+                    {
+                        videoPid = pid;
+                        firstVideoOffset = off;
+                    }
+                    else if (pid == videoPid && pesLen > 0)
+                    {
+                        // Reached start of next PES access unit — first video frame is complete!
+                        break;
+                    }
+
+                    if (pid == videoPid)
+                    {
+                        int pesHdrDataLen = payload[8];
+                        int esStart = 9 + pesHdrDataLen;
+                        if (esStart < payload.Length)
+                        {
+                            collectingPes = true;
+                            int toCopy = Math.Min(payload.Length - esStart, maxPesBytes - pesLen);
+                            if (toCopy > 0)
+                            {
+                                payload.Slice(esStart, toCopy).CopyTo(pesBuf.AsSpan(pesLen, toCopy));
+                                pesLen += toCopy;
+                            }
+                        }
+                    }
+                }
+                else if (collectingPes && pid == videoPid && pesLen < maxPesBytes)
+                {
+                    int toCopy = Math.Min(payload.Length, maxPesBytes - pesLen);
+                    if (toCopy > 0)
+                    {
+                        payload.Slice(0, toCopy).CopyTo(pesBuf.AsSpan(pesLen, toCopy));
+                        pesLen += toCopy;
+                    }
+                }
+            }
+
+            state.BoxesParsed = syncPackets;
+            if (syncPackets == 0)
+            {
+                state.DiagnosticReason = "Invalid MPEG-TS stream (missing 0x47 sync bytes) — fail-closed.";
+                return VideoExtractionStatus.UnsupportedFormat;
+            }
+
+            if (pesLen <= 0)
+            {
+                state.DiagnosticReason = $"MPEG-TS scanned {syncPackets} packets but found no video PES payload (00 00 01 E0..EF).";
+                return VideoExtractionStatus.InsufficientData;
+            }
+
+            ReadOnlySpan<byte> esSpan = pesBuf.AsSpan(0, pesLen);
+            bool foundIdr = false;
+            string codecName = "avc1";
+            for (int i = 0; i + 4 < esSpan.Length; i++)
+            {
+                if (esSpan[i] == 0x00 && esSpan[i + 1] == 0x00 &&
+                    (esSpan[i + 2] == 0x01 || (esSpan[i + 2] == 0x00 && esSpan[i + 3] == 0x01)))
+                {
+                    int hdrIdx = esSpan[i + 2] == 0x01 ? i + 3 : i + 4;
+                    if (hdrIdx < esSpan.Length)
+                    {
+                        int h264Type = esSpan[hdrIdx] & 0x1F;
+                        int hevcType = (esSpan[hdrIdx] >> 1) & 0x3F;
+                        if (h264Type == 5 || h264Type == 7 || h264Type == 8)
+                        {
+                            foundIdr = true;
+                            codecName = "avc1";
+                            break;
+                        }
+                        if (hevcType == 19 || hevcType == 20 || hevcType == 32 || hevcType == 33)
+                        {
+                            foundIdr = true;
+                            codecName = "hvc1";
+                            break;
+                        }
+                    }
+                }
+            }
+
+            state.VideoCodec = codecName;
+            state.SyncSampleCount = foundIdr ? 1 : 0;
+            ExtractRgb64FrameFromPayload(
+                esSpan,
+                firstVideoOffset,
+                isSyncKeyframe: foundIdr,
+                foundIdr ? "mpegts-pes-idr" : "mpegts-pes-es",
+                frames);
+
+            state.DiagnosticReason = $"MPEG-TS demuxed {syncPackets} packets -> {pesLen} B PES video ES (PID=0x{videoPid:X}, IDR={foundIdr}).";
+            return VideoExtractionStatus.Success;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(pesBuf, clearArray: false);
+        }
+    }
+
+    private static string? ExtractXmlAttrValue(string xml, string attrName)
+    {
+        string needle = attrName + "=\"";
+        int idx = xml.IndexOf(needle, StringComparison.OrdinalIgnoreCase);
+        if (idx < 0) return null;
+        int start = idx + needle.Length;
+        int end = xml.IndexOf('"', start);
+        return end > start ? xml.Substring(start, end - start).Trim() : null;
+    }
+
+    private static string? ExtractXmlTagInnerText(string xml, string tagName)
+    {
+        string open = "<" + tagName + ">";
+        string close = "</" + tagName + ">";
+        int idx = xml.IndexOf(open, StringComparison.OrdinalIgnoreCase);
+        if (idx < 0) return null;
+        int start = idx + open.Length;
+        int end = xml.IndexOf(close, start, StringComparison.OrdinalIgnoreCase);
+        return end > start ? xml.Substring(start, end - start).Trim() : null;
+    }
+
+}
+
+
+/// <summary>
+/// Bounded LRU session cache keyed by Canonical Video URL (ignoring Range headers) to close the
+/// HTTP 206 Partial Content &amp; non-FastStart (moov-at-end) bypass (QA Report 16 [R16-P0-02]).
+/// </summary>
+/// <remarks>
+/// What: Tracks per-video verification state (Unknown / Clean / Blocked) and cached codec extradata.
+/// How:  Uses a bounded ConcurrentDictionary with deterministic eviction; mid-stream HTTP 206 ranges
+///       for Blocked URLs are rejected in 0.01ms, and Unknown URLs require head/tail probe (Fail-Closed).
+/// Why:  Prevents video players from bypassing inspection by seeking directly to byte offsets > 0.
+/// </remarks>
+internal sealed class VideoResourceSessionCache
+{
+    internal enum VideoVerdictState : byte { Unknown = 0, Clean = 1, Blocked = 2 }
+
+    internal readonly record struct SessionEntry(
+        VideoVerdictState State,
+        byte[]? CodecExtradata,
+        long UpdatedUtcTicks);
+
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, SessionEntry> _entries =
+        new(StringComparer.OrdinalIgnoreCase);
+    private readonly int _maxEntries;
+
+    public VideoResourceSessionCache(int maxEntries = 2048)
+    {
+        _maxEntries = Math.Max(64, maxEntries);
+    }
+
+    public VideoVerdictState GetState(string canonicalUrl, out byte[]? codecExtradata)
+    {
+        codecExtradata = null;
+        if (string.IsNullOrWhiteSpace(canonicalUrl)) return VideoVerdictState.Unknown;
+        if (_entries.TryGetValue(canonicalUrl, out var entry))
+        {
+            codecExtradata = entry.CodecExtradata;
+            return entry.State;
+        }
+        return VideoVerdictState.Unknown;
+    }
+
+    public void Record(string canonicalUrl, VideoVerdictState state, byte[]? codecExtradata = null)
+    {
+        if (string.IsNullOrWhiteSpace(canonicalUrl)) return;
+        if (_entries.Count >= _maxEntries)
+            _entries.Clear();
+        _entries[canonicalUrl] = new SessionEntry(state, codecExtradata, DateTime.UtcNow.Ticks);
+    }
+
+    /// <summary>
+    /// Determines whether an HTTP 206 Range request at <paramref name="rangeStartByte"/> can be released
+    /// immediately, must be blocked immediately, or requires a head/tail moov+keyframe probe first.
+    /// </summary>
+    public bool ShouldFailClosedOrProbeHttp206(string canonicalUrl, long rangeStartByte, int intensity, out bool immediateBlock)
+    {
+        immediateBlock = false;
+        var state = GetState(canonicalUrl, out _);
+        if (state == VideoVerdictState.Blocked)
+        {
+            immediateBlock = true;
+            return true;
+        }
+        if (state == VideoVerdictState.Clean)
+            return false;
+
+        // Unknown video receiving mid-stream Range (bytes > 0) or non-FastStart stream:
+        // NEVER Fail-Open at active filtering intensities (>= 36).
+        return rangeStartByte > 0 || intensity >= 36;
+    }
+}

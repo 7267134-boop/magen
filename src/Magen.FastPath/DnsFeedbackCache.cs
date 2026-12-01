@@ -1,0 +1,134 @@
+namespace Magen.FastPath;
+
+using System.Collections.Concurrent;
+using Magen.Shared;
+
+/// <summary>
+/// DNS DYNAMIC FEEDBACK CACHE ⟲ (fast-path finalization prompt Part B).
+/// The learning layer between deep inspection and the microsecond DNS stage:
+/// when the MITM proxy / AI scores an unknown domain, the verdict lands here,
+/// so FUTURE queries short-circuit without re-entering the heavy proxy.
+///
+/// STRUCTURE: ConcurrentDictionary (striped locks internally) with bounded
+/// capacity — overflow drops EXPIRED entries first, then oldest-expiry.
+/// TTL mirrors VerdictCache doctrine: Block=24h, Allow=1h ⟲ asymmetric.
+/// </summary>
+internal sealed class DnsFeedbackCache : IDnsFeedbackReporter
+{
+    private sealed class Entry { public byte Verdict; public long ExpiresTicks; }
+
+    private readonly ConcurrentDictionary<string, Entry> _map =
+        new(StringComparer.OrdinalIgnoreCase);
+    private readonly int _capacity;
+    private readonly TimeSpan _blockTtl = Constants.CacheTtlBlock;
+    private readonly TimeSpan _allowTtl = Constants.CacheTtlAllow;
+    private int _trimming;
+    public long Evictions;
+
+    public DnsFeedbackCache(int capacity = 50_000) => _capacity = Math.Max(1, capacity);
+
+    public int Count => _map.Count;
+
+    public bool TryGet(string domain, long nowTicks, out VerdictKind verdict)
+    {
+        var canonical = DomainVerdictEngine.Normalize(domain);
+        if (canonical.Length > 0 && _map.TryGetValue(canonical, out var e))
+        {
+            if (nowTicks < e.ExpiresTicks)
+            {
+                verdict = (VerdictKind)e.Verdict;
+                return true;
+            }
+            // DNS-14: Atomic value-matched removal prevents deleting a concurrently refreshed entry.
+            _map.TryRemove(new KeyValuePair<string, Entry>(canonical, e)); // lazy expiry ⟲
+        }
+        verdict = default;
+        return false;
+    }
+
+    /// <summary>Feedback write ⟲ prompt Part B. Called by the proxy/AI stage.</summary>
+    public void Report(string domain, ActionDirective directive)
+    {
+        var nowTicks = DateTime.UtcNow.Ticks;
+        Report(domain,
+            directive == ActionDirective.BlockConnection ? VerdictKind.Block : VerdictKind.Allow,
+            nowTicks);
+    }
+
+    public void Report(string domain, VerdictKind verdict, long nowTicks)
+    {
+        var canonical = DomainVerdictEngine.Normalize(domain);
+        if (canonical.Length == 0) return;
+
+        TrimExpiredThenOldest(nowTicks);
+        _map[canonical] = new Entry
+        {
+            Verdict = (byte)verdict,
+            ExpiresTicks = nowTicks
+                + (verdict == VerdictKind.Block ? _blockTtl.Ticks : _allowTtl.Ticks),
+        };
+    }
+
+    /// <summary>Removes a domain (manual un-block / whitelist action).</summary>
+    public bool Remove(string domain)
+    {
+        var canonical = DomainVerdictEngine.Normalize(domain);
+        return canonical.Length > 0 && _map.TryRemove(canonical, out _);
+    }
+
+    /// <summary>
+    /// BATCH eviction: one O(n) pass removes ALL expired entries AND enough
+    /// oldest live entries to reach 90% of capacity, gated to one concurrent
+    /// trimmer and anchored to <paramref name="nowTicks"/>.
+    /// </summary>
+    private void TrimExpiredThenOldest(long nowTicks)
+    {
+        if (_map.Count <= _capacity) return;
+        if (Interlocked.CompareExchange(ref _trimming, 1, 0) != 0) return;
+
+        try
+        {
+            if (_map.Count <= _capacity) return;
+
+            var target = Math.Max(1, (int)(_capacity * 0.9)); // trim to 90%
+            var expired = new List<string>();
+            var survivors = new List<(string Key, long Ticks)>();
+
+            foreach (var kv in _map)
+            {
+                if (kv.Value.ExpiresTicks <= nowTicks)
+                    expired.Add(kv.Key);
+                else
+                    survivors.Add((kv.Key, kv.Value.ExpiresTicks));
+            }
+
+            long evicted = 0;
+
+            // Remove expired first (free memory without counting against cap).
+            foreach (var k in expired)
+            {
+                if (_map.TryRemove(k, out _))
+                    evicted++;
+            }
+
+            // If still over, remove enough OLDEST to reach target.
+            if (_map.Count > target)
+            {
+                survivors.Sort(static (a, b) => a.Ticks.CompareTo(b.Ticks));
+                var excess = _map.Count - target;
+                for (var i = 0; i < excess && i < survivors.Count; i++)
+                {
+                    if (_map.TryRemove(survivors[i].Key, out _))
+                        evicted++;
+                }
+            }
+
+            if (evicted > 0)
+                Interlocked.Add(ref Evictions, evicted);
+        }
+        finally
+        {
+            Volatile.Write(ref _trimming, 0);
+        }
+    }
+}

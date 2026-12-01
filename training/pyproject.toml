@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=75.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "magen-training"
+version = "2.1.0"
+description = "Unified offline AI training and ONNX export pipeline for Magen 2.1 (supersedes legacy tools/training/magen_training.py)"
+requires-python = ">=3.11"
+dependencies = [
+    "torch>=2.5",
+    "transformers>=4.46",
+    "datasets>=3.0",
+    "accelerate>=1.0",
+    "onnx>=1.17",
+    "onnxruntime>=1.22",
+    "optimum[onnxruntime]",
+    "scikit-learn",
+    "numpy>=2.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3",
+    "ruff>=0.8",
+]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100

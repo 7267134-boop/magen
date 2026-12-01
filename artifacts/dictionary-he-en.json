@@ -1,0 +1,136 @@
+{
+  "$schema_note": "MAGEN 2.1 — HEBREW/ENGLISH STARTER DICTIONARY (schema: magen-dictionary/1)",
+  "version": "2.1-starter",
+  "language_codes": {
+    "en": "English",
+    "he": "Hebrew"
+  },
+  "how_to_use": [
+    "severity: 0 = allowlist override, 1 = mild (flag/low weight), 2 = medium (heuristic score), 3 = severe (fast-path block).",
+    "default_action: 'score' | 'block' | 'allow' | 'review'.",
+    "Sensitive production categories (sexual.explicit, violence.graphic, tzniut.modesty, hate.speech) ship with empty starter lists here and are populated exclusively via signed Ed25519 production bundles."
+  ],
+  "categories": [
+    {
+      "id": "profanity.mild",
+      "severity": 1,
+      "default_action": "score",
+      "source": "starter",
+      "description": "Mild profanity — low-weight heuristic signal",
+      "terms": {
+        "en": [
+          "damn",
+          "hell",
+          "crap",
+          "bloody"
+        ],
+        "he": [
+          "שטויות",
+          "חוצפה",
+          "אידיוט",
+          "טיפש"
+        ]
+      }
+    },
+    {
+      "id": "profanity.heavy",
+      "severity": 2,
+      "default_action": "score",
+      "source": "signed-bundle-only",
+      "description": "Heavy profanity — high heuristic weight; populated via signed production bundle",
+      "terms": {
+        "en": [],
+        "he": []
+      }
+    },
+    {
+      "id": "sexual.explicit",
+      "severity": 3,
+      "default_action": "block",
+      "source": "signed-bundle-only",
+      "description": "Explicit sexual content — immediate fast-path block; populated via signed production bundle",
+      "terms": {
+        "en": [],
+        "he": []
+      }
+    },
+    {
+      "id": "sexual.gray",
+      "severity": 2,
+      "default_action": "score",
+      "source": "starter",
+      "description": "Suggestive / gray-zone terms — feeds contextual heuristic and AI escalation",
+      "terms": {
+        "en": [
+          "sexy",
+          "nude",
+          "lingerie",
+          "nsfw"
+        ],
+        "he": [
+          "חושפני",
+          "פרובוקטיבי",
+          "למבוגרים בלבד"
+        ]
+      }
+    },
+    {
+      "id": "violence.graphic",
+      "severity": 3,
+      "default_action": "block",
+      "source": "signed-bundle-only",
+      "description": "Graphic violence — fast-path block; populated via signed production bundle",
+      "terms": {
+        "en": [],
+        "he": []
+      }
+    },
+    {
+      "id": "tzniut.modesty",
+      "severity": 2,
+      "default_action": "score",
+      "source": "signed-bundle-only",
+      "description": "Modesty (Tzniut) policy layer — distributed strictly via signed private bundle",
+      "terms": {
+        "en": [],
+        "he": []
+      }
+    },
+    {
+      "id": "hate.speech",
+      "severity": 3,
+      "default_action": "block",
+      "source": "signed-bundle-only",
+      "description": "Hate speech — fast-path block; populated via signed production bundle",
+      "terms": {
+        "en": [],
+        "he": []
+      }
+    },
+    {
+      "id": "safe.allowlist",
+      "severity": 0,
+      "default_action": "allow",
+      "source": "starter",
+      "description": "Benign words with sensitive substrings — neutralizes false positives",
+      "terms": {
+        "en": [
+          "class",
+          "assess",
+          "scrap",
+          "hello",
+          "classic",
+          "therapist",
+          "document"
+        ],
+        "he": [
+          "גשם",
+          "אשכולית",
+          "משפחה",
+          "מחשב",
+          "בריאות"
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,323 @@
+namespace Magen.AI;
+
+using System.Collections.Concurrent;
+using System.Text;
+using Magen.Shared;
+
+/// <summary>
+/// MULTIMODAL ANALYZER REGISTRY (Magen 2.3 — 1C-BUG-02 Cross-Stage Prior Propagation).
+/// Single dispatch point for Text / Image / Video evidence so the policy layer
+/// can route multimodal payloads to IAiInferenceChannel with clamped log-odds
+/// Bayesian prior fusion and neutral fallback.
+/// </summary>
+internal enum Modality : byte { Text = 0, Image = 1, Video = 2 }
+
+internal sealed record MultimodalEvidence(
+    Modality Modality,
+    double LikelihoodRatio, // 1.0 = neutral
+    bool IsDecisive,
+    ActionDirective? DecisiveAction,
+    string AnalyzerId);
+
+internal interface IMultimodalAnalyzer
+{
+    Modality Modality { get; }
+    string AnalyzerId { get; }
+    bool IsReady { get; }
+
+    /// <summary>Analyze raw bytes for the modality. Must not throw on malformed input.</summary>
+    MultimodalEvidence Analyze(ReadOnlySpan<byte> payload);
+}
+
+internal interface IAsyncMultimodalAnalyzer : IMultimodalAnalyzer
+{
+    /// <summary>Asynchronously analyze raw bytes for the modality via IPC.</summary>
+    Task<MultimodalEvidence> AnalyzeAsync(ReadOnlyMemory<byte> payload, CancellationToken ct);
+
+    /// <summary>
+    /// Asynchronously analyze raw bytes with cross-stage <see cref="StageSignalContext"/>
+    /// prior propagation and clamped log-odds threshold shifting (1C-BUG-02).
+    /// </summary>
+    Task<MultimodalEvidence> AnalyzeAsync(
+        ReadOnlyMemory<byte> payload,
+        StageSignalContext signalContext,
+        CancellationToken ct) => AnalyzeAsync(payload, ct);
+}
+
+/// <summary>
+/// Neutral analyzer returned by the registry when nothing is registered/ready.
+/// </summary>
+internal sealed class NeutralMultimodalAnalyzer : IMultimodalAnalyzer
+{
+    public static readonly NeutralMultimodalAnalyzer Instance = new(Modality.Text);
+    public static NeutralMultimodalAnalyzer For(Modality m) => new(m);
+
+    private NeutralMultimodalAnalyzer(Modality m) => Modality = m;
+    public Modality Modality { get; }
+    public string AnalyzerId => "neutral";
+    public bool IsReady => false;
+
+    public MultimodalEvidence Analyze(ReadOnlySpan<byte> payload) =>
+        new(Modality, LikelihoodRatio: 1.0, IsDecisive: false,
+            DecisiveAction: null, AnalyzerId);
+}
+
+/// <summary>
+/// Production multimodal analyzer that routes Text, Image, and Video frame requests
+/// to IAiInferenceChannel with cross-stage prior propagation via <see cref="PipelinePriorFusion"/>
+/// (1C-BUG-02: no sync-over-async deadlock, no raw video UTF-8 decoding, clamped log-odds LR).
+/// </summary>
+internal sealed class IpcMultimodalAnalyzer : IAsyncMultimodalAnalyzer
+{
+    private readonly IAiInferenceChannel _channel;
+    private readonly Func<bool> _isReady;
+    private readonly IUnifiedPolicyProvider? _policyProvider;
+
+    public IpcMultimodalAnalyzer(
+        Modality modality,
+        IAiInferenceChannel channel,
+        string analyzerId,
+        Func<bool>? isReady = null,
+        IUnifiedPolicyProvider? policyProvider = null)
+    {
+        Modality = modality;
+        _channel = channel ?? throw new ArgumentNullException(nameof(channel));
+        AnalyzerId = analyzerId;
+        _isReady = isReady ?? (() => true);
+        _policyProvider = policyProvider;
+    }
+
+    public Modality Modality { get; }
+    public string AnalyzerId { get; }
+    public bool IsReady => _isReady();
+
+    /// <summary>
+    /// Synchronous fallback never performs sync-over-async (.GetAwaiter().GetResult())
+    /// to eliminate ThreadPool starvation and deadlocks (1C-BUG-02). Callers requiring
+    /// IPC inference must invoke <see cref="AnalyzeAsync(ReadOnlyMemory{byte}, StageSignalContext, CancellationToken)"/>.
+    /// </summary>
+    public MultimodalEvidence Analyze(ReadOnlySpan<byte> payload)
+    {
+        if (payload.IsEmpty)
+            return new MultimodalEvidence(Modality, 1.0, false, null, AnalyzerId);
+
+        return new MultimodalEvidence(
+            Modality,
+            LikelihoodRatio: 1.0,
+            IsDecisive: false,
+            DecisiveAction: null,
+            AnalyzerId: AnalyzerId + ":async-required");
+    }
+
+    public Task<MultimodalEvidence> AnalyzeAsync(
+        ReadOnlyMemory<byte> payload,
+        CancellationToken ct) =>
+        AnalyzeAsync(payload, StageSignalContext.FromSnapshot(_policyProvider?.Current), ct);
+
+    public async Task<MultimodalEvidence> AnalyzeAsync(
+        ReadOnlyMemory<byte> payload,
+        StageSignalContext signalContext,
+        CancellationToken ct)
+    {
+        if (payload.IsEmpty)
+            return new MultimodalEvidence(Modality, 1.0, false, null, AnalyzerId);
+
+        var snapshot = _policyProvider?.Current;
+        var baseThreshold = snapshot is not null
+            ? Math.Clamp(snapshot.Ai.CalibratedModelThreshold0To100 / 100.0, 0.05, 0.95)
+            : 0.65;
+
+        var fusion = PipelinePriorFusion.FuseLogOdds(in signalContext, snapshot);
+        var effectiveThreshold = PipelinePriorFusion.ComputeEffectiveThreshold(baseThreshold, in signalContext);
+        var priorLogOdds = (float)fusion.FusedLogOdds;
+        var thresholdFloat = (float)effectiveThreshold;
+
+        var requestId = Guid.NewGuid();
+        UnifiedVerdict? verdict;
+        var isVisualModality = Modality is Modality.Image or Modality.Video;
+
+        var activeIntensity = snapshot is not null
+            ? (int)Math.Clamp(Math.Round(snapshot.Intensity), 0, 100)
+            : 50;
+
+        if (_channel is MmfRingBufferChannel mmf)
+        {
+            // 1C-BUG-02 + Magen 3.2 [R2-P0-03]: Propagate active Halachic intensity (0..100)
+            // for both visual (7-tier Vision) and text (DictaBERT v2) RingProtocol v2 jobs.
+            verdict = isVisualModality
+                ? await mmf.InferImageAsync(requestId, payload, ct, priorLogOdds, thresholdFloat, activeIntensity)
+                    .ConfigureAwait(false)
+                : await mmf.InferTextAsync(requestId, Encoding.UTF8.GetString(payload.Span), ct, priorLogOdds, thresholdFloat, activeIntensity)
+                    .ConfigureAwait(false);
+        }
+        else if (_channel is RingBufferChannel ring)
+        {
+            if (isVisualModality)
+            {
+                verdict = await ring.InferImageAsync(requestId, payload, ct).ConfigureAwait(false);
+            }
+            else
+            {
+                var textJob = FilteringContextObject.Create(
+                    pid: 0,
+                    url: Encoding.UTF8.GetString(payload.Span),
+                    isHeadless: false) with { PriorProbability = fusion.FusedProbability };
+                verdict = await ring.InferAsync(textJob, ct).ConfigureAwait(false);
+            }
+        }
+        else
+        {
+            var descriptor = isVisualModality
+                ? $"{Modality.ToString().ToLowerInvariant()}://payload/{payload.Length}"
+                : Encoding.UTF8.GetString(payload.Span);
+            var job = FilteringContextObject.Create(pid: 0, url: descriptor, isHeadless: false)
+                with { PriorProbability = fusion.FusedProbability };
+            verdict = await _channel.InferAsync(job, ct).ConfigureAwait(false);
+        }
+
+        if (verdict is null)
+        {
+            return new MultimodalEvidence(
+                Modality,
+                LikelihoodRatio: 1.0,
+                IsDecisive: false,
+                DecisiveAction: null,
+                AnalyzerId: AnalyzerId + ":timeout");
+        }
+
+        var rawProb = double.IsFinite(verdict.ProbabilityScore)
+            ? verdict.ProbabilityScore
+            : (verdict.Directive == ActionDirective.BlockConnection ? 0.999 : 0.5);
+        var prob = Math.Clamp(rawProb, 1e-4, 1.0 - 1e-4);
+
+        // 1C-BUG-02: Mathematically valid clamped log-odds likelihood ratio
+        // (replaces unbounded posterior-odds prob/(1-prob) and fuses with upstream prior).
+        var modelLlr = Math.Clamp(PipelinePriorFusion.Logit(prob), -4.5, 4.5);
+        var clampedLr = Math.Exp(modelLlr);
+
+        var combinedLogOdds = Math.Clamp(fusion.FusedLogOdds + modelLlr, -8.0, 8.0);
+        var combinedProb = PipelinePriorFusion.Sigmoid(combinedLogOdds);
+        var isDecisiveBlock = verdict.Reason == ReasonCode.FailClosedError
+            || prob >= effectiveThreshold
+            || combinedProb >= effectiveThreshold;
+
+        return new MultimodalEvidence(
+            Modality,
+            LikelihoodRatio: clampedLr,
+            IsDecisive: isDecisiveBlock,
+            DecisiveAction: isDecisiveBlock ? ActionDirective.BlockConnection : null,
+            AnalyzerId: AnalyzerId);
+    }
+}
+
+internal sealed class MultimodalRouter
+{
+    private readonly ConcurrentDictionary<Modality, IMultimodalAnalyzer> _analyzers = new();
+
+    /// <summary>Registers/replaces the analyzer for a modality (DI composition time).</summary>
+    public MultimodalRouter Register(IMultimodalAnalyzer analyzer)
+    {
+        ArgumentNullException.ThrowIfNull(analyzer);
+        _analyzers[analyzer.Modality] = analyzer;
+        return this;
+    }
+
+    public bool HasServing(Modality modality) =>
+        _analyzers.TryGetValue(modality, out var a) && a.IsReady;
+
+    /// <summary>
+    /// Dispatch with neutral fallback. Never throws: engine exceptions are
+    /// contained here and surface as neutral evidence + degraded flag in the ID.
+    /// </summary>
+    public MultimodalEvidence Analyze(Modality modality, ReadOnlySpan<byte> payload)
+    {
+        if (!_analyzers.TryGetValue(modality, out var analyzer) || !analyzer.IsReady)
+            return NeutralMultimodalAnalyzer.For(modality).Analyze(payload);
+
+        try
+        {
+            return analyzer.Analyze(payload);
+        }
+        catch (Exception)
+        {
+            return new MultimodalEvidence(modality, 1.0, false, null,
+                analyzer.AnalyzerId + ":error");
+        }
+    }
+
+    /// <summary>
+    /// Async dispatch with neutral fallback for non-blocking IPC routing, preserving the
+    /// analyzer's default <see cref="StageSignalContext"/> snapshot (AI-14).
+    /// </summary>
+    public async Task<MultimodalEvidence> AnalyzeAsync(
+        Modality modality,
+        ReadOnlyMemory<byte> payload,
+        CancellationToken ct)
+    {
+        if (!_analyzers.TryGetValue(modality, out var analyzer) || !analyzer.IsReady)
+            return NeutralMultimodalAnalyzer.For(modality).Analyze(payload.Span);
+
+        try
+        {
+            if (analyzer is IAsyncMultimodalAnalyzer asyncAnalyzer)
+                return await asyncAnalyzer.AnalyzeAsync(payload, ct).ConfigureAwait(false);
+
+            return analyzer.Analyze(payload.Span);
+        }
+        catch (Exception)
+        {
+            return new MultimodalEvidence(modality, 1.0, false, null,
+                analyzer.AnalyzerId + ":error");
+        }
+    }
+
+    /// <summary>
+    /// Async dispatch carrying upstream <see cref="StageSignalContext"/> into L4 AI
+    /// for cross-stage prior propagation (1C-BUG-02).
+    /// </summary>
+    public async Task<MultimodalEvidence> AnalyzeAsync(
+        Modality modality,
+        ReadOnlyMemory<byte> payload,
+        StageSignalContext signalContext,
+        CancellationToken ct)
+    {
+        if (!_analyzers.TryGetValue(modality, out var analyzer) || !analyzer.IsReady)
+            return NeutralMultimodalAnalyzer.For(modality).Analyze(payload.Span);
+
+        try
+        {
+            if (analyzer is IAsyncMultimodalAnalyzer asyncAnalyzer)
+                return await asyncAnalyzer.AnalyzeAsync(payload, signalContext, ct).ConfigureAwait(false);
+
+            return analyzer.Analyze(payload.Span);
+        }
+        catch (Exception)
+        {
+            return new MultimodalEvidence(modality, 1.0, false, null,
+                analyzer.AnalyzerId + ":error");
+        }
+    }
+}
+
+internal delegate MultimodalEvidence PayloadHandler(ReadOnlySpan<byte> payload);
+
+internal sealed class DelegateMultimodalAnalyzer : IMultimodalAnalyzer
+{
+    private readonly PayloadHandler? _impl;
+
+    public DelegateMultimodalAnalyzer(Modality modality, string id, bool isReady,
+        PayloadHandler? impl = null)
+    {
+        Modality = modality;
+        AnalyzerId = id;
+        IsReady = isReady;
+        _impl = impl;
+    }
+
+    public Modality Modality { get; }
+    public string AnalyzerId { get; }
+    public bool IsReady { get; }
+
+    public MultimodalEvidence Analyze(ReadOnlySpan<byte> payload)
+        => _impl is null ? new MultimodalEvidence(Modality, 1.0, false, null, AnalyzerId) : _impl(payload);
+}
