@@ -234,6 +234,8 @@ internal sealed class VideoExtractionResult : IDisposable
     public VideoStreamMetadata Metadata { get; }
     public string? DiagnosticReason { get; }
     public TimeSpan Elapsed { get; }
+    public bool IsEncryptedOrDrmProtected { get; }
+    public string? DrmScheme { get; }
     public IReadOnlyList<PooledVideoFrame> Frames => _frames;
 
     internal VideoExtractionResult(
@@ -241,13 +243,17 @@ internal sealed class VideoExtractionResult : IDisposable
         VideoStreamMetadata metadata,
         List<PooledVideoFrame> frames,
         TimeSpan elapsed,
-        string? diagnosticReason = null)
+        string? diagnosticReason = null,
+        bool isEncryptedOrDrmProtected = false,
+        string? drmScheme = null)
     {
         Status = status;
         Metadata = metadata;
         _frames = frames;
         Elapsed = elapsed;
         DiagnosticReason = diagnosticReason;
+        IsEncryptedOrDrmProtected = isEncryptedOrDrmProtected;
+        DrmScheme = drmScheme;
     }
 
     public void Dispose()
@@ -331,6 +337,9 @@ internal sealed class VideoStreamExtractor
     private const uint BoxIlst = 0x696C7374; // "ilst"
     private const uint BoxCovr = 0x636F7672; // "covr"
     private const uint BoxData = 0x64617461; // "data"
+    private const uint BoxEncv = 0x656E6376; // "encv" (encrypted video sample entry)
+    private const uint BoxSinf = 0x73696E66; // "sinf" (protection scheme info box)
+    private const uint BoxPssh = 0x70737368; // "pssh" (protection system specific header)
 
     // EBML / WebM Element IDs (RFC 8794 / Matroska spec, raw VINT-encoded IDs)
     private const ulong EbmlIdHeader = 0x1A45DFA3;
@@ -340,10 +349,15 @@ internal sealed class VideoStreamExtractor
     private const ulong EbmlIdTimestampScale = 0x2AD7B1;
     private const ulong EbmlIdTracks = 0x1654AE6B;
     private const ulong EbmlIdTrackEntry = 0xAE;
+    private const ulong EbmlIdTrackNumber = 0xD7;
+    private const ulong EbmlIdTrackType = 0x83;
     private const ulong EbmlIdCodecId = 0x86;
     private const ulong EbmlIdVideo = 0xE0;
     private const ulong EbmlIdPixelWidth = 0xB0;
     private const ulong EbmlIdPixelHeight = 0xBA;
+    private const ulong EbmlIdContentEncodings = 0x6D80;
+    private const ulong EbmlIdContentEncoding = 0x6240;
+    private const ulong EbmlIdContentEncryption = 0x5035;
     private const ulong EbmlIdCluster = 0x1F43B675;
     private const ulong EbmlIdSimpleBlock = 0xA3;
     private const ulong EbmlIdBlockGroup = 0xA0;
@@ -702,12 +716,19 @@ internal sealed class VideoStreamExtractor
                 state.BoxesParsed,
                 state.BytesProbed);
 
+            if (state.IsEncrypted && string.IsNullOrEmpty(state.DiagnosticReason))
+            {
+                state.DiagnosticReason = $"Encrypted/DRM-protected stream detected ({state.DrmScheme ?? "unknown"}).";
+            }
+
             return new VideoExtractionResult(
                 status,
                 metadata,
                 frames,
                 Stopwatch.GetElapsedTime(startTimestamp),
-                state.DiagnosticReason);
+                state.DiagnosticReason,
+                state.IsEncrypted,
+                state.DrmScheme);
         }
         catch
         {
@@ -848,7 +869,6 @@ internal sealed class VideoStreamExtractor
                 case BoxTraf:
                 case BoxUdta:
                 case BoxIlst:
-                case BoxCovr:
                     {
                         var childStatus = ParseMp4Container(data, payloadStart, availableEnd, depth + 1, ref state, frames, ct);
                         if (childStatus != VideoExtractionStatus.Success)
@@ -856,6 +876,29 @@ internal sealed class VideoStreamExtractor
                             return childStatus;
                         }
                     }
+                    break;
+
+                case BoxCovr:
+                    {
+                        bool prevInCovr = state.InsideCovr;
+                        state.InsideCovr = true;
+                        var childStatus = ParseMp4Container(data, payloadStart, availableEnd, depth + 1, ref state, frames, ct);
+                        state.InsideCovr = prevInCovr;
+                        if (childStatus != VideoExtractionStatus.Success)
+                        {
+                            return childStatus;
+                        }
+                    }
+                    break;
+
+                case BoxPssh:
+                    state.IsEncrypted = true;
+                    state.DrmScheme ??= "mp4:pssh";
+                    break;
+
+                case BoxSinf:
+                    state.IsEncrypted = true;
+                    state.DrmScheme ??= "mp4:sinf";
                     break;
 
                 case BoxMeta:
@@ -891,15 +934,22 @@ internal sealed class VideoStreamExtractor
                     break;
 
                 case BoxData:
-                    // Embedded cover/thumbnail atom inside covr/data (8 bytes type+locale header)
-                    if (payloadLength > 12 && frames.Count < _options.MaxFramesPerStream)
+                    // Embedded cover/thumbnail atom inside covr/data (8 bytes type+locale header).
+                    // Cap cover art to at most 1 frame and never let covr stuffing exhaust MaxFramesPerStream for mdat keyframes.
+                    if (payloadLength > 12 && state.CoverFramesExtracted < 1)
                     {
+                        int beforeCount = frames.Count;
                         ExtractRgb64FrameFromPayload(
                             payload.Slice(8),
                             payloadStart + 8,
                             isSyncKeyframe: true,
                             sourceTag: "mp4:covr",
-                            frames);
+                            frames,
+                            isCoverArt: true);
+                        if (frames.Count > beforeCount)
+                        {
+                            state.CoverFramesExtracted++;
+                        }
                     }
                     break;
 
@@ -993,7 +1043,18 @@ internal sealed class VideoStreamExtractor
 
         uint codecFourCc = BinaryPrimitives.ReadUInt32BigEndian(payload.Slice(12, 4));
         string codec = FourCcToString(codecFourCc);
-        if (codec is "avc1" or "avc3" or "hvc1" or "hev1" or "vp09" or "av01" or "mp4v")
+        if (codecFourCc == BoxEncv)
+        {
+            state.IsEncrypted = true;
+            state.DrmScheme ??= "mp4:encv";
+            state.VideoCodec = codec;
+            if (payload.Length >= 44 && (state.Width == 0 || state.Height == 0))
+            {
+                state.Width = BinaryPrimitives.ReadUInt16BigEndian(payload.Slice(40, 2));
+                state.Height = BinaryPrimitives.ReadUInt16BigEndian(payload.Slice(42, 2));
+            }
+        }
+        else if (codec is "avc1" or "avc3" or "hvc1" or "hev1" or "vp08" or "vp09" or "av01" or "mp4v")
         {
             state.VideoCodec = codec;
             // VisualSampleEntry width/height sit at entry offset +32 (payload offset +40)
@@ -1001,6 +1062,28 @@ internal sealed class VideoStreamExtractor
             {
                 state.Width = BinaryPrimitives.ReadUInt16BigEndian(payload.Slice(40, 2));
                 state.Height = BinaryPrimitives.ReadUInt16BigEndian(payload.Slice(42, 2));
+            }
+        }
+
+        // Also scan child boxes inside the VisualSampleEntry (after 86-byte header -> payload offset 94) for sinf
+        if (!state.IsEncrypted && payload.Length >= 102)
+        {
+            int childCursor = 94;
+            while (childCursor + 8 <= payload.Length)
+            {
+                uint childSize = BinaryPrimitives.ReadUInt32BigEndian(payload.Slice(childCursor, 4));
+                uint childType = BinaryPrimitives.ReadUInt32BigEndian(payload.Slice(childCursor + 4, 4));
+                if (childType == BoxSinf)
+                {
+                    state.IsEncrypted = true;
+                    state.DrmScheme ??= "mp4:sinf";
+                    break;
+                }
+                if (childSize < 8 || childSize > (uint)(payload.Length - childCursor))
+                {
+                    break;
+                }
+                childCursor += (int)childSize;
             }
         }
     }
@@ -1049,15 +1132,24 @@ internal sealed class VideoStreamExtractor
         List<PooledVideoFrame> frames,
         CancellationToken ct)
     {
-        if (mdatPayload.Length < 8 || frames.Count >= _options.MaxFramesPerStream)
+        if (mdatPayload.Length < 8 || state.MediaFramesExtracted >= _options.MaxFramesPerStream)
         {
             return;
         }
 
-        // 1) Scan for AVCC length-prefixed H.264/HEVC IDR NAL units inside mdat
+        bool isHevcCodec = state.VideoCodec is "hvc1" or "hev1" or "V_MPEGH/ISO/HEVC";
+        bool isAvcCodec = state.VideoCodec is "avc1" or "avc3" or "V_MPEG4/ISO/AVC";
+        bool sawHevcParamSet = false;
+        bool sawAvcParamSet = false;
+
+        // Preserve leading VPS(32)/SPS(33)/PPS(34) (HEVC) or SPS(7)/PPS(8) (H.264) before an IDR/IRAP.
+        int paramSetSpanStart = -1;
+        int paramSetSpanEnd = -1;
+
+        // 1) Scan for AVCC/HVCC length-prefixed H.264/HEVC IRAP/IDR NAL units inside mdat
         int pos = 0;
         int nalChecks = 0;
-        while (pos + 5 <= mdatPayload.Length && frames.Count < _options.MaxFramesPerStream && nalChecks < 64)
+        while (pos + 5 <= mdatPayload.Length && state.MediaFramesExtracted < _options.MaxFramesPerStream && nalChecks < 64)
         {
             if (ct.IsCancellationRequested)
             {
@@ -1070,20 +1162,103 @@ internal sealed class VideoStreamExtractor
             if (nalLen >= 2 && nalLen <= (uint)(mdatPayload.Length - pos - 4) && (long)nalLen <= _options.MaxBoxSizeBytes)
             {
                 byte nalHeader = mdatPayload[pos + 4];
+                bool forbiddenZeroClear = (nalHeader & 0x80) == 0;
                 int h264Type = nalHeader & 0x1F;
                 int hevcType = (nalHeader >> 1) & 0x3F;
-                bool isIdr = h264Type == 5 || hevcType is 19 or 20;
+                bool isHevcIdr = false;
+                bool isAvcIdr = false;
+                string? sourceTag = null;
 
-                if (isIdr)
+                if (forbiddenZeroClear)
+                {
+                    if (isHevcCodec)
+                    {
+                        // Strict HEVC NALU classification: VPS(32)/SPS(33)/PPS(34) and IRAP (BLA 16..18, IDR 19..20, CRA 21)
+                        if (hevcType is 32 or 33 or 34)
+                        {
+                            sawHevcParamSet = true;
+                            if (paramSetSpanStart < 0) paramSetSpanStart = pos;
+                            paramSetSpanEnd = pos + 4 + (int)nalLen;
+                        }
+                        else if (hevcType is 16 or 17 or 18 or 19 or 20 or 21)
+                        {
+                            isHevcIdr = true;
+                            sourceTag = hevcType == 21
+                                ? "mp4:mdat:hevc-cra"
+                                : hevcType is 16 or 17 or 18
+                                    ? "mp4:mdat:hevc-bla"
+                                    : "mp4:mdat:hevc-idr";
+                        }
+                    }
+                    else if (isAvcCodec)
+                    {
+                        // Strict H.264 NALU classification: never evaluate hevcType so SEI 0x26 (type 6) and PPS 0x28 (type 8)
+                        // are never misidentified as HEVC IDR (19/20).
+                        if (h264Type is 7 or 8)
+                        {
+                            sawAvcParamSet = true;
+                            if (paramSetSpanStart < 0) paramSetSpanStart = pos;
+                            paramSetSpanEnd = pos + 4 + (int)nalLen;
+                        }
+                        else if (h264Type == 5)
+                        {
+                            isAvcIdr = true;
+                            sourceTag = "mp4:mdat:avc-idr";
+                        }
+                    }
+                    else
+                    {
+                        // Unknown codec: guard against H.264 SEI (0x26 -> type 6) and PPS (0x28 -> type 8) masquerading as HEVC IDR.
+                        if (h264Type is 7 or 8)
+                        {
+                            sawAvcParamSet = true;
+                            if (paramSetSpanStart < 0) paramSetSpanStart = pos;
+                            paramSetSpanEnd = pos + 4 + (int)nalLen;
+                        }
+                        else if (h264Type == 5)
+                        {
+                            isAvcIdr = true;
+                            sourceTag = "mp4:mdat:avc-idr";
+                        }
+                        else if (!sawAvcParamSet && h264Type != 6 && hevcType is 32 or 33 or 34)
+                        {
+                            sawHevcParamSet = true;
+                            if (paramSetSpanStart < 0) paramSetSpanStart = pos;
+                            paramSetSpanEnd = pos + 4 + (int)nalLen;
+                        }
+                        else if (sawHevcParamSet && hevcType is 16 or 17 or 18 or 19 or 20 or 21)
+                        {
+                            isHevcIdr = true;
+                            sourceTag = hevcType == 21
+                                ? "mp4:mdat:hevc-cra"
+                                : hevcType is 16 or 17 or 18
+                                    ? "mp4:mdat:hevc-bla"
+                                    : "mp4:mdat:hevc-idr";
+                        }
+                    }
+                }
+
+                if (isAvcIdr || isHevcIdr)
                 {
                     state.SyncSampleCount++;
-                    int sliceLen = (int)Math.Min(nalLen, (uint)_options.MaxKeyframePayloadBytes);
+                    int naluEnd = pos + 4 + (int)nalLen;
+                    bool includeParamSets = paramSetSpanStart >= 0 && paramSetSpanEnd <= pos &&
+                                            (naluEnd - paramSetSpanStart) <= _options.MaxKeyframePayloadBytes;
+                    int sliceStart = includeParamSets ? paramSetSpanStart : (pos + 4);
+                    int rawAvailable = naluEnd - sliceStart;
+                    int sliceLen = Math.Min(rawAvailable, _options.MaxKeyframePayloadBytes);
+
+                    int beforeCount = frames.Count;
                     ExtractRgb64FrameFromPayload(
-                        mdatPayload.Slice(pos + 4, sliceLen),
-                        mdatStreamOffset + pos + 4,
+                        mdatPayload.Slice(sliceStart, sliceLen),
+                        mdatStreamOffset + sliceStart,
                         isSyncKeyframe: true,
-                        sourceTag: h264Type == 5 ? "mp4:mdat:avc-idr" : "mp4:mdat:hevc-idr",
+                        sourceTag: sourceTag ?? "mp4:mdat:idr",
                         frames);
+                    if (frames.Count > beforeCount)
+                    {
+                        state.MediaFramesExtracted++;
+                    }
                 }
 
                 pos += 4 + (int)nalLen;
@@ -1095,15 +1270,20 @@ internal sealed class VideoStreamExtractor
 
         // 2) Fallback: if mdat uses Annex-B start codes (00 00 01) or opaque codec framing,
         // emit one bounded lightweight RGB64 spatial signature buffer from the leading mdat slice
-        if (frames.Count == 0 && mdatPayload.Length >= 32)
+        if (state.MediaFramesExtracted == 0 && mdatPayload.Length >= 32)
         {
             int sliceLen = Math.Min(mdatPayload.Length, _options.MaxKeyframePayloadBytes);
+            int beforeCount = frames.Count;
             ExtractRgb64FrameFromPayload(
                 mdatPayload.Slice(0, sliceLen),
                 mdatStreamOffset,
                 isSyncKeyframe: state.SyncSampleCount > 0,
                 sourceTag: "mp4:mdat:head",
                 frames);
+            if (frames.Count > beforeCount)
+            {
+                state.MediaFramesExtracted++;
+            }
         }
     }
 
@@ -1161,9 +1341,11 @@ internal sealed class VideoStreamExtractor
             }
 
             int payloadStart = cursor;
-            int availableEnd = isUnknownSize
+            // Overflow-safe bounds calculation: never compute (ulong)payloadStart + elementSize directly.
+            ulong remaining = (ulong)(end - payloadStart);
+            int availableEnd = (isUnknownSize || elementSize >= remaining)
                 ? end
-                : (int)Math.Min((ulong)end, (ulong)payloadStart + elementSize);
+                : payloadStart + (int)elementSize;
             int payloadLength = Math.Max(0, availableEnd - payloadStart);
             ReadOnlySpan<byte> payload = data.Slice(payloadStart, payloadLength);
 
@@ -1173,8 +1355,9 @@ internal sealed class VideoStreamExtractor
                 case EbmlIdSegment:
                 case EbmlIdInfo:
                 case EbmlIdTracks:
-                case EbmlIdTrackEntry:
                 case EbmlIdVideo:
+                case EbmlIdContentEncodings:
+                case EbmlIdContentEncoding:
                 case EbmlIdCluster:
                 case EbmlIdBlockGroup:
                     {
@@ -1184,6 +1367,36 @@ internal sealed class VideoStreamExtractor
                             return childStatus;
                         }
                     }
+                    break;
+
+                case EbmlIdTrackEntry:
+                    {
+                        state.CurrentTrackNumber = 0;
+                        state.CurrentTrackType = 0;
+                        var childStatus = ParseEbmlContainer(data, payloadStart, availableEnd, depth + 1, ref state, frames, ct);
+                        if (childStatus != VideoExtractionStatus.Success)
+                        {
+                            return childStatus;
+                        }
+                        if (state.CurrentTrackType == 1 && state.CurrentTrackNumber is >= 1UL and <= 64UL)
+                        {
+                            state.VideoTrackMask |= 1UL << (int)(state.CurrentTrackNumber - 1UL);
+                        }
+                    }
+                    break;
+
+                case EbmlIdTrackNumber:
+                    state.CurrentTrackNumber = ReadBigEndianUInt(payload);
+                    break;
+
+                case EbmlIdTrackType:
+                    state.CurrentTrackType = (byte)Math.Min(ReadBigEndianUInt(payload), 255UL);
+                    state.HasSeenTrackTypes = true;
+                    break;
+
+                case EbmlIdContentEncryption:
+                    state.IsEncrypted = true;
+                    state.DrmScheme ??= "webm:ContentEncryption";
                     break;
 
                 case EbmlIdDocType:
@@ -1205,7 +1418,8 @@ internal sealed class VideoStreamExtractor
                     if (payloadLength > 0 && payloadLength <= 32)
                     {
                         string codecId = Encoding.ASCII.GetString(payload).TrimEnd('\0');
-                        if (codecId.StartsWith("V_", StringComparison.Ordinal))
+                        if (codecId.StartsWith("V_", StringComparison.Ordinal) &&
+                            (state.CurrentTrackType == 0 || state.CurrentTrackType == 1))
                         {
                             state.VideoCodec = codecId;
                         }
@@ -1213,11 +1427,17 @@ internal sealed class VideoStreamExtractor
                     break;
 
                 case EbmlIdPixelWidth:
-                    state.Width = (int)Math.Min(ReadBigEndianUInt(payload), 16384UL);
+                    if (state.CurrentTrackType == 0 || state.CurrentTrackType == 1)
+                    {
+                        state.Width = (int)Math.Min(ReadBigEndianUInt(payload), 16384UL);
+                    }
                     break;
 
                 case EbmlIdPixelHeight:
-                    state.Height = (int)Math.Min(ReadBigEndianUInt(payload), 16384UL);
+                    if (state.CurrentTrackType == 0 || state.CurrentTrackType == 1)
+                    {
+                        state.Height = (int)Math.Min(ReadBigEndianUInt(payload), 16384UL);
+                    }
                     break;
 
                 case EbmlIdSimpleBlock:
@@ -1227,7 +1447,7 @@ internal sealed class VideoStreamExtractor
                     break;
             }
 
-            if (isUnknownSize || (ulong)payloadStart + elementSize >= (ulong)end)
+            if (isUnknownSize || elementSize >= remaining)
             {
                 break;
             }
@@ -1251,9 +1471,21 @@ internal sealed class VideoStreamExtractor
         }
 
         int pos = 0;
-        if (!TryReadEbmlVint(blockPayload, ref pos, blockPayload.Length, keepMarkerBit: false, out _, out _))
+        if (!TryReadEbmlVint(blockPayload, ref pos, blockPayload.Length, keepMarkerBit: false, out ulong trackNumber, out _))
         {
             return;
+        }
+
+        // Filter out non-video tracks (audio/subtitle/etc.) whenever TrackType entries were declared in Tracks.
+        if (state.HasSeenTrackTypes)
+        {
+            if (state.VideoTrackMask == 0UL ||
+                trackNumber == 0UL ||
+                trackNumber > 64UL ||
+                (state.VideoTrackMask & (1UL << (int)(trackNumber - 1UL))) == 0UL)
+            {
+                return;
+            }
         }
 
         // 2-byte relative timecode + 1-byte flags
@@ -1358,9 +1590,11 @@ internal sealed class VideoStreamExtractor
         long streamOffset,
         bool isSyncKeyframe,
         string sourceTag,
-        List<PooledVideoFrame> frames)
+        List<PooledVideoFrame> frames,
+        bool isCoverArt = false)
     {
-        if (rawPayload.IsEmpty || frames.Count >= _options.MaxFramesPerStream)
+        int effectiveCap = isCoverArt ? _options.MaxFramesPerStream + 1 : _options.MaxFramesPerStream + 1;
+        if (rawPayload.IsEmpty || (!isCoverArt && frames.Count >= effectiveCap))
         {
             return;
         }
@@ -1506,6 +1740,15 @@ internal sealed class VideoStreamExtractor
         public readonly long StartTimestamp;
         public readonly TimeSpan TimeoutBudget;
         public string? DiagnosticReason;
+        public bool IsEncrypted;
+        public string? DrmScheme;
+        public int CoverFramesExtracted;
+        public int MediaFramesExtracted;
+        public bool InsideCovr;
+        public ulong CurrentTrackNumber;
+        public byte CurrentTrackType;
+        public ulong VideoTrackMask;
+        public bool HasSeenTrackTypes;
 
         public ParseState(
             VideoContainerFormat format,
@@ -1529,6 +1772,15 @@ internal sealed class VideoStreamExtractor
             StartTimestamp = startTimestamp;
             TimeoutBudget = timeoutBudget;
             DiagnosticReason = null;
+            IsEncrypted = false;
+            DrmScheme = null;
+            CoverFramesExtracted = 0;
+            MediaFramesExtracted = 0;
+            InsideCovr = false;
+            CurrentTrackNumber = 0;
+            CurrentTrackType = 0;
+            VideoTrackMask = 0;
+            HasSeenTrackTypes = false;
         }
     }
 
@@ -1547,28 +1799,78 @@ internal sealed class VideoStreamExtractor
         ReadOnlySpan<byte> codecExtradata,
         out byte[]? packet,
         out ushort extradataLength)
+        => TryExtractCompressedKeyframePacket(bitstream, codecExtradata, codecTag: 0, out packet, out extradataLength);
+
+    internal static bool TryExtractCompressedKeyframePacket(
+        ReadOnlySpan<byte> bitstream,
+        ReadOnlySpan<byte> codecExtradata,
+        ushort codecTag,
+        out byte[]? packet,
+        out ushort extradataLength)
     {
         packet = null;
         extradataLength = 0;
         if (bitstream.IsEmpty) return false;
 
-        // Locate Annex-B start code (00 00 01 or 00 00 00 01) for H.264 IDR (NAL type 5) or HEVC IDR (19/20)
-        // or accept length-prefixed AVCC/HVCC sample directly.
+        // Locate Annex-B start code (00 00 01 or 00 00 00 01) for H.264 (SPS 7 / PPS 8 / IDR 5)
+        // or HEVC (VPS 32 / SPS 33 / PPS 34 / BLA 16..18 / IDR 19..20 / CRA 21), preserving
+        // leading parameter sets before the IRAP/IDR slice.
         int naluStart = 0;
+        bool sawAvcParam = false;
+        bool sawHevcParam = false;
         for (int i = 0; i + 4 < bitstream.Length; i++)
         {
             if (bitstream[i] == 0x00 && bitstream[i + 1] == 0x00 &&
                 (bitstream[i + 2] == 0x01 || (bitstream[i + 2] == 0x00 && bitstream[i + 3] == 0x01)))
             {
                 int hdrIdx = bitstream[i + 2] == 0x01 ? i + 3 : i + 4;
-                if (hdrIdx < bitstream.Length)
+                if (hdrIdx < bitstream.Length && (bitstream[hdrIdx] & 0x80) == 0)
                 {
                     int nalTypeH264 = bitstream[hdrIdx] & 0x1F;
                     int nalTypeHevc = (bitstream[hdrIdx] >> 1) & 0x3F;
-                    if (nalTypeH264 == 5 || nalTypeH264 == 7 || nalTypeHevc == 19 || nalTypeHevc == 20)
+
+                    if (codecTag == 1)
                     {
-                        naluStart = i;
-                        break;
+                        if (nalTypeH264 is 5 or 7 or 8)
+                        {
+                            naluStart = i;
+                            break;
+                        }
+                    }
+                    else if (codecTag == 2)
+                    {
+                        if (nalTypeHevc is 32 or 33 or 34 or 16 or 17 or 18 or 19 or 20 or 21)
+                        {
+                            naluStart = i;
+                            break;
+                        }
+                    }
+                    else
+                    {
+                        // Unspecified codec: preserve H.264 SPS/IDR and HEVC VPS/SPS/PPS/IRAP,
+                        // while preventing H.264 SEI (0x26 -> type 6) and PPS (0x28 -> type 8) from matching HEVC IDR.
+                        if (nalTypeH264 is 7 or 8)
+                        {
+                            sawAvcParam = true;
+                            naluStart = i;
+                            break;
+                        }
+                        if (nalTypeH264 == 5)
+                        {
+                            naluStart = i;
+                            break;
+                        }
+                        if (!sawAvcParam && nalTypeH264 != 6 && nalTypeHevc is 32 or 33 or 34)
+                        {
+                            sawHevcParam = true;
+                            naluStart = i;
+                            break;
+                        }
+                        if (sawHevcParam && nalTypeHevc is 16 or 17 or 18 or 19 or 20 or 21)
+                        {
+                            naluStart = i;
+                            break;
+                        }
                     }
                 }
             }
@@ -1585,6 +1887,24 @@ internal sealed class VideoStreamExtractor
         bitstream.Slice(naluStart, payloadLen).CopyTo(packet.AsSpan(extraLen, payloadLen));
         extradataLength = (ushort)extraLen;
         return true;
+    }
+
+    /// <summary>
+    /// Maps ISO BMFF / Matroska video codec identifiers to canonical Media Foundation codec tags:
+    /// 1 = H.264, 2 = HEVC, 3 = VP8, 4 = VP9, 5 = AV1.
+    /// </summary>
+    internal static ushort ResolveCodecTag(string? videoCodec, ushort fallback = 1)
+    {
+        if (string.IsNullOrWhiteSpace(videoCodec)) return fallback;
+        return videoCodec.Trim() switch
+        {
+            "avc1" or "avc3" or "V_MPEG4/ISO/AVC" or "h264" or "H264" => (ushort)1,
+            "hvc1" or "hev1" or "V_MPEGH/ISO/HEVC" or "hevc" or "HEVC" => (ushort)2,
+            "vp08" or "V_VP8" or "vp8" or "VP8" => (ushort)3,
+            "vp09" or "V_VP9" or "vp9" or "VP9" => (ushort)4,
+            "av01" or "V_AV1" or "av1" or "AV1" => (ushort)5,
+            _ => fallback
+        };
     }
 
     /// <summary>
@@ -1606,9 +1926,10 @@ internal sealed class VideoStreamExtractor
             uint fourCc = BinaryPrimitives.ReadUInt32BigEndian(data.Slice(i, 4));
             ushort matchedCodec = fourCc switch
             {
-                0x61766343u => (ushort)1, // "avcC"
-                0x68766343u => (ushort)2, // "hvcC"
-                0x76706343u => (ushort)3, // "vpcC"
+                0x61766343u => (ushort)1, // "avcC" -> H.264
+                0x68766343u => (ushort)2, // "hvcC" -> HEVC
+                0x76706343u => (ushort)4, // "vpcC" -> VP9
+                0x61763143u => (ushort)5, // "av1C" -> AV1
                 _ => (ushort)0
             };
             if (matchedCodec == 0) continue;
@@ -1644,6 +1965,16 @@ internal sealed class VideoStreamExtractor
         {
             var line = rawLine.Trim();
             if (line.Length == 0) continue;
+
+            if (line.StartsWith("#EXT-X-KEY:", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!line.Contains("METHOD=NONE", StringComparison.OrdinalIgnoreCase))
+                {
+                    state.IsEncrypted = true;
+                    state.DrmScheme ??= "hls:EXT-X-KEY";
+                }
+                continue;
+            }
 
             if (line.StartsWith("#EXT-X-MAP:", StringComparison.OrdinalIgnoreCase))
             {
@@ -1689,6 +2020,12 @@ internal sealed class VideoStreamExtractor
         state.VideoCodec = "dash";
         var text = Encoding.UTF8.GetString(data.Slice(0, Math.Min(data.Length, 32768)));
 
+        if (text.Contains("<ContentProtection", StringComparison.OrdinalIgnoreCase))
+        {
+            state.IsEncrypted = true;
+            state.DrmScheme ??= "dash:ContentProtection";
+        }
+
         string? extractedUri = ExtractXmlAttrValue(text, "initialization")
             ?? ExtractXmlAttrValue(text, "sourceURL")
             ?? ExtractXmlAttrValue(text, "media")
@@ -1727,12 +2064,30 @@ internal sealed class VideoStreamExtractor
 
         try
         {
+            int stride = 188;
             int off = 0;
-            // Align to first 0x47 sync byte
-            while (off + 188 <= data.Length && data[off] != 0x47)
-                off++;
+            // Detect 192-byte M2TS (4-byte TP_extra_header + 188-byte TS packet, sync at offset 4, 196, ...)
+            if (data.Length >= 197 && data[4] == 0x47 && data[196] == 0x47 &&
+                !(data[0] == 0x47 && data[188] == 0x47))
+            {
+                stride = 192;
+                off = 4;
+                state.MajorBrandOrDocType = "m2ts";
+            }
+            else
+            {
+                // Align to first 0x47 sync byte
+                while (off + 188 <= data.Length && data[off] != 0x47)
+                    off++;
+                if (off + 192 < data.Length && data[off + 192] == 0x47 &&
+                    (off + 188 >= data.Length || data[off + 188] != 0x47))
+                {
+                    stride = 192;
+                    state.MajorBrandOrDocType = "m2ts";
+                }
+            }
 
-            for (; off + 188 <= data.Length && syncPackets < 1024; off += 188)
+            for (; off + 188 <= data.Length && syncPackets < 1024; off += stride)
             {
                 if (data[off] != 0x47) continue;
                 syncPackets++;
@@ -1813,6 +2168,8 @@ internal sealed class VideoStreamExtractor
 
             ReadOnlySpan<byte> esSpan = pesBuf.AsSpan(0, pesLen);
             bool foundIdr = false;
+            bool sawAvcParam = false;
+            bool sawHevcParam = false;
             string codecName = "avc1";
             for (int i = 0; i + 4 < esSpan.Length; i++)
             {
@@ -1820,24 +2177,42 @@ internal sealed class VideoStreamExtractor
                     (esSpan[i + 2] == 0x01 || (esSpan[i + 2] == 0x00 && esSpan[i + 3] == 0x01)))
                 {
                     int hdrIdx = esSpan[i + 2] == 0x01 ? i + 3 : i + 4;
-                    if (hdrIdx < esSpan.Length)
+                    if (hdrIdx < esSpan.Length && (esSpan[hdrIdx] & 0x80) == 0)
                     {
                         int h264Type = esSpan[hdrIdx] & 0x1F;
                         int hevcType = (esSpan[hdrIdx] >> 1) & 0x3F;
-                        if (h264Type == 5 || h264Type == 7 || h264Type == 8)
+                        // Check HEVC VPS(32)/SPS(33)/PPS(34) first (with non-zero temporal_id_plus1 in byte 2 if present)
+                        bool validHevcSecondByte = hdrIdx + 1 < esSpan.Length && (esSpan[hdrIdx + 1] & 0x07) != 0;
+                        if (!sawAvcParam && validHevcSecondByte && hevcType is 32 or 33 or 34)
                         {
-                            foundIdr = true;
-                            codecName = "avc1";
-                            break;
+                            sawHevcParam = true;
+                            codecName = "hvc1";
+                            continue;
                         }
-                        if (hevcType == 19 || hevcType == 20 || hevcType == 32 || hevcType == 33)
+                        if (sawHevcParam && hevcType is 16 or 17 or 18 or 19 or 20 or 21)
                         {
                             foundIdr = true;
                             codecName = "hvc1";
                             break;
                         }
+                        if (!sawHevcParam && h264Type is 7 or 8)
+                        {
+                            sawAvcParam = true;
+                            codecName = "avc1";
+                            continue;
+                        }
+                        if (!sawHevcParam && h264Type == 5)
+                        {
+                            foundIdr = true;
+                            codecName = "avc1";
+                            break;
+                        }
                     }
                 }
+            }
+            if (!foundIdr && (sawAvcParam || sawHevcParam))
+            {
+                foundIdr = true;
             }
 
             state.VideoCodec = codecName;
@@ -1899,16 +2274,28 @@ internal sealed class VideoResourceSessionCache
     internal readonly record struct SessionEntry(
         VideoVerdictState State,
         byte[]? CodecExtradata,
-        long UpdatedUtcTicks);
+        long UpdatedUtcTicks,
+        long LastAccessUtcTicks = 0);
 
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, SessionEntry> _entries =
         new(StringComparer.OrdinalIgnoreCase);
     private readonly int _maxEntries;
+    private readonly long _ttlTicks;
+    private readonly Func<long> _utcTicksProvider;
+    private readonly object _evictLock = new();
 
-    public VideoResourceSessionCache(int maxEntries = 2048)
+    public VideoResourceSessionCache(
+        int maxEntries = 2048,
+        TimeSpan? ttl = null,
+        Func<long>? utcTicksProvider = null)
     {
         _maxEntries = Math.Max(64, maxEntries);
+        _ttlTicks = (ttl ?? TimeSpan.FromMinutes(30)).Ticks;
+        if (_ttlTicks <= 0) _ttlTicks = TimeSpan.FromMinutes(30).Ticks;
+        _utcTicksProvider = utcTicksProvider ?? (() => DateTime.UtcNow.Ticks);
     }
+
+    public int Count => _entries.Count;
 
     public VideoVerdictState GetState(string canonicalUrl, out byte[]? codecExtradata)
     {
@@ -1916,6 +2303,15 @@ internal sealed class VideoResourceSessionCache
         if (string.IsNullOrWhiteSpace(canonicalUrl)) return VideoVerdictState.Unknown;
         if (_entries.TryGetValue(canonicalUrl, out var entry))
         {
+            long nowTicks = _utcTicksProvider();
+            if (nowTicks - entry.UpdatedUtcTicks > _ttlTicks)
+            {
+                _entries.TryRemove(canonicalUrl, out _);
+                return VideoVerdictState.Unknown;
+            }
+
+            // Refresh LRU access timestamp on cache hit
+            _entries[canonicalUrl] = entry with { LastAccessUtcTicks = nowTicks };
             codecExtradata = entry.CodecExtradata;
             return entry.State;
         }
@@ -1925,9 +2321,52 @@ internal sealed class VideoResourceSessionCache
     public void Record(string canonicalUrl, VideoVerdictState state, byte[]? codecExtradata = null)
     {
         if (string.IsNullOrWhiteSpace(canonicalUrl)) return;
-        if (_entries.Count >= _maxEntries)
-            _entries.Clear();
-        _entries[canonicalUrl] = new SessionEntry(state, codecExtradata, DateTime.UtcNow.Ticks);
+        long nowTicks = _utcTicksProvider();
+        if (!_entries.ContainsKey(canonicalUrl) && _entries.Count >= _maxEntries)
+        {
+            EvictExpiredAndLru(nowTicks);
+        }
+        _entries[canonicalUrl] = new SessionEntry(state, codecExtradata, nowTicks, nowTicks);
+    }
+
+    private void EvictExpiredAndLru(long nowTicks)
+    {
+        lock (_evictLock)
+        {
+            if (_entries.Count < _maxEntries) return;
+
+            // Step 1: Evict all TTL-expired entries first
+            foreach (var kvp in _entries)
+            {
+                if (nowTicks - kvp.Value.UpdatedUtcTicks > _ttlTicks)
+                {
+                    _entries.TryRemove(kvp.Key, out _);
+                }
+            }
+
+            if (_entries.Count < _maxEntries) return;
+
+            // Step 2: Controlled LRU eviction of the oldest ~10% (at least 1) entries — NEVER wipe entire cache.
+            int toEvict = Math.Max(1, _maxEntries / 10);
+            var candidates = new List<KeyValuePair<string, long>>(_entries.Count);
+            foreach (var kvp in _entries)
+            {
+                long accessTicks = kvp.Value.LastAccessUtcTicks > 0
+                    ? kvp.Value.LastAccessUtcTicks
+                    : kvp.Value.UpdatedUtcTicks;
+                candidates.Add(new KeyValuePair<string, long>(kvp.Key, accessTicks));
+            }
+            candidates.Sort((a, b) => a.Value.CompareTo(b.Value));
+
+            int removed = 0;
+            for (int i = 0; i < candidates.Count && removed < toEvict; i++)
+            {
+                if (_entries.TryRemove(candidates[i].Key, out _))
+                {
+                    removed++;
+                }
+            }
+        }
     }
 
     /// <summary>

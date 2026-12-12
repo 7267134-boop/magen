@@ -43,6 +43,11 @@ internal sealed class DnsAdaptiveLearningEngine
         "githubusercontent.com", "appspot.com", "blogspot.com", "wordpress.com",
         "wixsite.com", "squarespace.com", "shopify.com", "tumblr.com", "medium.com",
         "substack.com", "cloudflare.net", "fastly.net", "akamaiedge.net", "edgekey.net",
+        "r2.dev", "blob.core.windows.net", "docs.google.com", "drive.google.com",
+        "storage.googleapis.com", "cdn.discordapp.com", "discordapp.com", "discord.com",
+        "telegra.ph", "t.me", "telegram.org", "fly.dev", "onrender.com", "railway.app",
+        "replit.app", "glitch.me", "notion.so", "notion.site", "digitaloceanspaces.com",
+        "backblazeb2.com", "b-cdn.net", "akamaized.net", "pastebin.com",
         "co.il", "org.il", "net.il", "gov.il", "ac.il", "muni.il", "idf.il", "k12.il",
         "co.uk", "org.uk", "gov.uk", "ac.uk", "com.au", "com.br", "co.jp"
     ];
@@ -61,6 +66,8 @@ internal sealed class DnsAdaptiveLearningEngine
         public long LastUpdatedTicks;
         public readonly HashSet<int> UniqueContentUrlHashes = new();
         public readonly HashSet<long> DistinctTimeWindows = new();
+        public readonly HashSet<int> UniqueBlockPathHashes = new();
+        public readonly HashSet<long> DistinctBlockTimeWindows = new();
         public bool HintPromoted;
     }
 
@@ -172,11 +179,23 @@ internal sealed class DnsAdaptiveLearningEngine
 
         if (directive == ActionDirective.BlockConnection)
         {
-            int blocks;
+            bool isSharedHost = IsSharedHostingOrPublicSuffix(canonical);
+            long blockWindow = nowTicks / CleanTimeWindowTicks;
+            string blockKeyPath = !string.IsNullOrWhiteSpace(observedPath)
+                ? observedPath.Trim().ToLowerInvariant()
+                : $"__root__:{blockWindow}";
+            int blockPathHash = StringComparer.Ordinal.GetHashCode(blockKeyPath);
+
+            int distinctBlocks;
             int priorCleans;
             lock (state.Sync)
             {
-                blocks = ++state.BlockHits;
+                if (state.UniqueBlockPathHashes.Count < 128)
+                    state.UniqueBlockPathHashes.Add(blockPathHash);
+                if (state.DistinctBlockTimeWindows.Count < 32)
+                    state.DistinctBlockTimeWindows.Add(blockWindow);
+                state.BlockHits = state.UniqueBlockPathHashes.Count;
+                distinctBlocks = state.UniqueBlockPathHashes.Count;
                 priorCleans = state.CleanHits;
                 state.CleanHits = 0;
                 state.UniqueContentUrlHashes.Clear();
@@ -184,11 +203,7 @@ internal sealed class DnsAdaptiveLearningEngine
                 state.HintPromoted = false;
             }
 
-            // 1. Immediate RAM feedback + Blind-Indexed L0.5 Disk persistence ([R01-P0-03]).
-            _feedbackCache.Report(canonical, VerdictKind.Block, nowTicks);
-            PersistBlindDomainVerdict(canonical, ActionDirective.BlockConnection, intensityBucket, Constants.DiskCacheTtlDomainBlock);
-
-            // 2. Instant Regression Demotion: record strong negative evidence in SiteReputationStore.
+            // 1. Instant Regression Demotion: record negative evidence in SiteReputationStore (path-prefix isolated).
             if (priorCleans > 0)
             {
                 Interlocked.Increment(ref _regressionDemotions);
@@ -204,23 +219,32 @@ internal sealed class DnsAdaptiveLearningEngine
                 _reputationStore?.RecordObservation(canonical, observedPath ?? "/", isSafe: false, ComputeCostTier.L4OnnxText, Math.Clamp(confidence, 0.85, 1.0));
             }
 
-            // 3. Repeat-Offender or High-Confidence Promotion to DynamicListStore Blacklist (Block only — safe fail-closed).
-            if (_dynamicLists is not null && (blocks >= BlockPromotionQuorum || confidence >= 0.90))
+            // 2. Magen 3.3 P0 Anti-Poisoning & Single-Hit Guard:
+            //    NEVER block an entire domain for 30 days (or write domain-wide Block) from a single hit
+            //    or on a multi-tenant shared host (r2.dev, docs.google.com, cdn.discordapp.com, etc.)!
+            //    Require >= BlockPromotionQuorum distinct blocked paths on a dedicated domain.
+            if (!isSharedHost && distinctBlocks >= BlockPromotionQuorum)
             {
-                var entry = new DynamicListStore.DynamicEntry(
-                    Domain: canonical,
-                    IsBlock: true,
-                    Priority: DynamicListStore.PriorityCloud,
-                    Source: "adaptive-learning",
-                    AddedUtc: nowUtc,
-                    ExpiresUtc: nowUtc.AddDays(30),
-                    Reason: $"{reason} (blocks={blocks}, conf={confidence:F2})");
-                if (_dynamicLists.Add(ListKind.Blacklist, entry, nowTicks))
-                    Interlocked.Increment(ref _blockPromotions);
-            }
+                _feedbackCache.Report(canonical, VerdictKind.Block, nowTicks);
+                PersistBlindDomainVerdict(canonical, ActionDirective.BlockConnection, intensityBucket, Constants.DiskCacheTtlDomainBlock);
 
-            // 4. Parent-Domain Risk Escalation (strictly guarded by hierarchical SharedHostingGuard!).
-            TryEscalateParentDomain(canonical, intensityBucket, nowTicks, nowUtc, reason);
+                if (_dynamicLists is not null)
+                {
+                    var entry = new DynamicListStore.DynamicEntry(
+                        Domain: canonical,
+                        IsBlock: true,
+                        Priority: DynamicListStore.PriorityCloud,
+                        Source: "adaptive-learning",
+                        AddedUtc: nowUtc,
+                        ExpiresUtc: nowUtc.AddDays(30),
+                        Reason: $"{reason} (distinctBlocks={distinctBlocks}, conf={confidence:F2})");
+                    if (_dynamicLists.Add(ListKind.Blacklist, entry, nowTicks))
+                        Interlocked.Increment(ref _blockPromotions);
+                }
+
+                // 3. Parent-Domain Risk Escalation (strictly guarded by hierarchical SharedHostingGuard!).
+                TryEscalateParentDomain(canonical, intensityBucket, nowTicks, nowUtc, reason);
+            }
         }
         else
         {
@@ -242,9 +266,11 @@ internal sealed class DnsAdaptiveLearningEngine
                 }
                 else
                 {
-                    // If caller omitted path, count unique calls bounded by CleanHits only when time windows advance.
+                    // Magen 3.3 P0 Anti-Poisoning: When path is omitted, deduplicate by 10-minute time window
+                    // so rapid repeated null-path calls can NEVER fabricate 50 distinct URLs!
+                    long winBucket = nowTicks / CleanTimeWindowTicks;
                     if (state.UniqueContentUrlHashes.Count < 128)
-                        state.UniqueContentUrlHashes.Add(state.CleanHits);
+                        state.UniqueContentUrlHashes.Add(winBucket.GetHashCode());
                 }
 
                 long windowBucket = nowTicks / CleanTimeWindowTicks;

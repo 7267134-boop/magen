@@ -341,11 +341,18 @@ internal sealed class TrustClassifier
             TrustRuleMatchType.PathPrefix =>
                 ProcessAuthenticator.IsPathUnderPrefix(lowerPath, rule.Pattern.ToLowerInvariant()),
             TrustRuleMatchType.FileNameExact =>
-                string.Equals(System.IO.Path.GetFileName(lowerPath), rule.Pattern, StringComparison.OrdinalIgnoreCase),
+                string.Equals(ExtractFileNameCrossPlatform(lowerPath), rule.Pattern, StringComparison.OrdinalIgnoreCase),
             TrustRuleMatchType.PublisherExact =>
                 MatchesPublisher(rule.Pattern, getPublisher()),
             _ => false
         };
+    }
+
+    private static string ExtractFileNameCrossPlatform(string path)
+    {
+        if (string.IsNullOrEmpty(path)) return string.Empty;
+        int sep = path.LastIndexOfAny(['\\', '/']);
+        return sep >= 0 ? path[(sep + 1)..] : path;
     }
 
     private static bool MatchesPublisher(string publisherPattern, string? pub)

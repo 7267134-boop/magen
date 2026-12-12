@@ -13,27 +13,30 @@ using System.Text;
 
 /// <summary>
 /// What:
-///   Memory-mapped binary dictionary supporting both legacy MDIC v1 and hardened MDIC v2
-///   (4 severity tiers 0..3, script/boundary flags, SHA256-CTR payload obfuscation, and
-///   RFC 8032 Ed25519 cryptographic signature verification).
+///   Memory-mapped binary dictionary supporting legacy MDIC v1, hardened MDIC v2, and MDIC v3
+///   (4 severity tiers 0..3, script/boundary flags WholeWordOnly/PrefixAllowed, SHA256-CTR
+///   payload obfuscation, and RFC 8032 Ed25519 cryptographic signature verification).
 /// How:
-///   - Reads MDIC v2 16-byte LE header (Magic, Version=2, Flags, EntryCount, PayloadByteLen),
+///   - Reads MDIC v2/v3 16-byte LE header (Magic, Version=2|3, Flags, EntryCount, PayloadByteLen),
 ///     verifies the 64-byte Ed25519 signature trailer over [Header || ObfuscatedPayload] when
 ///     present/required, unmasks the SHA256-CTR stream in a pooled buffer, and parses each
 ///     (ushort ByteLen, byte SeverityTier, byte ScriptAndFlags, UTF-8 pattern) record.
 ///   - Retains full MDIC v1 read/compile compatibility for legacy unit tests while surfacing
 ///     typed <see cref="DictionaryEntry"/> records, <see cref="AllowlistTerms"/> (Severity=0),
-///     and <see cref="SeverityByTerm"/> (Severity=1..3) for <see cref="TextScoringEngine"/>.
+///     <see cref="SeverityByTerm"/> (Severity=1..3), and <see cref="FlagsByTerm"/>.
 /// Why:
-///   Resolves QA Report 14 [R14-P0-01] &amp; [R14-P0-02]: eliminates empty JSON arrays, preserves
-///   severity tiers 0..3 and Torah/Medical allowlists on disk, prevents Notepad plaintext exposure
-///   of explicit terms, and enforces tamper-evident Ed25519 integrity without external NuGets.
+///   Resolves QA Report 14 [R14-P0-01]/[R14-P0-02] and Magen 3.3 MDIC v3.1 upgrade: preserves
+///   severity tiers 0..3, WholeWordOnly/PrefixAllowed flags, and Torah/Medical allowlists on disk,
+///   deduplicates with Allowlist(0)-first then Max(1..3), and enforces tamper-evident Ed25519 integrity.
 /// </summary>
 internal sealed class BinaryDictionary : IDisposable
 {
     public const int MagicValue = ('M' << 24) | ('D' << 16) | ('I' << 8) | 'C';
     public const int SupportedVersion = 1;
+    public const int Version2 = 2;
+    public const int Version3 = 3;
     private static readonly ushort VersionV2 = 2;
+    private static readonly ushort VersionV3 = 3;
     private static readonly int HeaderSizeV1 = 12;
     private static readonly int HeaderSizeV2 = 16;
     private static readonly int Ed25519SignatureLength = 64;
@@ -67,6 +70,8 @@ internal sealed class BinaryDictionary : IDisposable
     private readonly DictionaryEntry[] _entries;
     private readonly string[] _allowlistTerms;
     private readonly Dictionary<string, int> _severityByTerm;
+    private readonly Dictionary<string, byte> _flagsByTerm;
+    private readonly Dictionary<string, DictionaryEntry> _entriesByTerm;
 
     public int Count => _terms.Length;
     public int FormatVersion { get; }
@@ -75,12 +80,16 @@ internal sealed class BinaryDictionary : IDisposable
     public IReadOnlyList<DictionaryEntry> Entries => _entries;
     public IReadOnlyList<string> AllowlistTerms => _allowlistTerms;
     public IReadOnlyDictionary<string, int> SeverityByTerm => _severityByTerm;
+    public IReadOnlyDictionary<string, byte> FlagsByTerm => _flagsByTerm;
+    public IReadOnlyDictionary<string, DictionaryEntry> EntriesByTerm => _entriesByTerm;
 
     private BinaryDictionary(
         string[] terms,
         DictionaryEntry[] entries,
         string[] allowlistTerms,
         Dictionary<string, int> severityByTerm,
+        Dictionary<string, byte> flagsByTerm,
+        Dictionary<string, DictionaryEntry> entriesByTerm,
         int formatVersion,
         bool signatureVerified)
     {
@@ -88,6 +97,8 @@ internal sealed class BinaryDictionary : IDisposable
         _entries = entries;
         _allowlistTerms = allowlistTerms;
         _severityByTerm = severityByTerm;
+        _flagsByTerm = flagsByTerm;
+        _entriesByTerm = entriesByTerm;
         FormatVersion = formatVersion;
         SignatureVerified = signatureVerified;
     }
@@ -115,10 +126,10 @@ internal sealed class BinaryDictionary : IDisposable
         ushort versionLo = BinaryPrimitives.ReadUInt16LittleEndian(headerPeek.AsSpan(4, 2));
         int versionInt = BinaryPrimitives.ReadInt32LittleEndian(headerPeek.AsSpan(4, 4));
 
-        if (versionLo == VersionV2)
+        if (versionLo == VersionV2 || versionLo == VersionV3)
         {
             byte[]? resolvedKey = publicKey32 ?? TryLoadSidecarPublicKey(path) ?? DefaultDictionaryPublicKey32;
-            return OpenV2(path, resolvedKey, requireSignatureForV2);
+            return OpenV2OrV3(path, resolvedKey, requireSignatureForV2, versionLo);
         }
 
         if (versionInt == SupportedVersion)
@@ -126,14 +137,14 @@ internal sealed class BinaryDictionary : IDisposable
             return OpenV1(path, fi.Length);
         }
 
-        throw new InvalidDataException($"Unsupported dictionary version: {versionInt} (expected 1 or 2).");
+        throw new InvalidDataException($"Unsupported dictionary version: {versionInt} (expected 1, 2, or 3).");
     }
 
-    private static BinaryDictionary OpenV2(string path, byte[]? publicKey32, bool requireSignature)
+    private static BinaryDictionary OpenV2OrV3(string path, byte[]? publicKey32, bool requireSignature, ushort expectedVersion)
     {
         byte[] rawFile = File.ReadAllBytes(path);
         if (rawFile.Length < HeaderSizeV2)
-            throw new InvalidDataException("MDIC v2 file is truncated.");
+            throw new InvalidDataException($"MDIC v{expectedVersion} file is truncated.");
 
         ReadOnlySpan<byte> header = rawFile.AsSpan(0, HeaderSizeV2);
         int magic = BinaryPrimitives.ReadInt32LittleEndian(header.Slice(0, 4));
@@ -142,33 +153,33 @@ internal sealed class BinaryDictionary : IDisposable
         uint entryCountU = BinaryPrimitives.ReadUInt32LittleEndian(header.Slice(8, 4));
         uint payloadLenU = BinaryPrimitives.ReadUInt32LittleEndian(header.Slice(12, 4));
 
-        if (magic != MagicValue || version != VersionV2)
-            throw new InvalidDataException("Invalid MDIC v2 header.");
+        if (magic != MagicValue || (version != VersionV2 && version != VersionV3))
+            throw new InvalidDataException($"Invalid MDIC v{expectedVersion} header.");
         if (entryCountU > (uint)MaxTermCountCap)
-            throw new InvalidDataException($"Invalid MDIC v2 entry count: {entryCountU}.");
+            throw new InvalidDataException($"Invalid MDIC v{version} entry count: {entryCountU}.");
 
         bool isObfuscated = (flags & FlagObfuscated) != 0;
         bool isSigned = (flags & FlagSignedEd25519) != 0;
 
         if (requireSignature && !isSigned)
-            throw new InvalidDataException("MDIC v2 dictionary is unsigned while signature verification is required.");
+            throw new InvalidDataException($"MDIC v{version} dictionary is unsigned while signature verification is required.");
 
         long expectedLen = HeaderSizeV2 + (long)payloadLenU + (isSigned ? Ed25519SignatureLength : 0L);
         if (rawFile.Length != expectedLen)
-            throw new InvalidDataException($"MDIC v2 length mismatch: expected {expectedLen}, got {rawFile.Length}.");
+            throw new InvalidDataException($"MDIC v{version} length mismatch: expected {expectedLen}, got {rawFile.Length}.");
 
         bool sigVerified = false;
         if (isSigned)
         {
             if (publicKey32 is null || publicKey32.Length != 32)
-                throw new InvalidDataException("MDIC v2 signature present but valid 32-byte Ed25519 public key was not provided.");
+                throw new InvalidDataException($"MDIC v{version} signature present but valid 32-byte Ed25519 public key was not provided.");
 
             int signedLen = HeaderSizeV2 + (int)payloadLenU;
             byte[] sigBytes = rawFile.AsSpan(signedLen, Ed25519SignatureLength).ToArray();
             byte[] signedRegion = rawFile.AsSpan(0, signedLen).ToArray();
 
             if (!DictionaryEd25519Verifier.Verify(publicKey32, sigBytes, signedRegion))
-                throw new InvalidDataException("MDIC v2 Ed25519 signature verification FAILED — refusing tampered dictionary.");
+                throw new InvalidDataException($"MDIC v{version} Ed25519 signature verification FAILED — refusing tampered dictionary.");
 
             sigVerified = true;
         }
@@ -188,13 +199,15 @@ internal sealed class BinaryDictionary : IDisposable
             var flaggedTerms = new List<string>(count);
             var allowTerms = new List<string>();
             var sevMap = new Dictionary<string, int>(count, StringComparer.OrdinalIgnoreCase);
+            var flagsMap = new Dictionary<string, byte>(count, StringComparer.OrdinalIgnoreCase);
+            var entryMap = new Dictionary<string, DictionaryEntry>(count, StringComparer.OrdinalIgnoreCase);
 
             int offset = 0;
             ReadOnlySpan<byte> payload = payloadBuf.AsSpan(0, payloadLen);
             for (int i = 0; i < count; i++)
             {
                 if (offset + 4 > payloadLen)
-                    throw new InvalidDataException($"MDIC v2 record {i} header truncated.");
+                    throw new InvalidDataException($"MDIC v{version} record {i} header truncated.");
 
                 ushort byteLen = BinaryPrimitives.ReadUInt16LittleEndian(payload.Slice(offset, 2));
                 byte severity = payload[offset + 2];
@@ -202,16 +215,20 @@ internal sealed class BinaryDictionary : IDisposable
                 offset += 4;
 
                 if (byteLen > MaxPatternByteCap || offset + byteLen > payloadLen)
-                    throw new InvalidDataException($"MDIC v2 record {i} length ({byteLen}) out of bounds.");
+                    throw new InvalidDataException($"MDIC v{version} record {i} length ({byteLen}) out of bounds.");
                 if (severity > 3)
-                    throw new InvalidDataException($"MDIC v2 record {i} invalid severity tier: {severity}.");
+                    throw new InvalidDataException($"MDIC v{version} record {i} invalid severity tier: {severity}.");
 
                 string term = byteLen == 0 ? string.Empty : Encoding.UTF8.GetString(payload.Slice(offset, byteLen));
                 offset += byteLen;
 
-                entries[i] = new DictionaryEntry(term, severity, scriptAndFlags);
+                var entry = new DictionaryEntry(term, severity, scriptAndFlags);
+                entries[i] = entry;
                 if (term.Length == 0)
                     continue;
+
+                flagsMap[term] = scriptAndFlags;
+                entryMap[term] = entry;
 
                 if (severity == 0)
                 {
@@ -225,14 +242,16 @@ internal sealed class BinaryDictionary : IDisposable
             }
 
             if (offset != payloadLen)
-                throw new InvalidDataException($"MDIC v2 payload trailing bytes: parsed {offset} != {payloadLen}.");
+                throw new InvalidDataException($"MDIC v{version} payload trailing bytes: parsed {offset} != {payloadLen}.");
 
             return new BinaryDictionary(
                 flaggedTerms.ToArray(),
                 entries,
                 allowTerms.ToArray(),
                 sevMap,
-                formatVersion: VersionV2,
+                flagsMap,
+                entryMap,
+                formatVersion: version,
                 signatureVerified: sigVerified);
         }
         finally
@@ -269,6 +288,8 @@ internal sealed class BinaryDictionary : IDisposable
         var terms = new string[count];
         var entries = new DictionaryEntry[count];
         var sevMap = new Dictionary<string, int>(count, StringComparer.OrdinalIgnoreCase);
+        var flagsMap = new Dictionary<string, byte>(count, StringComparer.OrdinalIgnoreCase);
+        var entryMap = new Dictionary<string, DictionaryEntry>(count, StringComparer.OrdinalIgnoreCase);
 
         byte[] scratch = ArrayPool<byte>.Shared.Rent(MaxPatternByteCap);
         try
@@ -305,9 +326,14 @@ internal sealed class BinaryDictionary : IDisposable
                 }
 
                 terms[i] = term;
-                entries[i] = new DictionaryEntry(term, Severity: 2, ScriptAndFlags: 0x10);
+                var entry = new DictionaryEntry(term, Severity: 2, ScriptAndFlags: 0x10);
+                entries[i] = entry;
                 if (term.Length > 0)
+                {
                     sevMap[term] = 2;
+                    flagsMap[term] = 0x10;
+                    entryMap[term] = entry;
+                }
             }
         }
         finally
@@ -320,6 +346,8 @@ internal sealed class BinaryDictionary : IDisposable
             entries,
             Array.Empty<string>(),
             sevMap,
+            flagsMap,
+            entryMap,
             formatVersion: SupportedVersion,
             signatureVerified: false);
     }
@@ -360,18 +388,37 @@ internal sealed class BinaryDictionary : IDisposable
         IEnumerable<DictionaryEntry> rawEntries,
         bool obfuscate = true,
         Func<byte[], byte[]>? ed25519Signer = null)
+        => CompileVersioned(path, rawEntries, VersionV2, obfuscate, ed25519Signer);
+
+    /// <summary>Compiles an MDIC v3 binary dictionary preserving WholeWordOnly/PrefixAllowed flags and dedup rules.</summary>
+    public static void CompileV3(
+        string path,
+        IEnumerable<DictionaryEntry> rawEntries,
+        bool obfuscate = true,
+        Func<byte[], byte[]>? ed25519Signer = null)
+        => CompileVersioned(path, rawEntries, VersionV3, obfuscate, ed25519Signer);
+
+    private static void CompileVersioned(
+        string path,
+        IEnumerable<DictionaryEntry> rawEntries,
+        ushort targetVersion,
+        bool obfuscate,
+        Func<byte[], byte[]>? ed25519Signer)
     {
+        // Dedup policy: Severity == 0 (Allowlist) ALWAYS takes precedence;
+        // among flagged severities 1..3, take MAX severity while preserving WholeWordOnly/PrefixAllowed flags.
         var entries = rawEntries
             .Where(e => !string.IsNullOrWhiteSpace(e.Term))
             .Select(e => e with { Term = e.Term.Trim(), Severity = (byte)Math.Clamp((int)e.Severity, 0, 3) })
             .Where(e => e.Term.Length is >= 2 and <= 64)
             .GroupBy(e => e.Term, StringComparer.Ordinal)
-            .Select(g => g.OrderBy(x => x.Severity).First())
+            .Select(DeduplicateGroup)
             .OrderBy(e => e.Term, StringComparer.Ordinal)
             .ToArray();
 
         using var payloadStream = new MemoryStream(entries.Length * 16);
         Span<byte> recHdr = stackalloc byte[4];
+        int writtenCount = 0;
         foreach (var e in entries)
         {
             byte[] utf8 = Encoding.UTF8.GetBytes(e.Term);
@@ -381,6 +428,7 @@ internal sealed class BinaryDictionary : IDisposable
             recHdr[3] = e.ScriptAndFlags;
             payloadStream.Write(recHdr);
             payloadStream.Write(utf8);
+            writtenCount++;
         }
 
         byte[] payload = payloadStream.ToArray();
@@ -390,9 +438,9 @@ internal sealed class BinaryDictionary : IDisposable
 
         byte[] header16 = new byte[HeaderSizeV2];
         BinaryPrimitives.WriteInt32LittleEndian(header16.AsSpan(0, 4), MagicValue);
-        BinaryPrimitives.WriteUInt16LittleEndian(header16.AsSpan(4, 2), VersionV2);
+        BinaryPrimitives.WriteUInt16LittleEndian(header16.AsSpan(4, 2), targetVersion);
         BinaryPrimitives.WriteUInt16LittleEndian(header16.AsSpan(6, 2), flags);
-        BinaryPrimitives.WriteUInt32LittleEndian(header16.AsSpan(8, 4), (uint)entries.Length);
+        BinaryPrimitives.WriteUInt32LittleEndian(header16.AsSpan(8, 4), (uint)writtenCount);
         BinaryPrimitives.WriteUInt32LittleEndian(header16.AsSpan(12, 4), (uint)payload.Length);
 
         if (obfuscate)
@@ -413,6 +461,45 @@ internal sealed class BinaryDictionary : IDisposable
             fs.Write(sig);
         }
         fs.Flush();
+    }
+
+    private static DictionaryEntry DeduplicateGroup(IGrouping<string, DictionaryEntry> group)
+    {
+        bool hasAllow = false;
+        DictionaryEntry bestAllow = default;
+        byte allowFlags = 0;
+
+        byte maxSev = 0;
+        DictionaryEntry bestFlagged = default;
+        byte flaggedFlags = 0;
+
+        foreach (var item in group)
+        {
+            if (item.Severity == 0)
+            {
+                if (!hasAllow)
+                {
+                    hasAllow = true;
+                    bestAllow = item;
+                }
+                allowFlags |= item.ScriptAndFlags;
+            }
+            else if (item.Severity > maxSev)
+            {
+                maxSev = item.Severity;
+                bestFlagged = item;
+                flaggedFlags = item.ScriptAndFlags;
+            }
+            else if (item.Severity == maxSev)
+            {
+                flaggedFlags |= item.ScriptAndFlags;
+            }
+        }
+
+        if (hasAllow)
+            return bestAllow with { ScriptAndFlags = allowFlags };
+
+        return bestFlagged with { ScriptAndFlags = flaggedFlags };
     }
 
     private static void ApplySha256CtrXor(Span<byte> data, ReadOnlySpan<byte> header16)

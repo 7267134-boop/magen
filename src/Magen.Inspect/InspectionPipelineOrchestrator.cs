@@ -16,6 +16,9 @@ internal sealed class InspectionPipelineOrchestrator : IPipelineOrchestrator
     private const int DomainBlockSubpageThreshold = 3;
     private const int MaxTrackedHosts = 4096;
     private const double DomainRootBlockMinProb = 0.95;
+    internal const int MaxTextSampleHeadChars = 8191;
+    internal const int MaxTextSampleTailChars = 8192;
+    internal const int MaxTextSampleTotalChars = MaxTextSampleHeadChars + 1 + MaxTextSampleTailChars; // 16 KB for NeoDictaBERT 4096
 
     private static readonly HashSet<string> MultiTenantSuffixes = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -94,7 +97,37 @@ internal sealed class InspectionPipelineOrchestrator : IPipelineOrchestrator
                 var seenPatterns = new HashSet<int>();
                 var totalHits = 0;
                 long totalBytes = 0;
-                var sampleBuilder = new StringBuilder(4096);
+                // Magen 3.3 P0: 16 KB Head+Tail sampling (8 KB Head + 8 KB rolling Tail) for NeoDictaBERT 4096.
+                var headBuilder = new StringBuilder(MaxTextSampleHeadChars);
+                var tailBuilder = new StringBuilder(MaxTextSampleTailChars);
+
+                static void AppendHeadTail(StringBuilder head, StringBuilder tailBuf, string chunk)
+                {
+                    if (string.IsNullOrEmpty(chunk)) return;
+                    int offset = 0;
+                    if (head.Length < MaxTextSampleHeadChars)
+                    {
+                        int take = Math.Min(chunk.Length, MaxTextSampleHeadChars - head.Length);
+                        head.Append(chunk, 0, take);
+                        offset = take;
+                    }
+                    if (offset < chunk.Length)
+                    {
+                        int remLen = chunk.Length - offset;
+                        if (remLen >= MaxTextSampleTailChars)
+                        {
+                            tailBuf.Clear();
+                            tailBuf.Append(chunk, chunk.Length - MaxTextSampleTailChars, MaxTextSampleTailChars);
+                        }
+                        else
+                        {
+                            int overflow = (tailBuf.Length + remLen) - MaxTextSampleTailChars;
+                            if (overflow > 0)
+                                tailBuf.Remove(0, overflow);
+                            tailBuf.Append(chunk, offset, remLen);
+                        }
+                    }
+                }
 
                 int read;
                 while ((read = await body.ReadAsync(byteBuf, ct)) > 0)
@@ -104,11 +137,7 @@ internal sealed class InspectionPipelineOrchestrator : IPipelineOrchestrator
                     if (chars <= 0) continue;
                     var chunkText = new string(charBuf, 0, chars);
                     totalHits += _scoring.CountFlaggedWordsStreaming(chunkText, ref carry, seenPatterns);
-                    if (sampleBuilder.Length < 4096)
-                    {
-                        int take = Math.Min(chunkText.Length, 4096 - sampleBuilder.Length);
-                        sampleBuilder.Append(chunkText, 0, take);
-                    }
+                    AppendHeadTail(headBuilder, tailBuilder, chunkText);
                 }
 
                 var tail = decoder.GetChars(byteBuf, 0, 0, charBuf, 0, flush: true);
@@ -116,12 +145,12 @@ internal sealed class InspectionPipelineOrchestrator : IPipelineOrchestrator
                 {
                     var tailText = new string(charBuf, 0, tail);
                     totalHits += _scoring.CountFlaggedWordsStreaming(tailText, ref carry, seenPatterns);
-                    if (sampleBuilder.Length < 4096)
-                    {
-                        int take = Math.Min(tailText.Length, 4096 - sampleBuilder.Length);
-                        sampleBuilder.Append(tailText, 0, take);
-                    }
+                    AppendHeadTail(headBuilder, tailBuilder, tailText);
                 }
+
+                string combinedSample = tailBuilder.Length == 0
+                    ? headBuilder.ToString()
+                    : string.Concat(headBuilder.ToString(), "\n", tailBuilder.ToString());
 
                 var clampedBytes = (int)Math.Clamp(totalBytes, 1L, int.MaxValue);
                 var pts = _scoring.PageDensityPoints(totalHits, clampedBytes);
@@ -144,7 +173,7 @@ internal sealed class InspectionPipelineOrchestrator : IPipelineOrchestrator
                 {
                     // BUG-07 + INSP-04 fix: Gray Band (and elevated Phase 1 gate priors >= 0.75) fuse
                     // via PipelineEvidenceEnvelope + PipelinePriorFusion + DualScoringEngine / L4 AI.
-                    verdict = await ResolveGrayBandAsync(ctx, decision.Probability, sampleBuilder.ToString(), totalHits, ct, grayPriorFromGate);
+                    verdict = await ResolveGrayBandAsync(ctx, decision.Probability, combinedSample, totalHits, ct, grayPriorFromGate);
                 }
 
                 // INSP-11: Pass final verdict.Reason & verdict.ProbabilityScore so L4 AI blocks feed back to DNS.
@@ -210,10 +239,13 @@ internal sealed class InspectionPipelineOrchestrator : IPipelineOrchestrator
         envelope.ApplyStageEvidence(SourceLayer.HeuristicHIL, l2Probability, 0.72, ComputeCostTier.L2DomText, "L2_TextScoring");
         double domainPrior = envelope.SignedDomainPrior;
 
+        double l2RiskForFusion = totalHits > 0
+            ? Math.Max(l2Probability, 0.50)
+            : l2Probability;
         var signalCtx = StageSignalContext.FromSnapshot(
             snapshot,
             domainReputationPrior: domainPrior,
-            l2TextRiskScore: l2Probability);
+            l2TextRiskScore: l2RiskForFusion);
 
         var fusion = PipelinePriorFusion.FuseLogOdds(in signalCtx, snapshot);
 
@@ -248,32 +280,39 @@ internal sealed class InspectionPipelineOrchestrator : IPipelineOrchestrator
             }
         }
 
+        // Magen 3.3 P0 fix: Decouple L4 Text block threshold from Vision's 0.105 Mehadrin cutoff!
+        byte activeIntensity = snapshot is not null
+            ? (byte)Math.Clamp((int)Math.Round(snapshot.Intensity), 0, 100)
+            : (ctx.Intensity ?? (byte)50);
+        double textBlockThreshold = snapshot is not null
+            ? snapshot.Halachic.TextBlockThreshold0To1
+            : HalachicModestyProfile.ComputeCanonicalTextThreshold0To1(activeIntensity);
+        textBlockThreshold = Math.Clamp(textBlockThreshold, 0.35, 0.95);
+
         bool aiErrored = false;
         // INSP-04: Honor Multi-Spectrum envelope budget (TealLowRisk skips L4 Text AI).
-        if (!envelope.CurrentBudget.SkipL4TextAi && _aiChannel is not null && !string.IsNullOrWhiteSpace(textSample))
+        if ((fusion.Decision == PriorFusionDecision.EscalateGrayBand || !envelope.CurrentBudget.SkipL4TextAi) && _aiChannel is not null && !string.IsNullOrWhiteSpace(textSample))
         {
             try
             {
-                // Magen 3.2 [R2-P0-03] & [R17-P0-02]: Preserve ctx.Url untouched and pass real extracted
-                // UTF-8 page body TextSample, calibrated EffectiveBlockThreshold, and Halachic Intensity
-                // via IAiInferenceChannel.InferJobAsync (never overwrite Url or hardcode intensity=50!).
-                var sanitizedTextSample = textSample.Length > 8192 ? textSample.Substring(0, 8192) : textSample;
-                byte activeIntensity = snapshot is not null
-                    ? (byte)Math.Clamp((int)Math.Round(snapshot.Intensity), 0, 100)
-                    : (ctx.Intensity ?? (byte)50);
+                // Magen 3.3: Pass up to 16 KB Head+Tail UTF-8 TextSample and calibrated textBlockThreshold
+                // (never Vision's 0.105!) to NeoDictaBERT 4096 via IAiInferenceChannel.InferJobAsync.
+                var sanitizedTextSample = textSample.Length > MaxTextSampleTotalChars
+                    ? textSample.Substring(0, MaxTextSampleTotalChars)
+                    : textSample;
                 float priorLogOdds = (float)PipelinePriorFusion.Logit(Math.Clamp(fusion.FusedProbability, 0.01, 0.99));
-                float effectiveThreshold = (float)Math.Clamp(fusion.EffectiveThreshold, 0.05, 0.95);
+                float effectiveTextThreshold = (float)textBlockThreshold;
                 var aiJob = new AiInspectionJob(
                     RequestId: ctx.RequestId,
                     Url: ctx.Url,
                     Utf8TextSample: Encoding.UTF8.GetBytes(sanitizedTextSample),
                     PriorLogOdds: priorLogOdds,
-                    EffectiveBlockThreshold: effectiveThreshold,
+                    EffectiveBlockThreshold: effectiveTextThreshold,
                     Intensity: activeIntensity);
                 var aiVerdict = await _aiChannel.InferJobAsync(aiJob, ct);
                 if (aiVerdict is { } v)
                 {
-                    if (v.Directive == ActionDirective.BlockConnection || v.ProbabilityScore >= fusion.EffectiveThreshold)
+                    if (v.Directive == ActionDirective.BlockConnection || v.ProbabilityScore >= textBlockThreshold)
                     {
                         return UnifiedVerdict.CreateBlock(
                             ctx.RequestId, SourceLayer.AiModel, v.ProbabilityScore,
@@ -282,25 +321,43 @@ internal sealed class InspectionPipelineOrchestrator : IPipelineOrchestrator
                     return UnifiedVerdict.CreateAllow(
                         ctx.RequestId, SourceLayer.AiModel, v.ProbabilityScore);
                 }
+
+                // Null verdict from L4 AI indicates worker timeout/failure -> Fail-Closed!
+                aiErrored = true;
             }
-            catch (OperationCanceledException) { throw; }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
             catch
             {
+                // TimeoutException, internal cancellation, or worker crash -> strict Fail-Closed!
                 aiErrored = true;
             }
         }
 
-        // No AI channel available, AI skipped by TealLowRisk, or AI errored: respect DenyBiasOnGrayZone / threshold.
-        bool denyOnGray = snapshot?.Ai.DenyBiasOnGrayZone ?? false;
-        if (denyOnGray || fusion.FusedProbability >= fusion.EffectiveThreshold)
+        // Magen 3.3 P0 Fail-Closed: ANY L4 AI crash, timeout, or null response MUST fail closed (Block),
+        // never silently falling through to Allow!
+        if (aiErrored)
         {
-            // INSP-05: Surface FailClosedError when L4 AI threw an exception under deny-bias or threshold breach.
+            return UnifiedVerdict.CreateBlock(
+                ctx.RequestId,
+                SourceLayer.AiModel,
+                Math.Max(0.5, fusion.FusedProbability),
+                Constants.VerdictSeverityFailClosed,
+                ReasonCode.FailClosedError);
+        }
+
+        // No AI channel available or AI skipped by TealLowRisk: respect DenyBiasOnGrayZone / textBlockThreshold.
+        bool denyOnGray = snapshot?.Ai.DenyBiasOnGrayZone ?? false;
+        if (denyOnGray || fusion.FusedProbability >= textBlockThreshold)
+        {
             return UnifiedVerdict.CreateBlock(
                 ctx.RequestId,
                 SourceLayer.HeuristicHIL,
                 fusion.FusedProbability,
-                aiErrored ? Constants.VerdictSeverityFailClosed : Constants.VerdictSeverityGraySafeDefault,
-                aiErrored ? ReasonCode.FailClosedError : ReasonCode.SafeDefaultOverload);
+                Constants.VerdictSeverityGraySafeDefault,
+                ReasonCode.SafeDefaultOverload);
         }
 
         return UnifiedVerdict.CreateAllow(

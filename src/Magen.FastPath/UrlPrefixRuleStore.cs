@@ -25,6 +25,14 @@ internal sealed class UrlPrefixRuleStore : IUrlPrefixRuleStore, IDisposable
 {
     private static readonly int StackBufferChars = 512;
 
+    // Two-label Public Suffixes (e.g. .co.il, .ac.il, .gov.il) where rules MUST require >= 3 labels
+    // so a rule can never match or be registered on a bare public suffix.
+    private static readonly HashSet<string> TwoLabelPublicSuffixes = new(StringComparer.Ordinal)
+    {
+        "co.il", "ac.il", "gov.il", "org.il", "net.il", "muni.il", "k12.il", "idf.il",
+        "co.uk", "org.uk", "ac.uk", "gov.uk", "com.au", "net.au", "org.au", "com.br", "co.jp"
+    };
+
     private sealed class RuleEntry
     {
         public ActionDirective Directive;
@@ -55,6 +63,10 @@ internal sealed class UrlPrefixRuleStore : IUrlPrefixRuleStore, IDisposable
         bool persistToStore = false)
     {
         if (!TryParseHostAndPath(hostAndPathPrefix, out string host, out string path))
+            return;
+
+        // Public Suffix protection: refuse rules on bare TLDs or 2-label public suffixes (.co.il, .ac.il, .gov.il).
+        if (IsBarePublicSuffix(host.AsSpan()))
             return;
 
         byte clampedIntensity = intensityBucket > 100 ? (byte)100 : intensityBucket;
@@ -151,7 +163,8 @@ internal sealed class UrlPrefixRuleStore : IUrlPrefixRuleStore, IDisposable
 
         bool matched = false;
         ActionDirective bestDirective = ActionDirective.Allow;
-        int bestSpecificity = -1; // (hostDepth * 1024) + pathDepth so deeper host/path overrides shallower
+        int bestSpecificity = -1; // (pathDepth * 1024) + hostDepth: deeper path on parent ALWAYS beats root Allow on subdomain!
+        int minRuleDepth = GetMinRuleLabelDepth(normHost);
 
         _lock.EnterReadLock();
         try
@@ -182,10 +195,9 @@ internal sealed class UrlPrefixRuleStore : IUrlPrefixRuleStore, IDisposable
                 node = next;
                 labelDepth++;
 
-                // HIGH-03 FIX ([R09-P1-01]): At EVERY matched domain node (labelDepth >= 2, e.g. example.com
-                // or sub.example.com), descend the "/" path-segment sub-trie so parent-domain path rules
-                // like "example.com/explicit-gallery/" properly cover "cdn.example.com/explicit-gallery/img.jpg"!
-                if (labelDepth >= 2 &&
+                // HIGH-03 + Magen 3.3 Public Suffix protection:
+                // Only evaluate path sub-tries at registrable domain depth (labelDepth >= 3 for *.co.il/*.ac.il/*.gov.il, >= 2 otherwise).
+                if (labelDepth >= minRuleDepth &&
                     node.Children is not null &&
                     node.Children.TryGetValue("/", out var pathRoot))
                 {
@@ -230,10 +242,10 @@ internal sealed class UrlPrefixRuleStore : IUrlPrefixRuleStore, IDisposable
         ref ActionDirective bestDirective,
         ref int bestSpecificity)
     {
-        // Depth 0 = host root ("/")
+        // Depth 0 = host root ("/"): pathDepth = 0 -> specificity = hostDepth
         if (TryPickNodeRule(pathRoot, activeIntensity, out var rootCandidate))
         {
-            int spec = hostDepth * 1024;
+            int spec = hostDepth;
             if (spec > bestSpecificity || (spec == bestSpecificity && rootCandidate != ActionDirective.Allow))
             {
                 matched = true;
@@ -270,9 +282,9 @@ internal sealed class UrlPrefixRuleStore : IUrlPrefixRuleStore, IDisposable
 
             if (TryPickNodeRule(curr, activeIntensity, out var segCandidate))
             {
-                // Deeper path specificity on parent domain still beats a shallow root rule on a subdomain;
-                // exact tie breaks via Deny-Bias (Block wins over Allow).
-                int spec = hostDepth * 1024 + pathDepth;
+                // Magen 3.3 P0 fix: pathDepth * 1024 + hostDepth guarantees a deeper path Block on a parent
+                // domain ALWAYS beats a shallow root Allow on a subdomain; exact tie breaks via Deny-Bias.
+                int spec = pathDepth * 1024 + hostDepth;
                 if (spec > bestSpecificity || (spec == bestSpecificity && segCandidate != ActionDirective.Allow))
                 {
                     matched = true;
@@ -293,10 +305,12 @@ internal sealed class UrlPrefixRuleStore : IUrlPrefixRuleStore, IDisposable
         var pathSegs = SplitPathSegments(normPath);
 
         int maxDepth = Math.Min(pathSegs.Count, 4);
-        string candidateHost = normHost;
-        while (candidateHost.Contains('.'))
+        // Check deeper path prefixes across host hierarchy BEFORE shallower/root prefixes,
+        // and never walk onto a bare Public Suffix (.co.il, .ac.il, .gov.il).
+        for (int depth = maxDepth; depth >= 0; depth--)
         {
-            for (int depth = maxDepth; depth >= 0; depth--)
+            string candidateHost = normHost;
+            while (candidateHost.Contains('.') && !IsBarePublicSuffix(candidateHost.AsSpan()))
             {
                 string prefix = depth == 0
                     ? candidateHost + "/"
@@ -308,10 +322,10 @@ internal sealed class UrlPrefixRuleStore : IUrlPrefixRuleStore, IDisposable
                     directive = entry.Directive;
                     return true;
                 }
+                int dot = candidateHost.IndexOf('.');
+                if (dot < 0 || dot + 1 >= candidateHost.Length) break;
+                candidateHost = candidateHost[(dot + 1)..];
             }
-            int dot = candidateHost.IndexOf('.');
-            if (dot < 0 || dot + 1 >= candidateHost.Length) break;
-            candidateHost = candidateHost[(dot + 1)..];
         }
 
         return false;
@@ -385,6 +399,10 @@ internal sealed class UrlPrefixRuleStore : IUrlPrefixRuleStore, IDisposable
         int q = p.IndexOfAny('?', '#');
         if (q >= 0) p = p[..q];
 
+        // Fall back to full NormalizePath for percent-encoded, backslash, or dot-segment traversal paths.
+        if (p.IndexOfAny('%', '\\') >= 0 || p.Contains("/.", StringComparison.Ordinal) || p.StartsWith(".", StringComparison.Ordinal))
+            return false;
+
         int pos = 0;
         if (p.IsEmpty || p[0] != '/')
         {
@@ -447,7 +465,38 @@ internal sealed class UrlPrefixRuleStore : IUrlPrefixRuleStore, IDisposable
         return DomainVerdictEngine.Normalize(h);
     }
 
-    private static string NormalizePath(string rawPath)
+    internal static bool IsBarePublicSuffix(ReadOnlySpan<char> normHost)
+    {
+        if (normHost.IsEmpty)
+            return true;
+
+        int firstDot = normHost.IndexOf('.');
+        if (firstDot < 0)
+            return true; // Bare TLD or single label
+
+        // Check if entire host is a 2-label public suffix (e.g. "co.il", "ac.il", "gov.il").
+        if (normHost[(firstDot + 1)..].IndexOf('.') < 0)
+        {
+            var alt = TwoLabelPublicSuffixes.GetAlternateLookup<ReadOnlySpan<char>>();
+            return alt.Contains(normHost);
+        }
+
+        return false;
+    }
+
+    internal static int GetMinRuleLabelDepth(ReadOnlySpan<char> normHost)
+    {
+        int lastDot = normHost.LastIndexOf('.');
+        if (lastDot <= 0)
+            return 2;
+
+        int prevDot = normHost[..lastDot].LastIndexOf('.');
+        ReadOnlySpan<char> lastTwo = prevDot >= 0 ? normHost[(prevDot + 1)..] : normHost;
+        var alt = TwoLabelPublicSuffixes.GetAlternateLookup<ReadOnlySpan<char>>();
+        return alt.Contains(lastTwo) ? 3 : 2;
+    }
+
+    internal static string NormalizePath(string rawPath)
     {
         if (string.IsNullOrWhiteSpace(rawPath))
             return "/";
@@ -457,10 +506,75 @@ internal sealed class UrlPrefixRuleStore : IUrlPrefixRuleStore, IDisposable
         if (q >= 0)
             p = p[..q];
 
-        if (p.Length == 0 || p[0] != '/')
-            p = "/" + p;
+        // Iterative percent-decoding (up to 3 passes) to defeat double/triple encoding (%252e%252e%252f).
+        for (int pass = 0; pass < 3 && p.Contains('%', StringComparison.Ordinal); pass++)
+        {
+            string decoded = DecodePercentSafe(p);
+            if (string.Equals(decoded, p, StringComparison.Ordinal))
+                break;
+            p = decoded;
+        }
 
-        return p.ToLowerInvariant();
+        // Normalize backslashes to forward slashes before dot-segment resolution.
+        if (p.Contains('\\', StringComparison.Ordinal))
+            p = p.Replace('\\', '/');
+
+        // Re-strip query/fragment if percent-decoding exposed '?' or '#'.
+        int q2 = p.IndexOfAny(['?', '#']);
+        if (q2 >= 0)
+            p = p[..q2];
+
+        // Resolve path traversal segments ("/./", "/../", repeated slashes).
+        string[] rawSegs = p.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        var resolved = new List<string>(rawSegs.Length);
+        for (int i = 0; i < rawSegs.Length; i++)
+        {
+            string seg = rawSegs[i];
+            if (seg == ".")
+                continue;
+            if (seg == "..")
+            {
+                if (resolved.Count > 0)
+                    resolved.RemoveAt(resolved.Count - 1);
+                continue;
+            }
+            resolved.Add(seg.ToLowerInvariant());
+        }
+
+        return resolved.Count == 0
+            ? "/"
+            : "/" + string.Join('/', resolved);
+    }
+
+    private static string DecodePercentSafe(string input)
+    {
+        var sb = new System.Text.StringBuilder(input.Length);
+        for (int i = 0; i < input.Length; i++)
+        {
+            if (input[i] == '%' && i + 2 < input.Length &&
+                TryHexVal(input[i + 1], out int hi) &&
+                TryHexVal(input[i + 2], out int lo))
+            {
+                int b = (hi << 4) | lo;
+                if (b is >= 0x20 and <= 0x7E)
+                {
+                    sb.Append((char)b);
+                    i += 2;
+                    continue;
+                }
+            }
+            sb.Append(input[i]);
+        }
+        return sb.ToString();
+    }
+
+    private static bool TryHexVal(char c, out int val)
+    {
+        if (c is >= '0' and <= '9') { val = c - '0'; return true; }
+        if (c is >= 'a' and <= 'f') { val = c - 'a' + 10; return true; }
+        if (c is >= 'A' and <= 'F') { val = c - 'A' + 10; return true; }
+        val = 0;
+        return false;
     }
 
     private static List<string> BuildKeyTokens(string normHost, string normPath)

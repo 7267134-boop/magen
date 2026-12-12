@@ -16,6 +16,7 @@ internal interface IMembershipFilter
 {
     void Add(string key);
     bool MayContain(string key);
+    bool MayContain(ReadOnlySpan<char> key) => MayContain(key.ToString());
     int Count { get; }
 }
 
@@ -46,7 +47,8 @@ internal sealed class BloomFilter : IMembershipFilter
     {
         if (string.IsNullOrWhiteSpace(key)) return;
 
-        var normalized = key.Trim().ToLowerInvariant();
+        var normalized = key.Trim().TrimEnd('.').ToLowerInvariant();
+        if (normalized.Length == 0) return;
         var (h1, h2) = ComputeBaseHashes(normalized);
         for (var i = 0; i < _hashCount; i++)
         {
@@ -58,24 +60,41 @@ internal sealed class BloomFilter : IMembershipFilter
 
     /// <summary>True = MAY be present (verify downstream). False = DEFINITELY absent (safe allow).</summary>
     public bool MayContain(string key)
-    {
-        if (string.IsNullOrWhiteSpace(key) || Count == 0) return false;
+        => !string.IsNullOrWhiteSpace(key) && MayContain(key.AsSpan());
 
-        var normalized = key.Trim().ToLowerInvariant();
-        var (h1, h2) = ComputeBaseHashes(normalized);
-        for (var i = 0; i < _hashCount; i++)
+    public bool MayContain(ReadOnlySpan<char> key)
+    {
+        if (Count == 0) return false;
+        key = key.Trim().TrimEnd('.');
+        if (key.IsEmpty) return false;
+
+        char[]? rented = null;
+        Span<char> lowerBuf = key.Length <= 256
+            ? stackalloc char[key.Length]
+            : (rented = System.Buffers.ArrayPool<char>.Shared.Rent(key.Length)).AsSpan(0, key.Length);
+        try
         {
-            var idx = BitIndex(h1, h2, i);
-            if ((Volatile.Read(ref _bits[idx >> 6]) & (1UL << (idx & 63))) == 0)
-                return false; // one cleared probe ⇒ definitely not present
+            int written = key.ToLowerInvariant(lowerBuf);
+            if (written <= 0) return false;
+            var (h1, h2) = ComputeBaseHashes(lowerBuf.Slice(0, written));
+            for (var i = 0; i < _hashCount; i++)
+            {
+                var idx = BitIndex(h1, h2, i);
+                if ((Volatile.Read(ref _bits[idx >> 6]) & (1UL << (idx & 63))) == 0)
+                    return false;
+            }
+            return true;
         }
-        return true;
+        finally
+        {
+            if (rented is not null) System.Buffers.ArrayPool<char>.Shared.Return(rented);
+        }
     }
 
     private int BitIndex(ulong h1, ulong h2, int i)
         => (int)((h1 + (ulong)i * h2) % (ulong)_bitCount);
 
-    private static (ulong h1, ulong h2) ComputeBaseHashes(string normalized)
+    private static (ulong h1, ulong h2) ComputeBaseHashes(ReadOnlySpan<char> normalized)
     {
         var maxBytes = Encoding.UTF8.GetMaxByteCount(normalized.Length);
         if (maxBytes <= 512)
@@ -86,9 +105,16 @@ internal sealed class BloomFilter : IMembershipFilter
             return (XxHash64.HashToUInt64(slice), XxHash3.HashToUInt64(slice) | 1UL);
         }
 
-        var bytes = Encoding.UTF8.GetBytes(normalized);
-        var h1 = XxHash64.HashToUInt64(bytes);
-        var h2 = XxHash3.HashToUInt64(bytes) | 1UL; // odd ⇒ better mixing
-        return (h1, h2);
+        var bytes = System.Buffers.ArrayPool<byte>.Shared.Rent(maxBytes);
+        try
+        {
+            var len = Encoding.UTF8.GetBytes(normalized, bytes);
+            var slice = bytes.AsSpan(0, len);
+            return (XxHash64.HashToUInt64(slice), XxHash3.HashToUInt64(slice) | 1UL);
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<byte>.Shared.Return(bytes);
+        }
     }
 }

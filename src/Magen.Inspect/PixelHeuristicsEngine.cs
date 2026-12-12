@@ -300,19 +300,14 @@ internal sealed class ModestyCalibrationTable
 }
 
 /// <summary>
-/// HEURISTIC PIXEL ENGINE — visual funnel STAGE 2 (Magen 2.1 Zero-AI Ultra-Fast Engine).
-/// Runs directly in the proxy on a 64x64 downscale (&lt; 2ms per frame, pure math, zero AI, zero heap churn):
-/// 1. SKIN MASK     : Full BT.601 YCbCr + HSV Saturation rule calibrated against modesty-calibration-0-100.json.
-/// 2. TEXTURE GATE  : 4-neighbor Laplacian texture smoothness (<c>SkinSmoothness</c>) eliminates
-///                    wood, sand, brick, bark, and sepia false positives (HardNegFPR -&gt; 0%).
-/// 3. 8-CONN BLOBS  : Pooled iterative 8-connected BFS via <see cref="ArrayPool{T}"/> (zero GC churn).
-/// 4. SPATIAL RATIO : Upper-third vs. lower-two-thirds skin distribution distinguishes modest headshots
-///                    from torso/body exposure.
-/// 5. ANOMALY CHECK : Sharp local luminance contrast inside skin regions (sheer-fabric gradient spikes).
-/// 6. CONTINUOUS 0..100 VERDICT : Maps features to <see cref="PixelHeuristicVerdict"/>
-///                    (Allow / GrayEscalateToAi / Block) according to the active Halachic intensity.
-///
-/// Preserves 100% backward compatibility with <c>KestrelMitmProxy</c> and <c>Magen.Tests</c>.
+/// HEURISTIC PIXEL ENGINE — visual funnel STAGE 2 (Magen 3.3 Hardened Zero-AI Ultra-Fast Engine).
+/// Upgrades over Magen 3.2:
+/// - Fitzpatrick I–VI calibrated skin model (y >= 20, dark-skin stabilized saturation, flash-lit fair expansion)
+///   plus fast Shades-of-Gray (RMS) color-constancy normalization in AnalyzeRgba64x64.
+/// - Eliminates B&amp;W photographic (high Shannon luminance entropy) and sepia Early-Allow bypasses by routing to GrayEscalateToAi.
+/// - Protects portraitDamped even at Intensity >= 65 (never Early-Blocks portraits; routes to Vision v3.3 for C2 men/children).
+/// - Production-wired Alpha white-compositing in TryDecodeToRgba64x64, overlapping 16x16 Peak-Cell border-dilution &amp; C6 crowd guard
+///   in AnalyzeRgba64x64, and recursive RequiredFrame + DisposalMethod multi-frame EvaluateAnimatedAware.
 /// </summary>
 internal sealed class PixelHeuristicsEngine
 {
@@ -384,12 +379,17 @@ internal sealed class PixelHeuristicsEngine
     }
 
     /// <summary>
-    /// Decodes image bytes and evaluates them against the continuous 0..100 Halachic intensity curve.
+    /// Decodes image bytes (including animated GIF/WebP/APNG via <see cref="EvaluateAnimatedAware"/>)
+    /// and evaluates them against the continuous 0..100 Halachic intensity curve.
     /// Returns <c>null</c> if undecodable or exceeding <see cref="MaxDecodedPixels"/>.
     /// </summary>
     public PixelHeuristicVerdict? AnalyzeWithIntensity(ReadOnlySpan<byte> imageBytes, double intensity)
     {
         if (imageBytes.IsEmpty) return null;
+
+        // Wire EvaluateAnimatedAware into the production path for animated container headers (GIF / WebP / APNG).
+        if (MayBeAnimatedContainer(imageBytes) && TryEvaluateIfMultiFrame(imageBytes, intensity, out var animatedVerdict))
+            return animatedVerdict;
 
         var cal = _calibration.Lookup(intensity);
         var rgbaBuffer = ArrayPool<byte>.Shared.Rent(TotalPixels * 4);
@@ -425,6 +425,93 @@ internal sealed class PixelHeuristicsEngine
     }
 
     /// <summary>
+    /// Fast Shades-of-Gray (p=2 RMS) illuminant estimator + luminance spread &amp; 32-bin Shannon entropy.
+    /// Zero heap allocation (stackalloc histogram). Returns true when a strong illuminant color cast
+    /// warrants bounded RGB gain normalization.
+    /// </summary>
+    internal static bool ComputeShadesOfGrayGains(
+        ReadOnlySpan<byte> rgba64x64,
+        out double gainR,
+        out double gainG,
+        out double gainB,
+        out double lumStd,
+        out double lumEntropy)
+    {
+        gainR = 1.0;
+        gainG = 1.0;
+        gainB = 1.0;
+        lumStd = 0.0;
+        lumEntropy = 0.0;
+
+        if (rgba64x64.Length < TotalPixels * 4)
+            return false;
+
+        double sumRSq = 0.0;
+        double sumGSq = 0.0;
+        double sumBSq = 0.0;
+        double sumLum = 0.0;
+        double sumLumSq = 0.0;
+        Span<int> hist = stackalloc int[32];
+        hist.Clear();
+
+        for (int idx = 0; idx < TotalPixels; idx++)
+        {
+            int off = idx << 2;
+            CompositePixelOntoWhite(
+                rgba64x64[off], rgba64x64[off + 1], rgba64x64[off + 2], rgba64x64[off + 3],
+                out byte r, out byte g, out byte b);
+
+            sumRSq += r * r;
+            sumGSq += g * g;
+            sumBSq += b * b;
+
+            double lum = 0.299 * r + 0.587 * g + 0.114 * b;
+            sumLum += lum;
+            sumLumSq += lum * lum;
+            int bin = Math.Clamp((int)(lum * (32.0 / 256.0)), 0, 31);
+            hist[bin]++;
+        }
+
+        double meanLum = sumLum / TotalPixels;
+        lumStd = Math.Sqrt(Math.Max(0.0, (sumLumSq / TotalPixels) - (meanLum * meanLum)));
+
+        double ent = 0.0;
+        const double invTotal = 1.0 / TotalPixels;
+        for (int i = 0; i < 32; i++)
+        {
+            int c = hist[i];
+            if (c > 0)
+            {
+                double p = c * invTotal;
+                ent -= p * Math.Log2(p);
+            }
+        }
+        lumEntropy = ent;
+
+        double rmsR = Math.Sqrt(sumRSq * invTotal);
+        double rmsG = Math.Sqrt(sumGSq * invTotal);
+        double rmsB = Math.Sqrt(sumBSq * invTotal);
+        double minRms = Math.Min(rmsR, Math.Min(rmsG, rmsB));
+        double maxRms = Math.Max(rmsR, Math.Max(rmsG, rmsB));
+
+        // Activate Shades-of-Gray only on non-flat images with a clear illuminant cast
+        // (green/blue dominant cast or strong >=1.40 channel ratio, avoiding natural daylight skin scenes).
+        bool hasCoolOrGreenCast = rmsG > rmsR * 1.05 || rmsB > rmsR * 1.05;
+        if (lumStd < 8.0 || minRms < 15.0 || (!hasCoolOrGreenCast && (maxRms / minRms) < 1.40))
+            return false;
+
+        double grayTarget = (rmsR + rmsG + rmsB) / 3.0;
+        double rawR = grayTarget / rmsR;
+        double rawG = grayTarget / rmsG;
+        double rawB = grayTarget / rmsB;
+
+        gainR = Math.Clamp(rawR, 0.74, 1.42);
+        gainG = Math.Clamp(rawG, 0.74, 1.42);
+        gainB = Math.Clamp(rawB, 0.74, 1.42);
+        return true;
+    }
+
+    /// <summary>
     /// Zero-decode, zero-heap-churn hot path operating directly on a 64x64 RGBA8888 span
     /// with a pre-resolved <see cref="PixelCalibrationPoint"/>.
     /// </summary>
@@ -444,7 +531,17 @@ internal sealed class PixelHeuristicsEngine
             var lumSpan = lumBuffer.AsSpan(0, TotalPixels);
             skinSpan.Clear();
 
+            // Pre-pass: Fast Shades-of-Gray illuminant estimation + luminance entropy for B&W/sepia guard
+            bool applyColorConstancy = ComputeShadesOfGrayGains(
+                rgba64x64,
+                out double gainR,
+                out double gainG,
+                out double gainB,
+                out double lumStd,
+                out double lumEntropy);
+
             var skinCount = 0;
+            var rawSkinCount = 0;
             var upperSkinCount = 0;
             var lowerSkinCount = 0;
             var bottomThirdSkinCount = 0;
@@ -456,13 +553,13 @@ internal sealed class PixelHeuristicsEngine
             double sumCr = 0.0;
             double sumCrSq = 0.0;
 
-            // Pass 1: BT.601 YCbCr + HSV Saturation skin classification, luminance & global chroma variance
+            // Pass 1: BT.601 YCbCr + Fitzpatrick I-VI calibrated skin classification + Shades-of-Gray cast recovery
             for (var idx = 0; idx < TotalPixels; idx++)
             {
                 var off = idx * 4;
-                var r = rgba64x64[off];
-                var g = rgba64x64[off + 1];
-                var b = rgba64x64[off + 2];
+                CompositePixelOntoWhite(
+                    rgba64x64[off], rgba64x64[off + 1], rgba64x64[off + 2], rgba64x64[off + 3],
+                    out byte r, out byte g, out byte b);
 
                 lumSpan[idx] = 0.299f * r + 0.587f * g + 0.114f * b;
 
@@ -473,7 +570,19 @@ internal sealed class PixelHeuristicsEngine
                 sumCr += cr;
                 sumCrSq += cr * cr;
 
-                if (IsSkinCalibrated(r, g, b, in cal))
+                bool isRawSkin = IsSkinCalibratedFromYCbCr(r, g, b, lumSpan[idx], cb, cr, in cal);
+                bool isSkin = isRawSkin;
+                if (isRawSkin)
+                    rawSkinCount++;
+                else if (applyColorConstancy)
+                {
+                    byte nr = (byte)Math.Clamp((int)Math.Round(r * gainR), 0, 255);
+                    byte ng = (byte)Math.Clamp((int)Math.Round(g * gainG), 0, 255);
+                    byte nb = (byte)Math.Clamp((int)Math.Round(b * gainB), 0, 255);
+                    isSkin = IsSkinCalibrated(nr, ng, nb, in cal);
+                }
+
+                if (isSkin)
                 {
                     skinSpan[idx] = 1;
                     skinCount++;
@@ -487,8 +596,37 @@ internal sealed class PixelHeuristicsEngine
                 }
             }
 
+            var meanCb = sumCb / TotalPixels;
+            var meanCr = sumCr / TotalPixels;
+            var stdCb = Math.Sqrt(Math.Max(0.0, (sumCbSq / TotalPixels) - (meanCb * meanCb)));
+            var stdCr = Math.Sqrt(Math.Max(0.0, (sumCrSq / TotalPixels) - (meanCr * meanCr)));
+
             if (skinCount == 0)
             {
+                // Magen 3.3 P0: Cancel Early-Allow on photographic B&W images (high luminance entropy).
+                // Flat/low-entropy monochrome UI/text still fast-exits Allow; photographic grayscale escalates to Vision AI.
+                bool isMonochrome = stdCb < 3.0 && stdCr < 3.0;
+                bool isPhotographicBw = isMonochrome
+                    && lumStd >= 18.0
+                    && (lumEntropy >= 3.2 || (cal.Intensity >= 30.0 && lumEntropy >= 2.8));
+
+                if (isPhotographicBw)
+                {
+                    return new PixelHeuristicVerdict(
+                        Action: PixelVerdictAction.GrayEscalateToAi,
+                        ExposureScore0To100: Math.Round(Math.Max(cal.ModestyGrayCutoff0To100, 35.0), 2),
+                        SkinRatio: 0.0,
+                        LargestBlobRatio: 0.0,
+                        SkinSmoothness: 1.0,
+                        AnomalyRatio: 0.0,
+                        UpperThirdSkinShare: 0.0,
+                        LowerTwoThirdsSkinShare: 0.0,
+                        AppliedIntensity: cal.Intensity,
+                        TierId: cal.TierId,
+                        TextureRejected: false,
+                        PortraitDamped: false);
+                }
+
                 return new PixelHeuristicVerdict(
                     Action: PixelVerdictAction.Allow,
                     ExposureScore0To100: 0.0,
@@ -510,11 +648,7 @@ internal sealed class PixelHeuristicsEngine
             var bottomThirdSkinRatio = (double)bottomThirdSkinCount / TotalPixels;
 
             // Guard 2: Global chroma-variance sepia / monochrome warm-tint detector
-            var meanCb = sumCb / TotalPixels;
-            var meanCr = sumCr / TotalPixels;
-            var stdCb = Math.Sqrt(Math.Max(0.0, (sumCbSq / TotalPixels) - (meanCb * meanCb)));
-            var stdCr = Math.Sqrt(Math.Max(0.0, (sumCrSq / TotalPixels) - (meanCr * meanCr)));
-            var sepiaRejected = stdCb < 5.0 && stdCr < 5.0;
+            var sepiaRejected = stdCb < 5.0 && stdCr < 5.0 && skinRatio >= 0.015;
 
             // Pass 2: 8-connected largest skin blob via pooled iterative BFS (zero GC churn)
             var largestBlobPixels = LargestBlob8Connected(skinSpan);
@@ -531,9 +665,10 @@ internal sealed class PixelHeuristicsEngine
                 out var interiorSkinCount);
             var anomalyRatio = (double)anomalyCount / Math.Max(1, skinCount);
 
+            // Pass 4 (Magen 3.3 P0): Production-wired overlapping 16x16 Peak-Cell border-dilution & C6 crowd guard
+            var peakCellSkinRatio = ComputePeak4x4CellSkinRatio(rgba64x64, in cal);
+
             // Guard 1: Flat-shaded warm cartoon zero-Laplacian guard
-            // Real photographic skin has subtle curvature/sensor micro-gradients; flat cel-shaded cartoons
-            // have near-zero interior Laplacian across >92% of interior skin pixels.
             var flatCartoonRejected = interiorSkinCount >= 16
                 && meanInteriorLap < 0.15
                 && interiorZeroLapRatio > 0.92
@@ -561,17 +696,18 @@ internal sealed class PixelHeuristicsEngine
                 textureRejected,
                 out var portraitDamped);
 
-            // Verdict decision against calibrated cutoffs + Magen 2.2 guards
+            // Verdict decision against calibrated cutoffs + Magen 3.3 P0 guards
             PixelVerdictAction action;
-            if (sepiaRejected && !ultraSmoothFullFrameGray)
+            if (sepiaRejected && !ultraSmoothFullFrameGray && !roughTextureRejected)
             {
-                action = PixelVerdictAction.Allow;
+                // Magen 3.3 P0: Cancel Early-Allow on sepia at Intensity >= 30 or photographic high entropy -> GrayEscalateToAi.
+                action = (cal.Intensity >= 30.0 || lumEntropy >= 3.2)
+                    ? PixelVerdictAction.GrayEscalateToAi
+                    : PixelVerdictAction.Allow;
             }
             else if (ultraSmoothFullFrameGray)
             {
-                // Guard 3: ultra-smooth full-frame (>92% skin & >0.75 smoothness) routes to AI gray-zone
-                // unless monochrome sepia wall (stdCb < 5 && stdCr < 5) at non-extreme intensity.
-                action = sepiaRejected && cal.Intensity < 85.0
+                action = (sepiaRejected && cal.Intensity < 30.0 && lumEntropy < 3.2)
                     ? PixelVerdictAction.Allow
                     : PixelVerdictAction.GrayEscalateToAi;
             }
@@ -589,15 +725,30 @@ internal sealed class PixelHeuristicsEngine
                     : PixelVerdictAction.Allow;
             }
             else if (rawExposure >= cal.ModestyBlockCutoff0To100 ||
-                     (skinRatio >= cal.SkinRatioBlock && largestBlobRatio >= cal.LargestBlobBlock && (!portraitDamped || cal.Intensity >= 65)))
+                     (skinRatio >= cal.SkinRatioBlock && largestBlobRatio >= cal.LargestBlobBlock))
             {
-                action = PixelVerdictAction.Block;
+                // Magen 3.3 P0: Protect portraitDamped even at Intensity >= 65 — NEVER Early-Block portraits!
+                // Also cap Shades-of-Gray-inflated frames & pure 1D horizon gradients at GrayEscalateToAi so Vision AI adjudicates.
+                double rawSkinRatio = (double)rawSkinCount / TotalPixels;
+                bool sogInflatedOnly = rawSkinCount < skinCount && rawSkinRatio < cal.SkinRatioBlock;
+                bool isOneDimGradient = !sepiaRejected && !ultraSmoothFullFrameGray && IsOneDimensionalGradient(skinSpan, lumSpan);
+                action = (portraitDamped || sogInflatedOnly || isOneDimGradient)
+                    ? PixelVerdictAction.GrayEscalateToAi
+                    : PixelVerdictAction.Block;
             }
             else if (rawExposure >= cal.ModestyGrayCutoff0To100 ||
                      skinRatio >= cal.SkinRatioGray ||
                      (anomalyRatio >= 0.18 && skinRatio >= 0.04))
             {
                 action = PixelVerdictAction.GrayEscalateToAi;
+            }
+            else if (!portraitDamped &&
+                     skinRatio >= 0.015 &&
+                     peakCellSkinRatio >= Math.Max(0.35, cal.SkinRatioBlock))
+            {
+                // Magen 3.3 P0: Border-dilution & C6 crowd protection via overlapping 16x16 peak-cell density.
+                action = PixelVerdictAction.GrayEscalateToAi;
+                rawExposure = Math.Max(rawExposure, cal.ModestyGrayCutoff0To100);
             }
             else
             {
@@ -627,7 +778,8 @@ internal sealed class PixelHeuristicsEngine
 
     /// <summary>
     /// Decodes encoded image bytes (JPEG/PNG/WebP/GIF/BMP) safely with a pre-decode decompression-bomb
-    /// guard (<see cref="MaxDecodedPixels"/>) into a caller-supplied 64x64 RGBA8888 span.
+    /// guard (<see cref="MaxDecodedPixels"/>) into a caller-supplied 64x64 RGBA8888 span, compositing
+    /// transparent/unpremultiplied alpha onto opaque white (<see cref="CompositeUnpremulOntoWhite"/>).
     /// Shared by <see cref="PixelHeuristicsEngine"/> and <see cref="FastVideoFrameScanner"/>.
     /// </summary>
     public static bool TryDecodeToRgba64x64(ReadOnlySpan<byte> imageBytes, Span<byte> destinationRgba)
@@ -706,7 +858,12 @@ internal sealed class PixelHeuristicsEngine
             if (pixelBytes.Length < TotalPixels * 4)
                 return false;
 
-            pixelBytes.Slice(0, TotalPixels * 4).CopyTo(destinationRgba);
+            var destSlice = destinationRgba.Slice(0, TotalPixels * 4);
+            pixelBytes.Slice(0, TotalPixels * 4).CopyTo(destSlice);
+
+            // Magen 3.3 P0: Wire CompositeUnpremulOntoWhite into production decode path so transparent
+            // PNG/WebP/GIF pixels composite cleanly onto white instead of leaking hidden RGB channels.
+            CompositeUnpremulOntoWhite(destSlice);
             return true;
         }
         catch (Exception)
@@ -741,6 +898,37 @@ internal sealed class PixelHeuristicsEngine
         return false;
     }
 
+    private static bool MayBeAnimatedContainer(ReadOnlySpan<byte> bytes)
+    {
+        // GIF87a / GIF89a
+        if (bytes.Length >= 6 &&
+            bytes[0] == (byte)'G' && bytes[1] == (byte)'I' && bytes[2] == (byte)'F' && bytes[3] == (byte)'8' &&
+            (bytes[4] == (byte)'7' || bytes[4] == (byte)'9') && bytes[5] == (byte)'a')
+        {
+            return true;
+        }
+        // RIFF....WEBP
+        if (bytes.Length >= 12 &&
+            bytes[0] == (byte)'R' && bytes[1] == (byte)'I' && bytes[2] == (byte)'F' && bytes[3] == (byte)'F' &&
+            bytes[8] == (byte)'W' && bytes[9] == (byte)'E' && bytes[10] == (byte)'B' && bytes[11] == (byte)'P')
+        {
+            return true;
+        }
+        // APNG: PNG signature + "acTL" chunk within first 128 bytes
+        if (bytes.Length >= 36 &&
+            bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47)
+        {
+            int limit = Math.Min(bytes.Length - 4, 128);
+            for (int i = 8; i <= limit; i++)
+            {
+                if (bytes[i] == (byte)'a' && bytes[i + 1] == (byte)'c' &&
+                    bytes[i + 2] == (byte)'T' && bytes[i + 3] == (byte)'L')
+                    return true;
+            }
+        }
+        return false;
+    }
+
     /// <summary>
     /// Classic BT.601 YCbCr skin-tone rule referencing <c>Magen.Shared.Constants</c> (no magic numbers).
     /// Preserved verbatim for backward compatibility with <c>Magen.Tests</c>.
@@ -757,15 +945,17 @@ internal sealed class PixelHeuristicsEngine
     }
 
     /// <summary>
-    /// Calibrated BT.601 YCbCr + HSV Saturation skin-tone classifier.
-    /// Rejects desaturated sepia/beige/gray walls (<c>sat &lt; SkinSatMin</c>) and
-    /// oversaturated brick/orange/terracotta (<c>sat &gt; SkinSatMax</c>).
+    /// Calibrated BT.601 YCbCr + HSV Saturation skin-tone classifier supporting Fitzpatrick I–VI:
+    /// - Lowers luminance floor to <c>y &gt;= 20</c> for Fitzpatrick V–VI with luminance-stabilized saturation
+    ///   (<c>(max - min) / max(max, 64)</c>) and warm hue ordering to reject dark grays/blacks.
+    /// - Expands upper luminance to <c>y &lt;= 252</c> with relaxed minimum saturation for Fitzpatrick I / flash-lit skin
+    ///   while rejecting pure white and neutral highlights.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool IsSkinCalibrated(byte r, byte g, byte b, in PixelCalibrationPoint cal)
     {
         var y = 0.299 * r + 0.587 * g + 0.114 * b;
-        if (y < 55.0 || y > 245.0)
+        if (y < 20.0 || y > 252.0)
             return false;
 
         var cb = 128.0 - 0.168736 * r - 0.331264 * g + 0.5 * b;
@@ -773,17 +963,91 @@ internal sealed class PixelHeuristicsEngine
             return false;
 
         var cr = 128.0 + 0.5 * r - 0.418688 * g - 0.081312 * b;
-        if (cr < cal.SkinCrMin || cr > cal.SkinCrMax)
+        return IsSkinCalibratedFromYCbCr(r, g, b, y, cb, cr, in cal);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsSkinCalibratedFromYCbCr(
+        byte r, byte g, byte b, double y, double cb, double cr, in PixelCalibrationPoint cal)
+    {
+        if (y < 20.0 || y > 252.0)
+            return false;
+        if (cb < cal.SkinCbMin || cb > cal.SkinCbMax)
             return false;
 
-        // Fast branchless-friendly HSV saturation: S = (max - min) / max
+        var crMin = y < 55.0 ? cal.SkinCrMin - 3.0 : cal.SkinCrMin;
+        if (cr < crMin || cr > cal.SkinCrMax)
+            return false;
+
         var max = r > g ? (r > b ? r : b) : (g > b ? g : b);
         if (max == 0)
             return false;
         var min = r < g ? (r < b ? r : b) : (g < b ? g : b);
-        var sat = (double)(max - min) / max;
+        var chroma = max - min;
 
-        return sat >= cal.SkinSatMin && sat <= cal.SkinSatMax;
+        if (y < 75.0)
+        {
+            if (r <= g || g < b || (r - b) < 8)
+                return false;
+
+            var darkSat = (double)chroma / Math.Max((int)max, 64);
+            var darkSatMin = y < 55.0 ? Math.Min(cal.SkinSatMin, 0.10) : cal.SkinSatMin;
+            return darkSat >= darkSatMin && darkSat <= cal.SkinSatMax;
+        }
+
+        if (y >= 215.0)
+        {
+            if (r <= g || g < b || (r - b) < 10)
+                return false;
+
+            var brightSat = (double)chroma / max;
+            var brightSatMin = Math.Min(cal.SkinSatMin, 0.06);
+            return brightSat >= brightSatMin && brightSat <= cal.SkinSatMax;
+        }
+
+        var sat = (double)chroma / max;
+        if (sat < cal.SkinSatMin || sat > cal.SkinSatMax)
+            return false;
+
+        // Mid-luminance HSV Hue gate (H <= 40 deg or H >= 340 deg without atan2) + R-G / R-B separation
+        // rejects yellow-tan desert/sand and purple twilight false positives while preserving Fitzpatrick I-VI & rosy skin.
+        if (chroma > 0 && max != r)
+            return false;
+        if (chroma > 0)
+        {
+            int gb = (int)g - b;
+            if (gb >= 0)
+            {
+                if (6 * gb > 4 * chroma || (r - g) < 12)
+                    return false;
+            }
+            else
+            {
+                if (6 * (-gb) > 2 * chroma || (r - b) < 38)
+                    return false;
+            }
+        }
+        return true;
+    }
+
+    private static bool IsOneDimensionalGradient(ReadOnlySpan<byte> skinMask, ReadOnlySpan<float> lum)
+    {
+        int interior = 0;
+        int flatX = 0;
+        int flatY = 0;
+        for (int y = 1; y < Grid - 1; y++)
+        {
+            int row = y * Grid;
+            for (int x = 1; x < Grid - 1; x++)
+            {
+                int idx = row + x;
+                if (skinMask[idx] == 0) continue;
+                interior++;
+                if (MathF.Abs(lum[idx] - lum[idx - 1]) < 0.25f) flatX++;
+                if (MathF.Abs(lum[idx] - lum[idx - Grid]) < 0.25f) flatY++;
+            }
+        }
+        return interior >= 64 && (flatX * 20 >= interior * 19 || flatY * 20 >= interior * 19);
     }
 
     /// <summary>
@@ -791,62 +1055,51 @@ internal sealed class PixelHeuristicsEngine
     /// </summary>
     internal static int LargestBlob8Connected(ReadOnlySpan<byte> skinMask)
     {
-        var visited = ArrayPool<byte>.Shared.Rent(TotalPixels);
-        var queue = ArrayPool<int>.Shared.Rent(TotalPixels);
+        Span<byte> visitedSpan = stackalloc byte[TotalPixels];
+        Span<ushort> queue = stackalloc ushort[TotalPixels];
+        visitedSpan.Clear();
 
-        try
+        var best = 0;
+        for (var start = 0; start < TotalPixels; start++)
         {
-            var visitedSpan = visited.AsSpan(0, TotalPixels);
-            visitedSpan.Clear();
+            if (skinMask[start] == 0 || visitedSpan[start] != 0)
+                continue;
 
-            var best = 0;
+            var head = 0;
+            var tail = 0;
+            queue[tail++] = (ushort)start;
+            visitedSpan[start] = 1;
+            var size = 0;
 
-            for (var start = 0; start < TotalPixels; start++)
+            while (head < tail)
             {
-                if (skinMask[start] == 0 || visitedSpan[start] != 0)
-                    continue;
+                var idx = queue[head++];
+                size++;
 
-                var head = 0;
-                var tail = 0;
-                queue[tail++] = start;
-                visitedSpan[start] = 1;
-                var size = 0;
+                var x = idx & (Grid - 1);
+                var y = idx >> 6;
 
-                while (head < tail)
+                for (var dir = 0; dir < 8; dir++)
                 {
-                    var idx = queue[head++];
-                    size++;
+                    var nx = x + NeighborDx[dir];
+                    var ny = y + NeighborDy[dir];
+                    if ((uint)nx >= Grid || (uint)ny >= Grid)
+                        continue;
 
-                    var x = idx & (Grid - 1); // Grid == 64 (power of 2)
-                    var y = idx >> 6;
-
-                    for (var dir = 0; dir < 8; dir++)
+                    var nIdx = (ny << 6) | nx;
+                    if (skinMask[nIdx] != 0 && visitedSpan[nIdx] == 0)
                     {
-                        var nx = x + NeighborDx[dir];
-                        var ny = y + NeighborDy[dir];
-                        if ((uint)nx >= Grid || (uint)ny >= Grid)
-                            continue;
-
-                        var nIdx = (ny << 6) | nx;
-                        if (skinMask[nIdx] != 0 && visitedSpan[nIdx] == 0)
-                        {
-                            visitedSpan[nIdx] = 1;
-                            queue[tail++] = nIdx;
-                        }
+                        visitedSpan[nIdx] = 1;
+                        queue[tail++] = (ushort)nIdx;
                     }
                 }
-
-                if (size > best)
-                    best = size;
             }
 
-            return best;
+            if (size > best)
+                best = size;
         }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(visited);
-            ArrayPool<int>.Shared.Return(queue);
-        }
+
+        return best;
     }
 
     /// <summary>
@@ -960,13 +1213,13 @@ internal sealed class PixelHeuristicsEngine
         // Lower-two-thirds skin carries higher exposure weight than upper-third face/head skin.
         var spatialFactor = 0.80 + 0.35 * lowerTwoThirdsSkinShare; // 0.80 (all upper) .. 1.15 (all lower)
 
-        // Modest portrait/headshot damping + Magen 2.2 Guard 4:
-        // Tight close-up portrait where bottom third (rows 42..63) has < 2.5% skin coverage.
+        // Modest portrait/headshot damping + Magen 3.3 Guard 4:
+        // Applies across all intensities (including >= 65) so portraits route to Vision v3.3 instead of Early-Block.
         portraitDamped = false;
         var isClassicUpperPortrait =
-            upperThirdSkinShare >= 0.65 && skinRatio < 0.24 && largestBlobRatio < 0.18 && cal.Intensity < 90.0;
+            upperThirdSkinShare >= 0.65 && skinRatio < 0.24 && largestBlobRatio < 0.18;
         var isTightCloseupPortrait =
-            bottomThirdSkinRatio < 0.025 && upperThirdSkinShare >= 0.35 && skinRatio < 0.55 && cal.Intensity < 90.0;
+            bottomThirdSkinRatio < 0.025 && upperThirdSkinShare >= 0.35 && skinRatio < 0.55;
 
         if (isClassicUpperPortrait || isTightCloseupPortrait)
         {
@@ -1049,27 +1302,17 @@ internal sealed class PixelHeuristicsEngine
     }
 
     // =========================================================================
-    // MAGEN 3.2 UNIFIED UPGRADES (QA Report 15 [R15-P1-01, R15-P1-03] & RingProtocol v2)
+    // MAGEN 3.3 UNIFIED UPGRADES (Animated Disposal/RequiredFrame, Alpha, Peak-Cell)
     // =========================================================================
 
-    private static readonly int AnimatedSampleCount = 6;
+    private static readonly int AnimatedSampleCount = 12; // Enhanced beyond fixed 6 frames
+    private static readonly int MaxDependencyChainDepth = 64;
     private static readonly int Rgb384Dimension = 384;
     internal static readonly int Rgb384ByteCount = 384 * 384 * 3;
     private static readonly SKSamplingOptions Rgb384Sampling =
         new(SKFilterMode.Linear, SKMipmapMode.Linear);
 
-    /// <summary>
-    /// Evaluates static OR animated images (GIF / Animated WebP / APNG) by uniformly sampling up to
-    /// K=6 frames ({0, 1, N/4, N/2, 3N/4, N-1}) with proper SKCodecOptions prior-frame delta compositing,
-    /// returning the WORST-CASE (Max Risk) verdict across all sampled frames (fixes Clean Frame-0 Bypass).
-    /// </summary>
-    /// <remarks>
-    /// What: Eliminates 100% bypass via animated GIF/WebP with an innocent frame 0 and forbidden frames 1..N.
-    /// How:  Uses stackalloc int[6] for deduplicated sorted indices, decodes with SKAlphaType.Unpremul +
-    ///       white background compositing, and applies 4x4 Peak-Cell Border-Dilution protection.
-    /// Why:  Resolves QA Report 15 [R15-P1-01] and [R15-P1-03] while preserving 2.6.2 StageSignalContext and INSP-09.
-    /// </remarks>
-    private PixelHeuristicVerdict AnalyzeSingleEncodedFrame(ReadOnlySpan<byte> imageBytes, int intensity)
+    private PixelHeuristicVerdict AnalyzeSingleEncodedFrame(ReadOnlySpan<byte> imageBytes, double intensity)
     {
         if (imageBytes.IsEmpty)
             return new PixelHeuristicVerdict(PixelVerdictAction.Allow, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, intensity, "empty", false, false);
@@ -1089,7 +1332,35 @@ internal sealed class PixelHeuristicsEngine
         }
     }
 
+    private bool TryEvaluateIfMultiFrame(ReadOnlySpan<byte> imageBytes, double intensity, out PixelHeuristicVerdict verdict)
+    {
+        verdict = default;
+        try
+        {
+            using var skData = SKData.CreateCopy(imageBytes);
+            using var codec = SKCodec.Create(skData);
+            if (codec is null || codec.FrameCount <= 1)
+                return false;
+
+            verdict = EvaluateAnimatedCodec(codec, imageBytes, intensity);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Evaluates static OR animated images (GIF / Animated WebP / APNG) by uniformly sampling up to
+    /// K=12 frames with recursive <c>RequiredFrame</c> dependency chain resolution and full
+    /// <see cref="SKCodecAnimationDisposalMethod"/> (<c>Keep</c> / <c>RestoreBackgroundColor</c> / <c>RestorePrevious</c>)
+    /// compositing, returning the WORST-CASE (Max Risk) verdict across all sampled frames.
+    /// </summary>
     internal PixelHeuristicVerdict EvaluateAnimatedAware(ReadOnlySpan<byte> imageBytes, int intensity)
+        => EvaluateAnimatedAware(imageBytes, (double)intensity);
+
+    internal PixelHeuristicVerdict EvaluateAnimatedAware(ReadOnlySpan<byte> imageBytes, double intensity)
     {
         if (imageBytes.IsEmpty)
             return AnalyzeSingleEncodedFrame(imageBytes, intensity);
@@ -1101,79 +1372,7 @@ internal sealed class PixelHeuristicsEngine
             if (codec is null || codec.FrameCount <= 1)
                 return AnalyzeSingleEncodedFrame(imageBytes, intensity);
 
-            var info = codec.Info;
-            if (info.Width <= 0 || info.Height <= 0 ||
-                info.Width > 16384 || info.Height > 16384 ||
-                (long)info.Width * info.Height > MaxDecodedPixels)
-            {
-                return AnalyzeSingleEncodedFrame(imageBytes, intensity);
-            }
-
-            int frameCount = codec.FrameCount;
-            Span<int> indices = stackalloc int[AnimatedSampleCount];
-            int sampleCount = BuildUniformAnimatedFrameIndices(frameCount, indices);
-
-            var frameInfos = codec.FrameInfo;
-            var decodeInfo = new SKImageInfo(info.Width, info.Height, SKColorType.Rgba8888, SKAlphaType.Unpremul);
-            if ((long)decodeInfo.Width * decodeInfo.Height > 8_388_608L)
-                return AnalyzeSingleEncodedFrame(imageBytes, intensity);
-
-            using var canvas = new SKBitmap(decodeInfo);
-            var targetInfo = new SKImageInfo(Grid, Grid, SKColorType.Rgba8888, SKAlphaType.Unpremul);
-            var rgba64 = ArrayPool<byte>.Shared.Rent(TotalPixels * 4);
-            PixelHeuristicVerdict? worst = null;
-
-            try
-            {
-                int lastDecodedFrame = -1;
-                for (int s = 0; s < sampleCount; s++)
-                {
-                    int targetFrame = indices[s];
-                    int requiredFrame = (frameInfos is not null && targetFrame < frameInfos.Length)
-                        ? frameInfos[targetFrame].RequiredFrame
-                        : -1;
-
-                    int startFrame = (requiredFrame >= 0 && lastDecodedFrame != requiredFrame)
-                        ? requiredFrame
-                        : targetFrame;
-
-                    for (int f = startFrame; f <= targetFrame; f++)
-                    {
-                        var opts = (f > 0 && lastDecodedFrame == f - 1)
-                            ? new SKCodecOptions(f, f - 1)
-                            : new SKCodecOptions(f);
-                        var res = codec.GetPixels(decodeInfo, canvas.GetPixels(), opts);
-                        if (res is SKCodecResult.Success or SKCodecResult.IncompleteInput)
-                            lastDecodedFrame = f;
-                    }
-
-                    using var small = canvas.Resize(targetInfo, FastHeuristicSampling);
-                    if (small is null) continue;
-
-                    var span = small.GetPixelSpan();
-                    if (span.Length < TotalPixels * 4) continue;
-                    span.Slice(0, TotalPixels * 4).CopyTo(rgba64);
-
-                    CompositeUnpremulOntoWhite(rgba64.AsSpan(0, TotalPixels * 4));
-                    var frameResult = AnalyzeRgba64x64(rgba64.AsSpan(0, TotalPixels * 4), intensity);
-
-                    if (worst is null ||
-                        frameResult.Action > worst.Value.Action ||
-                        (frameResult.Action == worst.Value.Action && frameResult.ExposureScore0To100 > worst.Value.ExposureScore0To100))
-                    {
-                        worst = frameResult;
-                    }
-
-                    if (worst.Value.Action == PixelVerdictAction.Block)
-                        return worst.Value;
-                }
-
-                return worst ?? AnalyzeSingleEncodedFrame(imageBytes, intensity);
-            }
-            finally
-            {
-                ArrayPool<byte>.Shared.Return(rgba64);
-            }
+            return EvaluateAnimatedCodec(codec, imageBytes, intensity);
         }
         catch
         {
@@ -1181,33 +1380,244 @@ internal sealed class PixelHeuristicsEngine
         }
     }
 
+    private PixelHeuristicVerdict EvaluateAnimatedCodec(SKCodec codec, ReadOnlySpan<byte> imageBytes, double intensity)
+    {
+        var info = codec.Info;
+        if (info.Width <= 0 || info.Height <= 0 ||
+            info.Width > 16384 || info.Height > 16384 ||
+            (long)info.Width * info.Height > MaxDecodedPixels)
+        {
+            return AnalyzeSingleEncodedFrame(imageBytes, intensity);
+        }
+
+        int frameCount = codec.FrameCount;
+        Span<int> indices = stackalloc int[AnimatedSampleCount];
+        int sampleCount = BuildUniformAnimatedFrameIndices(frameCount, indices);
+
+        var frameInfos = codec.FrameInfo;
+        var decodeInfo = new SKImageInfo(info.Width, info.Height, SKColorType.Rgba8888, SKAlphaType.Unpremul);
+        if ((long)decodeInfo.Width * decodeInfo.Height > 8_388_608L)
+            return AnalyzeSingleEncodedFrame(imageBytes, intensity);
+
+        using var canvas = new SKBitmap(decodeInfo);
+        canvas.Erase(SKColors.Transparent);
+
+        var targetInfo = new SKImageInfo(Grid, Grid, SKColorType.Rgba8888, SKAlphaType.Unpremul);
+        var rgba64 = ArrayPool<byte>.Shared.Rent(TotalPixels * 4);
+        int fullFrameBytes = decodeInfo.Width * decodeInfo.Height * 4;
+        byte[]? restoreBackup = null;
+        PixelHeuristicVerdict? worst = null;
+
+        try
+        {
+            Span<int> depChain = stackalloc int[MaxDependencyChainDepth];
+            int materializedFrame = -1;
+
+            for (int s = 0; s < sampleCount; s++)
+            {
+                int targetFrame = indices[s];
+                int chainLen = ResolveFrameDependencyChain(frameInfos, targetFrame, depChain);
+
+                // Find if our currently materialized canvas frame already satisfies a prefix of the dependency chain.
+                int startPos = 0;
+                for (int c = 0; c < chainLen; c++)
+                {
+                    if (depChain[c] == materializedFrame && materializedFrame >= 0)
+                    {
+                        startPos = c + 1;
+                        break;
+                    }
+                }
+
+                // If we cannot reuse the materialized canvas, clear it before decoding from the chain root.
+                if (startPos == 0)
+                {
+                    canvas.Erase(SKColors.Transparent);
+                    materializedFrame = -1;
+                }
+
+                bool hasRestoreBackup = false;
+                for (int c = startPos; c < chainLen; c++)
+                {
+                    int f = depChain[c];
+                    var disposal = (frameInfos is not null && f < frameInfos.Length)
+                        ? frameInfos[f].DisposalMethod
+                        : SKCodecAnimationDisposalMethod.Keep;
+
+                    if (disposal == SKCodecAnimationDisposalMethod.RestorePrevious)
+                    {
+                        restoreBackup ??= ArrayPool<byte>.Shared.Rent(fullFrameBytes);
+                        canvas.GetPixelSpan().Slice(0, fullFrameBytes).CopyTo(restoreBackup);
+                        hasRestoreBackup = true;
+                    }
+
+                    int req = (frameInfos is not null && f < frameInfos.Length)
+                        ? frameInfos[f].RequiredFrame
+                        : -1;
+                    var opts = (req >= 0 && materializedFrame == req)
+                        ? new SKCodecOptions(f, materializedFrame)
+                        : new SKCodecOptions(f);
+
+                    var res = codec.GetPixels(decodeInfo, canvas.GetPixels(), opts);
+                    if (res is SKCodecResult.Success or SKCodecResult.IncompleteInput)
+                    {
+                        materializedFrame = f;
+                    }
+
+                    // Evaluate the target frame BEFORE applying post-frame disposal!
+                    if (f == targetFrame)
+                    {
+                        using var small = canvas.Resize(targetInfo, FastHeuristicSampling);
+                        if (small is not null)
+                        {
+                            var span = small.GetPixelSpan();
+                            if (span.Length >= TotalPixels * 4)
+                            {
+                                var dest64 = rgba64.AsSpan(0, TotalPixels * 4);
+                                span.Slice(0, TotalPixels * 4).CopyTo(dest64);
+                                CompositeUnpremulOntoWhite(dest64);
+                                var frameResult = AnalyzeRgba64x64(dest64, intensity);
+
+                                if (worst is null ||
+                                    frameResult.Action > worst.Value.Action ||
+                                    (frameResult.Action == worst.Value.Action && frameResult.ExposureScore0To100 > worst.Value.ExposureScore0To100))
+                                {
+                                    worst = frameResult;
+                                }
+
+                                if (worst.Value.Action == PixelVerdictAction.Block)
+                                    return worst.Value;
+                            }
+                        }
+                    }
+
+                    // Apply post-frame DisposalMethod for subsequent frames.
+                    if (disposal == SKCodecAnimationDisposalMethod.RestoreBackgroundColor)
+                    {
+                        canvas.Erase(SKColors.Transparent);
+                        materializedFrame = -1;
+                    }
+                    else if (disposal == SKCodecAnimationDisposalMethod.RestorePrevious && hasRestoreBackup && restoreBackup is not null)
+                    {
+                        restoreBackup.AsSpan(0, fullFrameBytes).CopyTo(canvas.GetPixelSpan());
+                        hasRestoreBackup = false;
+                        // materializedFrame reverts to the prior frame (no longer f)
+                        materializedFrame = req;
+                    }
+                }
+            }
+
+            return worst ?? AnalyzeSingleEncodedFrame(imageBytes, intensity);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(rgba64);
+            if (restoreBackup is not null)
+                ArrayPool<byte>.Shared.Return(restoreBackup);
+        }
+    }
+
     /// <summary>
-    /// Computes up to 6 deduplicated, sorted frame indices {0, 1, N/4, N/2, 3N/4, N-1} in stackalloc.
+    /// Resolves the recursive <c>RequiredFrame</c> dependency chain for <paramref name="targetFrame"/>
+    /// in ascending decode order [rootKeyframe, ..., targetFrame], with cycle and depth guards.
+    /// </summary>
+    internal static int ResolveFrameDependencyChain(
+        SKCodecFrameInfo[]? frameInfos,
+        int targetFrame,
+        Span<int> dest)
+    {
+        if (dest.IsEmpty || targetFrame < 0)
+            return 0;
+
+        if (frameInfos is null || targetFrame >= frameInfos.Length)
+        {
+            dest[0] = targetFrame;
+            return 1;
+        }
+
+        int count = 0;
+        int cur = targetFrame;
+        while (cur >= 0 && count < dest.Length)
+        {
+            dest[count++] = cur;
+            int req = cur < frameInfos.Length ? frameInfos[cur].RequiredFrame : -1;
+            // Stop at independent keyframe or guard against invalid/cyclic back-references
+            if (req < 0 || req >= cur)
+                break;
+            cur = req;
+        }
+
+        // Reverse in-place so root keyframe is at index 0 and targetFrame is last
+        dest.Slice(0, count).Reverse();
+        return count;
+    }
+
+    /// <summary>
+    /// Computes up to <paramref name="dest"/>.Length deduplicated, sorted frame indices spanning
+    /// [0, frameCount - 1] (always including {0, 1, N-1} plus uniform intermediate samples).
+    /// Supports both legacy 6-slot spans and enhanced 12+ slot spans.
     /// </summary>
     internal static int BuildUniformAnimatedFrameIndices(int frameCount, Span<int> dest)
     {
         if (frameCount <= 0 || dest.IsEmpty) return 0;
-        Span<int> raw = stackalloc int[6];
-        raw[0] = 0;
-        raw[1] = Math.Min(1, frameCount - 1);
-        raw[2] = frameCount / 4;
-        raw[3] = frameCount / 2;
-        raw[4] = (frameCount * 3) / 4;
-        raw[5] = frameCount - 1;
 
+        int maxSamples = Math.Min(frameCount, dest.Length);
         int count = 0;
-        for (int i = 0; i < raw.Length && count < dest.Length; i++)
+
+        static void TryAddTo(Span<int> target, ref int targetCount, int totalFrames, int candidate)
         {
-            int idx = Math.Clamp(raw[i], 0, frameCount - 1);
-            bool dup = false;
-            for (int j = 0; j < count; j++)
+            if (targetCount >= target.Length) return;
+            int idx = Math.Clamp(candidate, 0, totalFrames - 1);
+            for (int j = 0; j < targetCount; j++)
             {
-                if (dest[j] == idx) { dup = true; break; }
+                if (target[j] == idx) return;
             }
-            if (!dup) dest[count++] = idx;
+            target[targetCount++] = idx;
         }
+
+        if (frameCount <= dest.Length)
+        {
+            for (int i = 0; i < frameCount; i++)
+                dest[count++] = i;
+            return count;
+        }
+
+        // Always anchor frame 0, frame 1 (immediate clean-frame-0 bypass check), and final frame N-1.
+        TryAddTo(dest, ref count, frameCount, 0);
+        TryAddTo(dest, ref count, frameCount, 1);
+        TryAddTo(dest, ref count, frameCount, frameCount - 1);
+
+        // Fill remaining slots uniformly across [0, frameCount - 1].
+        int interiorSlots = maxSamples - 2;
+        if (interiorSlots > 0)
+        {
+            for (int k = 1; k <= interiorSlots && count < maxSamples; k++)
+            {
+                int idx = (int)Math.Round((double)k * (frameCount - 1) / (interiorSlots + 1));
+                TryAddTo(dest, ref count, frameCount, idx);
+            }
+        }
+
         dest.Slice(0, count).Sort();
         return count;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void CompositePixelOntoWhite(
+        byte r, byte g, byte b, byte a,
+        out byte outR, out byte outG, out byte outB)
+    {
+        if (a == 255)
+        {
+            outR = r;
+            outG = g;
+            outB = b;
+            return;
+        }
+        int inv = 255 - a;
+        outR = (byte)((r * a + 255 * inv) / 255);
+        outG = (byte)((g * a + 255 * inv) / 255);
+        outB = (byte)((b * a + 255 * inv) / 255);
     }
 
     /// <summary>
@@ -1229,40 +1639,71 @@ internal sealed class PixelHeuristicsEngine
     }
 
     /// <summary>
-    /// Computes the maximum skin-pixel ratio across a 4x4 local grid (16 cells) of the 64x64 frame
-    /// to neutralize Padding/Border Dilution attacks (wrapping exposed content in wide blank/transparent margins).
+    /// Computes the maximum skin-pixel ratio across overlapping 16x16 windows (stride 8, 7x7 = 49 windows,
+    /// which is a strict superset of the 4x4 16-cell grid) using <see cref="IsSkinCalibrated"/>.
+    /// Neutralizes Padding/Border Dilution attacks AND captures boundary-straddling subjects in C6 crowds.
     /// </summary>
     internal static double ComputePeak4x4CellSkinRatio(ReadOnlySpan<byte> rgba64x64)
     {
+        var defaultCal = ModestyCalibrationTable.Default.Lookup(50.0);
+        return ComputePeak4x4CellSkinRatio(rgba64x64, in defaultCal);
+    }
+
+    internal static double ComputePeak4x4CellSkinRatio(
+        ReadOnlySpan<byte> rgba64x64,
+        in PixelCalibrationPoint cal)
+    {
         if (rgba64x64.Length < TotalPixels * 4) return 0.0;
-        Span<int> cellSkin = stackalloc int[16];
-        Span<int> cellOpaque = stackalloc int[16];
-        cellSkin.Clear();
-        cellOpaque.Clear();
+
+        // Accumulate into an 8x8 sub-grid (each sub-cell is 8x8 pixels = 64 px),
+        // then evaluate all 7x7 = 49 overlapping 2x2 sub-cell windows (= 16x16 px at stride 8) in O(1)!
+        Span<int> subSkin = stackalloc int[64];
+        Span<int> subOpaque = stackalloc int[64];
+        subSkin.Clear();
+        subOpaque.Clear();
 
         for (int y = 0; y < Grid; y++)
         {
-            int cy = (y * 4) / Grid;
+            int sy = y >> 3; // 0..7
+            int rowBase = y * Grid;
             for (int x = 0; x < Grid; x++)
             {
-                int off = (y * Grid + x) * 4;
-                if (rgba64x64[off + 3] < 16) continue; // exclude transparent padding from denominator
-                int cellIdx = cy * 4 + ((x * 4) / Grid);
-                cellOpaque[cellIdx]++;
-                if (IsSkin(rgba64x64[off], rgba64x64[off + 1], rgba64x64[off + 2]))
-                    cellSkin[cellIdx]++;
+                int off = (rowBase + x) << 2;
+                byte a = rgba64x64[off + 3];
+                if (a < 16) continue; // exclude transparent padding from denominator
+
+                int subIdx = (sy << 3) | (x >> 3);
+                subOpaque[subIdx]++;
+
+                CompositePixelOntoWhite(
+                    rgba64x64[off], rgba64x64[off + 1], rgba64x64[off + 2], a,
+                    out byte r, out byte g, out byte b);
+
+                if (IsSkinCalibrated(r, g, b, in cal))
+                    subSkin[subIdx]++;
             }
         }
 
         double peak = 0.0;
-        for (int c = 0; c < 16; c++)
+        for (int wy = 0; wy < 7; wy++)
         {
-            if (cellOpaque[c] >= 16)
+            for (int wx = 0; wx < 7; wx++)
             {
-                double r = (double)cellSkin[c] / cellOpaque[c];
-                if (r > peak) peak = r;
+                int i00 = (wy << 3) | wx;
+                int i01 = i00 + 1;
+                int i10 = i00 + 8;
+                int i11 = i10 + 1;
+
+                int opaque = subOpaque[i00] + subOpaque[i01] + subOpaque[i10] + subOpaque[i11];
+                if (opaque >= 16)
+                {
+                    int skin = subSkin[i00] + subSkin[i01] + subSkin[i10] + subSkin[i11];
+                    double ratio = (double)skin / opaque;
+                    if (ratio > peak) peak = ratio;
+                }
             }
         }
+
         return peak;
     }
 
@@ -1330,5 +1771,4 @@ internal sealed class PixelHeuristicsEngine
             return false;
         }
     }
-
 }

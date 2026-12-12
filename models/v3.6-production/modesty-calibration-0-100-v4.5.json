@@ -1,0 +1,48 @@
+{
+  "model": "magen-vision-v4.5-unified-selective-int8.onnx",
+  "version": "4.5.0",
+  "temp_T": 1.097341,
+  "class_bias": [
+    0.007157,
+    -0.085344,
+    0.044397,
+    0.009749,
+    0.024757,
+    -0.042204,
+    0.074467,
+    -0.099271
+  ],
+  "texture_flatness_gate": {
+    "laplacian_var_max": 35.0,
+    "sobel_edge_density_max": 0.035,
+    "damping_factor": 0.1
+  },
+  "extreme_ar_tiling": {
+    "min_ar": 0.5,
+    "max_ar": 2.0,
+    "tiles": 3,
+    "aggregation": "max"
+  },
+  "dual_bg_alpha": {
+    "alpha_threshold": 250,
+    "bg_light": [
+      255,
+      255,
+      255
+    ],
+    "bg_dark": [
+      24,
+      24,
+      24
+    ]
+  },
+  "tiers": {
+    "1_Permissive": 0.9,
+    "2_Moderate": 0.78,
+    "3_Standard": 0.62,
+    "4_Strict": 0.48,
+    "5_VeryStrict": 0.34,
+    "6_UltraStrict": 0.22,
+    "7_Hermetic": 0.12
+  }
+}

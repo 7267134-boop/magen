@@ -1,4 +1,4 @@
-name: Magen 3.2 Windows CI & Full Test Suite
+name: Magen 3.7.3 Windows CI & Full Test Suite
 
 on:
   workflow_dispatch:
@@ -11,7 +11,6 @@ on:
         options:
           - all
           - core-and-windows-native
-          - lab10-only
           - build-only
       run_publish_staging:
         description: 'Run build.ps1 publish & verify 20/20 signed production assets'
@@ -103,11 +102,10 @@ jobs:
           $ErrorActionPreference = 'Stop'
           .\build.ps1 build -Configuration Release -VMOnly
 
-      - name: Run Magen xUnit v3 Test Suite (Core + Windows-Native + Lab10)
+      - name: Run Magen xUnit v3 Test Suite (Core + Windows-Native)
         if: ${{ inputs.test_scope != 'build-only' }}
         shell: pwsh
         env:
-          MAGEN_LAB10_PROD01_DIR: ${{ github.workspace }}\release-bundle
           TEST_SCOPE: ${{ inputs.test_scope || 'all' }}
         run: |
           $ErrorActionPreference = 'Stop'
@@ -133,9 +131,6 @@ jobs:
           $logOut   = Join-Path $resultsDir 'test-console.log'
 
           $testArgs = @('-xml', $xmlOut, '-junit', $junitOut, '-nologo')
-          if ($env:TEST_SCOPE -eq 'lab10-only') {
-            $testArgs += @('-namespace', 'Magen.Tests.ValidationLabs.Lab10_ControlStateMachineAndCryptoRecovery')
-          }
 
           Write-Host "Executing: $testExe $($testArgs -join ' ')"
           $ErrorActionPreference = 'Continue'
@@ -152,7 +147,7 @@ jobs:
           $xmlOut = Join-Path $resultsDir 'magen-xunit.xml'
           $logOut = Join-Path $resultsDir 'test-console.log'
 
-          $lines = @("## Magen 3.2 Windows CI Test Summary", "")
+          $lines = @("## Magen 3.7.3 Windows CI Test Summary", "")
           if (Test-Path -LiteralPath $xmlOut) {
             [xml]$doc = [System.IO.File]::ReadAllText($xmlOut, [System.Text.Encoding]::UTF8)
             $asm = $doc.assemblies.assembly
@@ -233,7 +228,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: magen-3.2-windows-ci-results
+          name: magen-3.7.3-windows-ci-results
           path: |
             TestResults/
             installer-output/

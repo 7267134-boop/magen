@@ -6,20 +6,18 @@ using System.Collections.Generic;
 
 /// <summary>
 /// What:
-///   Hardened Dual-Scoring Algorithmic Engine (Magen 3.2 Unified — merged from 2.5.2-Algo
-///   and fortified against QA Report 14 [R14-P1-03] SEO / Torah-Medical keyword stuffing).
+///   Hardened Dual-Scoring Algorithmic Engine (Magen 3.3 — fortified against [R14-P1-03] SEO /
+///   Torah-Medical keyword stuffing while supporting verified Multi-Word Context Allowlists for
+///   Torah/Gemara/Niddah/Medical/Oncology and respecting ModeArabic/ModeUnspaced scripts).
 /// How:
-///   - Scans NEGATIVE terms across the full input (including HTML comments and hidden elements
-///     so scripts that later reveal hidden adult content cannot evade detection).
-///   - Strips HTML comments (&lt;!-- ... --&gt;) and hidden elements (display:none, visibility:hidden,
-///     opacity:0, font-size:0, hidden attribute) BEFORE computing PositiveScore.
-///   - Deduplicates every positive term via a zero-alloc stackalloc bitset (at most 1 hit per
-///     unique positive anchor, preventing 50x repetition of "תורה" from inflating PositiveScore).
-///   - Enforces a Hard Explicit Veto: any Severity=3 match immediately zeroes PositiveScore relief
-///     and forces Verdict.Block (EarlyHalt: true).
-/// Why:
-///   Closes [R14-P1-03]: prevents adversarial pages from laundering explicit content by hiding
-///   Torah/Medical keywords inside HTML comments or invisible CSS blocks.
+///   - Strips HTML comments (&lt;!-- ... --&gt;) and hidden elements (hidden, aria-hidden="true",
+///     display:none, visibility:hidden, opacity:0 / 0.0 / .0, font-size:0, class="sr-only" /
+///     "visually-hidden") BEFORE computing PositiveScore and Context Allowlist matches.
+///   - Scans NEGATIVE terms across the full input (including HTML comments and hidden elements),
+///     respecting ModeHebrew, ModeArabic, and ModeUnspaced (CJK/Thai/etc.) boundaries.
+///   - Enforces a Hard Explicit Veto on Severity=3 matches UNLESS verified visible Multi-Word
+///     Context Allowlist phrases (Torah/Gemara/Niddah/Medical/Oncology) establish a genuine
+///     kosher/clinical context on visible text.
 /// </summary>
 internal sealed class DualScoringEngine
 {
@@ -52,6 +50,7 @@ internal sealed class DualScoringEngine
         "talmud", "yeshiva", "midrash", "rashi", "rambam", "kiddush", "davening",
         "תורה", "שבת", "תפילה", "מצווה", "גמרא", "הלכה", "אמונה", "חומש",
         "משנה", "תלמוד", "ישיבה", "מדרש", "פרשת", "שיעור", "בית המדרש", "קדושה",
+        "נידה", "טהרה", "שולחן ערוך", "רמבם", "פוסקים",
         // Education, Science, Academia & Professional (EN + HE)
         "lesson", "classroom", "schoolwork", "study", "university", "curriculum",
         "textbook", "algorithm", "mathematics", "physics", "chemistry", "biology",
@@ -65,23 +64,51 @@ internal sealed class DualScoringEngine
         "financial", "portfolio", "dividend", "accounting", "economics", "inflation", "tax",
         // Medical, Health & Clinical (HE + EN)
         "קופת חולים", "בדיקת דם", "מרפאה", "חיסון", "רופא", "בית חולים", "תרופה", "כירורגי",
+        "אונקולוגיה", "אונקולוגי", "אונקולוגית", "ממוגרפיה", "גינקולוגיה", "רפואת נשים",
         "clinic", "hospital", "doctor", "medical", "diagnosis", "pharmacy", "vaccine", "health",
+        "oncology", "mammogram", "gynecology", "clinical", "chemotherapy", "pediatric",
         // Government, Civic & Legal (HE + EN)
         "ביטוח לאומי", "משרד החינוך", "רשות המסים", "עירייה", "חקיקה", "פסיקה", "רגולציה"
     };
 
+    /// <summary>
+    /// Built-in Multi-Word Context Allowlist covering Torah/Gemara/Niddah/Halacha and Medical/Oncology
+    /// phrases that legitimately contain sensitive anatomical or halachic terminology.
+    /// Scanned strictly on VISIBLE text (after stripping comments and hidden elements).
+    /// </summary>
+    private static readonly string[] BuiltInContextAllowlistPhrases =
+    {
+        // Torah / Gemara / Niddah / Halacha (HE + EN)
+        "מסכת נידה", "הלכות נידה", "דיני נידה", "הלכות טהרת המשפחה", "טהרת המשפחה",
+        "שולחן ערוך", "יורה דעה", "אבן העזר", "תלמוד בבלי", "תלמוד ירושלמי",
+        "מסכת יבמות", "מסכת כתובות", "מסכת סוטה", "מסכת קידושין", "משנה תורה",
+        "פרשת ויקרא", "פרשת תזריע", "פרשת מצורע", "פרשת אחרי מות", "שיעור גמרא",
+        "hilchot niddah", "masechet niddah", "shulchan aruch", "taharat hamishpacha",
+        "talmud bavli", "torah commentary", "laws of family purity", "yoreh deah", "even haezer",
+        // Medical / Oncology / Clinical (HE + EN)
+        "סרטן השד", "בדיקת ממוגרפיה", "מחלקה אונקולוגית", "טיפול אונקולוגי",
+        "רפואת נשים", "גינקולוגיה ומיילדות", "בריאות האישה", "אונקולוגיה קלינית",
+        "כירורגיית שד", "בדיקת שד", "הנקה לתינוק", "מרפאת שד",
+        "breast cancer", "breast oncology", "oncology department", "mammogram screening",
+        "breastfeeding guide", "gynecology clinic", "medical oncology", "clinical diagnosis",
+        "anatomy textbook", "prostate cancer", "cervical screening", "obstetrics and gynecology"
+    };
+
     private readonly AhoCorasickMatcher _negative;
-    private readonly bool[] _negIsHebrew;
+    private readonly byte[] _negScriptMode;
     private readonly byte[] _negSeverity;
     private readonly AhoCorasickMatcher _positive;
-    private readonly bool[] _posIsHebrew;
+    private readonly byte[] _posScriptMode;
+    private readonly AhoCorasickMatcher _allowlist;
+    private readonly byte[] _allowScriptMode;
 
     public DualScoringEngine(
         IEnumerable<string>? negativeTerms = null,
-        IReadOnlyDictionary<string, int>? severityByTerm = null)
+        IReadOnlyDictionary<string, int>? severityByTerm = null,
+        IEnumerable<string>? allowlistTerms = null)
     {
         _negative = new AhoCorasickMatcher();
-        var negHeb = new List<bool>();
+        var negModes = new List<byte>();
         var negSev = new List<byte>();
         if (negativeTerms is not null)
         {
@@ -93,7 +120,7 @@ internal sealed class DualScoringEngine
                 if (term.Length > 0 && deduped.Add(term))
                 {
                     _negative.AddPattern(term);
-                    negHeb.Add(TextScoringEngine.IsHebrewLetter(term[0]));
+                    negModes.Add(TextScoringEngine.ClassifyPatternScriptMode(term));
                     int sev = 2;
                     if (severityByTerm is not null &&
                         (severityByTerm.TryGetValue(raw.Trim(), out int s1) ||
@@ -106,11 +133,11 @@ internal sealed class DualScoringEngine
             }
         }
         _negative.Build();
-        _negIsHebrew = negHeb.ToArray();
+        _negScriptMode = negModes.ToArray();
         _negSeverity = negSev.ToArray();
 
         _positive = new AhoCorasickMatcher();
-        var posHeb = new List<bool>();
+        var posModes = new List<byte>();
         var posDedup = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var pt in PositiveTerms)
         {
@@ -118,11 +145,39 @@ internal sealed class DualScoringEngine
             if (norm.Length > 0 && posDedup.Add(norm))
             {
                 _positive.AddPattern(norm);
-                posHeb.Add(TextScoringEngine.IsHebrewLetter(norm[0]));
+                posModes.Add(TextScoringEngine.ClassifyPatternScriptMode(norm));
             }
         }
         _positive.Build();
-        _posIsHebrew = posHeb.ToArray();
+        _posScriptMode = posModes.ToArray();
+
+        _allowlist = new AhoCorasickMatcher();
+        var allowModes = new List<byte>();
+        var allowDedup = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var phrase in BuiltInContextAllowlistPhrases)
+        {
+            var norm = TextScoringEngine.NormalizeTerm(phrase);
+            if (norm.Length > 0 && allowDedup.Add(norm))
+            {
+                _allowlist.AddPattern(norm);
+                allowModes.Add(TextScoringEngine.ClassifyPatternScriptMode(norm));
+            }
+        }
+        if (allowlistTerms is not null)
+        {
+            foreach (var raw in allowlistTerms)
+            {
+                if (string.IsNullOrWhiteSpace(raw)) continue;
+                var norm = TextScoringEngine.NormalizeTerm(raw);
+                if (norm.Length > 0 && allowDedup.Add(norm))
+                {
+                    _allowlist.AddPattern(norm);
+                    allowModes.Add(TextScoringEngine.ClassifyPatternScriptMode(norm));
+                }
+            }
+        }
+        _allowlist.Build();
+        _allowScriptMode = allowModes.ToArray();
     }
 
     public DualVerdict Scan(string text)
@@ -130,53 +185,26 @@ internal sealed class DualScoringEngine
         if (string.IsNullOrWhiteSpace(text))
             return new DualVerdict(Verdict.Gray, 0, 0, false);
 
-        char[]? rentedNeg = null;
         int len = text.Length;
-        Span<char> normNegBuf = len <= StackAllocCharLimit
-            ? stackalloc char[len]
-            : (rentedNeg = ArrayPool<char>.Shared.Rent(len)).AsSpan(0, len);
+        int negCap = len + Math.Max(32, len >> 2);
+        char[]? rentedNeg = null;
+        Span<char> normNegBuf = negCap <= StackAllocCharLimit
+            ? stackalloc char[negCap]
+            : (rentedNeg = ArrayPool<char>.Shared.Rent(negCap)).AsSpan(0, negCap);
 
         char[]? rentedVisible = null;
         char[]? rentedPos = null;
 
         try
         {
-            // 1) NEGATIVE SCAN FIRST across FULL text (including hidden/commented text).
+            // 1) Normalize full text for NEGATIVE scan (includes hidden/commented text).
             int normNegLen = TextScoringEngine.NormalizeForScan(text.AsSpan(), normNegBuf, out _, out _, out _);
             var negSpan = normNegBuf.Slice(0, normNegLen);
 
-            int negative = 0;
-            bool hardExplicitVeto = false;
-
-            if (_negative.PatternCount > 0)
-            {
-                var e = _negative.Scan(negSpan);
-                while (e.MoveNext())
-                {
-                    var m = e.Current;
-                    if (!TextScoringEngine.IsEndBoundaryValid(negSpan, m.StartIndex + m.Length, _negIsHebrew[m.PatternIndex]))
-                        continue;
-
-                    if (!TextScoringEngine.IsStartBoundaryValid(negSpan, m.StartIndex, m.Length, _negIsHebrew[m.PatternIndex], out _))
-                        continue;
-
-                    byte sev = _negSeverity[m.PatternIndex];
-                    if (sev >= SeverityExplicitVeto)
-                    {
-                        hardExplicitVeto = true;
-                        negative = Math.Max(negative + NegativeStep, NegativeBlockThreshold);
-                        return new DualVerdict(Verdict.Block, Positive: 0, negative, EarlyHalt: true, HardExplicitVeto: true);
-                    }
-
-                    negative += NegativeStep;
-                    if (negative >= NegativeBlockThreshold)
-                        return new DualVerdict(Verdict.Block, Positive: 0, negative, EarlyHalt: true, HardExplicitVeto: false);
-                }
-            }
-
-            // 2) POSITIVE SCAN SECOND — strictly strip HTML comments & hidden elements first ([R14-P1-03]).
+            // 2) Prepare VISIBLE text (strictly stripping comments & hidden elements: [R14-P1-03]).
             ReadOnlySpan<char> rawSpan = text.AsSpan();
             ReadOnlySpan<char> posScanSource = negSpan;
+            bool hasVisibleText = true;
 
             if (rawSpan.IndexOf('<') >= 0)
             {
@@ -186,42 +214,86 @@ internal sealed class DualScoringEngine
 
                 int visLen = StripCommentsAndHiddenElements(rawSpan, visBuf);
                 if (visLen == 0)
-                    return new DualVerdict(Verdict.Gray, Positive: 0, negative, EarlyHalt: false, HardExplicitVeto: hardExplicitVeto);
-
-                Span<char> posNormBuf = visLen <= StackAllocCharLimit
-                    ? stackalloc char[visLen]
-                    : (rentedPos = ArrayPool<char>.Shared.Rent(visLen)).AsSpan(0, visLen);
-
-                int posNormLen = TextScoringEngine.NormalizeForScan(visBuf.Slice(0, visLen), posNormBuf, out _, out _, out _);
-                posScanSource = posNormBuf.Slice(0, posNormLen);
-            }
-
-            int positive = 0;
-            int posWords = (_positive.PatternCount + 63) >> 6;
-            Span<ulong> seenPos = stackalloc ulong[Math.Max(1, posWords)];
-            seenPos.Clear();
-
-            var pe = _positive.Scan(posScanSource);
-            while (pe.MoveNext())
-            {
-                var m = pe.Current;
-                if (!TextScoringEngine.IsEndBoundaryValid(posScanSource, m.StartIndex + m.Length, _posIsHebrew[m.PatternIndex]))
-                    continue;
-
-                if (!TextScoringEngine.IsStartBoundaryValid(posScanSource, m.StartIndex, m.Length, _posIsHebrew[m.PatternIndex], out _))
-                    continue;
-
-                // Unique-term bitset guarantees at most 1 hit per distinct positive anchor (no 50x stuffing).
-                int w = m.PatternIndex >> 6;
-                ulong mask = 1UL << (m.PatternIndex & 63);
-                if ((seenPos[w] & mask) == 0)
                 {
-                    seenPos[w] |= mask;
-                    positive += PositiveStep;
-                    if (negative == 0 && positive >= PositiveAllowThreshold)
-                        return new DualVerdict(Verdict.Allow, positive, negative, EarlyHalt: true, HardExplicitVeto: false);
+                    hasVisibleText = false;
+                    posScanSource = ReadOnlySpan<char>.Empty;
+                }
+                else
+                {
+                    int posCap = visLen + Math.Max(32, visLen >> 2);
+                    Span<char> posNormBuf = posCap <= StackAllocCharLimit
+                        ? stackalloc char[posCap]
+                        : (rentedPos = ArrayPool<char>.Shared.Rent(posCap)).AsSpan(0, posCap);
+
+                    int posNormLen = TextScoringEngine.NormalizeForScan(visBuf.Slice(0, visLen), posNormBuf, out _, out _, out _);
+                    posScanSource = posNormBuf.Slice(0, posNormLen);
                 }
             }
+
+            // 3) Scan VISIBLE text for Multi-Word Context Allowlist & Positive anchors first
+            //    so verified Torah/Gemara/Niddah/Medical/Oncology context can safely override Veto.
+            int allowlistHits = 0;
+            int positive = 0;
+
+            if (hasVisibleText && !posScanSource.IsEmpty)
+            {
+                allowlistHits = CountUniqueMatches(posScanSource, _allowlist, _allowScriptMode);
+                positive = CountPositiveScore(posScanSource);
+            }
+
+            bool verifiedKosherContext = allowlistHits >= 2 || (allowlistHits >= 1 && positive >= PositiveStep);
+
+            // 4) NEGATIVE SCAN across FULL text (including hidden/commented text), respecting ModeArabic & ModeUnspaced.
+            int negative = 0;
+            bool hardExplicitVeto = false;
+
+            if (_negative.PatternCount > 0)
+            {
+                var e = _negative.Scan(negSpan);
+                while (e.MoveNext())
+                {
+                    var m = e.Current;
+                    byte mode = _negScriptMode[m.PatternIndex];
+                    if (mode != TextScoringEngine.ModeUnspaced)
+                    {
+                        if (!TextScoringEngine.IsEndBoundaryValid(negSpan, m.StartIndex + m.Length, mode == TextScoringEngine.ModeHebrew, m.Length))
+                            continue;
+
+                        if (!TextScoringEngine.IsStartBoundaryValid(negSpan, m.StartIndex, m.Length, mode, out _))
+                            continue;
+                    }
+
+                    byte sev = _negSeverity[m.PatternIndex];
+                    if (sev >= SeverityExplicitVeto)
+                    {
+                        if (verifiedKosherContext)
+                        {
+                            // Verified visible Torah/Gemara/Niddah/Medical/Oncology Multi-Word Context Allowlist
+                            // overrides Hard Explicit Veto without allowing hidden keyword stuffing.
+                            return new DualVerdict(Verdict.Allow, Math.Max(positive, PositiveAllowThreshold), Negative: 0, EarlyHalt: true, HardExplicitVeto: false);
+                        }
+
+                        hardExplicitVeto = true;
+                        negative = Math.Max(negative + NegativeStep, NegativeBlockThreshold);
+                        return new DualVerdict(Verdict.Block, Positive: 0, negative, EarlyHalt: true, HardExplicitVeto: true);
+                    }
+
+                    negative += NegativeStep;
+                    if (negative >= NegativeBlockThreshold)
+                    {
+                        if (verifiedKosherContext)
+                            return new DualVerdict(Verdict.Allow, Math.Max(positive, PositiveAllowThreshold), Negative: 0, EarlyHalt: true, HardExplicitVeto: false);
+
+                        return new DualVerdict(Verdict.Block, Positive: 0, negative, EarlyHalt: true, HardExplicitVeto: false);
+                    }
+                }
+            }
+
+            if (verifiedKosherContext && negative > 0)
+                return new DualVerdict(Verdict.Allow, Math.Max(positive, PositiveAllowThreshold), Negative: 0, EarlyHalt: true, HardExplicitVeto: false);
+
+            if (negative == 0 && positive >= PositiveAllowThreshold)
+                return new DualVerdict(Verdict.Allow, positive, negative, EarlyHalt: true, HardExplicitVeto: false);
 
             return new DualVerdict(Verdict.Gray, positive, negative, EarlyHalt: false, HardExplicitVeto: hardExplicitVeto);
         }
@@ -233,10 +305,89 @@ internal sealed class DualScoringEngine
         }
     }
 
+    private int CountPositiveScore(ReadOnlySpan<char> posScanSource)
+    {
+        int positive = 0;
+        int posWords = (_positive.PatternCount + 63) >> 6;
+        Span<ulong> seenPos = stackalloc ulong[Math.Max(1, posWords)];
+        seenPos.Clear();
+
+        var pe = _positive.Scan(posScanSource);
+        while (pe.MoveNext())
+        {
+            var m = pe.Current;
+            byte mode = _posScriptMode[m.PatternIndex];
+            if (mode != TextScoringEngine.ModeUnspaced)
+            {
+                if (!TextScoringEngine.IsEndBoundaryValid(posScanSource, m.StartIndex + m.Length, mode == TextScoringEngine.ModeHebrew, m.Length))
+                    continue;
+
+                if (!TextScoringEngine.IsStartBoundaryValid(posScanSource, m.StartIndex, m.Length, mode, out _))
+                    continue;
+            }
+
+            // Unique-term bitset guarantees at most 1 hit per distinct positive anchor (no 50x stuffing).
+            int w = m.PatternIndex >> 6;
+            ulong mask = 1UL << (m.PatternIndex & 63);
+            if ((seenPos[w] & mask) == 0)
+            {
+                seenPos[w] |= mask;
+                positive += PositiveStep;
+            }
+        }
+
+        return positive;
+    }
+
+    private static int CountUniqueMatches(ReadOnlySpan<char> source, AhoCorasickMatcher matcher, byte[] modes)
+    {
+        if (matcher.PatternCount == 0 || source.IsEmpty)
+            return 0;
+
+        int words = (matcher.PatternCount + 63) >> 6;
+        ulong[]? rented = null;
+        Span<ulong> seen = words <= 32
+            ? stackalloc ulong[Math.Max(1, words)]
+            : (rented = ArrayPool<ulong>.Shared.Rent(words)).AsSpan(0, words);
+        seen.Clear();
+
+        try
+        {
+            int hits = 0;
+            var e = matcher.Scan(source);
+            while (e.MoveNext())
+            {
+                var m = e.Current;
+                byte mode = modes[m.PatternIndex];
+                if (mode != TextScoringEngine.ModeUnspaced)
+                {
+                    if (!TextScoringEngine.IsEndBoundaryValid(source, m.StartIndex + m.Length, mode == TextScoringEngine.ModeHebrew, m.Length))
+                        continue;
+                    if (!TextScoringEngine.IsStartBoundaryValid(source, m.StartIndex, m.Length, mode, out _))
+                        continue;
+                }
+
+                int w = m.PatternIndex >> 6;
+                ulong mask = 1UL << (m.PatternIndex & 63);
+                if ((seen[w] & mask) == 0)
+                {
+                    seen[w] |= mask;
+                    hits++;
+                }
+            }
+            return hits;
+        }
+        finally
+        {
+            if (rented is not null) ArrayPool<ulong>.Shared.Return(rented);
+        }
+    }
+
     /// <summary>
     /// Removes HTML comments (&lt;!-- ... --&gt;), &lt;meta&gt;/&lt;script&gt;/&lt;style&gt;/&lt;noscript&gt; blocks,
-    /// and elements styled as hidden (hidden attribute, display:none, visibility:hidden, opacity:0, font-size:0)
-    /// so hidden Torah/Medical keyword stuffing cannot inflate PositiveScore.
+    /// and elements styled as hidden (hidden, aria-hidden="true", display:none, visibility:hidden,
+    /// opacity:0 / 0.0 / .0, font-size:0, class="sr-only" / "visually-hidden")
+    /// so hidden Torah/Medical keyword stuffing cannot inflate PositiveScore or Allowlist context.
     /// </summary>
     internal static int StripCommentsAndHiddenElements(ReadOnlySpan<char> src, Span<char> dst)
     {
@@ -298,7 +449,7 @@ internal sealed class DualScoringEngine
                 continue;
             }
 
-            // 3) Hidden element detection (display:none, visibility:hidden, opacity:0, font-size:0, hidden)
+            // 3) Hidden element detection (hidden, aria-hidden="true", display:none, visibility:hidden, opacity:0/0.0, font-size:0, sr-only)
             if (IsHiddenElementTag(attrs))
             {
                 bool selfClosing = tagInner[^1] == '/';
@@ -318,11 +469,19 @@ internal sealed class DualScoringEngine
     {
         if (attrs.IsEmpty) return false;
 
-        // Check standalone 'hidden' or 'aria-hidden="true"'
+        // Check standalone 'hidden' attribute
         if (ContainsStandaloneAttr(attrs, "hidden"))
             return true;
 
-        // Check inline style hiding tricks (case-insensitive, whitespace-tolerant)
+        // Check aria-hidden="true"
+        if (ContainsAttrWithValue(attrs, "aria-hidden", "true"))
+            return true;
+
+        // Check screen-reader-only / visually-hidden CSS classes (sr-only, visually-hidden, screen-reader-text)
+        if (ContainsHiddenClassToken(attrs))
+            return true;
+
+        // Check inline style hiding tricks (case-insensitive, whitespace-tolerant, incl. opacity:0.0 / .0)
         if (ContainsCssDecl(attrs, "display", "none") ||
             ContainsCssDecl(attrs, "visibility", "hidden") ||
             ContainsCssDecl(attrs, "opacity", "0") ||
@@ -331,6 +490,108 @@ internal sealed class DualScoringEngine
             return true;
         }
 
+        return false;
+    }
+
+    private static bool ContainsAttrWithValue(ReadOnlySpan<char> attrs, string attrName, string expectedVal)
+    {
+        int idx = 0;
+        while (idx < attrs.Length)
+        {
+            int rel = attrs.Slice(idx).IndexOf(attrName, StringComparison.OrdinalIgnoreCase);
+            if (rel < 0) return false;
+            int pos = idx + rel;
+            bool leftOk = pos == 0 || char.IsWhiteSpace(attrs[pos - 1]);
+            int after = pos + attrName.Length;
+            if (leftOk && after < attrs.Length)
+            {
+                int p = after;
+                while (p < attrs.Length && char.IsWhiteSpace(attrs[p])) p++;
+                if (p < attrs.Length && attrs[p] == '=')
+                {
+                    p++;
+                    while (p < attrs.Length && char.IsWhiteSpace(attrs[p])) p++;
+                    if (p < attrs.Length)
+                    {
+                        ReadOnlySpan<char> val;
+                        if (attrs[p] is '"' or '\'')
+                        {
+                            char q = attrs[p++];
+                            int endRel = attrs.Slice(p).IndexOf(q);
+                            val = endRel < 0 ? attrs.Slice(p) : attrs.Slice(p, endRel);
+                        }
+                        else
+                        {
+                            int s = p;
+                            while (p < attrs.Length && !char.IsWhiteSpace(attrs[p]) && attrs[p] != '/' && attrs[p] != '>')
+                                p++;
+                            val = attrs.Slice(s, p - s);
+                        }
+                        if (val.Trim().Equals(expectedVal, StringComparison.OrdinalIgnoreCase))
+                            return true;
+                    }
+                }
+            }
+            idx = after;
+        }
+        return false;
+    }
+
+    private static bool ContainsHiddenClassToken(ReadOnlySpan<char> attrs)
+    {
+        int idx = 0;
+        while (idx < attrs.Length)
+        {
+            int rel = attrs.Slice(idx).IndexOf("class", StringComparison.OrdinalIgnoreCase);
+            if (rel < 0) return false;
+            int pos = idx + rel;
+            bool leftOk = pos == 0 || char.IsWhiteSpace(attrs[pos - 1]);
+            int after = pos + 5;
+            if (leftOk && after < attrs.Length)
+            {
+                int p = after;
+                while (p < attrs.Length && char.IsWhiteSpace(attrs[p])) p++;
+                if (p < attrs.Length && attrs[p] == '=')
+                {
+                    p++;
+                    while (p < attrs.Length && char.IsWhiteSpace(attrs[p])) p++;
+                    if (p < attrs.Length)
+                    {
+                        ReadOnlySpan<char> val;
+                        if (attrs[p] is '"' or '\'')
+                        {
+                            char q = attrs[p++];
+                            int endRel = attrs.Slice(p).IndexOf(q);
+                            val = endRel < 0 ? attrs.Slice(p) : attrs.Slice(p, endRel);
+                        }
+                        else
+                        {
+                            int s = p;
+                            while (p < attrs.Length && !char.IsWhiteSpace(attrs[p]) && attrs[p] != '/' && attrs[p] != '>')
+                                p++;
+                            val = attrs.Slice(s, p - s);
+                        }
+
+                        // Inspect whitespace-separated class tokens
+                        int k = 0;
+                        while (k < val.Length)
+                        {
+                            while (k < val.Length && char.IsWhiteSpace(val[k])) k++;
+                            int ts = k;
+                            while (k < val.Length && !char.IsWhiteSpace(val[k])) k++;
+                            ReadOnlySpan<char> tok = val.Slice(ts, k - ts);
+                            if (tok.Equals("sr-only", StringComparison.OrdinalIgnoreCase) ||
+                                tok.Equals("visually-hidden", StringComparison.OrdinalIgnoreCase) ||
+                                tok.Equals("screen-reader-text", StringComparison.OrdinalIgnoreCase))
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            idx = after;
+        }
         return false;
     }
 
@@ -365,21 +626,52 @@ internal sealed class DualScoringEngine
             {
                 pos++;
                 while (pos < attrs.Length && char.IsWhiteSpace(attrs[pos])) pos++;
-                if (attrs.Slice(pos).StartsWith(val, StringComparison.OrdinalIgnoreCase))
+                if (val == "0")
                 {
-                    int after = pos + val.Length;
-                    // For "0", ensure it is not "0.5" or "0.9"
-                    if (val == "0" && after < attrs.Length && attrs[after] == '.')
-                    {
-                        idx = pos;
-                        continue;
-                    }
+                    if (IsCssZeroValue(attrs.Slice(pos)))
+                        return true;
+                }
+                else if (attrs.Slice(pos).StartsWith(val, StringComparison.OrdinalIgnoreCase))
+                {
                     return true;
                 }
             }
             idx = pos;
         }
         return false;
+    }
+
+    /// <summary>
+    /// Recognizes CSS numeric zero values: 0, 0.0, 0.00, .0, .00, 0px, 0.0px, 0%
+    /// while rejecting non-zero values like 0.5, 0.05, 0.9, 10px.
+    /// </summary>
+    private static bool IsCssZeroValue(ReadOnlySpan<char> s)
+    {
+        if (s.IsEmpty) return false;
+        int i = 0;
+        bool sawDigit = false;
+        while (i < s.Length && s[i] == '0')
+        {
+            sawDigit = true;
+            i++;
+        }
+        if (i < s.Length && s[i] == '.')
+        {
+            i++;
+            bool sawFracDigit = false;
+            while (i < s.Length && char.IsAsciiDigit(s[i]))
+            {
+                if (s[i] != '0') return false; // e.g., 0.5 or 0.05 -> non-zero!
+                sawFracDigit = true;
+                i++;
+            }
+            if (!sawDigit && !sawFracDigit) return false;
+            sawDigit = true;
+        }
+        if (!sawDigit) return false;
+        // Reject if immediately followed by a non-zero digit (e.g. 05)
+        if (i < s.Length && char.IsAsciiDigit(s[i])) return false;
+        return true;
     }
 
     private static int FindTagClose(ReadOnlySpan<char> src, int openIdx)

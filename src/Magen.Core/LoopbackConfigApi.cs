@@ -368,14 +368,6 @@ internal sealed class LoopbackConfigApi : BackgroundService
                 return;
             }
 
-            // 2a) Fetch Metadata defense-in-depth (LAB10-REF-03): reject browser cross-site requests pre-auth.
-            if (string.Equals(req.SecFetchSite, "cross-site", StringComparison.OrdinalIgnoreCase))
-            {
-                await WriteResponseAsync(stream, 403, """{"error":"forbidden cross-site request"}""",
-                    corsOrigin: null, isPreflight: false, cts.Token).ConfigureAwait(false);
-                return;
-            }
-
             var allowedCorsOrigin = isNullOrigin ? "null" : (isLoopbackOrigin ? expectedOrigin : null);
 
             // 2b) Static UI assets served directly from http://127.0.0.1:{port}/ with strict CSP + CSRF meta injection [R07-P0-03].
@@ -630,7 +622,6 @@ internal sealed class LoopbackConfigApi : BackgroundService
         string? Authorization,
         string? XMagenToken,
         string? XMagenUnlock,
-        string? SecFetchSite,
         string? Body);
 
     /// <summary>
@@ -678,7 +669,6 @@ internal sealed class LoopbackConfigApi : BackgroundService
         string? authorization = null;
         string? xMagenToken = null;
         string? xMagenUnlock = null;
-        string? secFetchSite = null;
         var contentLength = 0;
         var contentType = string.Empty;
 
@@ -694,7 +684,6 @@ internal sealed class LoopbackConfigApi : BackgroundService
             else if (name.Equals("Authorization", StringComparison.OrdinalIgnoreCase)) authorization = value;
             else if (name.Equals("X-Magen-Token", StringComparison.OrdinalIgnoreCase)) xMagenToken = value;
             else if (name.Equals("X-Magen-Unlock", StringComparison.OrdinalIgnoreCase)) xMagenUnlock = value;
-            else if (name.Equals("Sec-Fetch-Site", StringComparison.OrdinalIgnoreCase)) secFetchSite = value;
             else if (name.Equals("Content-Length", StringComparison.OrdinalIgnoreCase))
             {
                 // CORE-13: reject malformed Content-Length instead of silently treating as 0.
@@ -734,7 +723,7 @@ internal sealed class LoopbackConfigApi : BackgroundService
             body = Encoding.UTF8.GetString(bodyBuf);
         }
 
-        return new ParsedRequest(method, path, query, host, origin, authorization, xMagenToken, xMagenUnlock, secFetchSite, body);
+        return new ParsedRequest(method, path, query, host, origin, authorization, xMagenToken, xMagenUnlock, body);
     }
 
     // -- Config store (atomic swap with unique temp filename) --
@@ -1133,16 +1122,9 @@ internal sealed class LoopbackConfigApi : BackgroundService
                     var req = JsonSerializer.Deserialize<SetupPasswordRequest>(body ?? "{}", JsonOpts);
                     if (req is null) return (400, """{"error":"invalid payload"}""");
                     var (ok, err, offlineKey) = _secretStore.SetupPassword(req.Password, req.RecoveryEmail);
-                    if (!ok)
-                        return (400, JsonSerializer.Serialize(new { error = err }, JsonOpts));
-
-                    // LAB10-REF-01: Persist initial MGC2-encrypted config on first setup (matching --seed-install-credentials)
-                    // so subsequent LoadConfigJson() does not misclassify the freshly seeded machine as post-init deletion.
-                    if (!File.Exists(ResolveConfigPath()))
-                        ApplyConfig(JsonSerializer.Serialize(Defaults, JsonOpts));
-
-                    _auditChain.Append("AUTH", "password-setup", "Initial admin password, trustee email, and MGC2 config seeded via POST /api/auth/setup");
-                    return (200, JsonSerializer.Serialize(new { ok = true, maskedRecoveryEmail = _secretStore.GetMaskedRecoveryEmail(), offlineRecoveryKey = offlineKey }, JsonOpts));
+                    return ok
+                        ? (200, JsonSerializer.Serialize(new { ok = true, maskedRecoveryEmail = _secretStore.GetMaskedRecoveryEmail(), offlineRecoveryKey = offlineKey }, JsonOpts))
+                        : (400, JsonSerializer.Serialize(new { error = err }, JsonOpts));
                 }
 
                 case "/api/auth/change-password":

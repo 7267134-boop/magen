@@ -80,7 +80,7 @@ public sealed class AiWorkerOptions
 {
     /// <summary>Must match RingProtocol.RingName (wire contract; single definition lives there).</summary>
     public string RingName { get; set; } = "MagenAiRingBuffer";
-    public int SlotCount { get; set; } = 16;
+    public int SlotCount { get; set; } = 8;
     public int SlowPathBudgetMs { get; set; } = 200;
     public string ModelRelativePath { get; set; } = "models/text_dictabert_v2_int8.onnx";
 

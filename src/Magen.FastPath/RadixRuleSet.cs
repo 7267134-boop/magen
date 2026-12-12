@@ -16,35 +16,29 @@ internal sealed class RadixRuleSet : IDisposable
 {
     private sealed class Node
     {
-        public Dictionary<string, Node> Children { get; } = new(StringComparer.Ordinal);
+        public Dictionary<string, Node> Children { get; }
         public bool BlocksHere;
         public bool AllowsHere;
+
+        public Node() => Children = new(StringComparer.Ordinal);
+
+        public Node CloneShallow() => new(new Dictionary<string, Node>(Children, StringComparer.Ordinal), BlocksHere, AllowsHere);
+
+        private Node(Dictionary<string, Node> children, bool blocksHere, bool allowsHere)
+        {
+            Children = children;
+            BlocksHere = blocksHere;
+            AllowsHere = allowsHere;
+        }
     }
 
-    private readonly ReaderWriterLockSlim _rwLock = new(LockRecursionPolicy.NoRecursion);
+    private readonly object _writeLock = new();
     private Node _root = new();
     private int _blockRules;
     private int _allowRules;
 
-    public int BlockRules
-    {
-        get
-        {
-            _rwLock.EnterReadLock();
-            try { return _blockRules; }
-            finally { _rwLock.ExitReadLock(); }
-        }
-    }
-
-    public int AllowRules
-    {
-        get
-        {
-            _rwLock.EnterReadLock();
-            try { return _allowRules; }
-            finally { _rwLock.ExitReadLock(); }
-        }
-    }
+    public int BlockRules => Volatile.Read(ref _blockRules);
+    public int AllowRules => Volatile.Read(ref _allowRules);
 
     /// <summary>Adds a block rule for the exact domain and all subdomains.</summary>
     public void Block(string domain) => Add(domain, blocksHere: true);
@@ -61,29 +55,18 @@ internal sealed class RadixRuleSet : IDisposable
         Node nextRoot;
         int nextBlock;
         int nextAllow;
-
-        newGeneration._rwLock.EnterReadLock();
-        try
+        lock (newGeneration._writeLock)
         {
-            nextRoot = newGeneration._root;
-            nextBlock = newGeneration._blockRules;
-            nextAllow = newGeneration._allowRules;
-        }
-        finally
-        {
-            newGeneration._rwLock.ExitReadLock();
+            nextRoot = Volatile.Read(ref newGeneration._root);
+            nextBlock = Volatile.Read(ref newGeneration._blockRules);
+            nextAllow = Volatile.Read(ref newGeneration._allowRules);
         }
 
-        _rwLock.EnterWriteLock();
-        try
+        lock (_writeLock)
         {
-            _root = nextRoot;
-            _blockRules = nextBlock;
-            _allowRules = nextAllow;
-        }
-        finally
-        {
-            _rwLock.ExitWriteLock();
+            Volatile.Write(ref _blockRules, nextBlock);
+            Volatile.Write(ref _allowRules, nextAllow);
+            Volatile.Write(ref _root, nextRoot);
         }
     }
 
@@ -92,34 +75,32 @@ internal sealed class RadixRuleSet : IDisposable
         var labels = ReverseLabels(domain);
         if (labels.Length == 0) return;
 
-        _rwLock.EnterWriteLock();
-        try
+        lock (_writeLock)
         {
-            var node = _root;
+            // Copy-on-write path cloning so lock-free Volatile.Read readers never observe mutating Dictionaries.
+            var newRoot = _root.CloneShallow();
+            var node = newRoot;
             foreach (var label in labels)
             {
-                if (!node.Children.TryGetValue(label, out var child))
-                {
-                    child = new Node();
-                    node.Children[label] = child;
-                }
-                node = child;
+                var next = node.Children.TryGetValue(label, out var existing)
+                    ? existing.CloneShallow()
+                    : new Node();
+                node.Children[label] = next;
+                node = next;
             }
 
             if (blocksHere)
             {
-                if (!node.BlocksHere) _blockRules++;
+                if (!node.BlocksHere) Interlocked.Increment(ref _blockRules);
                 node.BlocksHere = true;
             }
             else
             {
-                if (!node.AllowsHere) _allowRules++;
+                if (!node.AllowsHere) Interlocked.Increment(ref _allowRules);
                 node.AllowsHere = true;
             }
-        }
-        finally
-        {
-            _rwLock.ExitWriteLock();
+
+            Volatile.Write(ref _root, newRoot);
         }
     }
 
@@ -133,45 +114,40 @@ internal sealed class RadixRuleSet : IDisposable
             return VerdictKind.Unclear;
 
         var normalized = DomainVerdictEngine.Normalize(domain);
-        if (normalized.Length == 0)
+        return normalized.Length == 0 ? VerdictKind.Unclear : EvaluateNormalized(normalized.AsSpan());
+    }
+
+    public VerdictKind EvaluateNormalized(ReadOnlySpan<char> span)
+    {
+        if (span.IsEmpty)
             return VerdictKind.Unclear;
 
-        var span = normalized.AsSpan();
         var deepestVerdict = VerdictKind.Unclear;
+        var node = Volatile.Read(ref _root);
+        if (node.AllowsHere) deepestVerdict = VerdictKind.Allow;
+        else if (node.BlocksHere) deepestVerdict = VerdictKind.Block;
 
-        _rwLock.EnterReadLock();
-        try
+        var end = span.Length;
+        while (end > 0)
         {
-            var node = _root;
-            if (node.AllowsHere) deepestVerdict = VerdictKind.Allow;
-            else if (node.BlocksHere) deepestVerdict = VerdictKind.Block;
+            var dot = span[..end].LastIndexOf('.');
+            var label = dot >= 0 ? span[(dot + 1)..end] : span[..end];
+            end = dot >= 0 ? dot : 0;
 
-            var end = span.Length;
-            while (end > 0)
-            {
-                var dot = span[..end].LastIndexOf('.');
-                var label = dot >= 0 ? span[(dot + 1)..end] : span[..end];
-                end = dot >= 0 ? dot : 0;
+            if (label.IsEmpty)
+                continue;
 
-                if (label.IsEmpty)
-                    continue;
+            var lookup = node.Children.GetAlternateLookup<ReadOnlySpan<char>>();
+            if (!lookup.TryGetValue(label, out var child))
+                break;
 
-                var lookup = node.Children.GetAlternateLookup<ReadOnlySpan<char>>();
-                if (!lookup.TryGetValue(label, out var child))
-                    break;
-
-                node = child;
-                // Longest-match precedence: deeper explicit rule overrides shallower rule;
-                // same-depth tie preserves Allow precedence.
-                if (node.AllowsHere)
-                    deepestVerdict = VerdictKind.Allow;
-                else if (node.BlocksHere)
-                    deepestVerdict = VerdictKind.Block;
-            }
-        }
-        finally
-        {
-            _rwLock.ExitReadLock();
+            node = child;
+            // Longest-match precedence: deeper explicit rule overrides shallower rule;
+            // same-depth tie preserves Allow precedence.
+            if (node.AllowsHere)
+                deepestVerdict = VerdictKind.Allow;
+            else if (node.BlocksHere)
+                deepestVerdict = VerdictKind.Block;
         }
 
         return deepestVerdict;
@@ -188,5 +164,5 @@ internal sealed class RadixRuleSet : IDisposable
         return parts;
     }
 
-    public void Dispose() => _rwLock.Dispose();
+    public void Dispose() { }
 }

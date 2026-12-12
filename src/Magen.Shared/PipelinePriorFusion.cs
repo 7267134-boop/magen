@@ -69,6 +69,8 @@ public static class PipelinePriorFusion
     private static readonly double NeutralSignalRef = 0.50;
     private static readonly double DefaultPreModelBlockBase = 0.72;
     private static readonly double DefaultPreModelAllowBase = 0.22;
+    /// <summary>Worst-Instance Cross-Modal Anti-Laundering floor: any single channel >= 0.65 forbids FastExitAllow.</summary>
+    public static readonly double CrossModalAntiLaunderingThreshold = 0.65;
 
     private static readonly double[] ClassSeverity0To1 =
     [
@@ -274,9 +276,13 @@ public static class PipelinePriorFusion
             ? DefaultPreModelAllowBase
             : Math.Clamp(baseAllowThreshold, MinThreshold, Math.Min(0.60, clampedBaseBlock - 0.04));
 
-        double effectiveBlock = ComputeEffectiveThreshold(clampedBaseBlock, in ctx);
+        // Magen 3.3 P0 fix: Eliminate Double-Counting!
+        // DomainReputationPrior, L2TextRiskScore, and L3VisualHeuristicScore are fused as LLRs into fusedLogOdds;
+        // shifting the threshold by those same signals counted them twice. Shift thresholds ONLY by PolicySensitivity.
+        double safeSensitivity = double.IsFinite(ctx.PolicySensitivity) ? Math.Clamp(ctx.PolicySensitivity, 0.0, 1.0) : 0.50;
+        double effectiveBlock = ComputeSensitivityOnlyThreshold(clampedBaseBlock, safeSensitivity);
         double effectiveAllow = Math.Clamp(
-            ComputeEffectiveThreshold(clampedBaseAllow, in ctx),
+            ComputeSensitivityOnlyThreshold(clampedBaseAllow, safeSensitivity),
             MinThreshold,
             Math.Max(MinThreshold, effectiveBlock - 0.05));
 
@@ -326,18 +332,35 @@ public static class PipelinePriorFusion
 
         double fusedProb = Sigmoid(fusedLogOdds);
 
+        // Magen 3.3 P0 fix: Worst-Instance Cross-Modal Anti-Laundering.
+        // A clean signal in one modality (e.g., clean L2 text or kosher positive context) MUST NEVER
+        // launder a high-risk signal (>= 0.65) in another modality (e.g., L3 visual or L2 text) into FastExitAllow!
+        double worstModalRisk = 0.0;
+        if (ctx.HasL2Signal && double.IsFinite(ctx.L2TextRiskScore))
+            worstModalRisk = Math.Max(worstModalRisk, Math.Clamp(ctx.L2TextRiskScore, 0.0, 1.0));
+        if (ctx.HasL3Signal && double.IsFinite(ctx.L3VisualHeuristicScore))
+            worstModalRisk = Math.Max(worstModalRisk, Math.Clamp(ctx.L3VisualHeuristicScore, 0.0, 1.0));
+        if (safeDomainPrior >= CrossModalAntiLaunderingThreshold)
+            worstModalRisk = Math.Max(worstModalRisk, Math.Clamp(safeDomainPrior, 0.0, 1.0));
+
+        bool antiLaunderingTriggered = worstModalRisk >= CrossModalAntiLaunderingThreshold;
+
         PriorFusionDecision decision;
         if (fusedProb >= effectiveBlock)
         {
             decision = PriorFusionDecision.FastExitBlock;
         }
-        else if (fusedProb <= effectiveAllow)
+        else if (fusedProb <= effectiveAllow && !antiLaunderingTriggered)
         {
             decision = PriorFusionDecision.FastExitAllow;
         }
         else
         {
             decision = PriorFusionDecision.EscalateGrayBand;
+            if (antiLaunderingTriggered && fusedProb <= effectiveAllow)
+            {
+                fusedProb = Math.Min(effectiveBlock - 0.01, Math.Max(effectiveAllow + 0.02, worstModalRisk * 0.50));
+            }
         }
 
         return new PriorFusionResult(
@@ -347,6 +370,16 @@ public static class PipelinePriorFusion
             EffectiveThreshold: effectiveBlock,
             EffectiveAllowThreshold: effectiveAllow,
             BaseThreshold: clampedBaseBlock);
+    }
+
+    private static double ComputeSensitivityOnlyThreshold(double baseThreshold, double policySensitivity)
+    {
+        double clampedBase = !double.IsFinite(baseThreshold)
+            ? 0.65
+            : Math.Clamp(baseThreshold, MinThreshold, MaxThreshold);
+        double baseLogit = Logit(clampedBase);
+        double sensitivityShift = -Math.Clamp((policySensitivity - 0.50) * 1.05, -0.55, 0.55);
+        return Math.Clamp(Sigmoid(baseLogit + sensitivityShift), MinThreshold, MaxThreshold);
     }
 
     /// <summary>

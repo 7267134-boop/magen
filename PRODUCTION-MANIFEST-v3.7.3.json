@@ -1,0 +1,32 @@
+{
+  "version": "3.7.3",
+  "release_date_utc": "2026-12-03T18:40:37Z",
+  "supersedes": "3.7.2",
+  "artifact": {
+    "filename": "Magen-3.7.3-Production-Code-Config-And-Tests-Unified.zip",
+    "size_bytes": 1524827,
+    "sha256": "f2402e8a39e81f4dbe0be68cf710ceeb34d2d98caf7161b1cf3c5416793a6dfa",
+    "files_included": 330
+  },
+  "verification_summary": {
+    "build_warnings": 0,
+    "build_errors": 0,
+    "total_verified_tests": 6370,
+    "suites": {
+      "ArchitectureTests_Rule1_8_11": "24/24 PASS",
+      "Suite_Opt01": "21/21 PASS",
+      "Suite_Mega01_10": "1330/1330 PASS",
+      "Suite_Algo01_10": "644/644 PASS",
+      "OptRounds_Round1": "1206/1206 PASS",
+      "OptRounds_Round2": "1020/1020 PASS",
+      "OptRounds_Round3": "1071/1071 PASS",
+      "OptRounds_Round4_Convergence": "1054/1054 PASS (0 remaining proposals)"
+    }
+  },
+  "tribal_council_optimizations": [
+    "Round 1: IntensityProfile, VerdictCache, BloomFilter, DomainVerdictEngine, SiteReputationStore, RadixRuleSet, Http11Filter, DomTreeSurgicalFilter, TextScoringEngine, ImagePhashChannel, PixelHeuristicsEngine, CanonicalMediaDecoder (E2E 2.48x, Text 64KB 14x, MIH build 12.8x)",
+    "Round 2: BloomFilter zero-alloc Span + trailing-dot normalization; Http11 6+ helpers 100.02 B/op -> 0 B/op; SniExtractor IP-literal fast-path; PixelHeuristicsEngine mid-luma Hue gate; TextScoringEngine wh0r3/p0rn0/@$$/Hebrew Gershayim + O(1) Hebrew fast-path + conditional FoldMixedScriptHomoglyphsInPlace skip",
+    "Round 3: PacketOps.AddSegmentWords 16-byte unrolled managed RFC 1071 checksum (1400B NAT 105.5 us -> 7.5 us, 14.06x faster, 0 B/op, zero unsafe); TextScoringEngine.FoldMixedScriptHomoglyphsInPlace O(1) inline char classifier (Cyrillic 16KB 4.57 -> 21.09 MB/s, 4.62x faster, 0 B/op)",
+    "Round 4: 1,054 brand-new adversarial & perf tests passed 100% on first run (0.0000 B/op across all hot paths; 0 remaining improvement proposals)"
+  ]
+}

@@ -29,10 +29,13 @@ using Microsoft.Win32.SafeHandles;
 /// </remarks>
 internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
 {
-    /// <summary>Compact 4-bit Count-Min Sketch (W-TinyLFU) to filter one-hit-wonder L2/L3 Allow writes off SSD.</summary>
+    /// <summary>
+    /// Thread-safe, lock-free 4-bit Count-Min Sketch (W-TinyLFU) using atomic 32-bit CAS words
+    /// (8 nibbles per int) to eliminate data races during concurrent increments and halving resets.
+    /// </summary>
     private sealed class TinyLfuSketch
     {
-        private readonly byte[] _counters = new byte[Constants.TinyLfuSketchWidth];
+        private readonly int[] _words = new int[Math.Max(1, Constants.TinyLfuSketchWidth / 4)];
         private readonly int _mask = Constants.TinyLfuSketchWidth - 1;
         private int _sampleCount;
 
@@ -40,9 +43,18 @@ internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
         {
             if (Interlocked.Increment(ref _sampleCount) >= Constants.TinyLfuResetInterval)
             {
-                Interlocked.Exchange(ref _sampleCount, 0);
-                for (int i = 0; i < _counters.Length; i++)
-                    _counters[i] = (byte)((_counters[i] >> 1) & 0x77);
+                if (Interlocked.Exchange(ref _sampleCount, 0) >= Constants.TinyLfuResetInterval)
+                {
+                    for (int i = 0; i < _words.Length; i++)
+                    {
+                        int oldWord, newWord;
+                        do
+                        {
+                            oldWord = Volatile.Read(ref _words[i]);
+                            newWord = (int)(((uint)oldWord >> 1) & 0x77777777U);
+                        } while (Interlocked.CompareExchange(ref _words[i], newWord, oldWord) != oldWord);
+                    }
+                }
             }
 
             int i1 = (int)(Mix64(key) & (ulong)_mask);
@@ -55,16 +67,22 @@ internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
 
         private int IncrementNibble(int idx, bool low)
         {
-            byte val = _counters[idx];
-            int nibble = low ? (val & 0x0F) : ((val >> 4) & 0x0F);
-            if (nibble < 15)
+            int wordIdx = idx >> 2;
+            int shift = ((idx & 3) << 3) + (low ? 0 : 4);
+            uint nibbleMask = 0xFU << shift;
+
+            while (true)
             {
-                nibble++;
-                _counters[idx] = low
-                    ? (byte)((val & 0xF0) | nibble)
-                    : (byte)((val & 0x0F) | (nibble << 4));
+                int oldWord = Volatile.Read(ref _words[wordIdx]);
+                int nibble = (int)(((uint)oldWord >> shift) & 0xFU);
+                if (nibble >= 15)
+                    return 15;
+
+                int nextNibble = nibble + 1;
+                int newWord = (int)(((uint)oldWord & ~nibbleMask) | ((uint)nextNibble << shift));
+                if (Interlocked.CompareExchange(ref _words[wordIdx], newWord, oldWord) == oldWord)
+                    return nextNibble;
             }
-            return nibble;
         }
     }
 
@@ -884,6 +902,7 @@ internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
 
                 int targetSlot = -1;
                 int firstFreeOrStaleSlot = -1;
+                ulong? staleSlotComposite = null;
                 byte clockHand = workSpan[6];
                 int activeCount = 0;
                 ulong? evictedComposite = null;
@@ -894,14 +913,20 @@ internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
                     if (!CachedVerdictEntry.TryRead(workSpan.Slice(slotOff, Constants.VerdictSlotSizeBytes), out var existing))
                     {
                         if (firstFreeOrStaleSlot < 0)
+                        {
                             firstFreeOrStaleSlot = s;
+                            staleSlotComposite = null;
+                        }
                         continue;
                     }
 
                     if (!existing.IsLive(epoch, now))
                     {
                         if (firstFreeOrStaleSlot < 0)
+                        {
                             firstFreeOrStaleSlot = s;
+                            staleSlotComposite = ComputeCompositeKey(existing.VerdictNamespace, existing.KeyHash64, existing.SecondaryHash64);
+                        }
                         continue;
                     }
 
@@ -921,6 +946,8 @@ internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
                     if (firstFreeOrStaleSlot >= 0)
                     {
                         targetSlot = firstFreeOrStaleSlot;
+                        if (staleSlotComposite.HasValue)
+                            evictedComposite = staleSlotComposite;
                         activeCount = Math.Min(slotCount, activeCount + 1);
                     }
                     else
@@ -1187,7 +1214,7 @@ internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
         finally
         {
             ArrayPool<byte>.Shared.Return(pageBuf);
-            ArrayPool<byte>.Shared.Return(plainBuf);
+            ArrayPool<byte>.Shared.Return(plainBuf, clearArray: true);
         }
     }
 
@@ -1242,7 +1269,7 @@ internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
         finally
         {
             ArrayPool<byte>.Shared.Return(pageBuf);
-            ArrayPool<byte>.Shared.Return(plainBuf);
+            ArrayPool<byte>.Shared.Return(plainBuf, clearArray: true);
         }
     }
 

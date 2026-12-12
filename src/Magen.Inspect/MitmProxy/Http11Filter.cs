@@ -50,13 +50,11 @@ internal readonly record struct HttpFramingResult(
 
 internal static class Http11
 {
-    /// <summary>Index just past the \r\n\r\n terminator, or -1.</summary>
+    /// <summary>Index just past the \r\n\r\n terminator, or -1 (SIMD IndexOf).</summary>
     public static int FindHeaderEnd(ReadOnlySpan<byte> buf)
     {
-        for (var i = 0; i + 4 <= buf.Length; i++)
-            if (buf[i] == 13 && buf[i + 1] == 10 && buf[i + 2] == 13 && buf[i + 3] == 10)
-                return i + 4;
-        return -1;
+        int idx = buf.IndexOf("\r\n\r\n"u8);
+        return idx >= 0 ? idx + 4 : -1;
     }
 
     /// <summary>ASCII case-insensitive containment (headers only, never UTF-8 bodies).</summary>
@@ -150,17 +148,40 @@ internal static class Http11
 
         var hasCl = false;
         var clInvalid = false;
+        var clParsedAny = false;
         long clValue = 0;
         string? clError = null;
 
         var hostCount = 0;
         var syntaxInvalid = false;
         string? syntaxError = null;
+        var isHttp10 = false;
+        var isOptionsRequest = false;
 
+        // Zero-allocation single-pass header line scanner (no lambda closure or delegate allocation).
         var lineIndex = 0;
-        ForEachLine(headers, line =>
+        var pos = 0;
+        while (pos < headers.Length && !syntaxInvalid)
         {
-            if (syntaxInvalid) return;
+            var relLf = headers[pos..].IndexOf((byte)10);
+            int lineEnd;
+            int nextPos;
+            if (relLf < 0)
+            {
+                lineEnd = headers.Length;
+                nextPos = headers.Length;
+            }
+            else
+            {
+                lineEnd = pos + relLf;
+                nextPos = lineEnd + 1;
+                if (lineEnd > pos && headers[lineEnd - 1] == 13)
+                    lineEnd--;
+            }
+
+            var line = headers[pos..lineEnd];
+            pos = nextPos;
+
             var currentIndex = lineIndex++;
             if (currentIndex == 0)
             {
@@ -168,18 +189,32 @@ internal static class Http11
                 {
                     syntaxInvalid = true;
                     syntaxError = "Empty HTTP start-line.";
+                    break;
                 }
-                return;
+                if (isRequest)
+                {
+                    if (line.Length >= 8 && EqualsIgnoreCase(line[^8..], "http/1.0"u8))
+                        isHttp10 = true;
+                    if ((line.Length >= 8 && EqualsIgnoreCase(line[..8], "options "u8)) ||
+                        (line.Length >= 6 && EqualsIgnoreCase(line[..6], "trace "u8)))
+                        isOptionsRequest = true;
+                }
+                else
+                {
+                    if (line.Length >= 8 && EqualsIgnoreCase(line[..8], "http/1.0"u8))
+                        isHttp10 = true;
+                }
+                continue;
             }
 
-            if (line.IsEmpty) return; // final CRLF terminator
+            if (line.IsEmpty) continue; // final CRLF terminator
 
             // RFC 9112 §5.2: Reject obs-fold (lines starting with SP or HTAB).
             if (line[0] == (byte)' ' || line[0] == (byte)'\t')
             {
                 syntaxInvalid = true;
                 syntaxError = "Obsolete line folding (obs-fold) rejected.";
-                return;
+                break;
             }
 
             var colon = line.IndexOf((byte)':');
@@ -187,7 +222,7 @@ internal static class Http11
             {
                 syntaxInvalid = true;
                 syntaxError = "Malformed header line without field-name colon.";
-                return;
+                break;
             }
 
             var rawName = line[..colon];
@@ -196,7 +231,7 @@ internal static class Http11
             {
                 syntaxInvalid = true;
                 syntaxError = "Invalid header field-name or whitespace before colon.";
-                return;
+                break;
             }
 
             var value = TrimOws(line[(colon + 1)..]);
@@ -212,7 +247,13 @@ internal static class Http11
                 {
                     teInvalid = true;
                     teError = "Empty Transfer-Encoding header.";
-                    return;
+                    continue;
+                }
+                if (value[^1] == (byte)',')
+                {
+                    teInvalid = true;
+                    teError = "Trailing comma in Transfer-Encoding header.";
+                    continue;
                 }
 
                 var remaining = value;
@@ -235,7 +276,7 @@ internal static class Http11
                     {
                         teInvalid = true;
                         teError = "Empty token in Transfer-Encoding header.";
-                        return;
+                        break;
                     }
 
                     if (EqualsIgnoreCase(token, "chunked"u8))
@@ -250,7 +291,7 @@ internal static class Http11
                         // (prevents TE.TE smuggling and stacked Transfer-Encoding: gzip, chunked bypasses).
                         teInvalid = true;
                         teError = "Unsupported Transfer-Encoding token.";
-                        return;
+                        break;
                     }
                 }
             }
@@ -261,7 +302,7 @@ internal static class Http11
                 {
                     clInvalid = true;
                     clError = "Empty Content-Length header.";
-                    return;
+                    continue;
                 }
 
                 // Parse comma-separated Content-Length values if present (RFC 9110 §8.6),
@@ -282,19 +323,38 @@ internal static class Http11
                         remaining = remaining[(comma + 1)..];
                     }
 
-                    if (!TryParseNonNegativeInt64(part, out _))
+                    if (!TryParseNonNegativeInt64(part, out long parsedCl))
                     {
                         clInvalid = true;
                         clError = "Malformed or overflowing Content-Length value.";
-                        return;
+                        break;
                     }
 
+                    if (!clParsedAny)
+                    {
+                        clValue = parsedCl;
+                        clParsedAny = true;
+                    }
+                    else if (clValue != parsedCl)
+                    {
+                        clInvalid = true;
+                        clError = "Invalid or conflicting Content-Length headers (CL.CL smuggling defense).";
+                        break;
+                    }
                 }
             }
-        });
+        }
 
         if (syntaxInvalid)
             return new HttpFramingResult(HttpFramingKind.Invalid, 0, syntaxError);
+
+        // CVE-2026-2833/2835/2836: HTTP/1.0 does not support Transfer-Encoding (reject smuggling downgrade).
+        if (isHttp10 && hasTe)
+            return new HttpFramingResult(HttpFramingKind.Invalid, 0, "Transfer-Encoding forbidden in HTTP/1.0 (CVE-2026-2833).");
+
+        // CVE-2025-54142: OPTIONS requests carrying body framing headers (CL or TE) are rejected to prevent smuggling.
+        if (isRequest && isOptionsRequest && (hasTe || hasCl))
+            return new HttpFramingResult(HttpFramingKind.Invalid, 0, "OPTIONS request with body framing headers rejected (CVE-2025-54142).");
 
         // [R11-P0-02] RFC 9112 §3.2: HTTP/1.1 requests MUST include exactly one Host header (hostCount == 1).
         if (isRequest && hostCount == 0)
@@ -323,12 +383,9 @@ internal static class Http11
 
         if (hasCl)
         {
-            if (clInvalid)
-                return new HttpFramingResult(HttpFramingKind.Invalid, 0, clError);
-
-            if (!TryGetContentLength(headers, out clValue))
+            if (clInvalid || !clParsedAny)
                 return new HttpFramingResult(HttpFramingKind.Invalid, 0,
-                    "Invalid or conflicting Content-Length headers (CL.CL smuggling defense).");
+                    clError ?? "Invalid or conflicting Content-Length headers (CL.CL smuggling defense).");
 
             return new HttpFramingResult(HttpFramingKind.ContentLength, clValue, null);
         }
@@ -381,17 +438,16 @@ internal static class Http11
     /// </summary>
     public static bool IsHtmlResponse(ReadOnlySpan<byte> headers)
     {
-        var found = false;
-        ForEachHeaderField(headers, "content-type"u8, value =>
+        var e = new HeaderFieldEnumerator(headers);
+        while (e.MoveNext())
         {
-            var mediaType = ExtractMediaType(value);
+            if (!EqualsIgnoreCase(e.Name, "content-type"u8)) continue;
+            var mediaType = ExtractMediaType(e.Value);
             if (EqualsIgnoreCase(mediaType, "text/html"u8) ||
                 EqualsIgnoreCase(mediaType, "application/xhtml+xml"u8))
-            {
-                found = true;
-            }
-        });
-        return found;
+                return true;
+        }
+        return false;
     }
 
     /// <summary>
@@ -400,14 +456,15 @@ internal static class Http11
     /// </summary>
     public static bool IsImageResponse(ReadOnlySpan<byte> headers)
     {
-        var found = false;
-        ForEachHeaderField(headers, "content-type"u8, value =>
+        var e = new HeaderFieldEnumerator(headers);
+        while (e.MoveNext())
         {
-            var mediaType = ExtractMediaType(value);
+            if (!EqualsIgnoreCase(e.Name, "content-type"u8)) continue;
+            var mediaType = ExtractMediaType(e.Value);
             if (StartsWithIgnoreCase(mediaType, "image/"u8))
-                found = true;
-        });
-        return found;
+                return true;
+        }
+        return false;
     }
 
     /// <summary>
@@ -418,22 +475,24 @@ internal static class Http11
     {
         bool foundSvg = false;
         bool isRaster = false;
-        ForEachHeaderField(headers, "content-type"u8, value =>
+        var e = new HeaderFieldEnumerator(headers);
+        while (e.MoveNext())
         {
-            var mt = ExtractMediaType(value);
+            if (!EqualsIgnoreCase(e.Name, "content-type"u8)) continue;
+            var mt = ExtractMediaType(e.Value);
             if (EqualsIgnoreCase(mt, "image/svg+xml"u8))
             {
                 foundSvg = true;
-                return;
+                continue;
             }
             if (EqualsIgnoreCase(mt, "image/x-icon"u8) ||
                 EqualsIgnoreCase(mt, "image/vnd.microsoft.icon"u8))
             {
-                return;
+                continue;
             }
             if (StartsWithIgnoreCase(mt, "image/"u8))
                 isRaster = true;
-        });
+        }
 
         isSvg = foundSvg;
         if (!isRaster)
@@ -454,10 +513,11 @@ internal static class Http11
     /// </summary>
     public static bool IsChunked(ReadOnlySpan<byte> headers)
     {
-        var found = false;
-        ForEachHeaderField(headers, "transfer-encoding"u8, value =>
+        var e = new HeaderFieldEnumerator(headers);
+        while (e.MoveNext())
         {
-            var remaining = value;
+            if (!EqualsIgnoreCase(e.Name, "transfer-encoding"u8)) continue;
+            var remaining = e.Value;
             while (!remaining.IsEmpty)
             {
                 var comma = remaining.IndexOf((byte)',');
@@ -474,10 +534,10 @@ internal static class Http11
                 }
 
                 if (EqualsIgnoreCase(token, "chunked"u8))
-                    found = true;
+                    return true;
             }
-        });
-        return found;
+        }
+        return false;
     }
 
     /// <summary>
@@ -490,48 +550,39 @@ internal static class Http11
         var invalid = false;
         long parsedValue = 0;
 
-        ForEachHeaderField(headers, "content-length"u8, value =>
+        // Zero-allocation header scan (no closure or delegate allocation).
+        var pos = 0;
+        var lineIndex = 0;
+        while (pos < headers.Length && !invalid)
         {
-            if (invalid) return;
-            var remaining = TrimOws(value);
-            if (remaining.IsEmpty)
-            {
-                invalid = true;
-                return;
-            }
+            var relLf = headers[pos..].IndexOf((byte)10);
+            int lineEnd;
+            int nextPos;
+            if (relLf < 0) { lineEnd = headers.Length; nextPos = headers.Length; }
+            else { lineEnd = pos + relLf; nextPos = lineEnd + 1; if (lineEnd > pos && headers[lineEnd - 1] == 13) lineEnd--; }
+            var line = headers[pos..lineEnd];
+            pos = nextPos;
+            if (lineIndex++ == 0 || line.IsEmpty || line[0] == (byte)' ' || line[0] == (byte)'\t') continue;
+            var colon = line.IndexOf((byte)':');
+            if (colon <= 0) continue;
+            if (!EqualsIgnoreCase(line[..colon], "content-length"u8)) continue;
+
+            var remaining = TrimOws(line[(colon + 1)..]);
+            if (remaining.IsEmpty) { invalid = true; break; }
 
             while (!remaining.IsEmpty)
             {
                 var comma = remaining.IndexOf((byte)',');
                 ReadOnlySpan<byte> part;
-                if (comma < 0)
-                {
-                    part = TrimOws(remaining);
-                    remaining = ReadOnlySpan<byte>.Empty;
-                }
-                else
-                {
-                    part = TrimOws(remaining[..comma]);
-                    remaining = remaining[(comma + 1)..];
-                }
+                if (comma < 0) { part = TrimOws(remaining); remaining = ReadOnlySpan<byte>.Empty; }
+                else { part = TrimOws(remaining[..comma]); remaining = remaining[(comma + 1)..]; }
 
-                if (!TryParseNonNegativeInt64(part, out var val))
-                {
-                    invalid = true;
-                    return;
-                }
-
-                if (found && val != parsedValue)
-                {
-                    // Conflicting Content-Length headers -> smuggling defense (fail-closed).
-                    invalid = true;
-                    return;
-                }
-
+                if (!TryParseNonNegativeInt64(part, out var val)) { invalid = true; break; }
+                if (found && val != parsedValue) { invalid = true; break; }
                 parsedValue = val;
                 found = true;
             }
-        });
+        }
 
         if (found && !invalid)
         {
@@ -711,24 +762,107 @@ internal static class Http11
         return statusCode is (>= 100 and < 200) or 204 or 304;
     }
 
-    /// <summary>True when request asks for WebSocket / protocol Upgrade (BUG-03).</summary>
+    private ref struct HeaderFieldEnumerator
+    {
+        private readonly ReadOnlySpan<byte> _head;
+        private int _pos;
+        private int _lineIndex;
+
+        public ReadOnlySpan<byte> Name { get; private set; }
+        public ReadOnlySpan<byte> Value { get; private set; }
+
+        public HeaderFieldEnumerator(ReadOnlySpan<byte> head)
+        {
+            _head = head;
+            _pos = 0;
+            _lineIndex = 0;
+            Name = default;
+            Value = default;
+        }
+
+        public bool MoveNext()
+        {
+            while (_pos < _head.Length)
+            {
+                var relLf = _head[_pos..].IndexOf((byte)10);
+                int lineEnd;
+                int nextPos;
+                if (relLf < 0)
+                {
+                    lineEnd = _head.Length;
+                    nextPos = _head.Length;
+                }
+                else
+                {
+                    lineEnd = _pos + relLf;
+                    nextPos = lineEnd + 1;
+                    if (lineEnd > _pos && _head[lineEnd - 1] == 13)
+                        lineEnd--;
+                }
+
+                var line = _head[_pos..lineEnd];
+                _pos = nextPos;
+                int cur = _lineIndex++;
+                if (cur == 0 || line.IsEmpty)
+                    continue;
+
+                var colon = line.IndexOf((byte)':');
+                if (colon > 0)
+                {
+                    Name = line[..colon];
+                    Value = TrimOws(line[(colon + 1)..]);
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    private static bool ContainsTokenIgnoreCase(ReadOnlySpan<byte> commaSeparated, ReadOnlySpan<byte> expectedToken)
+    {
+        var rem = commaSeparated;
+        while (!rem.IsEmpty)
+        {
+            var comma = rem.IndexOf((byte)',');
+            ReadOnlySpan<byte> tok;
+            if (comma < 0)
+            {
+                tok = TrimOws(rem);
+                rem = ReadOnlySpan<byte>.Empty;
+            }
+            else
+            {
+                tok = TrimOws(rem[..comma]);
+                rem = rem[(comma + 1)..];
+            }
+            if (EqualsIgnoreCase(tok, expectedToken))
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>True when request asks for WebSocket protocol Upgrade (RFC 6455, BUG-03).</summary>
     public static bool IsWebSocketUpgradeRequest(ReadOnlySpan<byte> headPart)
     {
-        bool hasUpgradeHeader = false;
+        bool hasWebSocketUpgrade = false;
         bool hasConnectionUpgrade = false;
-        ForEachLine(headPart, line =>
+        var e = new HeaderFieldEnumerator(headPart);
+        while (e.MoveNext())
         {
-            var clean = TrimCrLf(line);
-            if (LineIs(clean, "upgrade:"u8))
-                hasUpgradeHeader = true;
-            else if (LineIs(clean, "connection:"u8))
+            if (EqualsIgnoreCase(e.Name, "upgrade"u8))
             {
-                var val = Encoding.ASCII.GetString(clean);
-                if (val.Contains("upgrade", StringComparison.OrdinalIgnoreCase))
+                if (!e.Value.IsEmpty)
+                    hasWebSocketUpgrade = true;
+            }
+            else if (EqualsIgnoreCase(e.Name, "connection"u8))
+            {
+                if (ContainsTokenIgnoreCase(e.Value, "upgrade"u8))
                     hasConnectionUpgrade = true;
             }
-        });
-        return hasUpgradeHeader && hasConnectionUpgrade;
+            if (hasWebSocketUpgrade && hasConnectionUpgrade)
+                return true;
+        }
+        return false;
     }
 
     /// <summary>
@@ -738,14 +872,15 @@ internal static class Http11
     /// </summary>
     public static bool IsSseResponse(ReadOnlySpan<byte> headPart)
     {
-        bool sse = false;
-        ForEachHeaderField(headPart, "content-type"u8, value =>
+        var e = new HeaderFieldEnumerator(headPart);
+        while (e.MoveNext())
         {
-            var mediaType = ExtractMediaType(value);
+            if (!EqualsIgnoreCase(e.Name, "content-type"u8)) continue;
+            var mediaType = ExtractMediaType(e.Value);
             if (EqualsIgnoreCase(mediaType, "text/event-stream"u8))
-                sse = true;
-        });
-        return sse;
+                return true;
+        }
+        return false;
     }
 
     /// <summary>
@@ -754,25 +889,28 @@ internal static class Http11
     /// </summary>
     public static bool IsVideoResponse(ReadOnlySpan<byte> headPart)
     {
-        bool video = false;
-        ForEachHeaderField(headPart, "content-type"u8, value =>
+        var e = new HeaderFieldEnumerator(headPart);
+        while (e.MoveNext())
         {
-            var mediaType = ExtractMediaType(value);
+            if (!EqualsIgnoreCase(e.Name, "content-type"u8)) continue;
+            var mediaType = ExtractMediaType(e.Value);
             if (StartsWithIgnoreCase(mediaType, "video/"u8) ||
                 EqualsIgnoreCase(mediaType, "application/vnd.apple.mpegurl"u8) ||
                 EqualsIgnoreCase(mediaType, "application/x-mpegurl"u8) ||
                 EqualsIgnoreCase(mediaType, "application/dash+xml"u8))
-            {
-                video = true;
-            }
-        });
-        return video;
+                return true;
+        }
+        return false;
     }
 
-    /// <summary>Extracts Content-Encoding header value (gzip, deflate, br) if present (BUG-02).</summary>
+    /// <summary>
+    /// Extracts Content-Encoding header value(s) (gzip, deflate, br) per RFC 9110 §5.3 (BUG-02 + Magen 3.3).
+    /// Accumulates multiple Content-Encoding headers so a trailing "Content-Encoding: identity"
+    /// header can NEVER mask an earlier "Content-Encoding: gzip" header.
+    /// </summary>
     public static bool TryGetContentEncoding(ReadOnlySpan<byte> headPart, out string encoding)
     {
-        string? found = null;
+        List<string>? encodings = null;
         ForEachLine(headPart, line =>
         {
             var clean = TrimCrLf(line);
@@ -780,12 +918,24 @@ internal static class Http11
             {
                 var colon = clean.IndexOf((byte)':');
                 if (colon >= 0 && colon + 1 < clean.Length)
-                    found = Encoding.ASCII.GetString(clean[(colon + 1)..]).Trim().ToLowerInvariant();
+                {
+                    string rawVal = Encoding.ASCII.GetString(clean[(colon + 1)..]);
+                    string[] parts = rawVal.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                    for (int i = 0; i < parts.Length; i++)
+                    {
+                        string tok = parts[i].ToLowerInvariant();
+                        if (tok.Length > 0 && tok != "identity")
+                        {
+                            encodings ??= new List<string>(2);
+                            encodings.Add(tok);
+                        }
+                    }
+                }
             }
         });
-        if (!string.IsNullOrEmpty(found) && found != "identity")
+        if (encodings is { Count: > 0 })
         {
-            encoding = found;
+            encoding = encodings.Count == 1 ? encodings[0] : string.Join(", ", encodings);
             return true;
         }
         encoding = string.Empty;
@@ -795,18 +945,13 @@ internal static class Http11
     /// <summary>True when headers request Connection: close.</summary>
     public static bool HasConnectionClose(ReadOnlySpan<byte> headPart)
     {
-        bool close = false;
-        ForEachLine(headPart, line =>
+        var e = new HeaderFieldEnumerator(headPart);
+        while (e.MoveNext())
         {
-            var clean = TrimCrLf(line);
-            if (LineIs(clean, "connection:"u8))
-            {
-                var val = Encoding.ASCII.GetString(clean);
-                if (val.Contains("close", StringComparison.OrdinalIgnoreCase))
-                    close = true;
-            }
-        });
-        return close;
+            if (EqualsIgnoreCase(e.Name, "connection"u8) && ContainsTokenIgnoreCase(e.Value, "close"u8))
+                return true;
+        }
+        return false;
     }
 
     /// <summary>
@@ -1084,11 +1229,25 @@ internal static class Http11
             return SniffedMediaKind.Video;
         }
 
+        // fMP4 / fragmented ISO BMFF segments (styp / sidx / moof / moov boxes)
+        if (payload.Length >= 8)
+        {
+            var boxType = payload.Slice(4, 4);
+            if (boxType.SequenceEqual("styp"u8) || boxType.SequenceEqual("sidx"u8) ||
+                boxType.SequenceEqual("moof"u8) || boxType.SequenceEqual("moov"u8))
+                return SniffedMediaKind.Video;
+        }
+
+        // MPEG-TS (188-byte packets starting with 0x47 sync byte) and M2TS (192-byte packets with 0x47 at +4)
+        if ((payload.Length >= 189 && payload[0] == 0x47 && payload[188] == 0x47) ||
+            (payload.Length >= 197 && payload[4] == 0x47 && payload[196] == 0x47))
+            return SniffedMediaKind.Video;
+
         // WebM / Matroska EBML header: 1A 45 DF A3
         if (payload[0] == 0x1A && payload[1] == 0x45 && payload[2] == 0xDF && payload[3] == 0xA3)
             return SniffedMediaKind.Video;
 
-        // SVG: skip leading UTF-8 BOM / ASCII whitespace, look for <svg or <?xml ... <svg
+        // Text-based manifests (HLS #EXTM3U, DASH <MPD) and SVG: skip leading UTF-8 BOM / ASCII whitespace
         var trimmed = payload;
         if (trimmed.Length >= 3 && trimmed[0] == 0xEF && trimmed[1] == 0xBB && trimmed[2] == 0xBF)
             trimmed = trimmed[3..];
@@ -1096,11 +1255,21 @@ internal static class Http11
         while (ws < trimmed.Length && (trimmed[ws] == (byte)' ' || trimmed[ws] == (byte)'\t' || trimmed[ws] == 13 || trimmed[ws] == 10))
             ws++;
         trimmed = trimmed[ws..];
+        // HLS playlist (#EXTM3U)
+        if (StartsWithIgnoreCase(trimmed, "#EXTM3U"u8))
+            return SniffedMediaKind.Video;
+
+        // DASH manifest (<MPD ...)
+        if (StartsWithIgnoreCase(trimmed, "<MPD"u8))
+            return SniffedMediaKind.Video;
+
         if (StartsWithIgnoreCase(trimmed, "<svg"u8))
             return SniffedMediaKind.Svg;
         if (StartsWithIgnoreCase(trimmed, "<?xml"u8))
         {
             var probeWindow = trimmed[..Math.Min(trimmed.Length, 512)];
+            if (ContainsIgnoreCase(probeWindow, "<MPD"u8))
+                return SniffedMediaKind.Video;
             if (ContainsIgnoreCase(probeWindow, "<svg"u8))
                 return SniffedMediaKind.Svg;
         }
@@ -1223,13 +1392,57 @@ internal static class Http11
         targetPort = uri.Port is > 0 and <= 65535 ? uri.Port : 80;
         var originTarget = string.IsNullOrEmpty(uri.PathAndQuery) ? "/" : uri.PathAndQuery;
 
-        using var ms = new MemoryStream(reqHead.Length);
+        string canonicalHostHeader = targetPort == 80 ? targetHost : $"{targetHost}:{targetPort}";
+        byte[] hostHeaderBytes = Encoding.ASCII.GetBytes($"Host: {canonicalHostHeader}\r\n");
+
+        using var ms = new MemoryStream(reqHead.Length + hostHeaderBytes.Length);
         ms.Write(firstLine[..sp1]);
         ms.Write(" "u8);
         ms.Write(Encoding.ASCII.GetBytes(originTarget));
         ms.Write(rest[sp2..]); // " HTTP/1.1"
         ms.Write("\r\n"u8);
-        ms.Write(reqHead[(eol + 1)..]);
+
+        // RFC 9112 §3.2.2: Rewrite/normalize Host header to match the absolute-form authority
+        // so proxy Host-header spoofing / desync is impossible.
+        ReadOnlySpan<byte> remainingHeaders = reqHead[(eol + 1)..];
+        bool replacedHost = false;
+        while (!remainingHeaders.IsEmpty)
+        {
+            int nextLf = remainingHeaders.IndexOf((byte)'\n');
+            ReadOnlySpan<byte> line = nextLf >= 0 ? remainingHeaders[..(nextLf + 1)] : remainingHeaders;
+            ReadOnlySpan<byte> trimmed = TrimCrLf(line);
+            if (trimmed.IsEmpty)
+            {
+                if (!replacedHost)
+                {
+                    ms.Write(hostHeaderBytes);
+                    replacedHost = true;
+                }
+                ms.Write(line);
+                if (nextLf < 0) break;
+                remainingHeaders = remainingHeaders[(nextLf + 1)..];
+                if (!remainingHeaders.IsEmpty)
+                    ms.Write(remainingHeaders);
+                break;
+            }
+
+            int colon = trimmed.IndexOf((byte)':');
+            if (colon > 0 && EqualsIgnoreCase(trimmed[..colon], "host"u8))
+            {
+                if (!replacedHost)
+                {
+                    ms.Write(hostHeaderBytes);
+                    replacedHost = true;
+                }
+            }
+            else
+            {
+                ms.Write(line);
+            }
+
+            if (nextLf < 0) break;
+            remainingHeaders = remainingHeaders[(nextLf + 1)..];
+        }
         rewrittenHead = ms.ToArray();
         return true;
     }
@@ -1241,23 +1454,24 @@ internal static class Http11
             requestTarget.Contains("/dns-query", StringComparison.OrdinalIgnoreCase))
             return true;
 
-        bool isDoh = false;
-        ForEachHeaderField(reqHead, "content-type"u8, val =>
+        var e = new HeaderFieldEnumerator(reqHead);
+        while (e.MoveNext())
         {
-            var mt = ExtractMediaType(val);
-            if (EqualsIgnoreCase(mt, "application/dns-message"u8) ||
-                EqualsIgnoreCase(mt, "application/dns-json"u8))
-                isDoh = true;
-        });
-        if (isDoh) return true;
-
-        ForEachHeaderField(reqHead, "accept"u8, val =>
-        {
-            if (ContainsIgnoreCase(val, "application/dns-message"u8) ||
-                ContainsIgnoreCase(val, "application/dns-json"u8))
-                isDoh = true;
-        });
-        return isDoh;
+            if (EqualsIgnoreCase(e.Name, "content-type"u8))
+            {
+                var mt = ExtractMediaType(e.Value);
+                if (EqualsIgnoreCase(mt, "application/dns-message"u8) ||
+                    EqualsIgnoreCase(mt, "application/dns-json"u8))
+                    return true;
+            }
+            else if (EqualsIgnoreCase(e.Name, "accept"u8))
+            {
+                if (ContainsIgnoreCase(e.Value, "application/dns-message"u8) ||
+                    ContainsIgnoreCase(e.Value, "application/dns-json"u8))
+                    return true;
+            }
+        }
+        return false;
     }
 
     /// <summary>True when response has missing or generic octet-stream/text-plain Content-Type eligible for magic-byte sniffing.</summary>
@@ -1493,6 +1707,7 @@ internal sealed class HtmlBodyInspector
     private readonly bool _headless;
     private readonly Decoder _utf8Decoder = Encoding.UTF8.GetDecoder();
     private string _carry = string.Empty;
+    private int _carryScannedLen;
     private readonly HashSet<int> _seenPatterns = new();
     private long _bytesSeen;
     private int _hits;
@@ -1525,36 +1740,31 @@ internal sealed class HtmlBodyInspector
 
         _bytesSeen += utf8Chunk.Length;
 
-        // Stateful UTF-8 decode: preserves multi-byte Hebrew sequences split across TCP/chunk boundaries.
-        var maxChars = _utf8Decoder.GetCharCount(utf8Chunk, flush: false);
-        string text;
-        if (maxChars > 0)
+        // Stateful UTF-8 decode: ALWAYS call GetChars so partial multi-byte lead bytes are buffered inside _utf8Decoder.
+        var maxChars = Encoding.UTF8.GetMaxCharCount(utf8Chunk.Length);
+        string? rewrittenText = null;
+        var chars = ArrayPool<char>.Shared.Rent(Math.Max(maxChars, 1));
+        try
         {
-            var chars = ArrayPool<char>.Shared.Rent(maxChars);
-            try
+            var written = _utf8Decoder.GetChars(utf8Chunk, chars, flush: false);
+            if (written > 0)
             {
-                var written = _utf8Decoder.GetChars(utf8Chunk, chars, flush: false);
-                text = written > 0 ? new string(chars, 0, written) : string.Empty;
-            }
-            finally
-            {
-                ArrayPool<char>.Shared.Return(chars);
+                _hits += _scoring.CountFlaggedWordsStreaming(
+                    chars.AsSpan(0, written), ref _carry, _seenPatterns, isFinal: false, ref _carryScannedLen);
+                if (_rewriter.HasTargets)
+                    rewrittenText = _rewriter.ProcessChunk(new string(chars, 0, written));
             }
         }
-        else
+        finally
         {
-            text = string.Empty;
+            ArrayPool<char>.Shared.Return(chars);
         }
-
-        // BUG-10 fix: pass persistent _seenPatterns so repeated words across TCP chunks are counted once.
-        if (text.Length > 0)
-            _hits += _scoring.CountFlaggedWordsStreaming(text, ref _carry, _seenPatterns);
 
         // MITM-16: Never call EvaluateVerdict(isFinal: true) mid-stream when a multi-byte UTF-8 sequence splits across chunks.
         EvaluateVerdict(isFinal: false);
 
         if (_rewriter.HasTargets && !Tripped)
-            return text.Length > 0 ? Encoding.UTF8.GetBytes(_rewriter.ProcessChunk(text)) : Array.Empty<byte>();
+            return !string.IsNullOrEmpty(rewrittenText) ? Encoding.UTF8.GetBytes(rewrittenText) : Array.Empty<byte>();
 
         return utf8Chunk.ToArray();
     }
@@ -1564,6 +1774,7 @@ internal sealed class HtmlBodyInspector
     {
         var maxChars = _utf8Decoder.GetCharCount(ReadOnlySpan<byte>.Empty, flush: true);
         var tailText = string.Empty;
+        bool scoredTail = false;
         if (maxChars > 0)
         {
             var chars = ArrayPool<char>.Shared.Rent(maxChars);
@@ -1572,18 +1783,27 @@ internal sealed class HtmlBodyInspector
                 var written = _utf8Decoder.GetChars(ReadOnlySpan<byte>.Empty, chars, flush: true);
                 if (written > 0)
                 {
-                    tailText = new string(chars, 0, written);
-                    _hits += _scoring.CountFlaggedWordsStreaming(tailText, ref _carry, _seenPatterns);
+                    _hits += _scoring.CountFlaggedWordsStreaming(
+                        chars.AsSpan(0, written), ref _carry, _seenPatterns, isFinal: true, ref _carryScannedLen);
+                    scoredTail = true;
+                    if (_rewriter.HasTargets)
+                        tailText = new string(chars, 0, written);
                 }
             }
             finally
             {
                 ArrayPool<char>.Shared.Return(chars);
             }
-            EvaluateVerdict(isFinal: true);
         }
 
-        if (maxChars == 0 && !Tripped) EvaluateVerdict(isFinal: true);
+        // Unconditionally flush any deferred trailing word in _carry at EOF even when maxChars == 0.
+        if (!scoredTail && _carry.Length > 0)
+        {
+            _hits += _scoring.CountFlaggedWordsStreaming(
+                ReadOnlySpan<char>.Empty, ref _carry, _seenPatterns, isFinal: true, ref _carryScannedLen);
+        }
+
+        if (!Tripped) EvaluateVerdict(isFinal: true);
 
         if (_rewriter.HasTargets && !Tripped)
         {

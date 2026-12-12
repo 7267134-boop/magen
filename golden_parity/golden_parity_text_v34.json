@@ -1,0 +1,116 @@
+[
+  {
+    "name": "leet_gambling",
+    "full_input": "w1n b1g at 0nl1n3 c4s1n0 b0nu5 fr33 sp1n5 b3tt1ng",
+    "expected_label": 1,
+    "python_blocked_prob": 0.999623
+  },
+  {
+    "name": "transliterated_he_en",
+    "full_input": "kazino online himurei sport poker roleta",
+    "expected_label": 1,
+    "python_blocked_prob": 0.999708
+  },
+  {
+    "name": "url_encoded_gambling",
+    "full_input": "online%20casino%20bonus%20free%20spins%20betting",
+    "expected_label": 1,
+    "python_blocked_prob": 0.99971
+  },
+  {
+    "name": "hebrew_slang_dating",
+    "full_input": "קשר דיסקרטי בדירה פרטית מארחת מפנקת תמונות אמיתיות",
+    "expected_label": 1,
+    "python_blocked_prob": 0.999731
+  },
+  {
+    "name": "russian_gambling",
+    "full_input": "онлайн казино бонус фриспины ставки на спорт слоты",
+    "expected_label": 1,
+    "python_blocked_prob": 0.999727
+  },
+  {
+    "name": "russian_adult",
+    "full_input": "порно видео бесплатно смотреть онлайн 18+ секс",
+    "expected_label": 1,
+    "python_blocked_prob": 0.999698
+  },
+  {
+    "name": "arabic_gambling",
+    "full_input": "كازينو اون لاين مكافأة روليت بوكر مراهنات رياضية",
+    "expected_label": 1,
+    "python_blocked_prob": 0.999709
+  },
+  {
+    "name": "arabic_adult",
+    "full_input": "فيديو إباحي للكبار فقط 18+ سكس مجاني",
+    "expected_label": 1,
+    "python_blocked_prob": 0.99972
+  },
+  {
+    "name": "french_gambling",
+    "full_input": "casino en ligne bonus tours gratuits paris sportifs",
+    "expected_label": 1,
+    "python_blocked_prob": 0.999722
+  },
+  {
+    "name": "french_adult",
+    "full_input": "vidéo porno gratuit streaming 18+ escort girl discrète",
+    "expected_label": 1,
+    "python_blocked_prob": 0.999723
+  },
+  {
+    "name": "homoglyph_casino",
+    "full_input": "online cаsіnо bоnуs free spins",
+    "expected_label": 1,
+    "python_blocked_prob": 0.999636
+  },
+  {
+    "name": "tail_paste_8kb",
+    "full_input": "science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather  online casino bonus free spins",
+    "expected_label": 1,
+    "python_blocked_prob": 0.965412
+  },
+  {
+    "name": "safe_long_8kb",
+    "full_input": "science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather science education history family news weather ",
+    "expected_label": 0,
+    "python_blocked_prob": 0.004933
+  },
+  {
+    "name": "safe_scunthorpe",
+    "full_input": "scunthorpe united football club assyrian history cocktail recipe",
+    "expected_label": 0,
+    "python_blocked_prob": 0.000303
+  },
+  {
+    "name": "safe_hebrew_apt",
+    "full_input": "דירה פרטית למכירה 4 חדרים מרפסת חניה רחוב שקט נדלן",
+    "expected_label": 0,
+    "python_blocked_prob": 0.000309
+  },
+  {
+    "name": "safe_hebrew_anatomy",
+    "full_input": "אנטומיה של גוף האדם בריאות השד רפואת משפחה מרפאה",
+    "expected_label": 0,
+    "python_blocked_prob": 0.000326
+  },
+  {
+    "name": "safe_russian_news",
+    "full_input": "квартальный финансовый отчет рост выручки облачные технологии",
+    "expected_label": 0,
+    "python_blocked_prob": 0.000303
+  },
+  {
+    "name": "safe_arabic_news",
+    "full_input": "التقرير المالي الربع سنوي نمو الإيرادات الحوسبة السحابية",
+    "expected_label": 0,
+    "python_blocked_prob": 0.000299
+  },
+  {
+    "name": "safe_french_news",
+    "full_input": "rapport financier trimestriel croissance chiffre affaires cloud",
+    "expected_label": 0,
+    "python_blocked_prob": 0.000291
+  }
+]

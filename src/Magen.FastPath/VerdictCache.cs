@@ -75,6 +75,31 @@ internal sealed class VerdictCache : IDisposable
         }
     }
 
+    /// <summary>Zero-allocation directive lookup for FastPath domain/URL checks.</summary>
+    public bool TryGetDirective(bool isHeadless, string host, string contentHash,
+                                uint epoch, out ActionDirective directive)
+    {
+        var key = new VerdictKey(epoch, isHeadless, NormalizeHost(host), contentHash ?? string.Empty);
+        var now = _utcNow();
+
+        _rwLock.EnterReadLock();
+        try
+        {
+            if (_map.TryGetValue(key, out var e) && e.ExpiresAt > now)
+            {
+                directive = e.Verdict.Directive;
+                return true;
+            }
+        }
+        finally
+        {
+            _rwLock.ExitReadLock();
+        }
+
+        directive = default;
+        return false;
+    }
+
     /// <summary>Hit ⇒ returns a copy with Source=CacheHit and the CURRENT RequestId ⟲.</summary>
     public UnifiedVerdict? TryGet(bool isHeadless, string host, string contentHash,
                                   uint epoch, Guid currentRequestId)
@@ -267,5 +292,27 @@ internal sealed class VerdictCache : IDisposable
     public void Dispose() => _rwLock.Dispose();
 
     private static string NormalizeHost(string host)
-        => string.IsNullOrWhiteSpace(host) ? string.Empty : host.Trim().TrimEnd('.').ToLowerInvariant();
+    {
+        if (string.IsNullOrEmpty(host))
+            return string.Empty;
+
+        int len = host.Length;
+        if (host[0] > ' ' && host[len - 1] > ' ' && host[len - 1] != '.')
+        {
+            bool fastClean = true;
+            for (int i = 0; i < len; i++)
+            {
+                char ch = host[i];
+                if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '-'))
+                {
+                    fastClean = false;
+                    break;
+                }
+            }
+            if (fastClean)
+                return host;
+        }
+
+        return string.IsNullOrWhiteSpace(host) ? string.Empty : host.Trim().TrimEnd('.').ToLowerInvariant();
+    }
 }

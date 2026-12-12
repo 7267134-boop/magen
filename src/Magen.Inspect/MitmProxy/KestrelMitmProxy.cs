@@ -1768,12 +1768,101 @@ internal sealed class MitmProxyCore : IDisposable
     /// <summary>
     /// BUG-01 fix: Video response inspection via MagenInspectV3Bridge over a bounded 256 KB probe window.
     /// </summary>
-    private static string CanonicalizeVideoSessionKey(string host, string requestUrl)
+    private static bool PrepareVideoKeyframePacket(
+        ReadOnlySpan<byte> span,
+        ref byte[]? activeExtradata,
+        ref ushort activeCodecTag,
+        CancellationToken ct,
+        out byte[]? keyframePacket,
+        out ushort extradataLength)
     {
+        if (VideoStreamExtractor.TryExtractMp4CodecExtradata(span, out var parsedExtradata, out var parsedCodec))
+        {
+            activeExtradata = parsedExtradata;
+            activeCodecTag = parsedCodec;
+        }
+
+        byte[]? extractedFrameBytes = null;
+        using (var extractorResult = new VideoStreamExtractor().ExtractFromSpan(span, ct))
+        {
+            if (!string.IsNullOrEmpty(extractorResult.Metadata.VideoCodec))
+            {
+                activeCodecTag = VideoStreamExtractor.ResolveCodecTag(extractorResult.Metadata.VideoCodec, activeCodecTag);
+            }
+
+            for (int fi = 0; fi < extractorResult.Frames.Count; fi++)
+            {
+                var f = extractorResult.Frames[fi];
+                if (f.RequiresSandboxKeyframeDecode &&
+                    !f.KeyframeMetadataMemory.IsEmpty &&
+                    !f.Descriptor.SourceTag.StartsWith("hls-segment-uri", StringComparison.Ordinal) &&
+                    !f.Descriptor.SourceTag.StartsWith("dash-segment-uri", StringComparison.Ordinal))
+                {
+                    extractedFrameBytes = f.KeyframeMetadataMemory.ToArray();
+                    break;
+                }
+            }
+        }
+
+        ReadOnlySpan<byte> keyframeSource = extractedFrameBytes is not null
+            ? extractedFrameBytes.AsSpan()
+            : span;
+
+        return VideoStreamExtractor.TryExtractCompressedKeyframePacket(
+            keyframeSource,
+            activeExtradata is not null ? activeExtradata.AsSpan() : ReadOnlySpan<byte>.Empty,
+            activeCodecTag,
+            out keyframePacket,
+            out extradataLength);
+    }
+
+    internal static string CanonicalizeVideoSessionKey(string host, string requestUrl)
+    {
+        string normalizedHost = (host ?? string.Empty).Trim().ToLowerInvariant();
         if (string.IsNullOrWhiteSpace(requestUrl))
-            return host ?? string.Empty;
-        int qIdx = requestUrl.IndexOf('?');
-        return qIdx > 0 ? requestUrl.Substring(0, qIdx) : requestUrl;
+            return normalizedHost;
+
+        string target = requestUrl.Trim();
+        string pathAndQuery = target;
+
+        if (Uri.TryCreate(target, UriKind.Absolute, out Uri? absUri))
+        {
+            if (string.IsNullOrEmpty(normalizedHost))
+                normalizedHost = absUri.Authority.ToLowerInvariant();
+            pathAndQuery = absUri.PathAndQuery;
+        }
+
+        int qIdx = pathAndQuery.IndexOf('?');
+        if (qIdx < 0)
+        {
+            return string.IsNullOrEmpty(normalizedHost)
+                ? pathAndQuery
+                : $"{normalizedHost}{pathAndQuery}";
+        }
+
+        string path = pathAndQuery.Substring(0, qIdx);
+        string query = pathAndQuery.Substring(qIdx + 1);
+        int fragIdx = query.IndexOf('#');
+        if (fragIdx >= 0) query = query.Substring(0, fragIdx);
+
+        // Preserve identity query parameters (e.g. id, itag, v, mime) and strip ONLY volatile range/streaming params (range, rn, rbuf)
+        var keptParams = new List<string>();
+        foreach (string part in query.Split('&', StringSplitOptions.RemoveEmptyEntries))
+        {
+            int eqIdx = part.IndexOf('=');
+            string key = eqIdx >= 0 ? part.Substring(0, eqIdx) : part;
+            if (key.Equals("range", StringComparison.OrdinalIgnoreCase) ||
+                key.Equals("rn", StringComparison.OrdinalIgnoreCase) ||
+                key.Equals("rbuf", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+            keptParams.Add(part);
+        }
+
+        keptParams.Sort(StringComparer.OrdinalIgnoreCase);
+        string prefix = string.IsNullOrEmpty(normalizedHost) ? path : $"{normalizedHost}{path}";
+        return keptParams.Count > 0 ? $"{prefix}?{string.Join('&', keptParams)}" : prefix;
     }
 
     private async Task<bool> RelayVideoResponseAsync(
@@ -1833,6 +1922,10 @@ internal sealed class MitmProxyCore : IDisposable
             if (hasCl) remaining -= take;
         }
 
+        ushort activeCodecTag = 1;
+        byte[]? activeExtradata = cachedExtradata;
+        bool isTextManifest = false;
+
         if (cachedState != VideoResourceSessionCache.VideoVerdictState.Clean)
         {
             while (probeWire.Length < maxVideoProbe && (chunked ? !dec!.Done : remaining > 0))
@@ -1845,7 +1938,9 @@ internal sealed class MitmProxyCore : IDisposable
             }
 
             var inspectStream = chunked ? probeDecoded! : probeWire;
-            var span = inspectStream.GetBuffer().AsSpan(0, (int)inspectStream.Length);
+            var probeMem = inspectStream.GetBuffer().AsMemory(0, (int)inspectStream.Length);
+            VideoContainerFormat detectedFormat = VideoStreamExtractor.SniffFormat(probeMem.Span, contentType: null, urlPath: requestUrl);
+            isTextManifest = detectedFormat is VideoContainerFormat.HlsPlaylist or VideoContainerFormat.DashManifest;
 
             // Stage 1: Container & thumbnail scan via MagenInspectV3Bridge
             if (_videoBridgeFactory is not null)
@@ -1853,7 +1948,7 @@ internal sealed class MitmProxyCore : IDisposable
                 try
                 {
                     using var bridge = _videoBridgeFactory();
-                    var report = bridge.ScanBufferedSpan(span, snap?.Intensity, ct);
+                    var report = bridge.ScanBufferedSpan(probeMem.Span, snap?.Intensity, ct);
                     if (report.Decision == VideoScanDecision.Block)
                     {
                         _videoSessionCache.Record(canonicalVideoUrl, VideoResourceSessionCache.VideoVerdictState.Blocked, cachedExtradata);
@@ -1876,85 +1971,90 @@ internal sealed class MitmProxyCore : IDisposable
                 }
             }
 
-            // Stage 2 ([R2-P0-06]): Extract compressed [Extradata + IDR NALU] and send to Magen.AI.Worker Media Foundation decoder!
-            ushort codecTag = 1;
-            byte[]? activeExtradata = cachedExtradata;
-            if (VideoStreamExtractor.TryExtractMp4CodecExtradata(inspectStream.GetBuffer().AsSpan(0, (int)inspectStream.Length), out var parsedExtradata, out var parsedCodec))
+            // Stage 2 ([R2-P0-06]): Extract clean VideoStreamExtractor keyframe + exact codecTag (1=H264, 2=HEVC, 3=VP8, 4=VP9, 5=AV1).
+            // Never forward M3U8/MPD text manifests to the Media Foundation binary video decoder!
+            if (!isTextManifest)
             {
-                activeExtradata = parsedExtradata;
-                codecTag = parsedCodec;
-            }
+                bool hasKeyframePacket = PrepareVideoKeyframePacket(
+                    probeMem.Span,
+                    ref activeExtradata,
+                    ref activeCodecTag,
+                    ct,
+                    out byte[]? keyframePacket,
+                    out ushort extradataLength);
 
-            bool hasKeyframePacket = VideoStreamExtractor.TryExtractCompressedKeyframePacket(
-                inspectStream.GetBuffer().AsSpan(0, (int)inspectStream.Length),
-                activeExtradata is not null ? activeExtradata.AsSpan() : ReadOnlySpan<byte>.Empty,
-                out byte[]? keyframePacket,
-                out ushort extradataLength);
-
-            if (hasKeyframePacket && keyframePacket is not null && _aiChannel is not null)
-            {
-                try
+                if (hasKeyframePacket && keyframePacket is not null && _aiChannel is not null)
                 {
-                    double domainPrior = ResolveDomainReputationPrior(host);
-                    var signalCtx = StageSignalContext.FromSnapshot(snap, domainReputationPrior: domainPrior);
-                    var fusion = PipelinePriorFusion.FuseLogOdds(in signalCtx, snap);
-                    float priorLogOdds = (float)PipelinePriorFusion.Logit(Math.Clamp(fusion.FusedProbability, 0.01, 0.99));
-                    float effectiveThreshold = (float)Math.Clamp(fusion.EffectiveThreshold, 0.05, 0.95);
-
-                    var aiVerdict = await _aiChannel.InferVideoKeyframeAsync(
-                        Guid.NewGuid(),
-                        keyframePacket,
-                        codecTag,
-                        extradataLength,
-                        ct,
-                        priorLogOdds,
-                        effectiveThreshold,
-                        activeIntensityInt).ConfigureAwait(false);
-
-                    if (aiVerdict is { } v && (v.Directive == ActionDirective.BlockConnection || v.ProbabilityScore >= fusion.EffectiveThreshold))
+                    try
                     {
-                        _videoSessionCache.Record(canonicalVideoUrl, VideoResourceSessionCache.VideoVerdictState.Blocked, activeExtradata);
-                        _logger?.LogWarning("Video AI Keyframe BLOCK for {Host} (score={Score:F2}).", host, v.ProbabilityScore);
-                        await SendBlockPageAsync(browser, host, ct).ConfigureAwait(false);
-                        return false;
+                        double domainPrior = ResolveDomainReputationPrior(host);
+                        var signalCtx = StageSignalContext.FromSnapshot(snap, domainReputationPrior: domainPrior);
+                        var fusion = PipelinePriorFusion.FuseLogOdds(in signalCtx, snap);
+                        float priorLogOdds = (float)PipelinePriorFusion.Logit(Math.Clamp(fusion.FusedProbability, 0.01, 0.99));
+                        float effectiveThreshold = (float)Math.Clamp(fusion.EffectiveThreshold, 0.05, 0.95);
+
+                        var aiVerdict = await _aiChannel.InferVideoKeyframeAsync(
+                            Guid.NewGuid(),
+                            keyframePacket,
+                            activeCodecTag,
+                            extradataLength,
+                            ct,
+                            priorLogOdds,
+                            effectiveThreshold,
+                            activeIntensityInt).ConfigureAwait(false);
+
+                        if (aiVerdict is { } v && (v.Directive == ActionDirective.BlockConnection || v.ProbabilityScore >= fusion.EffectiveThreshold))
+                        {
+                            _videoSessionCache.Record(canonicalVideoUrl, VideoResourceSessionCache.VideoVerdictState.Blocked, activeExtradata);
+                            _logger?.LogWarning("Video AI Keyframe BLOCK for {Host} (codecTag={Codec}, score={Score:F2}).", host, activeCodecTag, v.ProbabilityScore);
+                            await SendBlockPageAsync(browser, host, ct).ConfigureAwait(false);
+                            return false;
+                        }
+
+                        if (aiVerdict is not null)
+                        {
+                            _videoSessionCache.Record(canonicalVideoUrl, VideoResourceSessionCache.VideoVerdictState.Clean, activeExtradata);
+                        }
+                        else if (snap?.Ai.DenyBiasOnGrayZone == true || (isHttp206 && requiresHttp206ProbeOrFailClosed))
+                        {
+                            _logger?.LogWarning("Video AI Keyframe worker unavailable for {Host} (HTTP {Status}) — fail-closed.", host, statusCode);
+                            await SendBlockPageAsync(browser, host, ct).ConfigureAwait(false);
+                            return false;
+                        }
                     }
-
-                    if (aiVerdict is not null)
+                    catch (OperationCanceledException) { throw; }
+                    catch (Exception ex)
                     {
-                        _videoSessionCache.Record(canonicalVideoUrl, VideoResourceSessionCache.VideoVerdictState.Clean, activeExtradata);
-                    }
-                    else if (snap?.Ai.DenyBiasOnGrayZone == true || (isHttp206 && requiresHttp206ProbeOrFailClosed))
-                    {
-                        _logger?.LogWarning("Video AI Keyframe worker unavailable for {Host} (HTTP {Status}) — fail-closed.", host, statusCode);
-                        await SendBlockPageAsync(browser, host, ct).ConfigureAwait(false);
-                        return false;
+                        if (snap?.Ai.DenyBiasOnGrayZone == true || (isHttp206 && requiresHttp206ProbeOrFailClosed))
+                        {
+                            _logger?.LogWarning(ex, "Video AI Keyframe inspection errored for {Host} — fail-closed.", host);
+                            await SendBlockPageAsync(browser, host, ct).ConfigureAwait(false);
+                            return false;
+                        }
                     }
                 }
-                catch (OperationCanceledException) { throw; }
-                catch (Exception ex)
+                else if (isHttp206 && rangeStartByte > 0 && requiresHttp206ProbeOrFailClosed)
                 {
-                    if (snap?.Ai.DenyBiasOnGrayZone == true || (isHttp206 && requiresHttp206ProbeOrFailClosed))
-                    {
-                        _logger?.LogWarning(ex, "Video AI Keyframe inspection errored for {Host} — fail-closed.", host);
-                        await SendBlockPageAsync(browser, host, ct).ConfigureAwait(false);
-                        return false;
-                    }
+                    // [R2-P0-06] Close HTTP 206 mid-stream seek / moov-at-end bypass: never release unverified mid-stream range!
+                    _logger?.LogWarning(
+                        "Blocked unverified HTTP 206 mid-stream video seek (rangeStart={Start}) for {Url} (intensity={Int}).",
+                        rangeStartByte, canonicalVideoUrl, activeIntensityInt);
+                    await SendBlockPageAsync(browser, host, ct).ConfigureAwait(false);
+                    return false;
                 }
-            }
-            else if (isHttp206 && rangeStartByte > 0 && requiresHttp206ProbeOrFailClosed)
-            {
-                // [R2-P0-06] Close HTTP 206 mid-stream seek / moov-at-end bypass: never release unverified mid-stream range!
-                _logger?.LogWarning(
-                    "Blocked unverified HTTP 206 mid-stream video seek (rangeStart={Start}) for {Url} (intensity={Int}).",
-                    rangeStartByte, canonicalVideoUrl, activeIntensityInt);
-                await SendBlockPageAsync(browser, host, ct).ConfigureAwait(false);
-                return false;
             }
         }
 
         await WriteWithTimeoutAsync(browser, headCopy, ct).ConfigureAwait(false);
         if (probeWire.Length > 0)
             await WriteWithTimeoutAsync(browser, probeWire.GetBuffer().AsMemory(0, (int)probeWire.Length), ct).ConfigureAwait(false);
+
+        // Periodic Mid-Stream Re-Probe to close Splice Attacks (benign intro spliced with harmful mid-stream content)
+        const long MidStreamReprobeIntervalBytes = 1024L * 1024L;
+        const int MidStreamReprobeWindowBytes = 64 * 1024;
+        bool enableMidStreamReprobe = !isTextManifest && _aiChannel is not null && activeIntensityInt >= 36;
+        long bytesRelayedSinceReprobe = 0;
+        using var reprobeBuf = enableMidStreamReprobe ? new MemoryStream(MidStreamReprobeWindowBytes) : null;
 
         while (chunked ? !dec!.Done : remaining > 0)
         {
@@ -1964,14 +2064,83 @@ internal sealed class MitmProxyCore : IDisposable
             int toWrite = n;
             if (chunked)
             {
-                dec!.Feed(ioBuf.AsSpan(0, n), static _ => { }, out int consumed);
+                dec!.Feed(ioBuf.AsSpan(0, n), slice =>
+                {
+                    if (enableMidStreamReprobe && !slice.IsEmpty)
+                    {
+                        bytesRelayedSinceReprobe += slice.Length;
+                        if (bytesRelayedSinceReprobe >= MidStreamReprobeIntervalBytes && reprobeBuf!.Length < MidStreamReprobeWindowBytes)
+                        {
+                            int cap = (int)Math.Min(slice.Length, MidStreamReprobeWindowBytes - reprobeBuf.Length);
+                            if (cap > 0) reprobeBuf.Write(slice.Slice(0, cap));
+                        }
+                    }
+                }, out int consumed);
                 toWrite = consumed;
                 if (dec.Done && consumed < n) chunkedKeepAlive = false;
             }
-            else if (hasCl)
+            else
             {
-                remaining -= n;
+                if (hasCl) remaining -= n;
+                if (enableMidStreamReprobe && toWrite > 0)
+                {
+                    bytesRelayedSinceReprobe += toWrite;
+                    if (bytesRelayedSinceReprobe >= MidStreamReprobeIntervalBytes && reprobeBuf!.Length < MidStreamReprobeWindowBytes)
+                    {
+                        int cap = (int)Math.Min(toWrite, MidStreamReprobeWindowBytes - reprobeBuf.Length);
+                        if (cap > 0) reprobeBuf.Write(ioBuf, 0, cap);
+                    }
+                }
             }
+
+            if (enableMidStreamReprobe && reprobeBuf!.Length >= 16 * 1024)
+            {
+                ReadOnlySpan<byte> midSpan = reprobeBuf.GetBuffer().AsSpan(0, (int)reprobeBuf.Length);
+                if (VideoStreamExtractor.TryExtractCompressedKeyframePacket(
+                        midSpan,
+                        activeExtradata is not null ? activeExtradata.AsSpan() : ReadOnlySpan<byte>.Empty,
+                        activeCodecTag,
+                        out byte[]? midKeyframePacket,
+                        out ushort midExtraLen) &&
+                    midKeyframePacket is not null)
+                {
+                    try
+                    {
+                        double domainPrior = ResolveDomainReputationPrior(host);
+                        var signalCtx = StageSignalContext.FromSnapshot(snap, domainReputationPrior: domainPrior);
+                        var fusion = PipelinePriorFusion.FuseLogOdds(in signalCtx, snap);
+                        float priorLogOdds = (float)PipelinePriorFusion.Logit(Math.Clamp(fusion.FusedProbability, 0.01, 0.99));
+                        float effectiveThreshold = (float)Math.Clamp(fusion.EffectiveThreshold, 0.05, 0.95);
+
+                        var midVerdict = await _aiChannel!.InferVideoKeyframeAsync(
+                            Guid.NewGuid(),
+                            midKeyframePacket,
+                            activeCodecTag,
+                            midExtraLen,
+                            ct,
+                            priorLogOdds,
+                            effectiveThreshold,
+                            activeIntensityInt).ConfigureAwait(false);
+
+                        if (midVerdict is { } mv && (mv.Directive == ActionDirective.BlockConnection || mv.ProbabilityScore >= fusion.EffectiveThreshold))
+                        {
+                            _videoSessionCache.Record(canonicalVideoUrl, VideoResourceSessionCache.VideoVerdictState.Blocked, activeExtradata);
+                            _logger?.LogWarning("Video Mid-Stream Re-Probe BLOCK (Splice Attack) for {Host} (score={Score:F2}).", host, mv.ProbabilityScore);
+                            await browser.FlushAsync(ct).ConfigureAwait(false);
+                            return false;
+                        }
+                    }
+                    catch (OperationCanceledException) { throw; }
+                    catch (Exception ex)
+                    {
+                        _logger?.LogWarning(ex, "Video Mid-Stream Re-Probe failed for {Host}.", host);
+                    }
+                }
+
+                bytesRelayedSinceReprobe = 0;
+                reprobeBuf.SetLength(0);
+            }
+
             if (toWrite > 0)
                 await WriteWithTimeoutAsync(browser, ioBuf.AsMemory(0, toWrite), ct).ConfigureAwait(false);
         }

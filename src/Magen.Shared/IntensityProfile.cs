@@ -52,10 +52,10 @@ public sealed record IntensityProfile
             Intensity = clamped,
             WasClamped = wasClamped,
 
-            PageBlockThreshold = R3(0.85 + 0.14 * k),
+            PageBlockThreshold = R3(0.85 - 0.14 * k),
             PageAllowThresholdGui = R3(0.10 - 0.08 * k),
             PageAllowThresholdHeadless = R3(Math.Max(0.01, 0.02 + 0.06 * (1 - k))),
-            ObjectBlockThreshold = R3(0.80 + 0.12 * k),
+            ObjectBlockThreshold = R3(0.80 - 0.12 * k),
             CalibratedVisionBlockThreshold0To1 = HalachicModestyProfile.ComputeCanonicalVisionThreshold0To1(clamped),
 
             AiMaxInFlight = 2 + (int)Math.Round(6 * k),

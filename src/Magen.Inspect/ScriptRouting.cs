@@ -73,7 +73,7 @@ internal static class ScriptDetector
 
         if (bestCount == 0) return ScriptTag.Unknown;
         // Secondary ≥30% of primary ⇒ genuinely mixed page ⟲ multilingual content rule.
-        return second * 10 >= bestCount * 3 ? ScriptTag.Mixed : best;
+        return second * 5 >= bestCount ? ScriptTag.Mixed : best;
     }
 
     /// <summary>
@@ -85,7 +85,7 @@ internal static class ScriptDetector
 
     public static ScriptTag BlockOf(char c)
     {
-        if (c >= '\u0041' && c <= '\u024F') return ScriptTag.Latin; // A–Z a–z + extensions
+        if ((c >= '\u0041' && c <= '\u024F') || (c >= '\u1E00' && c <= '\u1EFF')) return ScriptTag.Latin; // A–Z a–z + extensions + Vietnamese
         if (c >= '\u0590' && c <= '\u05FF') return ScriptTag.Hebrew; // incl. niqqud ⟲
         if (c >= '\u0600' && c <= '\u06FF') return ScriptTag.Arabic;
         if (c >= '\u0370' && c <= '\u03FF') return ScriptTag.Greek;
@@ -123,6 +123,26 @@ internal sealed class TextAnalysisRouter
 
     public int RegisteredCount => _analyzers.Count;
 
+    /// <summary>
+    /// Converts a script-router likelihood ratio (LR &gt;= 1.0, where 1.0 is neutral / zero hits)
+    /// into a calibrated probability in [0.0, 0.99] so callers comparing against probability
+    /// thresholds (e.g., 0.40 / 0.50) never suffer a unit mismatch on clean non-DictaBERT text.
+    /// </summary>
+    public static double LikelihoodRatioToProbability(double lr)
+    {
+        if (double.IsNaN(lr) || lr <= 1.0)
+            return 0.0;
+        if (double.IsPositiveInfinity(lr))
+            return 0.99;
+
+        double odds = (lr - 1.0) * 0.70;
+        return Math.Clamp(odds / (1.0 + odds), 0.0, 0.99);
+    }
+
+    /// <summary>Calibrated page-level risk probability in [0.0, 0.99] derived from <see cref="ScoreText"/>.</summary>
+    public double ScoreTextProbability(string text) =>
+        LikelihoodRatioToProbability(ScoreText(text));
+
     /// <summary>Merged page-level likelihood ratio (product, damped upstream).</summary>
     public double RouteAndScore(string text, out ScriptTag detectedScript, out bool requiresNonDictaBertFallback)
     {
@@ -157,7 +177,7 @@ internal sealed class TextAnalysisRouter
 }
 
 /// <summary>
-/// Latin script analyzer: strips invisible characters, folds diacritics (NFKD),
+/// Latin script analyzer: strips invisible characters, folds diacritics (NFKD) and Turkish ı/İ,
 /// tokenizes on word boundaries, and scores unique flagged Latin tokens into a
 /// calibrated likelihood ratio (LR >= 1.0).
 /// </summary>
@@ -232,6 +252,16 @@ internal sealed class LatinScriptAnalyzer : IScriptTextAnalyzer
         {
             if (CharUnicodeInfo.GetUnicodeCategory(c) == UnicodeCategory.NonSpacingMark)
                 continue;
+            if (c == '\u0131' || c == '\u0130')
+            {
+                sb.Append('i');
+                continue;
+            }
+            if (c == '\u00DF' || c == '\u1E9E')
+            {
+                sb.Append("ss");
+                continue;
+            }
             sb.Append(char.ToLowerInvariant(c));
         }
         return sb.ToString();
@@ -241,14 +271,14 @@ internal sealed class LatinScriptAnalyzer : IScriptTextAnalyzer
 /// <summary>
 /// Hebrew script analyzer: strips invisible characters and niqqud/cantillation marks
 /// (\u0591–\u05C7), normalizes final letters (sofit), strips common Hebrew proclitic
-/// prefixes (ה, ו, ב, ל, כ, מ, ש) for stem matching, and returns a calibrated LR (>= 1.0).
+/// prefixes (ה, ו, ב, ל, כ, מ, ש, ד) for stem matching, and returns a calibrated LR (>= 1.0).
 /// </summary>
 internal sealed class HebrewScriptAnalyzer : IScriptTextAnalyzer
 {
     private const double PerHitLrBase = 2.5;
     private const double MaxLr = 100.0;
 
-    private static readonly char[] ProcliticPrefixes = { 'ה', 'ו', 'ב', 'ל', 'כ', 'מ', 'ש' };
+    private static readonly char[] ProcliticPrefixes = { 'ה', 'ו', 'ב', 'ל', 'כ', 'מ', 'ש', 'ד' };
 
     private readonly HashSet<string> _terms = new(StringComparer.Ordinal);
 
@@ -313,7 +343,7 @@ internal sealed class HebrewScriptAnalyzer : IScriptTextAnalyzer
         var norm = NormalizeSofit(rawWord);
         tokens.Add(norm);
 
-        // Emit prefix-stripped stem candidate for common single-letter Hebrew proclitics.
+        // Emit prefix-stripped stem candidate for common single-letter Hebrew/Aramaic proclitics.
         if (norm.Length >= 4 && Array.IndexOf(ProcliticPrefixes, norm[0]) >= 0)
             tokens.Add(norm[1..]);
     }

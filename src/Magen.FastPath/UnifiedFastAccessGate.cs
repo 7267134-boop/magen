@@ -70,8 +70,10 @@ internal sealed class UnifiedFastAccessGate : IUnifiedFastAccessGate
                 NeedsBackgroundRevalidation: false);
         }
 
-        // 1. L1 Bidirectional Categorized DNS.
-        VerdictKind dnsVerdict = _dnsEngine.EvaluateDomain(canonical);
+        // 1. L1 Bidirectional Categorized DNS (intensity-aware when backed by DomainVerdictEngine).
+        VerdictKind dnsVerdict = _dnsEngine is DomainVerdictEngine concreteDns
+            ? concreteDns.EvaluateDomain(canonical, activeIntensity)
+            : _dnsEngine.EvaluateDomain(canonical);
         return EvaluateDomainFastCore(canonical, activeIntensity, dnsVerdict);
     }
 
@@ -193,7 +195,9 @@ internal sealed class UnifiedFastAccessGate : IUnifiedFastAccessGate
             return EvaluateDomainFast(host, activeIntensity);
 
         // 0. DNS-06: L1 DNS Block MUST win before URL-prefix or URL-cache Allow can short-circuit.
-        VerdictKind dnsVerdict = _dnsEngine.EvaluateDomain(canonicalHost);
+        VerdictKind dnsVerdict = _dnsEngine is DomainVerdictEngine concreteDns
+            ? concreteDns.EvaluateDomain(canonicalHost, activeIntensity)
+            : _dnsEngine.EvaluateDomain(canonicalHost);
         if (dnsVerdict == VerdictKind.Block)
         {
             return new FastAccessDecision(
@@ -417,9 +421,20 @@ internal sealed class UnifiedFastAccessGate : IUnifiedFastAccessGate
                 destination[pos++] = wroteQuerySeparator ? '&' : '?';
                 wroteQuerySeparator = true;
 
-                // Lowercase parameter name; preserve value case-insensitively normalized for deterministic key.
-                for (int i = 0; i < pair.Length; i++)
-                    destination[pos++] = char.ToLowerInvariant(pair[i]);
+                // Magen 3.3 P0 fix: Lowercase ONLY parameter name; preserve exact case of value
+                // (e.g., YouTube ?v=dQw4w9WgXcQ vs ?v=dqw4w9wgxcq are distinct videos!).
+                if (eqIdx >= 0)
+                {
+                    for (int i = 0; i <= eqIdx; i++)
+                        destination[pos++] = char.ToLowerInvariant(pair[i]);
+                    for (int i = eqIdx + 1; i < pair.Length; i++)
+                        destination[pos++] = pair[i];
+                }
+                else
+                {
+                    for (int i = 0; i < pair.Length; i++)
+                        destination[pos++] = char.ToLowerInvariant(pair[i]);
+                }
             }
         }
 
@@ -437,12 +452,19 @@ internal sealed class UnifiedFastAccessGate : IUnifiedFastAccessGate
                 return new string(buf[..written]);
         }
 
-        char[] rented = ArrayPool<char>.Shared.Rent(Math.Max(needed, StackUrlBufferChars));
+        int rentSize = Math.Max(needed + 16, StackUrlBufferChars * 2);
+        char[] rented = ArrayPool<char>.Shared.Rent(rentSize);
         try
         {
             if (TryNormalizeUrlCacheKey(canonicalHost.AsSpan(), pathAndQuery.AsSpan(), rented, out int written, out isDynamicSearchPath))
                 return new string(rented, 0, written);
-            return canonicalHost + "/";
+
+            // Never collapse a non-root URL to canonicalHost + "/" (prevents root cache poisoning!).
+            string safePath = string.IsNullOrEmpty(pathAndQuery) ? "/" : pathAndQuery.Trim();
+            if (!safePath.StartsWith('/'))
+                safePath = "/" + safePath;
+            isDynamicSearchPath = true;
+            return canonicalHost + safePath;
         }
         finally
         {
@@ -463,15 +485,19 @@ internal sealed class UnifiedFastAccessGate : IUnifiedFastAccessGate
         return false;
     }
 
-    private static bool IsDynamicSearchPath(ReadOnlySpan<char> loweredPath)
+    internal static bool IsDynamicSearchPath(ReadOnlySpan<char> loweredPath)
     {
         for (int i = 0; i < DynamicSearchPathPrefixes.Length; i++)
         {
             string prefix = DynamicSearchPathPrefixes[i];
-            if (loweredPath.Equals(prefix.AsSpan(), StringComparison.Ordinal) ||
-                loweredPath.StartsWith(prefix.AsSpan(), StringComparison.Ordinal))
-            {
+            if (loweredPath.Equals(prefix.AsSpan(), StringComparison.Ordinal))
                 return true;
+
+            if (loweredPath.StartsWith(prefix.AsSpan(), StringComparison.Ordinal))
+            {
+                // Segment boundary guard: "/s" must match "/s" or "/s/...", NEVER "/static/" or "/settings"!
+                if (prefix[^1] == '/' || loweredPath[prefix.Length] == '/')
+                    return true;
             }
         }
         return false;

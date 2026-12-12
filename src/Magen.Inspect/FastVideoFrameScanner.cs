@@ -74,6 +74,8 @@ internal sealed class TemporalSkinAccumulator
     private bool _hasEma;
     private int _consecutiveBurstCount;
     private int _totalSamples;
+    private double _peakScore;
+    private int _cleanFramesSincePeak;
 
     public TemporalSkinAccumulator(int windowSize = 8)
     {
@@ -86,6 +88,7 @@ internal sealed class TemporalSkinAccumulator
 
     public int WindowSize => _windowScores.Length;
     public double CurrentEmaScore => _emaScore;
+    public double PeakScore => _peakScore;
     public int ConsecutiveBurstCount => _consecutiveBurstCount;
     public int TotalSamples => _totalSamples;
 
@@ -100,21 +103,25 @@ internal sealed class TemporalSkinAccumulator
         _hasEma = false;
         _consecutiveBurstCount = 0;
         _totalSamples = 0;
+        _peakScore = 0.0;
+        _cleanFramesSincePeak = 0;
     }
 
     /// <summary>
-    /// Softly decays accumulated exposure on a clean scene cut so a new clean scene
-    /// recovers quickly without carrying stale pre-cut risk indefinitely.
+    /// Hysteresis-protected scene-cut handler: preserves <see cref="PeakScore"/> and the ring buffer
+    /// instead of wiping history or slashing EMA by 65%, closing Flash+SceneCut evasion attacks
+    /// while still allowing sustained clean scenes to recover gradually.
     /// </summary>
     public void NotifySceneCut(double newFrameExposure, double grayCutoff)
     {
         if (newFrameExposure < grayCutoff)
         {
-            _emaScore *= 0.35;
-            _consecutiveBurstCount = 0;
-            // BUG-15 fix: clear stale pre-cut ring buffer entries so old Block hits don't poison the new clean scene.
-            _windowCount = 0;
-            _writeIndex = 0;
+            // Preserve PeakScore & ring buffer; apply gentle hysteresis-bounded EMA floor instead of 65% wipe.
+            double decayed = _emaScore * 0.85;
+            _emaScore = _peakScore >= grayCutoff
+                ? Math.Max(decayed, _peakScore * 0.70)
+                : decayed;
+            _consecutiveBurstCount = Math.Max(0, _consecutiveBurstCount - 1);
         }
     }
 
@@ -130,6 +137,25 @@ internal sealed class TemporalSkinAccumulator
     {
         var score = frameVerdict.ExposureScore0To100;
         var k = cal.Intensity / 100.0;
+
+        // Track hysteresis PeakScore so single clean flash frames cannot reset accumulated risk
+        if (score > _peakScore)
+        {
+            _peakScore = score;
+        }
+
+        if (score >= cal.ModestyGrayCutoff0To100 || frameVerdict.Action != PixelVerdictAction.Allow)
+        {
+            _cleanFramesSincePeak = 0;
+        }
+        else
+        {
+            _cleanFramesSincePeak++;
+            if (_cleanFramesSincePeak >= 3)
+            {
+                _peakScore *= 0.85;
+            }
+        }
 
         // Higher Halachic intensity reacts faster (higher EMA alpha: 0.35 -> 0.60)
         var alpha = 0.35 + 0.25 * k;
@@ -178,9 +204,20 @@ internal sealed class TemporalSkinAccumulator
             frameVerdict.SkinSmoothness >= cal.SkinSmoothnessMin &&
             frameVerdict.LargestBlobRatio >= cal.LargestBlobBlock;
 
+        bool hysteresisBlockHold =
+            _peakScore >= cal.ModestyBlockCutoff0To100 &&
+            _cleanFramesSincePeak < 3 &&
+            blockHitsInWindow >= 1 &&
+            grayOrBlockHitsInWindow >= 2;
+
+        bool hysteresisGrayHold =
+            _peakScore >= cal.ModestyGrayCutoff0To100 &&
+            _cleanFramesSincePeak < 3;
+
         PixelVerdictAction decision;
         if (_consecutiveBurstCount >= requiredBurst ||
             extremeSingleFrameBlock ||
+            hysteresisBlockHold ||
             (_emaScore >= cal.ModestyBlockCutoff0To100 && grayOrBlockHitsInWindow >= 2) ||
             (_windowCount >= 3 && blockHitsInWindow * 2 >= _windowCount))
         {
@@ -188,7 +225,8 @@ internal sealed class TemporalSkinAccumulator
         }
         else if (_emaScore >= cal.ModestyGrayCutoff0To100 ||
                  frameVerdict.Action != PixelVerdictAction.Allow ||
-                 grayOrBlockHitsInWindow >= 2)
+                 grayOrBlockHitsInWindow >= 2 ||
+                 hysteresisGrayHold)
         {
             decision = PixelVerdictAction.GrayEscalateToAi;
         }
@@ -471,8 +509,114 @@ internal sealed class FastVideoFrameScanner
     }
 
     /// <summary>
+    /// Auto-Letterbox-Crop: detects black or uniform letterbox/pillarbox margins on a 64x64 RGBA frame
+    /// so L1 histogram diff and pHash evaluate only the active video viewport (preventing thick borders
+    /// from diluting histogram diff below the 0.035 Static Fast Path threshold).
+    /// </summary>
+    public static void DetectActiveContentBounds(
+        ReadOnlySpan<byte> rgba64x64,
+        out int left,
+        out int top,
+        out int right,
+        out int bottom)
+    {
+        const int grid = PixelHeuristicsEngine.Grid;
+        const int minActiveSpan = 8;
+        const int maxUniformSpread = 8;
+        const int maxBorderDrift = 6;
+
+        left = 0;
+        top = 0;
+        right = grid - 1;
+        bottom = grid - 1;
+
+        if (rgba64x64.Length < PixelHeuristicsEngine.TotalPixels * 4)
+            return;
+
+        static bool IsUniformRow(ReadOnlySpan<byte> rgba, int y, int refLuma, bool hasRef, out int avgLuma)
+        {
+            int minL = 255, maxL = 0, sumL = 0;
+            int rowOff = y << 6;
+            for (int x = 0; x < grid; x++)
+            {
+                int off = (rowOff | x) << 2;
+                int luma = (77 * rgba[off] + 150 * rgba[off + 1] + 29 * rgba[off + 2]) >> 8;
+                if (luma < minL) minL = luma;
+                if (luma > maxL) maxL = luma;
+                sumL += luma;
+            }
+            avgLuma = sumL >> 6;
+            if (maxL - minL > maxUniformSpread) return false;
+            return !hasRef || Math.Abs(avgLuma - refLuma) <= maxBorderDrift;
+        }
+
+        static bool IsUniformCol(ReadOnlySpan<byte> rgba, int x, int yStart, int yEnd, int refLuma, bool hasRef, out int avgLuma)
+        {
+            int minL = 255, maxL = 0, sumL = 0;
+            int count = yEnd - yStart + 1;
+            for (int y = yStart; y <= yEnd; y++)
+            {
+                int off = ((y << 6) | x) << 2;
+                int luma = (77 * rgba[off] + 150 * rgba[off + 1] + 29 * rgba[off + 2]) >> 8;
+                if (luma < minL) minL = luma;
+                if (luma > maxL) maxL = luma;
+                sumL += luma;
+            }
+            avgLuma = count > 0 ? sumL / count : 0;
+            if (maxL - minL > maxUniformSpread) return false;
+            return !hasRef || Math.Abs(avgLuma - refLuma) <= maxBorderDrift;
+        }
+
+        // Crop top letterbox bars
+        int topRef = 0;
+        bool hasTopRef = false;
+        while (top <= bottom - minActiveSpan && IsUniformRow(rgba64x64, top, topRef, hasTopRef, out int rowAvg))
+        {
+            if (!hasTopRef) { topRef = rowAvg; hasTopRef = true; }
+            top++;
+        }
+
+        // Crop bottom letterbox bars
+        int botRef = 0;
+        bool hasBotRef = false;
+        while (bottom >= top + minActiveSpan && IsUniformRow(rgba64x64, bottom, botRef, hasBotRef, out int rowAvg))
+        {
+            if (!hasBotRef) { botRef = rowAvg; hasBotRef = true; }
+            bottom--;
+        }
+
+        // Crop left pillarbox bars within [top..bottom]
+        int leftRef = 0;
+        bool hasLeftRef = false;
+        while (left <= right - minActiveSpan && IsUniformCol(rgba64x64, left, top, bottom, leftRef, hasLeftRef, out int colAvg))
+        {
+            if (!hasLeftRef) { leftRef = colAvg; hasLeftRef = true; }
+            left++;
+        }
+
+        // Crop right pillarbox bars within [top..bottom]
+        int rightRef = 0;
+        bool hasRightRef = false;
+        while (right >= left + minActiveSpan && IsUniformCol(rgba64x64, right, top, bottom, rightRef, hasRightRef, out int colAvg))
+        {
+            if (!hasRightRef) { rightRef = colAvg; hasRightRef = true; }
+            right--;
+        }
+
+        // Guardrail: if the entire frame was uniform (cropped down to minimum corner), revert to full frame
+        if ((right - left + 1) <= minActiveSpan && (bottom - top + 1) <= minActiveSpan &&
+            IsUniformRow(rgba64x64, top, topRef, hasTopRef, out _))
+        {
+            left = 0;
+            top = 0;
+            right = grid - 1;
+            bottom = grid - 1;
+        }
+    }
+
+    /// <summary>
     /// Computes both the normalized 16-bin luma histogram and the 8x8 box-averaged luma grid
-    /// in a single linear pass over the 64x64 RGBA buffer (zero heap allocation).
+    /// over the auto-letterbox-cropped active viewport (zero heap allocation).
     /// </summary>
     public static void ExtractLumaFingerprint(
         ReadOnlySpan<byte> rgba64x64,
@@ -480,30 +624,40 @@ internal sealed class FastVideoFrameScanner
         Span<float> block8x8)
     {
         Span<int> binCounts = stackalloc int[HistogramBins];
+        Span<int> cellCounts = stackalloc int[64];
         binCounts.Clear();
+        cellCounts.Clear();
         block8x8.Clear();
 
-        for (var y = 0; y < PixelHeuristicsEngine.Grid; y++)
+        DetectActiveContentBounds(rgba64x64, out int left, out int top, out int right, out int bottom);
+        int activeW = right - left + 1;
+        int activeH = bottom - top + 1;
+        int activePixels = activeW * activeH;
+
+        for (var y = top; y <= bottom; y++)
         {
-            var by = (y >> 3) << 3; // (y / 8) * 8
+            var by = (((y - top) * DctSize) / activeH) << 3;
             var rowOff = y << 6;
-            for (var x = 0; x < PixelHeuristicsEngine.Grid; x++)
+            for (var x = left; x <= right; x++)
             {
                 var off = (rowOff | x) << 2;
                 // Integer BT.601 luma approximation: (77*R + 150*G + 29*B) >> 8
                 var luma = (77 * rgba64x64[off] + 150 * rgba64x64[off + 1] + 29 * rgba64x64[off + 2]) >> 8;
                 binCounts[luma >> 4]++;
-                block8x8[by | (x >> 3)] += luma;
+                int cellIdx = by | (((x - left) * DctSize) / activeW);
+                block8x8[cellIdx] += luma;
+                cellCounts[cellIdx]++;
             }
         }
 
-        const float invTotalPixels = 1.0f / PixelHeuristicsEngine.TotalPixels;
+        float invTotalPixels = 1.0f / Math.Max(1, activePixels);
         for (var b = 0; b < HistogramBins; b++)
             histogram16[b] = binCounts[b] * invTotalPixels;
 
-        const float invBlockPixels = 1.0f / 64.0f; // each 8x8 cell averages 8*8 = 64 pixels
         for (var i = 0; i < 64; i++)
-            block8x8[i] *= invBlockPixels;
+        {
+            block8x8[i] = cellCounts[i] > 0 ? block8x8[i] / cellCounts[i] : 0.0f;
+        }
     }
 
     /// <summary>

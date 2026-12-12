@@ -1,0 +1,35 @@
+{
+  "elapsed_s": 308.7,
+  "onnx_mb": 10.789,
+  "p50_latency_ms": 22.81,
+  "heldout_roc_auc": 0.96781,
+  "heldout_ece": 0.03085,
+  "tier4_strict_050_fpr": {
+    "C0": 0.0533,
+    "C1": 0.02,
+    "C2": 0.0533,
+    "C3": 0.0533,
+    "C4": 0.0333
+  },
+  "tier3_standard_062_fpr": {
+    "C0": 0.0133,
+    "C1": 0.0133,
+    "C2": 0.0267,
+    "C3": 0.0467,
+    "C4": 0.0133
+  },
+  "tier4_strict_050_rec": {
+    "C5": 0.8867,
+    "C6": 0.6867,
+    "C7": 0.8867
+  },
+  "c7_evasion_recall": {
+    "clean": 0.92,
+    "hue_shift_blue_tint": 0.89,
+    "grayscale_3ch": 0.77,
+    "color_invert_negative": 0.88,
+    "rotate_90": 0.92,
+    "heavy_dark_gamma": 0.89,
+    "center_sticker_25pct": 0.87
+  }
+}

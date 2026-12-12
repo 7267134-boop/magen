@@ -1,6 +1,7 @@
 namespace Magen.FastPath;
 
 using System.Collections.Concurrent;
+using System.Collections.Frozen;
 using Magen.Shared;
 
 /// <summary>
@@ -30,12 +31,22 @@ internal sealed class SiteReputationStore : ISiteReputationStore
         "vercel.app", "netlify.app", "web.app", "firebaseapp.com", "azurewebsites.net",
         "appspot.com", "herokuapp.com", "blogspot.com", "wordpress.com", "wixsite.com",
         "squarespace.com", "shopify.com", "tumblr.com", "medium.com", "substack.com",
-        "dropbox.com", "dropboxusercontent.com", "notion.so", "drive.google.com"
+        "dropbox.com", "dropboxusercontent.com", "notion.so", "notion.site", "drive.google.com",
+        "docs.google.com", "storage.googleapis.com", "r2.dev", "blob.core.windows.net",
+        "cdn.discordapp.com", "discordapp.com", "discord.com", "telegra.ph", "t.me", "telegram.org",
+        "fly.dev", "onrender.com", "railway.app", "replit.app", "glitch.me",
+        "digitaloceanspaces.com", "backblazeb2.com", "b-cdn.net", "akamaized.net", "fastly.net",
+        "pastebin.com"
     ];
+
+    private static readonly FrozenSet<string> MultiTenantHostSet =
+        MultiTenantSharedHostSuffixes.ToFrozenSet(StringComparer.Ordinal);
 
     private sealed class MutableSiteState
     {
         public readonly object Sync = new();
+        public string CanonicalKey = string.Empty;
+        public bool IsMultiTenant;
         public double AlphaSafe = Constants.ReputationPriorAlpha;
         public double BetaUnsafe = Constants.ReputationPriorBeta;
         public double EwmaRisk = 0.5;
@@ -44,6 +55,10 @@ internal sealed class SiteReputationStore : ISiteReputationStore
         public uint LastUpdatedUnixSeconds;
         public byte MinEvaluatedTier;
         public bool HasTierObservation;
+        public readonly HashSet<ulong> SeenSafePathWindowKeys = new();
+        public readonly HashSet<int> DistinctSafePathHashes = new();
+        public readonly HashSet<uint> DistinctSafeTimeBuckets = new();
+        public readonly HashSet<int> DistinctUnsafePathHashes = new();
     }
 
     private readonly ConcurrentDictionary<string, MutableSiteState> _sites = new(StringComparer.Ordinal);
@@ -74,17 +89,19 @@ internal sealed class SiteReputationStore : ISiteReputationStore
         if (string.IsNullOrEmpty(canonicalHost))
             return false;
 
-        for (int i = 0; i < MultiTenantSharedHostSuffixes.Length; i++)
+        var span = canonicalHost.AsSpan();
+        var lookup = MultiTenantHostSet.GetAlternateLookup<ReadOnlySpan<char>>();
+        if (lookup.Contains(span))
+            return true;
+
+        int pos = 0;
+        while (true)
         {
-            string suffix = MultiTenantSharedHostSuffixes[i];
-            if (canonicalHost.Equals(suffix, StringComparison.Ordinal))
+            int dot = span.Slice(pos).IndexOf('.');
+            if (dot < 0) break;
+            pos += dot + 1;
+            if (pos < span.Length && lookup.Contains(span.Slice(pos)))
                 return true;
-            if (canonicalHost.Length > suffix.Length &&
-                canonicalHost.EndsWith(suffix, StringComparison.Ordinal) &&
-                canonicalHost[canonicalHost.Length - suffix.Length - 1] == '.')
-            {
-                return true;
-            }
         }
         return false;
     }
@@ -94,22 +111,36 @@ internal sealed class SiteReputationStore : ISiteReputationStore
 
     public SiteReputationSnapshot GetReputationForIntensity(string host, string pathPrefix, byte activeIntensity)
     {
-        string key = BuildSiteKey(host, pathPrefix);
-        if (key.Length == 0 || !_sites.TryGetValue(key, out var state))
+        Span<char> stackKey = stackalloc char[256];
+        MutableSiteState? state = null;
+        string? heapKey = null;
+
+        if (TryBuildSiteKeySpan(host, pathPrefix, stackKey, out int keyLen))
         {
-            return CreateDefaultSnapshot(key, _nowUnixSeconds());
+            if (keyLen == 0)
+                return CreateDefaultSnapshot(string.Empty, _nowUnixSeconds());
+
+            var alt = _sites.GetAlternateLookup<ReadOnlySpan<char>>();
+            if (!alt.TryGetValue(stackKey.Slice(0, keyLen), out state))
+                return CreateDefaultSnapshot(new string(stackKey.Slice(0, keyLen)), _nowUnixSeconds());
+        }
+        else
+        {
+            heapKey = BuildSiteKey(host, pathPrefix);
+            if (heapKey.Length == 0 || !_sites.TryGetValue(heapKey, out state))
+                return CreateDefaultSnapshot(heapKey, _nowUnixSeconds());
         }
 
-        string normHost = DomainVerdictEngine.Normalize(host);
         byte activeTier = MapIntensityToTier(activeIntensity);
-        bool isMultiTenant = IsMultiTenantSharedHost(normHost);
+        bool isMultiTenant = state.IsMultiTenant;
+        string canonicalKey = state.CanonicalKey;
 
         lock (state.Sync)
         {
             uint now = _nowUnixSeconds();
             ApplyTimeDecayLocked(state, now);
 
-            var snap = ToSnapshotLocked(key, state);
+            var snap = ToSnapshotLocked(canonicalKey, state);
 
             // [R09-P1-02] Intensity-monotonicity & multi-tenant guard:
             // If user raised intensity above the recorded tier OR host is multi-tenant CDN,
@@ -154,7 +185,12 @@ internal sealed class SiteReputationStore : ISiteReputationStore
             EvictOldestSample();
         }
 
-        var state = _sites.GetOrAdd(key, _ => new MutableSiteState { LastUpdatedUnixSeconds = now });
+        var state = _sites.GetOrAdd(key, k => new MutableSiteState
+        {
+            CanonicalKey = k,
+            IsMultiTenant = isMultiTenant,
+            LastUpdatedUnixSeconds = now
+        });
 
         double clampedRisk = double.IsFinite(riskScore) ? Math.Clamp(riskScore, 0.0, 1.0) : (isSafe ? 0.0 : 1.0);
         double evidenceWeight = costTier switch
@@ -175,6 +211,9 @@ internal sealed class SiteReputationStore : ISiteReputationStore
             if (state.HasTierObservation && tier > state.MinEvaluatedTier)
             {
                 state.AlphaSafe = Constants.ReputationPriorAlpha;
+                state.SeenSafePathWindowKeys.Clear();
+                state.DistinctSafePathHashes.Clear();
+                state.DistinctSafeTimeBuckets.Clear();
                 if (state.State == SiteReputationState.FastAllow)
                     state.State = SiteReputationState.Graylist;
                 state.MinEvaluatedTier = tier;
@@ -190,14 +229,33 @@ internal sealed class SiteReputationStore : ISiteReputationStore
                 state.MinEvaluatedTier = tier;
             }
 
+            string normObsPath = string.IsNullOrWhiteSpace(pathPrefix) ? "/" : pathPrefix.Trim().ToLowerInvariant();
+            int pathHash = StringComparer.Ordinal.GetHashCode(normObsPath);
+            uint timeBucket = now / 300U; // 5-minute spread window
+            ulong dedupKey = ((ulong)(uint)pathHash << 32) | timeBucket;
+
             if (isSafe)
             {
-                state.AlphaSafe += evidenceWeight;
-                state.EwmaRisk = Constants.ReputationEwmaLambdaAllow * clampedRisk
-                    + (1.0 - Constants.ReputationEwmaLambdaAllow) * state.EwmaRisk;
+                // Magen 3.3 P0 Anti-Poisoning: Deduplicate identical path observations within the same
+                // 5-minute window so rapid-fire clean hits on one URL cannot poison AlphaSafe into FastAllow.
+                bool isFreshSafeSample = state.SeenSafePathWindowKeys.Count < 256 &&
+                                         state.SeenSafePathWindowKeys.Add(dedupKey);
+                if (state.DistinctSafePathHashes.Count < 64)
+                    state.DistinctSafePathHashes.Add(pathHash);
+                if (state.DistinctSafeTimeBuckets.Count < 32)
+                    state.DistinctSafeTimeBuckets.Add(timeBucket);
+
+                if (isFreshSafeSample)
+                {
+                    state.AlphaSafe += evidenceWeight;
+                    state.EwmaRisk = Constants.ReputationEwmaLambdaAllow * clampedRisk
+                        + (1.0 - Constants.ReputationEwmaLambdaAllow) * state.EwmaRisk;
+                }
             }
             else
             {
+                if (state.DistinctUnsafePathHashes.Count < 64)
+                    state.DistinctUnsafePathHashes.Add(pathHash);
                 state.BetaUnsafe += evidenceWeight;
                 state.EwmaRisk = Constants.ReputationEwmaLambdaBlock * Math.Max(clampedRisk, 0.85)
                     + (1.0 - Constants.ReputationEwmaLambdaBlock) * state.EwmaRisk;
@@ -282,18 +340,26 @@ internal sealed class SiteReputationStore : ISiteReputationStore
     {
         ComputeBounds(state.AlphaSafe, state.BetaUnsafe, out _, out double l95, out double u95, out double nEff);
 
-        if (!lastObservationSafe && costTier >= ComputeCostTier.L4OnnxText)
+        // Magen 3.3 P0: Never promote to FastBlock from a single isolated page hit (require >= 2 distinct flagged
+        // paths or >= 2 flagged observations on non-multi-tenant hosts) to prevent single-hit domain blocking.
+        bool hasMultiHitUnsafeQuorum = state.DistinctUnsafePathHashes.Count >= 2 ||
+                                       (state.BetaUnsafe >= Constants.ReputationPriorBeta + 6.0 && !isMultiTenant);
+
+        if (!lastObservationSafe && costTier >= ComputeCostTier.L4OnnxText && hasMultiHitUnsafeQuorum && !isMultiTenant)
         {
-            return (u95 <= Constants.ReputationFastBlockUpperBound || state.EwmaRisk >= 0.78)
+            return (u95 <= Constants.ReputationFastBlockUpperBound || state.EwmaRisk >= 0.75)
                 ? SiteReputationState.FastBlock
                 : SiteReputationState.Graylist;
         }
 
-        if (u95 <= Constants.ReputationFastBlockUpperBound && nEff >= 4.0)
+        if (!isMultiTenant && hasMultiHitUnsafeQuorum && u95 <= Constants.ReputationFastBlockUpperBound && nEff >= 4.0)
             return SiteReputationState.FastBlock;
 
         // Multi-tenant CDNs and shared hosting platforms can NEVER attain domain-wide FastAllow.
+        // Require either distinct path spread (>= 2 paths) OR time spread (>= 2 distinct 5-minute buckets).
+        bool hasSafeSpread = state.DistinctSafePathHashes.Count >= 2 || state.DistinctSafeTimeBuckets.Count >= 2;
         if (!isMultiTenant &&
+            hasSafeSpread &&
             l95 >= Constants.ReputationFastAllowLowerBound &&
             nEff >= Constants.ReputationMinEffectiveObservations &&
             state.EwmaRisk <= 0.25)
@@ -372,6 +438,60 @@ internal sealed class SiteReputationStore : ISiteReputationStore
 
         if (oldestKey is not null)
             _sites.TryRemove(oldestKey, out _);
+    }
+
+    private static bool TryBuildSiteKeySpan(string host, string pathPrefix, Span<char> dst, out int written)
+    {
+        written = 0;
+        string normHost = DomainVerdictEngine.Normalize(host);
+        if (normHost.Length == 0)
+            return true;
+
+        if (string.IsNullOrWhiteSpace(pathPrefix) || pathPrefix == "/")
+        {
+            if (normHost.Length + 1 > dst.Length) return false;
+            normHost.AsSpan().CopyTo(dst);
+            dst[normHost.Length] = '/';
+            written = normHost.Length + 1;
+            return true;
+        }
+
+        ReadOnlySpan<char> trimmed = pathPrefix.AsSpan().Trim();
+        int q = trimmed.IndexOfAny('?', '#');
+        if (q >= 0) trimmed = trimmed.Slice(0, q);
+        if (trimmed.IsEmpty || (trimmed.Length == 1 && trimmed[0] == '/'))
+        {
+            if (normHost.Length + 1 > dst.Length) return false;
+            normHost.AsSpan().CopyTo(dst);
+            dst[normHost.Length] = '/';
+            written = normHost.Length + 1;
+            return true;
+        }
+
+        int start = trimmed[0] == '/' ? 1 : 0;
+        int nextSlash = trimmed.Slice(start).IndexOf('/');
+        ReadOnlySpan<char> firstSeg = nextSlash > 0 ? trimmed.Slice(start, nextSlash)
+            : (nextSlash == 0 ? ReadOnlySpan<char>.Empty : trimmed.Slice(start));
+
+        if (firstSeg.IsEmpty)
+        {
+            if (normHost.Length + 1 > dst.Length) return false;
+            normHost.AsSpan().CopyTo(dst);
+            dst[normHost.Length] = '/';
+            written = normHost.Length + 1;
+            return true;
+        }
+
+        int totalLen = normHost.Length + 1 + firstSeg.Length + 1;
+        if (totalLen > dst.Length) return false;
+        normHost.AsSpan().CopyTo(dst);
+        dst[normHost.Length] = '/';
+        int pos = normHost.Length + 1;
+        for (int i = 0; i < firstSeg.Length; i++)
+            dst[pos + i] = char.ToLowerInvariant(firstSeg[i]);
+        dst[pos + firstSeg.Length] = '/';
+        written = totalLen;
+        return true;
     }
 
     private static string BuildSiteKey(string host, string pathPrefix)

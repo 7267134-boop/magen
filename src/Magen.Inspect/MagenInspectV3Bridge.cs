@@ -297,6 +297,21 @@ internal sealed class MagenInspectV3Bridge : IFastVideoFrameScannerSink, IDispos
             }
         }
 
+        if (scanned == 0)
+        {
+            HalachicModestyProfile activeProfile = ActiveProfile;
+            bool failClosed = activeProfile.HumanPresencePolicy is
+                HumanPresencePolicy.DenyBiasUnverifiedFigures or
+                HumanPresencePolicy.WhitelistOnlyImages;
+            return new VideoBridgeScanReport(
+                failClosed ? VideoScanDecision.Block : VideoScanDecision.Skipped,
+                extraction.Status,
+                extraction.Metadata,
+                0,
+                extraction.Elapsed,
+                "Zero keyframes scanned (all extracted frames require sandbox keyframe decode).");
+        }
+
         return new VideoBridgeScanReport(
             VideoScanDecision.Allow,
             extraction.Status,

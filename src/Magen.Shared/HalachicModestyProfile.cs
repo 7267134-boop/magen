@@ -43,6 +43,34 @@ public enum HumanPresencePolicy : byte
 }
 
 /// <summary>
+/// Six semantic classification heads emitted by DictaBERT v3.1 / NeoDictaBERT-4096 (Magen 3.3).
+/// </summary>
+public enum DictaBertV31Head : byte
+{
+    ExplicitSexual = 0,
+    ModestyImmodesty = 1,
+    ProfanityVulgarity = 2,
+    ViolenceSelfHarm = 3,
+    GamblingScam = 4,
+    KosherHalachicContext = 5,
+}
+
+/// <summary>
+/// Bitmask flags for the 6 DictaBERT v3.1 text classification heads.
+/// </summary>
+[Flags]
+public enum DictaBertV31HeadMask : byte
+{
+    None = 0,
+    ExplicitSexual = 1 << 0,
+    ModestyImmodesty = 1 << 1,
+    ProfanityVulgarity = 1 << 2,
+    ViolenceSelfHarm = 1 << 3,
+    GamblingScam = 1 << 4,
+    KosherHalachicContext = 1 << 5,
+}
+
+/// <summary>
 /// Audit status describing how <see cref="HalachicModestyPolicyBinder"/> initialized its 101-point calibration table.
 /// </summary>
 public enum HalachicCalibrationLoadStatus : byte
@@ -162,6 +190,14 @@ public readonly record struct HalachicModestyProfile
     /// <summary>Crowd tiling mode ("2x2_SevereOnly", "2x2_Standard", "2x2_And_3x3_Wide", "3x3_FullScan").</summary>
     public string CrowdTilingMode => GetCrowdTilingMode(Tier);
 
+    // ── Magen 3.3 Text Calibration & 6-Head DictaBERT v3.1 Mapping ──
+    /// <summary>Minimum text severity level (1..3, lower = stricter) required to block, deserialized from textMinSeverityToBlock.</summary>
+    public int TextMinSeverityToBlock { get; init; }
+    /// <summary>Bitmask of DictaBERT v3.1 heads (0..4; head 5 is KosherHalachicContext dampening) blocked at this tier.</summary>
+    public DictaBertV31HeadMask BlockedDictaBertV31Heads => GetBlockedDictaBertV31Heads(Tier, TextMinSeverityToBlock);
+    /// <summary>Calibrated L4 Text AI block threshold in [0.45, 0.85], strictly decoupled from Vision's 0.105 Mehadrin cutoff.</summary>
+    public double TextBlockThreshold0To1 => ComputeCanonicalTextThreshold0To1(Intensity);
+
     // ── Calibration validation metrics ──
     public HalachicCalibrationMetrics Metrics { get; init; }
 
@@ -278,6 +314,57 @@ public readonly record struct HalachicModestyProfile
         HalachicTier.ReligiousNational or HalachicTier.ToraniStrict or HalachicTier.HarediMehadrin => "2x2_And_3x3_Wide",
         _ => "3x3_FullScan",
     };
+
+    /// <summary>Default textMinSeverityToBlock (3=severe only, 2=moderate+, 1=strict) per Halachic tier.</summary>
+    public static int GetDefaultTextMinSeverityToBlock(HalachicTier tier) => tier switch
+    {
+        HalachicTier.BasicSafe or HalachicTier.FamilyProtected => 3,
+        HalachicTier.TraditionalAdvanced or HalachicTier.ReligiousNational or HalachicTier.ToraniStrict => 2,
+        _ => 1,
+    };
+
+    /// <summary>
+    /// Maps HalachicTier + TextMinSeverityToBlock onto the 6 DictaBERT v3.1 classification heads
+    /// (Heads 0..4 are risk heads; Head 5 is KosherHalachicContext positive dampening).
+    /// </summary>
+    public static DictaBertV31HeadMask GetBlockedDictaBertV31Heads(HalachicTier tier, int textMinSeverityToBlock = 0)
+    {
+        int sev = textMinSeverityToBlock is >= 1 and <= 3
+            ? textMinSeverityToBlock
+            : GetDefaultTextMinSeverityToBlock(tier);
+
+        if (sev >= 3)
+        {
+            return tier == HalachicTier.BasicSafe
+                ? DictaBertV31HeadMask.ExplicitSexual | DictaBertV31HeadMask.ViolenceSelfHarm
+                : DictaBertV31HeadMask.ExplicitSexual | DictaBertV31HeadMask.ViolenceSelfHarm | DictaBertV31HeadMask.GamblingScam;
+        }
+
+        if (sev == 2)
+        {
+            return DictaBertV31HeadMask.ExplicitSexual |
+                   DictaBertV31HeadMask.ModestyImmodesty |
+                   DictaBertV31HeadMask.ViolenceSelfHarm |
+                   DictaBertV31HeadMask.GamblingScam;
+        }
+
+        return DictaBertV31HeadMask.ExplicitSexual |
+               DictaBertV31HeadMask.ModestyImmodesty |
+               DictaBertV31HeadMask.ProfanityVulgarity |
+               DictaBertV31HeadMask.ViolenceSelfHarm |
+               DictaBertV31HeadMask.GamblingScam;
+    }
+
+    /// <summary>
+    /// Strictly monotonic L4 Text AI probability block threshold in [0.45, 0.85] across intensities 0..100.
+    /// Decoupled from Vision's 0.105 Mehadrin cutoff so clean Hebrew text is never false-blocked by Vision thresholds.
+    /// </summary>
+    public static double ComputeCanonicalTextThreshold0To1(double intensity)
+    {
+        double i = ClampIntensity(intensity, out _);
+        double val = 0.85 - (i / 100.0) * (0.85 - 0.45);
+        return Math.Round(Math.Clamp(val, 0.45, 0.85), 4);
+    }
 
     /// <summary>
     /// Returns the compatibility <see cref="FilteringThresholds"/> record derived from the
@@ -446,6 +533,7 @@ public sealed class HalachicModestyPolicyBinder
             ObjectBlockThreshold = R3(Lerp(a.ObjectBlockThreshold, b.ObjectBlockThreshold, frac)),
             SlowPathBudgetMs = (int)Math.Round(Lerp(a.SlowPathBudgetMs, b.SlowPathBudgetMs, frac), MidpointRounding.AwayFromZero),
             DensityRuleHitsPerKb = R3(Lerp(a.DensityRuleHitsPerKb, b.DensityRuleHitsPerKb, frac)),
+            TextMinSeverityToBlock = Math.Min(a.TextMinSeverityToBlock, b.TextMinSeverityToBlock),
             Metrics = new HalachicCalibrationMetrics(
                 Precision: R4(Lerp(a.Metrics.Precision, b.Metrics.Precision, frac)),
                 Recall: R4(Lerp(a.Metrics.Recall, b.Metrics.Recall, frac)),
@@ -696,6 +784,9 @@ public sealed class HalachicModestyPolicyBinder
                 ObjectBlockThreshold = objBlock,
                 SlowPathBudgetMs = slowPathBudgetMs,
                 DensityRuleHitsPerKb = densityHits,
+                TextMinSeverityToBlock = p.TextMinSeverityToBlock is >= 1 and <= 3
+                    ? p.TextMinSeverityToBlock.Value
+                    : HalachicModestyProfile.GetDefaultTextMinSeverityToBlock(pointTier),
                 Metrics = p.Metrics is null
                     ? default
                     : new HalachicCalibrationMetrics(
@@ -736,8 +827,8 @@ public sealed class HalachicModestyPolicyBinder
             IntensityProfile ip = s_intensityProfiles[i];
 
             double blockCutoff = R2(78.0 - 64.0 * kp);
-            // Magen 3.1 QA Fix (P2-13): aligned with PixelHeuristicsEngine.CreateAnalyticalDefault.
-            double grayCutoff = R2(Math.Max(9.5, blockCutoff * 0.58));
+            // Magen 3.3 P0 Monotonicity Fix: Strictly decreasing grayCutoff across all 101 points (0..100).
+            double grayCutoff = R2(blockCutoff * 0.58);
             double skinRatioBlock = R4(0.45 - 0.37 * kp);
             double skinRatioGray = R4(Math.Max(0.065, skinRatioBlock * 0.65));
             double largestBlobBlock = R4(0.32 - 0.26 * kp);
@@ -773,6 +864,7 @@ public sealed class HalachicModestyPolicyBinder
                 ObjectBlockThreshold = ip.ObjectBlockThreshold,
                 SlowPathBudgetMs = ip.SlowPathBudgetMs,
                 DensityRuleHitsPerKb = ip.DensityRuleHitsPerKb,
+                TextMinSeverityToBlock = HalachicModestyProfile.GetDefaultTextMinSeverityToBlock(tier),
                 Metrics = default,
             };
         }
@@ -1025,6 +1117,9 @@ public sealed class HalachicModestyPolicyBinder
 
         [JsonPropertyName("videoSampleFps")]
         public double? VideoSampleFps { get; init; }
+
+        [JsonPropertyName("textMinSeverityToBlock")]
+        public int? TextMinSeverityToBlock { get; init; }
 
         [JsonPropertyName("pixelHeuristics")]
         public PixelHeuristicsDto? PixelHeuristics { get; init; }

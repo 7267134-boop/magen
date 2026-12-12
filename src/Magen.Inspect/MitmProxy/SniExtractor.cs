@@ -370,7 +370,8 @@ internal static class SniExtractor
 
                         var candidate = Encoding.ASCII.GetString(hostBytes);
                         // RFC 6066 §3: Literal IPv4 and IPv6 addresses are not permitted in HostName.
-                        if (IPAddress.TryParse(candidate, out _))
+                        // Fast-path: skip IPAddress.TryParse when hostBytes contains any non-hex ASCII letter or '-'.
+                        if (CouldBeIpLiteral(hostBytes) && IPAddress.TryParse(candidate, out _))
                         {
                             isMalformed = true;
                             return false;
@@ -437,5 +438,20 @@ internal static class SniExtractor
         }
 
         return labelLen > 0 && labelLen <= 63 && prevChar != (byte)'-';
+    }
+
+    private static bool CouldBeIpLiteral(ReadOnlySpan<byte> hostBytes)
+    {
+        for (int i = 0; i < hostBytes.Length; i++)
+        {
+            byte b = hostBytes[i];
+            if ((b is >= (byte)'g' and <= (byte)'w') || (b is >= (byte)'y' and <= (byte)'z') ||
+                (b is >= (byte)'G' and <= (byte)'W') || (b is >= (byte)'Y' and <= (byte)'Z') ||
+                b == (byte)'-')
+            {
+                return false;
+            }
+        }
+        return true;
     }
 }

@@ -1,6 +1,7 @@
 namespace Magen.Interception.Native;
 
 using System.Buffers.Binary;
+using System.Runtime.InteropServices;
 
 /// <summary>
 /// MANAGED PACKET MUTATION + CHECKSUM ENGINE (Magen 2.3).
@@ -394,10 +395,40 @@ internal static class PacketOps
 
     private static ulong AddSegmentWords(ulong sum, ReadOnlySpan<byte> seg)
     {
-        var i = 0;
-        for (; i + 1 < seg.Length; i += 2)
+        int len = seg.Length;
+        int i = 0;
+
+        // RFC 1071 §2(B): 16-byte unrolled 32-bit accumulation in host endianness with a single
+        // end-around fold + endianness swap at the end. Zero unsafe, zero allocations, bit-exact.
+        if (len >= 4)
+        {
+            ReadOnlySpan<uint> words = MemoryMarshal.Cast<byte, uint>(seg);
+            ulong acc = 0;
+            int w = 0;
+            int wLen = words.Length;
+            for (; w + 3 < wLen; w += 4)
+            {
+                acc += words[w];
+                acc += words[w + 1];
+                acc += words[w + 2];
+                acc += words[w + 3];
+            }
+            for (; w < wLen; w++)
+                acc += words[w];
+
+            acc = (acc & 0xFFFFFFFFUL) + (acc >> 32);
+            acc = (acc & 0xFFFFUL) + (acc >> 16);
+            acc = (acc & 0xFFFFUL) + (acc >> 16);
+            ushort folded = (ushort)acc;
+            if (BitConverter.IsLittleEndian)
+                folded = BinaryPrimitives.ReverseEndianness(folded);
+            sum += folded;
+            i = wLen * 4;
+        }
+
+        for (; i + 1 < len; i += 2)
             sum += BinaryPrimitives.ReadUInt16BigEndian(seg.Slice(i, 2));
-        if (i < seg.Length)
+        if (i < len)
             sum += (uint)(seg[i] << 8);
         return sum;
     }

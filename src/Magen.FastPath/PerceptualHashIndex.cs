@@ -6,23 +6,26 @@ using System.Security.Cryptography;
 using Magen.Shared;
 
 /// <summary>
-/// Layer L0.5 Perceptual Image Hash Index (Magen 3.2 Hardened):
+/// Logical perceptual hash namespace separating horizontal difference hashes (dHash)
+/// from 2D-DCT perceptual hashes (pHash) inside <see cref="PerceptualHashIndex"/>.
+/// </summary>
+public enum PerceptualHashSpace : byte
+{
+    DHash = 0,
+    PHash = 1,
+}
+
+/// <summary>
+/// Layer L0.5 Perceptual Image Hash Index (Magen 3.3 Hardened):
 /// - Computes 64-bit horizontal difference hash (dHash) from grayscale or RGBA pixel buffers with zero heap allocation
 ///   and proper white-background Alpha compositing ([R09-P1-03]).
+/// - Separates dHash and pHash spaces with independent 4x16-bit MIH partition tables and slot-level namespace tags
+///   so cross-algorithm Hamming collisions are mathematically impossible.
 /// - Uses a fixed 65,536-slot Ring Buffer (~1 MB) with O(1) slot eviction replacing ClearTablesLocked() ([R09-P1-03]).
+/// - Enforces thread-safe PolicyEpoch validation strictly inside ReaderWriterLockSlim.
 /// - Persists and restores an AES-256-GCM encrypted mih_ring.mgdb snapshot across service restarts (&lt;5 ms).
 /// - Guarantees 100% recall for Hamming distance &lt;= 4 via 4x16-bit Multi-Index Hashing (MIH).
 /// </summary>
-/// <remarks>
-/// Iron Documentation Rule (What/How/Why):
-/// - What: Eliminates the 50,000-entry Cache Cliff (ClearTablesLocked), fixes transparent PNG/WebP RGBA
-///   luma distortion, and adds encrypted ring-snapshot persistence across reboots.
-/// - How: Fixed 65,536-slot MihSlot[] ring array (16 bytes/slot = 1 MB); each MIH table stores List&lt;ushort&gt;
-///   slot indices so overwriting slot `head` removes it from its 4 old partition buckets in O(1) without clearing.
-///   RGBA pixels are alpha-composited against white (255,255,255) before Rec.601 luma.
-/// - Why: Closes [R09-P1-03] so near-duplicate image blocking (Hamming 1..4) never suffers cliff resets
-///   and survives service restarts.
-/// </remarks>
 internal sealed class PerceptualHashIndex : IPerceptualHashIndex, IDisposable
 {
     internal static readonly int RingCapacity = 65_536;
@@ -31,20 +34,22 @@ internal sealed class PerceptualHashIndex : IPerceptualHashIndex, IDisposable
     private static readonly int SnapshotNonceBytes = 12;
     private static readonly int SnapshotTagBytes = 16;
     private static readonly int SerializedSlotBytes = 16;
+    private static readonly int HashSpaceCount = 2;
+    private static readonly ulong PHashDiskDomainMask = 0x50484153485F4E53UL; // "PHASH_NS" domain separation for disk store
 
     private struct MihSlot
     {
-        public ulong DHash64;
+        public ulong Hash64;
         public uint ExpiresUnixSeconds;
         public byte Verdict;
         public byte IntensityBucket;
         public byte Occupied;
-        public byte Reserved;
+        public byte HashSpace; // 0 = DHash, 1 = PHash (backward compatible with legacy Reserved = 0)
     }
 
     private readonly MihSlot[] _ring = new MihSlot[RingCapacity];
-    private readonly Dictionary<ulong, ushort> _hashToSlot = new();
-    private readonly Dictionary<ushort, List<ushort>>[] _tables;
+    private readonly Dictionary<(PerceptualHashSpace Space, ulong Hash), ushort> _hashToSlot = new();
+    private readonly Dictionary<ushort, List<ushort>>[][] _tablesBySpace;
     private readonly ReaderWriterLockSlim _lock = new(LockRecursionPolicy.NoRecursion);
     private readonly IShardedVerdictStore? _verdictStore;
     private readonly Func<uint> _nowUnixSeconds;
@@ -59,15 +64,23 @@ internal sealed class PerceptualHashIndex : IPerceptualHashIndex, IDisposable
     {
         _verdictStore = verdictStore;
         _nowUnixSeconds = nowUnixSeconds ?? (() => (uint)Math.Max(0L, DateTimeOffset.UtcNow.ToUnixTimeSeconds()));
-        _tables = new Dictionary<ushort, List<ushort>>[Constants.MihTableCount];
-        for (int t = 0; t < Constants.MihTableCount; t++)
-            _tables[t] = new Dictionary<ushort, List<ushort>>();
+        _lastEpoch = verdictStore?.CurrentPolicyEpoch ?? 0u;
+        _tablesBySpace = new Dictionary<ushort, List<ushort>>[HashSpaceCount][];
+        for (int s = 0; s < HashSpaceCount; s++)
+        {
+            _tablesBySpace[s] = new Dictionary<ushort, List<ushort>>[Constants.MihTableCount];
+            for (int t = 0; t < Constants.MihTableCount; t++)
+                _tablesBySpace[s][t] = new Dictionary<ushort, List<ushort>>();
+        }
     }
 
     public int EntryCount
     {
         get
         {
+            if (Volatile.Read(ref _disposed) != 0)
+                return 0;
+
             _lock.EnterReadLock();
             try { return _entryCount; }
             finally { _lock.ExitReadLock(); }
@@ -205,14 +218,32 @@ internal sealed class PerceptualHashIndex : IPerceptualHashIndex, IDisposable
     }
 
     /// <summary>
-    /// Indexes a perceptual dHash into the 65,536-slot ring buffer + 4 MIH tables with O(1) ring eviction
-    /// (zero bulk ClearTablesLocked cliff, [R09-P1-03]).
+    /// Indexes a perceptual dHash into the 65,536-slot ring buffer + DHash MIH tables with O(1) ring eviction.
     /// </summary>
     public void Index(ulong dHash64, ActionDirective verdict, byte intensityBucket, TimeSpan ttl)
+        => Index(dHash64, PerceptualHashSpace.DHash, verdict, intensityBucket, ttl);
+
+    /// <summary>
+    /// Indexes a 64-bit pHash into the isolated <see cref="PerceptualHashSpace.PHash"/> MIH tables.
+    /// </summary>
+    public void IndexPHash(ulong pHash64, ActionDirective verdict, byte intensityBucket, TimeSpan ttl)
+        => Index(pHash64, PerceptualHashSpace.PHash, verdict, intensityBucket, ttl);
+
+    /// <summary>
+    /// Indexes a perceptual hash into the specified namespace (<see cref="PerceptualHashSpace.DHash"/> or
+    /// <see cref="PerceptualHashSpace.PHash"/>) with O(1) ring eviction and thread-safe PolicyEpoch tracking.
+    /// </summary>
+    public void Index(
+        ulong hash64,
+        PerceptualHashSpace space,
+        ActionDirective verdict,
+        byte intensityBucket,
+        TimeSpan ttl)
     {
         if (Volatile.Read(ref _disposed) != 0)
             return;
 
+        PerceptualHashSpace normalizedSpace = NormalizeSpace(space);
         byte clampedIntensity = intensityBucket > 100 ? (byte)100 : intensityBucket;
         uint now = _nowUnixSeconds();
         uint ttlSec = (uint)Math.Clamp((long)Math.Ceiling(ttl.TotalSeconds), 1L, 365L * 86400L * 10L);
@@ -231,25 +262,38 @@ internal sealed class PerceptualHashIndex : IPerceptualHashIndex, IDisposable
                 }
             }
 
-            UpsertRingSlotLocked(dHash64, verdict, clampedIntensity, expiry);
+            UpsertRingSlotLocked(hash64, normalizedSpace, verdict, clampedIntensity, expiry);
         }
         finally
         {
             _lock.ExitWriteLock();
         }
 
-        _verdictStore?.Put(VerdictNamespace.PerceptualDHash, dHash64, verdict, clampedIntensity, ttl);
+        _verdictStore?.Put(
+            VerdictNamespace.PerceptualDHash,
+            GetDiskStoreKey(hash64, normalizedSpace),
+            verdict,
+            clampedIntensity,
+            ttl);
     }
 
-    private void UpsertRingSlotLocked(ulong dHash64, ActionDirective verdict, byte clampedIntensity, uint expiry)
+    private void UpsertRingSlotLocked(
+        ulong hash64,
+        PerceptualHashSpace space,
+        ActionDirective verdict,
+        byte clampedIntensity,
+        uint expiry)
     {
-        // 1. Update in place if hash is already present in the ring.
-        if (_hashToSlot.TryGetValue(dHash64, out ushort existingSlot))
+        var key = (space, hash64);
+
+        // 1. Update in place if (space, hash) is already present in the ring.
+        if (_hashToSlot.TryGetValue(key, out ushort existingSlot))
         {
             _ring[existingSlot].Verdict = (byte)verdict;
             _ring[existingSlot].IntensityBucket = clampedIntensity;
             _ring[existingSlot].ExpiresUnixSeconds = expiry;
             _ring[existingSlot].Occupied = 1;
+            _ring[existingSlot].HashSpace = (byte)space;
             return;
         }
 
@@ -259,32 +303,34 @@ internal sealed class PerceptualHashIndex : IPerceptualHashIndex, IDisposable
 
         if (_ring[slotIdx].Occupied != 0)
         {
-            ulong oldHash = _ring[slotIdx].DHash64;
-            RemoveSlotFromTablesLocked(slotIdx, oldHash);
-            _hashToSlot.Remove(oldHash);
+            ulong oldHash = _ring[slotIdx].Hash64;
+            PerceptualHashSpace oldSpace = NormalizeSpace((PerceptualHashSpace)_ring[slotIdx].HashSpace);
+            RemoveSlotFromTablesLocked(slotIdx, oldHash, oldSpace);
+            _hashToSlot.Remove((oldSpace, oldHash));
             _entryCount--;
         }
 
         _ring[slotIdx] = new MihSlot
         {
-            DHash64 = dHash64,
+            Hash64 = hash64,
             ExpiresUnixSeconds = expiry,
             Verdict = (byte)verdict,
             IntensityBucket = clampedIntensity,
             Occupied = 1,
-            Reserved = 0,
+            HashSpace = (byte)space,
         };
-        _hashToSlot[dHash64] = slotIdx;
-        AddSlotToTablesLocked(slotIdx, dHash64);
+        _hashToSlot[key] = slotIdx;
+        AddSlotToTablesLocked(slotIdx, hash64, space);
         _entryCount++;
     }
 
-    private void AddSlotToTablesLocked(ushort slotIdx, ulong dHash64)
+    private void AddSlotToTablesLocked(ushort slotIdx, ulong hash64, PerceptualHashSpace space)
     {
+        var tables = _tablesBySpace[(int)space];
         for (int t = 0; t < Constants.MihTableCount; t++)
         {
-            ushort part = ExtractPartition16(dHash64, t);
-            var table = _tables[t];
+            ushort part = ExtractPartition16(hash64, t);
+            var table = tables[t];
             if (!table.TryGetValue(part, out var bucket))
             {
                 bucket = new List<ushort>(4);
@@ -294,12 +340,13 @@ internal sealed class PerceptualHashIndex : IPerceptualHashIndex, IDisposable
         }
     }
 
-    private void RemoveSlotFromTablesLocked(ushort slotIdx, ulong dHash64)
+    private void RemoveSlotFromTablesLocked(ushort slotIdx, ulong hash64, PerceptualHashSpace space)
     {
+        var tables = _tablesBySpace[(int)space];
         for (int t = 0; t < Constants.MihTableCount; t++)
         {
-            ushort part = ExtractPartition16(dHash64, t);
-            var table = _tables[t];
+            ushort part = ExtractPartition16(hash64, t);
+            var table = tables[t];
             if (!table.TryGetValue(part, out var bucket))
                 continue;
 
@@ -319,19 +366,24 @@ internal sealed class PerceptualHashIndex : IPerceptualHashIndex, IDisposable
     {
         Array.Clear(_ring);
         _hashToSlot.Clear();
-        for (int t = 0; t < Constants.MihTableCount; t++)
-            _tables[t].Clear();
+        for (int s = 0; s < HashSpaceCount; s++)
+        {
+            for (int t = 0; t < Constants.MihTableCount; t++)
+                _tablesBySpace[s][t].Clear();
+        }
         _ringHead = 0;
         _entryCount = 0;
     }
 
     /// <summary>
-    /// Saves all live non-expired ring entries into an AES-256-GCM authenticated snapshot (mih_ring.mgdb)
-    /// so near-duplicate Hamming &lt;= 4 recall survives service restarts in &lt;5 ms ([R09-P1-03]).
+    /// Saves all live non-expired ring entries (including their <see cref="PerceptualHashSpace"/> tag)
+    /// into an AES-256-GCM authenticated snapshot (mih_ring.mgdb) in &lt;5 ms.
     /// </summary>
     public int SaveEncryptedSnapshot(string filePath, ReadOnlySpan<byte> key32)
     {
-        if (string.IsNullOrWhiteSpace(filePath) || key32.Length < Constants.CacheCryptoKeyBytes)
+        if (Volatile.Read(ref _disposed) != 0 ||
+            string.IsNullOrWhiteSpace(filePath) ||
+            key32.Length < Constants.CacheCryptoKeyBytes)
             return 0;
 
         uint now = _nowUnixSeconds();
@@ -358,12 +410,12 @@ internal sealed class PerceptualHashIndex : IPerceptualHashIndex, IDisposable
             for (int i = 0; i < writtenCount; i++)
             {
                 var s = live[i];
-                BinaryPrimitives.WriteUInt64LittleEndian(plain.AsSpan(off, 8), s.DHash64);
+                BinaryPrimitives.WriteUInt64LittleEndian(plain.AsSpan(off, 8), s.Hash64);
                 BinaryPrimitives.WriteUInt32LittleEndian(plain.AsSpan(off + 8, 4), s.ExpiresUnixSeconds);
                 plain[off + 12] = s.Verdict;
                 plain[off + 13] = s.IntensityBucket;
                 plain[off + 14] = 1;
-                plain[off + 15] = 0;
+                plain[off + 15] = s.HashSpace;
                 off += SerializedSlotBytes;
             }
         }
@@ -394,11 +446,12 @@ internal sealed class PerceptualHashIndex : IPerceptualHashIndex, IDisposable
 
     /// <summary>
     /// Restores live ring entries from an AES-256-GCM authenticated mih_ring.mgdb snapshot.
-    /// Rejects tampered, truncated, or wrong-key files safely (returns 0 without throwing).
+    /// Rejects tampered, truncated, wrong-key, or stale-PolicyEpoch files safely (returns 0 without throwing).
     /// </summary>
     public int LoadEncryptedSnapshot(string filePath, ReadOnlySpan<byte> key32)
     {
-        if (string.IsNullOrWhiteSpace(filePath) ||
+        if (Volatile.Read(ref _disposed) != 0 ||
+            string.IsNullOrWhiteSpace(filePath) ||
             key32.Length < Constants.CacheCryptoKeyBytes ||
             !File.Exists(filePath))
         {
@@ -436,6 +489,9 @@ internal sealed class PerceptualHashIndex : IPerceptualHashIndex, IDisposable
             _lock.EnterWriteLock();
             try
             {
+                if (_verdictStore is not null && epoch != _verdictStore.CurrentPolicyEpoch)
+                    return 0;
+
                 _lastEpoch = epoch;
                 int off = 8;
                 for (int i = 0; i < count; i++)
@@ -444,12 +500,13 @@ internal sealed class PerceptualHashIndex : IPerceptualHashIndex, IDisposable
                     uint expiry = BinaryPrimitives.ReadUInt32LittleEndian(plain.AsSpan(off + 8, 4));
                     var verdict = (ActionDirective)plain[off + 12];
                     byte intensity = plain[off + 13] > 100 ? (byte)100 : plain[off + 13];
+                    var space = NormalizeSpace((PerceptualHashSpace)plain[off + 15]);
                     off += SerializedSlotBytes;
 
                     if (expiry <= now)
                         continue;
 
-                    UpsertRingSlotLocked(hash, verdict, intensity, expiry);
+                    UpsertRingSlotLocked(hash, space, verdict, intensity, expiry);
                     loaded++;
                 }
             }
@@ -478,10 +535,51 @@ internal sealed class PerceptualHashIndex : IPerceptualHashIndex, IDisposable
         int maxHammingDistance,
         out ActionDirective verdict,
         out int matchedDistance)
+        => TryFindNearMatch(
+            dHash64,
+            PerceptualHashSpace.DHash,
+            activeIntensity,
+            maxHammingDistance,
+            out verdict,
+            out matchedDistance);
+
+    /// <summary>
+    /// Searches the isolated <see cref="PerceptualHashSpace.PHash"/> MIH tables for near matches within Hamming &lt;= 4.
+    /// </summary>
+    public bool TryFindNearMatchPHash(
+        ulong pHash64,
+        byte activeIntensity,
+        int maxHammingDistance,
+        out ActionDirective verdict,
+        out int matchedDistance)
+        => TryFindNearMatch(
+            pHash64,
+            PerceptualHashSpace.PHash,
+            activeIntensity,
+            maxHammingDistance,
+            out verdict,
+            out matchedDistance);
+
+    /// <summary>
+    /// Searches only the specified <see cref="PerceptualHashSpace"/> (DHash or PHash) with thread-safe
+    /// PolicyEpoch validation strictly inside <see cref="_lock"/>.
+    /// </summary>
+    public bool TryFindNearMatch(
+        ulong hash64,
+        PerceptualHashSpace space,
+        byte activeIntensity,
+        int maxHammingDistance,
+        out ActionDirective verdict,
+        out int matchedDistance)
     {
         verdict = ActionDirective.Allow;
         matchedDistance = int.MaxValue;
 
+        if (Volatile.Read(ref _disposed) != 0)
+            return false;
+
+        PerceptualHashSpace normalizedSpace = NormalizeSpace(space);
+        byte spaceByte = (byte)normalizedSpace;
         int maxDist = Math.Clamp(maxHammingDistance, 0, Constants.MihDefaultMaxHamming);
         uint now = _nowUnixSeconds();
 
@@ -500,10 +598,10 @@ internal sealed class PerceptualHashIndex : IPerceptualHashIndex, IDisposable
             for (int i = 0; i < bucket.Count; i++)
             {
                 var e = _ring[bucket[i]];
-                if (e.Occupied == 0 || e.ExpiresUnixSeconds <= now)
+                if (e.Occupied == 0 || e.HashSpace != spaceByte || e.ExpiresUnixSeconds <= now)
                     continue;
 
-                int dist = BitOperations.PopCount(e.DHash64 ^ dHash64);
+                int dist = BitOperations.PopCount(e.Hash64 ^ hash64);
                 if (dist > maxDist)
                     continue;
 
@@ -534,25 +632,32 @@ internal sealed class PerceptualHashIndex : IPerceptualHashIndex, IDisposable
             }
         }
 
-        if (_verdictStore is not null && _verdictStore.CurrentPolicyEpoch != _lastEpoch)
-            return false;
-
+        bool epochStale = false;
         _lock.EnterReadLock();
         try
         {
-            for (int t = 0; t < Constants.MihTableCount; t++)
+            // Thread-safe PolicyEpoch validation strictly inside the read lock (eliminates TOCTOU race).
+            if (_verdictStore is not null && _verdictStore.CurrentPolicyEpoch != _lastEpoch)
             {
-                ScanBucket(_tables[t], ExtractPartition16(dHash64, t));
+                epochStale = true;
             }
-
-            if (maxDist >= 4 && (!foundBlock || bestBlockDist > 3))
+            else
             {
-                ushort p0 = ExtractPartition16(dHash64, 0);
-                var t0 = _tables[0];
-                for (int bit = 0; bit < 16; bit++)
+                var tables = _tablesBySpace[(int)normalizedSpace];
+                for (int t = 0; t < Constants.MihTableCount; t++)
                 {
-                    ushort neighbor = (ushort)(p0 ^ (1 << bit));
-                    ScanBucket(t0, neighbor);
+                    ScanBucket(tables[t], ExtractPartition16(hash64, t));
+                }
+
+                if (maxDist >= 4 && (!foundBlock || bestBlockDist > 3))
+                {
+                    ushort p0 = ExtractPartition16(hash64, 0);
+                    var t0 = tables[0];
+                    for (int bit = 0; bit < 16; bit++)
+                    {
+                        ushort neighbor = (ushort)(p0 ^ (1 << bit));
+                        ScanBucket(t0, neighbor);
+                    }
                 }
             }
         }
@@ -560,6 +665,9 @@ internal sealed class PerceptualHashIndex : IPerceptualHashIndex, IDisposable
         {
             _lock.ExitReadLock();
         }
+
+        if (epochStale)
+            return false;
 
         if (foundBlock)
         {
@@ -576,7 +684,11 @@ internal sealed class PerceptualHashIndex : IPerceptualHashIndex, IDisposable
         }
 
         if (_verdictStore is not null &&
-            _verdictStore.TryGet(VerdictNamespace.PerceptualDHash, dHash64, activeIntensity, out var diskEntry))
+            _verdictStore.TryGet(
+                VerdictNamespace.PerceptualDHash,
+                GetDiskStoreKey(hash64, normalizedSpace),
+                activeIntensity,
+                out var diskEntry))
         {
             verdict = diskEntry.Directive;
             matchedDistance = 0;
@@ -585,6 +697,12 @@ internal sealed class PerceptualHashIndex : IPerceptualHashIndex, IDisposable
 
         return false;
     }
+
+    private static PerceptualHashSpace NormalizeSpace(PerceptualHashSpace space)
+        => space == PerceptualHashSpace.PHash ? PerceptualHashSpace.PHash : PerceptualHashSpace.DHash;
+
+    private static ulong GetDiskStoreKey(ulong hash64, PerceptualHashSpace space)
+        => space == PerceptualHashSpace.PHash ? hash64 ^ PHashDiskDomainMask : hash64;
 
     private static int ComputeAlphaCompositedLuma(byte r, byte g, byte b, byte a)
     {

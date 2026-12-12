@@ -24,7 +24,19 @@ internal static class DnsHeuristicAnalyzer
 
     private static readonly string[] ExplicitAdultTlds =
     [
-        ".xxx", ".porn", ".adult", ".sex", ".sexy", ".tube", ".cam", ".cams"
+        ".xxx", ".porn", ".adult", ".sex", ".sexy"
+    ];
+
+    // Magen 3.3 P0 fix: Ambiguous TLDs (.tube, .cam, .cams) emit a Soft Prior (VerdictKind.Unclear + elevated risk)
+    // instead of Hard Block so legitimate tech/video/camera domains are inspected by L2-L4 rather than false-blocked.
+    private static readonly string[] SoftPriorAdultTlds =
+    [
+        ".tube", ".cam", ".cams"
+    ];
+
+    private static readonly string[] SoftPriorAdultTokens =
+    [
+        "livecam"
     ];
 
     private static readonly string[] ExplicitGamblingTlds =
@@ -41,7 +53,7 @@ internal static class DnsHeuristicAnalyzer
     // Prevents "horny" matching "thorny-problems.org" or "porno" matching innocent substrings.
     private static readonly string[] ExactTokenAdultWords =
     [
-        "xnxx", "tube8", "cam4", "hentai", "rule34", "porno", "horny", "sexil", "pornil"
+        "xnxx", "tube8", "cam4", "hentai", "rule34", "porno", "horny", "sexil", "pornil", "xxx", "escort", "escorts"
     ];
 
     // Unambiguous long adult substrings (>= 7 chars): zero benign English/Hebrew superstrings.
@@ -50,7 +62,7 @@ internal static class DnsHeuristicAnalyzer
         "pornhub", "xvideos", "xhamster", "redtube", "youporn", "spankbang",
         "chaturbate", "stripchat", "bongacams", "livejasmin", "onlyfans",
         "brazzers", "bangbros", "naughtyamerica", "sexvideo", "sexcam",
-        "livecam", "escortil", "milfporn", "hardcoreporn", "freeporn",
+        "escortil", "milfporn", "hardcoreporn", "freeporn",
         "gayporn", "analporn"
     ];
 
@@ -249,6 +261,34 @@ internal static class DnsHeuristicAnalyzer
             }
         }
 
+        // 6. Soft-Prior Ambiguous Adult TLDs & Tokens (.tube, .cam, .cams, livecam):
+        //    Return VerdictKind.Unclear with elevated prior risk (0.62) for downstream Bayesian fusion.
+        for (var i = 0; i < SoftPriorAdultTlds.Length; i++)
+        {
+            if (canonical.EndsWith(SoftPriorAdultTlds[i], StringComparison.Ordinal))
+            {
+                return new DnsDecision(
+                    VerdictKind.Unclear,
+                    DnsCategory.Adult,
+                    $"soft-prior-tld:{SoftPriorAdultTlds[i]}",
+                    DnsDecisionSource.HeuristicAnalyzer,
+                    0.62);
+            }
+        }
+
+        for (var i = 0; i < SoftPriorAdultTokens.Length; i++)
+        {
+            if (canonical.Contains(SoftPriorAdultTokens[i], StringComparison.Ordinal))
+            {
+                return new DnsDecision(
+                    VerdictKind.Unclear,
+                    DnsCategory.Adult,
+                    $"soft-prior-lex:{SoftPriorAdultTokens[i]}",
+                    DnsDecisionSource.HeuristicAnalyzer,
+                    0.62);
+            }
+        }
+
         return DnsDecision.Unclear;
     }
 
@@ -288,29 +328,22 @@ internal static class DnsHeuristicAnalyzer
         try
         {
             var unicode = Idn.GetUnicode(canonical);
-            var hasCyrillic = false;
-            var hasGreek = false;
-            var hasHebrew = false;
-
-            for (var i = 0; i < unicode.Length; i++)
-            {
-                var c = unicode[i];
-                if (c is >= '\u0400' and <= '\u04FF') hasCyrillic = true;
-                else if (c is >= '\u0370' and <= '\u03FF') hasGreek = true;
-                else if (c is >= '\u0590' and <= '\u05FF') hasHebrew = true;
-            }
-
             var labels = unicode.Split('.');
+
+            // Magen 3.3 P0 fix: Evaluate BOTH mixed-script AND confusable-brand spoofing strictly PER-LABEL
+            // so a legitimate Hebrew label (e.g. "שלום.раураl.com") NEVER disables Cyrillic/Greek inspection!
             foreach (var label in labels)
             {
                 var lLatin = false;
                 var lCyr = false;
                 var lGrk = false;
+                var lHeb = false;
                 foreach (var c in label)
                 {
                     if (c is >= 'a' and <= 'z') lLatin = true;
                     else if (c is >= '\u0400' and <= '\u04FF') lCyr = true;
                     else if (c is >= '\u0370' and <= '\u03FF') lGrk = true;
+                    else if (c is >= '\u0590' and <= '\u05FF') lHeb = true;
                 }
 
                 if (lLatin && (lCyr || lGrk))
@@ -322,21 +355,21 @@ internal static class DnsHeuristicAnalyzer
                         DnsDecisionSource.HeuristicAnalyzer,
                         0.97);
                 }
-            }
 
-            if ((hasCyrillic || hasGreek) && !hasHebrew)
-            {
-                var skeleton = FoldConfusables(unicode);
-                for (var i = 0; i < SensitiveBrands.Length; i++)
+                if ((lCyr || lGrk) && !lHeb)
                 {
-                    if (skeleton.Contains(SensitiveBrands[i], StringComparison.Ordinal))
+                    var labelSkeleton = FoldConfusables(label);
+                    for (var i = 0; i < SensitiveBrands.Length; i++)
                     {
-                        return new DnsDecision(
-                            VerdictKind.Block,
-                            DnsCategory.MalwarePhishing,
-                            $"idn:confusable-brand:{SensitiveBrands[i]}",
-                            DnsDecisionSource.HeuristicAnalyzer,
-                            0.95);
+                        if (labelSkeleton.Contains(SensitiveBrands[i], StringComparison.Ordinal))
+                        {
+                            return new DnsDecision(
+                                VerdictKind.Block,
+                                DnsCategory.MalwarePhishing,
+                                $"idn:confusable-brand:{SensitiveBrands[i]}",
+                                DnsDecisionSource.HeuristicAnalyzer,
+                                0.95);
+                        }
                     }
                 }
             }

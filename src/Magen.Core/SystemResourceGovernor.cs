@@ -21,7 +21,7 @@ internal sealed class SystemResourceGovernor : IResourceBudgetProvider
 {
     private readonly object _cpuLock = new();
     private DateTimeOffset _lastCpuSampleUtc = DateTimeOffset.UtcNow;
-    private TimeSpan _lastTotalProcessorTime = Process.GetCurrentProcess().TotalProcessorTime;
+    private TimeSpan _lastTotalProcessorTime = GetCurrentProcessTotalProcessorTime();
     private double _lastCpuPercent;
     private int _pendingRingJobs;
 
@@ -92,7 +92,7 @@ internal sealed class SystemResourceGovernor : IResourceBudgetProvider
             if (elapsedMs < 250.0)
                 return _lastCpuPercent;
 
-            var currentCpu = Process.GetCurrentProcess().TotalProcessorTime;
+            var currentCpu = GetCurrentProcessTotalProcessorTime();
             var cpuDeltaMs = (currentCpu - _lastTotalProcessorTime).TotalMilliseconds;
             _lastCpuSampleUtc = now;
             _lastTotalProcessorTime = currentCpu;
@@ -101,6 +101,12 @@ internal sealed class SystemResourceGovernor : IResourceBudgetProvider
             _lastCpuPercent = double.IsFinite(raw) ? Math.Clamp(raw, 0.0, 100.0) : 0.0;
             return _lastCpuPercent;
         }
+    }
+
+    private static TimeSpan GetCurrentProcessTotalProcessorTime()
+    {
+        using var proc = Process.GetCurrentProcess();
+        return proc.TotalProcessorTime;
     }
 
     private static double SampleMemoryLoadRatio()

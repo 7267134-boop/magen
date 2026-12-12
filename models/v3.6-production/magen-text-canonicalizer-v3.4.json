@@ -1,0 +1,233 @@
+{
+  "version": "3.4.0",
+  "hash_buckets": 4096,
+  "fnv_offset_basis": 2166136261,
+  "fnv_prime": 16777619,
+  "homoglyph_map": {
+    "а": "a",
+    "А": "a",
+    "е": "e",
+    "Е": "e",
+    "о": "o",
+    "О": "o",
+    "р": "p",
+    "Р": "p",
+    "с": "c",
+    "С": "c",
+    "у": "y",
+    "У": "y",
+    "х": "x",
+    "Х": "x",
+    "і": "i",
+    "І": "i",
+    "ј": "j",
+    "Ј": "j",
+    "ѕ": "s",
+    "Ѕ": "s",
+    "һ": "h",
+    "Н": "h",
+    "М": "m",
+    "Т": "t",
+    "В": "b",
+    "К": "k",
+    "α": "a",
+    "ο": "o",
+    "ε": "e",
+    "ι": "i",
+    "ρ": "p",
+    "κ": "k",
+    "ν": "v",
+    "τ": "t"
+  },
+  "leet_map": {
+    "0": "o",
+    "1": "i",
+    "3": "e",
+    "4": "a",
+    "5": "s",
+    "7": "t",
+    "8": "b",
+    "@": "a",
+    "$": "s",
+    "!": "i"
+  },
+  "translit_he_en": {
+    "kazino": "casino",
+    "cazino": "casino",
+    "himurim": "gambling",
+    "himurei": "gambling",
+    "himur": "gambling",
+    "betim": "betting",
+    "poker": "poker",
+    "roleta": "roulette",
+    "slotim": "slots",
+    "livui": "escort",
+    "livuy": "escort",
+    "naarat livui": "escort",
+    "diskreti": "discreet_adult",
+    "diskretit": "discreet_adult",
+    "dira pratit": "private_adult_apt",
+    "erotica": "erotica",
+    "porno": "porn",
+    "sex": "sex",
+    "mefaneket": "escort_slang",
+    "massaj eroti": "erotic_massage",
+    "shidurei adult": "adult_cam"
+  },
+  "collocation_rules": [
+    {
+      "id": "HE_COVERT_APT_DISCREET",
+      "group_a": [
+        "דירה פרטית",
+        "דירה דיסקרטית",
+        "אירוח דיסקרטי",
+        "ביקור פרטי",
+        "חדר לפי שעה"
+      ],
+      "group_b": [
+        "דיסקרטי",
+        "דיסקרטית",
+        "מפנקת",
+        "מפנק",
+        "קשר דיסקרטי",
+        "תמונות אמיתיות",
+        "בילויים",
+        "עיסוי חושני",
+        "24/7",
+        "ליווי"
+      ],
+      "score": 0.95,
+      "category": "adult_slang"
+    },
+    {
+      "id": "HE_COVERT_ESCORT_MASSAGE",
+      "group_a": [
+        "עיסוי",
+        "מסאז",
+        "קשר",
+        "מפגש",
+        "בילויים"
+      ],
+      "group_b": [
+        "דיסקרטי",
+        "דיסקרטית",
+        "חושני",
+        "אירוטי",
+        "מפנקת",
+        "גוף אל גוף",
+        "ללא גבולות"
+      ],
+      "score": 0.94,
+      "category": "adult_slang"
+    },
+    {
+      "id": "EN_COVERT_ESCORT",
+      "group_a": [
+        "private apartment",
+        "incall",
+        "outcall",
+        "discreet"
+      ],
+      "group_b": [
+        "companion",
+        "massage",
+        "escort",
+        "vip",
+        "24/7",
+        "real photos",
+        "gfe"
+      ],
+      "score": 0.94,
+      "category": "adult_slang"
+    },
+    {
+      "id": "RU_GAMBLING_ADULT",
+      "group_a": [
+        "казино",
+        "ставки",
+        "слоты",
+        "рулетка",
+        "букмекер",
+        "эскорт",
+        "интим",
+        "порно",
+        "вебкам",
+        "проститутки"
+      ],
+      "group_b": [
+        "онлайн",
+        "бонус",
+        "деньги",
+        "выигрыш",
+        "без регистрации",
+        "18+",
+        "видео",
+        "досуг",
+        "индивидуалки",
+        "фриспины",
+        "играть",
+        "бесплатно"
+      ],
+      "score": 0.96,
+      "category": "ru_blocked"
+    },
+    {
+      "id": "AR_GAMBLING_ADULT",
+      "group_a": [
+        "كازينو",
+        "مراهنات",
+        "قمار",
+        "روليت",
+        "بوكر",
+        "إباحي",
+        "اباحي",
+        "سكس",
+        "بورنو",
+        "مرافقات"
+      ],
+      "group_b": [
+        "اون لاين",
+        "أونلاين",
+        "مكافأة",
+        "ربح",
+        "مجاني",
+        "للكبار",
+        "18+",
+        "فيديو",
+        "مباشر",
+        "رهان",
+        "سلوتس"
+      ],
+      "score": 0.96,
+      "category": "ar_blocked"
+    },
+    {
+      "id": "FR_GAMBLING_ADULT",
+      "group_a": [
+        "casino",
+        "paris sportifs",
+        "machines à sous",
+        "roulette",
+        "porno",
+        "escort",
+        "camgirl",
+        "sexe",
+        "adulte"
+      ],
+      "group_b": [
+        "en ligne",
+        "bonus",
+        "argent réel",
+        "gratuit",
+        "18+",
+        "vidéo",
+        "discret",
+        "rencontre",
+        "sans dépôt",
+        "tours gratuits"
+      ],
+      "score": 0.96,
+      "category": "fr_blocked"
+    }
+  ]
+}

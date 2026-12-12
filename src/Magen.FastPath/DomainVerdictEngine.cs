@@ -24,6 +24,15 @@ internal sealed class DomainVerdictEngine : IFastPathEngine, IDisposable
     public const double BaseMatchLikelihoodRatio = 6.0;
 
     private const string DomainCacheHash = "dns-fastpath";
+    private static readonly string[] IntensityCacheKeys = BuildIntensityCacheKeys();
+
+    private static string[] BuildIntensityCacheKeys()
+    {
+        var keys = new string[101];
+        for (int i = 0; i < keys.Length; i++)
+            keys[i] = $"{DomainCacheHash}:i{i}";
+        return keys;
+    }
     private static readonly IdnMapping Idn = new();
 
     private static readonly string[] ShortFormVideoSuffixes =
@@ -88,6 +97,28 @@ internal sealed class DomainVerdictEngine : IFastPathEngine, IDisposable
     /// </summary>
     public static string Normalize(string domain)
     {
+        if (string.IsNullOrEmpty(domain))
+            return string.Empty;
+
+        // Zero-allocation fast path: already lowercase ASCII without leading/trailing whitespace, trailing dot, or "www." prefix.
+        int dLen = domain.Length;
+        if (domain[0] > ' ' && domain[dLen - 1] > ' ' && domain[dLen - 1] != '.' &&
+            !(dLen > 4 && domain[0] == 'w' && domain[1] == 'w' && domain[2] == 'w' && domain[3] == '.'))
+        {
+            bool fastClean = true;
+            for (int i = 0; i < dLen; i++)
+            {
+                char ch = domain[i];
+                if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '-'))
+                {
+                    fastClean = false;
+                    break;
+                }
+            }
+            if (fastClean)
+                return domain;
+        }
+
         if (string.IsNullOrWhiteSpace(domain))
             return string.Empty;
 
@@ -131,7 +162,14 @@ internal sealed class DomainVerdictEngine : IFastPathEngine, IDisposable
 
     public VerdictKind EvaluateDomain(string domain) => Evaluate(domain);
 
-    public VerdictKind Evaluate(string domain)
+    /// <summary>Intensity-aware overload honoring caller-supplied activeIntensity (0..100).</summary>
+    public VerdictKind EvaluateDomain(string domain, byte activeIntensity) => Evaluate(domain, activeIntensity);
+
+    public VerdictKind Evaluate(string domain) => Evaluate(domain, activeIntensityOverride: null);
+
+    public VerdictKind Evaluate(string domain, byte activeIntensity) => Evaluate(domain, (byte?)activeIntensity);
+
+    private VerdictKind Evaluate(string domain, byte? activeIntensityOverride)
     {
         if (string.IsNullOrWhiteSpace(domain))
             return VerdictKind.Unclear;
@@ -147,14 +185,16 @@ internal sealed class DomainVerdictEngine : IFastPathEngine, IDisposable
                 return dynamicVerdict.Value;
         }
 
-        return EvaluateStaticOnly(canonical);
+        return EvaluateStaticDetailed(canonical, activeIntensityOverride).Verdict;
     }
 
     /// <summary>
     /// Full explainable DNS evaluation returning verdict, matched <see cref="DnsCategory"/> bitmask,
     /// matched parent/exact rule, source layer, and heuristic risk score.
     /// </summary>
-    public DnsDecision EvaluateDetailed(string domain)
+    public DnsDecision EvaluateDetailed(string domain) => EvaluateDetailed(domain, activeIntensityOverride: null);
+
+    public DnsDecision EvaluateDetailed(string domain, byte? activeIntensityOverride)
     {
         if (string.IsNullOrWhiteSpace(domain))
             return DnsDecision.Unclear;
@@ -177,50 +217,52 @@ internal sealed class DomainVerdictEngine : IFastPathEngine, IDisposable
             }
         }
 
-        return EvaluateStaticDetailed(canonical);
+        return EvaluateStaticDetailed(canonical, activeIntensityOverride);
     }
 
     internal VerdictKind EvaluateStaticOnly(string canonical) =>
-        EvaluateStaticDetailed(canonical).Verdict;
+        EvaluateStaticDetailed(canonical, activeIntensityOverride: null).Verdict;
 
-    internal DnsDecision EvaluateStaticDetailed(string canonical)
+    internal DnsDecision EvaluateStaticDetailed(string canonical, byte? activeIntensityOverride = null)
     {
         if (string.IsNullOrEmpty(canonical))
             return DnsDecision.Unclear;
 
         var epoch = Volatile.Read(ref _policyEpoch);
+        double activeIntensity = activeIntensityOverride.HasValue
+            ? Math.Clamp((double)activeIntensityOverride.Value, 0.0, 100.0)
+            : (_policyProvider?.Current.Intensity ?? 50.0);
+        byte intensityBucket = (byte)Math.Clamp((int)Math.Round(activeIntensity), 0, 100);
+        string cacheKey = IntensityCacheKeys[intensityBucket];
+        var dnsPolicy = _policyProvider?.Current.Dns ?? default;
 
-        // 2. VerdictCache lookup for previously evaluated static verdicts.
-        var cached = _cache.TryGet(
-            isHeadless: false,
-            host: canonical,
-            contentHash: DomainCacheHash,
-            epoch: epoch,
-            currentRequestId: Guid.Empty);
-        if (cached is not null)
+        // 2. VerdictCache lookup for previously evaluated static verdicts (zero-alloc directive lookup).
+        if (_cache.TryGetDirective(
+                isHeadless: false,
+                host: canonical,
+                contentHash: cacheKey,
+                epoch: epoch,
+                out var cachedDirective))
         {
-            var v = cached.Directive != ActionDirective.Allow
+            var v = cachedDirective != ActionDirective.Allow
                 ? VerdictKind.Block
                 : VerdictKind.Allow;
             return new DnsDecision(v, DnsCategory.None, canonical, DnsDecisionSource.VerdictCache, v == VerdictKind.Block ? 1.0 : 0.0);
         }
 
-        // 3. RadixRuleSet: longest-match explicit rules (subdomain Block overrides parent Allow).
-        var radixVerdict = _rules.Evaluate(canonical);
+        // 3. RadixRuleSet: longest-match explicit rules (pre-normalized span, lock-free).
+        var radixVerdict = _rules.EvaluateNormalized(canonical.AsSpan());
         if (radixVerdict == VerdictKind.Allow)
         {
-            CacheVerdict(canonical, epoch, VerdictKind.Allow);
+            CacheVerdict(canonical, cacheKey, epoch, VerdictKind.Allow);
             return new DnsDecision(VerdictKind.Allow, DnsCategory.None, canonical, DnsDecisionSource.RadixRule, 0.0);
         }
 
         if (radixVerdict == VerdictKind.Block)
         {
-            CacheVerdict(canonical, epoch, VerdictKind.Block);
+            CacheVerdict(canonical, cacheKey, epoch, VerdictKind.Block);
             return new DnsDecision(VerdictKind.Block, DnsCategory.None, canonical, DnsDecisionSource.RadixRule, 1.0);
         }
-
-        double activeIntensity = _policyProvider?.Current.Intensity ?? 50.0;
-        var dnsPolicy = _policyProvider?.Current.Dns ?? default;
 
         // 4. Magen 3.2 CategorizedDomainIndex (16-bit DnsCategory including DualUseRequireDeepInspect 0x8000).
         if (_categorizedIndex is not null)
@@ -232,7 +274,7 @@ internal sealed class DomainVerdictEngine : IFastPathEngine, IDisposable
                 var matchedRule = matchedOffset == 0 ? canonical : canonical[matchedOffset..];
                 if (catVerdict != VerdictKind.Unclear)
                 {
-                    CacheVerdict(canonical, epoch, catVerdict);
+                    CacheVerdict(canonical, cacheKey, epoch, catVerdict);
                     return new DnsDecision(
                         catVerdict,
                         categories,
@@ -260,29 +302,39 @@ internal sealed class DomainVerdictEngine : IFastPathEngine, IDisposable
         bool confirmedBlocked = ContainsConfirmedOrParentSuffix(_blockedFilter, canonical);
         if (confirmedBlocked)
         {
-            CacheVerdict(canonical, epoch, VerdictKind.Block);
+            CacheVerdict(canonical, cacheKey, epoch, VerdictKind.Block);
             return new DnsDecision(VerdictKind.Block, DnsCategory.None, canonical, DnsDecisionSource.LegacyBlacklist, 1.0);
         }
 
         // 6. Legacy Whitelist membership filter:
         if (_allowedFilter is not null && ContainsConfirmed(_allowedFilter, canonical))
         {
-            CacheVerdict(canonical, epoch, VerdictKind.Allow);
+            CacheVerdict(canonical, cacheKey, epoch, VerdictKind.Allow);
             return new DnsDecision(VerdictKind.Allow, DnsCategory.None, canonical, DnsDecisionSource.LegacyWhitelist, 0.0);
         }
 
         // 7. Layer L0.5 ShardedDiskVerdictStore persistence using 128-bit ComputeBlindKey (DNS-05).
         if (_diskVerdictStore is not null)
         {
-            byte intensityBucket = (byte)Math.Clamp((int)Math.Round(activeIntensity), 0, 100);
             var (lo, hi) = _diskVerdictStore.ComputeBlindKey(VerdictNamespace.Domain, canonical);
             if (lo != 0UL &&
                 _diskVerdictStore.TryGet(VerdictNamespace.Domain, lo, intensityBucket, out var diskEntry, secondaryHash64: hi))
             {
+                // Magen 3.3 P0 fix: NEVER promote a Graylist disk entry to FastAllow!
+                if (diskEntry.IsGraylist)
+                {
+                    return new DnsDecision(
+                        VerdictKind.Unclear,
+                        DnsCategory.None,
+                        canonical,
+                        DnsDecisionSource.DiskVerdictStore,
+                        diskEntry.RiskScore);
+                }
+
                 var persistedVerdict = diskEntry.Directive != ActionDirective.Allow
                     ? VerdictKind.Block
                     : VerdictKind.Allow;
-                CacheVerdict(canonical, epoch, persistedVerdict);
+                CacheVerdict(canonical, cacheKey, epoch, persistedVerdict);
                 return new DnsDecision(
                     persistedVerdict,
                     DnsCategory.None,
@@ -298,7 +350,7 @@ internal sealed class DomainVerdictEngine : IFastPathEngine, IDisposable
             var heuristic = DnsHeuristicAnalyzer.Analyze(canonical, activeIntensity);
             if (heuristic.Verdict == VerdictKind.Block)
             {
-                CacheVerdict(canonical, epoch, VerdictKind.Block);
+                CacheVerdict(canonical, cacheKey, epoch, VerdictKind.Block);
                 return heuristic;
             }
         }
@@ -308,19 +360,19 @@ internal sealed class DomainVerdictEngine : IFastPathEngine, IDisposable
         {
             if (dnsPolicy.BlockShortFormVideoDomains && MatchesAnySuffix(canonical, ShortFormVideoSuffixes))
             {
-                CacheVerdict(canonical, epoch, VerdictKind.Block);
+                CacheVerdict(canonical, cacheKey, epoch, VerdictKind.Block);
                 return new DnsDecision(VerdictKind.Block, DnsCategory.ShortFormVideo, canonical, DnsDecisionSource.UnifiedPolicy, 0.95);
             }
 
             if (dnsPolicy.BlockUnverifiedMediaCdn && MatchesAnySuffix(canonical, UnverifiedMediaCdnSuffixes))
             {
-                CacheVerdict(canonical, epoch, VerdictKind.Block);
+                CacheVerdict(canonical, cacheKey, epoch, VerdictKind.Block);
                 return new DnsDecision(VerdictKind.Block, DnsCategory.SocialMedia, canonical, DnsDecisionSource.UnifiedPolicy, 0.90);
             }
 
             if (dnsPolicy.WhitelistOnlyMode)
             {
-                CacheVerdict(canonical, epoch, VerdictKind.Block);
+                CacheVerdict(canonical, cacheKey, epoch, VerdictKind.Block);
                 return new DnsDecision(VerdictKind.Block, DnsCategory.None, "whitelist-only", DnsDecisionSource.UnifiedPolicy, 1.0);
             }
         }
@@ -356,7 +408,7 @@ internal sealed class DomainVerdictEngine : IFastPathEngine, IDisposable
             {
                 BinaryFuseFilter bf => bf.ContainsConfirmed(span),
                 DnsBlocklistProvider provider => provider.ContainsConfirmed(span),
-                _ => filter.MayContain(new string(span))
+                _ => filter.MayContain(span)
             };
             if (hit)
                 return true;
@@ -378,7 +430,7 @@ internal sealed class DomainVerdictEngine : IFastPathEngine, IDisposable
         return false;
     }
 
-    private void CacheVerdict(string canonical, uint epoch, VerdictKind verdict)
+    private void CacheVerdict(string canonical, string cacheKey, uint epoch, VerdictKind verdict)
     {
         var unified = verdict == VerdictKind.Block
             ? UnifiedVerdict.CreateBlock(
@@ -395,7 +447,7 @@ internal sealed class DomainVerdictEngine : IFastPathEngine, IDisposable
         _cache.Store(
             isHeadless: false,
             host: canonical,
-            contentHash: DomainCacheHash,
+            contentHash: cacheKey,
             epoch: epoch,
             verdict: unified);
     }
