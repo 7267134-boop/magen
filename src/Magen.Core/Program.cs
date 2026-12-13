@@ -345,12 +345,6 @@ internal static class Program
     private static Task<int> VerifyUninstallPasswordAsync()
     {
         var store = new DpapiMachineSecretStore();
-        if (!store.HasPassword())
-        {
-            Console.WriteLine("OK: no uninstall password was configured.");
-            return Task.FromResult(0);
-        }
-
         if (store.IsLockedOut(out var remaining))
         {
             Console.Error.WriteLine($"LOCKED_OUT: too many failed attempts. Retry in {(int)Math.Ceiling(remaining.TotalSeconds)}s.");
@@ -364,6 +358,14 @@ internal static class Program
         {
             Console.Error.WriteLine("ABORTED: empty password.");
             return Task.FromResult(2);
+        }
+
+        // SCR-20261213-01 (F-094 / T-004): Fail-closed when unseeded or inaccessible —
+        // --verify-uninstall must NEVER return 0 on unseeded/invalid credentials.
+        if (!store.HasPassword())
+        {
+            Console.Error.WriteLine("DENIED: no uninstall credential configured.");
+            return Task.FromResult(1);
         }
 
         if (store.VerifyPassword(password))

@@ -222,7 +222,9 @@ public sealed class Magen22UnifiedAndDomTests
 
         var verdict = engine.AnalyzeRgba64x64(sepia, intensity: 55.0);
         Assert.True(verdict.TextureRejected);
-        Assert.Equal(PixelVerdictAction.Allow, verdict.Action);
+        // SCR-20261213-01 (T-002): v3.3+ P0 security fix eliminated sepia Early-Allow bypasses at intensity >= 30;
+        // sepia images escalate safely to GrayEscalateToAi instead of blindly Allow or blind Block.
+        Assert.Equal(PixelVerdictAction.GrayEscalateToAi, verdict.Action);
     }
 
     [Fact]

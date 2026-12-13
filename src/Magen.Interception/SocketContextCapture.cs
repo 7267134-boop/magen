@@ -256,7 +256,8 @@ internal sealed class SocketContextCapture : IDisposable
                 try
                 {
                     var decision = _trust.Classify(capturedPid, capturedTicks);
-                    _correlation.UpdateDecision(capturedAddr, capturedPort, capturedProto, in decision);
+                    // SCR-20261213-01 (F-022): Use PID-guarded INT-13 overload to prevent stale trust poisoning on ephemeral port reuse.
+                    _correlation.UpdateDecision(capturedAddr, capturedPort, capturedProto, capturedPid, in decision);
                 }
                 catch
                 {

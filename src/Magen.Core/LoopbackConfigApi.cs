@@ -463,7 +463,7 @@ internal sealed class LoopbackConfigApi : BackgroundService
                 var statusPayload = JsonSerializer.Serialize(new
                 {
                     status = "Healthy",
-                    version = "3.2.0",
+                    version = "3.7.3",
                     interceptionMode = "WfpAndSystemProxy",
                     configEncrypted = _configEncryptionKey32 is not null,
                     hasPassword = _secretStore?.HasPassword() ?? false,
@@ -1168,9 +1168,12 @@ internal sealed class LoopbackConfigApi : BackgroundService
                     var req = JsonSerializer.Deserialize<VerifyRecoveryRequest>(body ?? "{}", JsonOpts);
                     if (req is null || string.IsNullOrWhiteSpace(req.NewPassword) || req.NewPassword.Length < DpapiMachineSecretStore.MinPasswordLength)
                         return (400, JsonSerializer.Serialize(new { error = $"new password must be at least {DpapiMachineSecretStore.MinPasswordLength} characters" }, JsonOpts));
-                    // CORE-08: Verify embedded challenge emailHash16 matches the currently registered recovery email.
+                    // CORE-08 + SCR-20261213-01 (F-087): Verify embedded challenge emailHash16 and record failed attempts into lockout state.
                     if (!_rsaRecovery.VerifySignedResetToken(req.ChallengeCode, req.ResetToken, _secretStore.GetRecoveryEmailHashHex()))
+                    {
+                        _secretStore.RecordFailedAttempt();
                         return (403, JsonSerializer.Serialize(new { error = "invalid or expired reset token" }, JsonOpts));
+                    }
                     _secretStore.SavePassword(req.NewPassword);
                     return (200, """{"ok":true}""");
                 }
@@ -1248,8 +1251,18 @@ internal sealed class LoopbackConfigApi : BackgroundService
                     return true;
             }
 
-            if (current.Updates?.StrictZeroOutboundMode == true && incoming.Updates?.StrictZeroOutboundMode == false)
-                return true;
+            // SCR-20261213-01 (F-082): Protect Updates/RecoveryPortalUrl relaxation under password unlock as well.
+            if (current.Updates is not null)
+            {
+                if (current.Updates.StrictZeroOutboundMode && (incoming.Updates is null || !incoming.Updates.StrictZeroOutboundMode))
+                    return true;
+                if (!current.Updates.AutoCheckVersionUpdates && incoming.Updates?.AutoCheckVersionUpdates == true)
+                    return true;
+                if (!current.Updates.AutoUpdateDictionariesAndModels && incoming.Updates?.AutoUpdateDictionariesAndModels == true)
+                    return true;
+                if (!string.Equals(current.Updates.RecoveryPortalUrl ?? "", incoming.Updates?.RecoveryPortalUrl ?? current.Updates.RecoveryPortalUrl ?? "", StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
 
             return false;
         }
@@ -1370,7 +1383,7 @@ internal sealed class LoopbackConfigApi : BackgroundService
 
         return JsonSerializer.Serialize(new
         {
-            qaVersion = "3.2.0-unified",
+            qaVersion = "3.7.3-unified",
             tiers = new object[]
             {
                 new { tierIndex = 1, id = "basic_clean", range = new[] { 0, 14 }, hebrewName = "בסיסי / נקי (מקביל לרימון בסיסי)" },

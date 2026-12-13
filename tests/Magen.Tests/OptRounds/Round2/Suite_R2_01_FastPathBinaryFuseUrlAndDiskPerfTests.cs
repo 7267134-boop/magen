@@ -18,7 +18,7 @@ using Xunit;
 public sealed class Suite_R2_01_FastPathBinaryFuseUrlAndDiskPerfTests
 {
     private static readonly object TelemetryLock = new();
-    private const string TelemetryPath = "/tmp/magen_r2_telemetry.jsonl";
+    private static readonly string TelemetryPath = Path.Combine(Path.GetTempPath(), "magen_r2_telemetry.jsonl");
     private static readonly UTF8Encoding Utf8NoBom = new(false);
 
     private static void RecordTelemetry(string testId, string metric, double value, string unit, string? notes = null)

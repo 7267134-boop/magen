@@ -1339,6 +1339,14 @@ internal sealed class MitmProxyCore : IDisposable
             if (bodyInBuf > 0)
             {
                 var sniffSpan = head.AsSpan(headerEnd, bodyInBuf);
+                // SCR-20261213-01 (F-042): Strip leading HTTP/1.1 chunked framing prefix before magic-byte sniffing
+                // so chunked application/octet-stream images/SVGs/videos cannot bypass magic-byte detection.
+                if (respFraming.Kind == HttpFramingKind.Chunked)
+                {
+                    int crlf = sniffSpan.IndexOf("\r\n"u8);
+                    if (crlf > 0 && crlf + 2 < sniffSpan.Length)
+                        sniffSpan = sniffSpan[(crlf + 2)..];
+                }
                 var sniffed = Http11.SniffMagicMediaKind(sniffSpan);
                 if (sniffed == SniffedMediaKind.RasterImage) isImage = true;
                 else if (sniffed == SniffedMediaKind.Svg) isSvg = true;
@@ -2598,10 +2606,20 @@ internal sealed class MitmProxyCore : IDisposable
 
             // [R2-P0-05] Server-Side SkiaSharp Pixel Blur: when active DOM image policy is BlurCss,
             // blur the image pixels on the proxy side BEFORE sending to the browser so strict CSP or DevTools cannot unblur it.
-            if (snap?.Dom.ImageAction == DomElementAction.BlurCss &&
-                rawWireBody.Length >= Constants.TinyImageMaxBytesFastExit &&
-                TryApplyServerSideSkiaBlur(rawWireBody.GetBuffer().AsSpan(0, (int)rawWireBody.Length), snap.Dom.BlurRadiusPx, out byte[]? blurredJpeg) &&
-                blurredJpeg is not null)
+            // SCR-20261213-01 (F-041): Always pass the de-chunked, decompressed image bytes (never rawWireBody) to SkiaSharp.
+            byte[]? blurredJpeg = null;
+            if (snap?.Dom.ImageAction == DomElementAction.BlurCss)
+            {
+                var blurSourceSpan = decompressedImage is not null
+                    ? decompressedImage.AsSpan()
+                    : inspectStream.GetBuffer().AsSpan(0, (int)inspectStream.Length);
+                if (blurSourceSpan.Length >= Constants.TinyImageMaxBytesFastExit &&
+                    TryApplyServerSideSkiaBlur(blurSourceSpan, snap.Dom.BlurRadiusPx, out var candidateJpeg))
+                {
+                    blurredJpeg = candidateJpeg;
+                }
+            }
+            if (blurredJpeg is not null)
             {
                 var blurredHead = RewriteImageHeadForServerBlur(headCopy, blurredJpeg.Length);
                 await WriteWithTimeoutAsync(browser, blurredHead, ct).ConfigureAwait(false);

@@ -41,11 +41,15 @@ public class RingChannelImprovementTests
                 aiworker::Magen.AI.Ipc.RingProtocol.ReadStatus(acc, s));
 
             var b = aiworker::Magen.AI.Ipc.RingProtocol.StatusBase(s);
+            var jobId = aiworker::Magen.AI.Ipc.NativeRingAtomics.ReadJobId(acc, s);
             acc.Write(b + aiworker::Magen.AI.Ipc.RingProtocol.OffScore, score);
             acc.Write(b + aiworker::Magen.AI.Ipc.RingProtocol.OffDirective, (int)directive);
             acc.Write(b + aiworker::Magen.AI.Ipc.RingProtocol.OffReason, (int)ReasonCode.None);
             acc.Write(b + aiworker::Magen.AI.Ipc.RingProtocol.OffCompleteTicks,
                 DateTime.UtcNow.Ticks);
+            // SCR-20261213-01 (T-001): Write RingProtocol v2 OffResultJobTag required by AI-02 verification.
+            acc.Write(b + aiworker::Magen.AI.Ipc.RingProtocol.OffResultJobTag,
+                aiworker::Magen.AI.Ipc.RingProtocol.ComputeJobTag(jobId));
             acc.Flush();
 
             // Publish verdict: Processing -> Complete.

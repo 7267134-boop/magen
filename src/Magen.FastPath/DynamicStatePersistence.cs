@@ -262,6 +262,11 @@ internal sealed class DynamicStatePersistence
     {
         if (!File.Exists(_path)) return 0;
 
+        // SCR-20261213-01 (F-032 / STOR-12): Never downgrade to unauthenticated plaintext JSON
+        // when AES-256-GCM encryption is configured.
+        if (_encryptionKey32 is not null)
+            return Fault();
+
         try
         {
             using var fs = new FileStream(_path, FileMode.Open, FileAccess.Read, FileShare.Read);

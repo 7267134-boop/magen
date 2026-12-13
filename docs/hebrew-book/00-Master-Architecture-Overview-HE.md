@@ -1,6 +1,6 @@
-# מדריך 00 — סקירת ארכיטקטורת-העל של מערכת מגן 3.2 המאוחדת (Magen 3.2 Unified)
+# מדריך 00 — סקירת ארכיטקטורת-העל של מערכת מגן 3.7.3 המאוחדת (Magen 3.7.3 Unified)
 
-> **גרסה:** Magen 3.2 Unified Production | **סטטוס:** מאומת ע"י מועצת השבת (SCR-20261130-FIX04) | **מחליף:** `00-Magen-System-Master-Guide-HE.md` (v2.1 — מאורכב ב-`02-Archive`)
+> **גרסה:** Magen 3.7.3 Unified Production | **סטטוס:** מאומת ע"י מועצת השבת ([SCR-20261213-01](../adr/SCR-20261213-01-V373-Comprehensive-QA-Hardening-And-CI-Green-Gate.md)) | **תרשימי Mermaid מאומתים מהקוד (6 תרשימים):** [`docs/system_design.md`](../system_design.md) | **חוקים וטסטים:** `Rule0`–`Rule12` + `Wave24AvComplianceTests` (`91` קובצי טסט פעילים, `6,370+` טסטים מאומתים).
 
 ---
 

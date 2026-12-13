@@ -176,7 +176,7 @@ public sealed class Wave29Division7SecurityAndPackagingTests : IDisposable
             var statusResp = await SendRawHttpAsync(port, "GET", "/api/status", null,
                 new Dictionary<string, string> { ["X-Magen-Token"] = api.SessionToken });
             Assert.Contains("200 OK", statusResp);
-            Assert.Contains("\"version\": \"3.2.0\"", statusResp);
+            Assert.Contains("\"version\": \"3.7.3\"", statusResp);
             Assert.Contains("MAGEN-R2", statusResp);
         }
         finally

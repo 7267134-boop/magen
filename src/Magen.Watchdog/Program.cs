@@ -27,9 +27,13 @@ var builder = Host.CreateDefaultBuilder(args)
         {
             try
             {
-                ServiceSecurity.TryHardenIfEnabled(
+                // SCR-20261213-01 (F-064): Match MagenCore safety invariant — never harden Watchdog SCM DACL
+                // unless an uninstall credential has already been seeded on this machine.
+                var hasSeededCred = new DpapiMachineSecretStore().HasPassword();
+                ServiceSecurity.TryHardenIfSeededAndEnabled(
                     MagenWatchdogService.WatchdogServiceName,
-                    securityOptions.EnableRuntimeServiceDaclLockdown);
+                    securityOptions.EnableRuntimeServiceDaclLockdown,
+                    hasSeededCred);
             }
             catch (Win32Exception ex)
             {

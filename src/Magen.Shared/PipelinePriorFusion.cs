@@ -67,7 +67,7 @@ public static class PipelinePriorFusion
     private static readonly double MinThreshold = 0.05;
     private static readonly double MaxThreshold = 0.95;
     private static readonly double NeutralSignalRef = 0.50;
-    private static readonly double DefaultPreModelBlockBase = 0.72;
+    internal static readonly double DefaultPreModelBlockBase = 0.72;
     private static readonly double DefaultPreModelAllowBase = 0.22;
     /// <summary>Worst-Instance Cross-Modal Anti-Laundering floor: any single channel >= 0.65 forbids FastExitAllow.</summary>
     public static readonly double CrossModalAntiLaunderingThreshold = 0.65;
@@ -454,17 +454,33 @@ public static class PipelinePriorFusion
         if (!double.IsFinite(p) || !double.IsFinite(allowT) || !double.IsFinite(blockT))
             return RiskSpectrumBand.OrangeHighSuspicion;
 
-        if (p >= blockT || fusion.Decision == PriorFusionDecision.FastExitBlock)
+        if (fusion.Decision == PriorFusionDecision.FastExitBlock)
             return RiskSpectrumBand.RedConfirmedBlock;
 
-        double span = Math.Max(0.05, blockT - allowT);
-        if (p >= allowT + 0.65 * span)
+        // SCR-20261213-01 (F-011): Avoid scale collision when EffectiveThreshold carries a strict
+        // L4 8-class Vision severity threshold (0.105..0.145 at Haredi/Mehadrin) while FusedProbability
+        // is on the pre-model log-odds scale (neutral baseline Sigmoid(-0.85) = 0.2994).
+        // Never emit RedConfirmedBlock (which sets SkipL4TextAi/SkipL3MediaScan=true!) unless
+        // Decision was explicitly FastExitBlock or probability crosses the pre-model block scale.
+        double effectiveBandBlock = blockT < DefaultPreModelBlockBase && fusion.Decision != PriorFusionDecision.FastExitBlock
+            ? DefaultPreModelBlockBase
+            : blockT;
+        double effectiveBandAllow = Math.Min(allowT, effectiveBandBlock - 0.05);
+
+        if (p >= effectiveBandBlock)
+            return RiskSpectrumBand.RedConfirmedBlock;
+
+        if (fusion.Decision == PriorFusionDecision.FastExitAllow)
+            return p > effectiveBandAllow * 0.75 ? RiskSpectrumBand.TealLowRisk : RiskSpectrumBand.GreenClean;
+
+        double span = Math.Max(0.05, effectiveBandBlock - effectiveBandAllow);
+        if (p >= effectiveBandAllow + 0.65 * span)
             return RiskSpectrumBand.OrangeHighSuspicion;
 
-        if (p >= allowT + 0.30 * span)
+        if (p >= effectiveBandAllow + 0.30 * span)
             return RiskSpectrumBand.AmberSuspicious;
 
-        if (p > allowT * 0.75)
+        if (p > effectiveBandAllow * 0.75)
             return RiskSpectrumBand.TealLowRisk;
 
         return RiskSpectrumBand.GreenClean;

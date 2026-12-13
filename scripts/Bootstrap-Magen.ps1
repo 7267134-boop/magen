@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Magen 3.2 Unified — One-Click Zero-Driver Bootstrap (Sandbox/Dev VM).
 .DESCRIPTION

@@ -33,7 +33,7 @@ public sealed class Suite_R1_04_L3VisionPhashVideoAndMediaPerfTests
 {
     private const int Grid = PixelHeuristicsEngine.Grid;
     private const int Rgba64Len = PixelHeuristicsEngine.TotalPixels * 4;
-    private const string TelemetryPath = "/tmp/magen_r1_telemetry.jsonl";
+    private static readonly string TelemetryPath = Path.Combine(Path.GetTempPath(), "magen_r1_telemetry.jsonl");
     private static readonly object TelemetryLock = new();
     private static readonly Encoding Utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
 

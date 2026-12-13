@@ -16,10 +16,10 @@
     <!-- Deterministic CI builds -->
     <Deterministic>true</Deterministic>
     <InvariantGlobalization>false</InvariantGlobalization>
-    <!-- Complete PE VERSIONINFO metadata (SmartScreen & Defender trust baseline) -->
-    <Version>2.6.2</Version>
-    <AssemblyVersion>2.6.2.0</AssemblyVersion>
-    <FileVersion>2.6.2.0</FileVersion>
+    <!-- Complete PE VERSIONINFO metadata (SmartScreen & Defender trust baseline, SCR-20261213-01) -->
+    <Version>3.7.3</Version>
+    <AssemblyVersion>3.7.3.0</AssemblyVersion>
+    <FileVersion>3.7.3.0</FileVersion>
     <Company>Magen Security Project</Company>
     <Product>Magen Content Protection</Product>
     <Copyright>Copyright (c) 2026 Magen Security Project</Copyright>

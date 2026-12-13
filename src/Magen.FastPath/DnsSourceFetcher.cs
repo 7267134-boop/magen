@@ -178,7 +178,9 @@ internal sealed class DnsSourceFetcher : BackgroundService
                 var seedPath = ResolveBundledSeedPath();
                 if (seedPath is not null)
                 {
-                    catCount = await LoadCategorizedTsvGzAsync(seedPath, ct, requireSignature: File.Exists(seedPath + ".sig")).ConfigureAwait(false);
+                    // SCR-20261213-01 (F-031): Always enforce Ed25519 signature verification on bundled DNS seed
+                    // (removing .sig file on disk must fail closed rather than silently disabling signature verification).
+                    catCount = await LoadCategorizedTsvGzAsync(seedPath, ct, requireSignature: true).ConfigureAwait(false);
                     if (catCount > 0)
                         _logger.LogInformation("Signed categorized DNS seed restored before WFP permits: {N} domains from {Path}.", catCount, seedPath);
                 }

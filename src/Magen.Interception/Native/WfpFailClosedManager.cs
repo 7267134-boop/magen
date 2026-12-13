@@ -289,16 +289,18 @@ internal sealed class WfpFailClosedManager : IDisposable
     /// <summary>
     /// Opens the DYNAMIC session and installs higher-weight PERMIT overrides.
     /// Call ONLY after listeners + interception are live. Permits die with this handle.
+    /// SCR-20261213-01 (F-023): Accepts resolved runtime mode so InterceptionMode.Auto
+    /// installs WinDivert permits when WinDivert is actually active.
     /// </summary>
-    public void OpenDynamicPermits()
+    public void OpenDynamicPermits(InterceptionMode? activeModeOverride = null)
     {
         lock (_lifecycleLock)
         {
-            OpenDynamicPermitsLocked();
+            OpenDynamicPermitsLocked(activeModeOverride ?? _interceptionMode);
         }
     }
 
-    private void OpenDynamicPermitsLocked()
+    private void OpenDynamicPermitsLocked(InterceptionMode effectiveMode)
     {
         if (_dynamicEngine != null && !_dynamicEngine.IsInvalid && !_dynamicEngine.IsClosed)
             return; // idempotent: never leak an existing dynamic permit session
@@ -312,7 +314,7 @@ internal sealed class WfpFailClosedManager : IDisposable
 
         try
         {
-            if (_interceptionMode == InterceptionMode.WinDivert)
+            if (effectiveMode == InterceptionMode.WinDivert)
             {
                 // Explicit WinDivert kernel-driver mode: WinDivert intercepts outbound 80/443/53/853/QUIC directly.
                 AddPermit(dynamicEngine, WfpNative.FWPM_LAYER_ALE_AUTH_CONNECT_V4, "V4");

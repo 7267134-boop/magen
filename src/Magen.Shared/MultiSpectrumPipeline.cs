@@ -129,7 +129,15 @@ public sealed class PipelineEvidenceEnvelope
         return Math.Clamp((probability - 0.50) * 2.0, -1.0, 1.0);
     }
 
+    private bool _l2ObfuscationBoostApplied;
+    private double _appliedL2PositiveDampening;
+
     /// <summary>Propagates L2 kosher positive context and obfuscation warning signals into the envelope.</summary>
+    /// <remarks>
+    /// What/How/Why (SCR-20261213-01, F-012): Ensures idempotent single application of the L2 obfuscation
+    /// boost and applies bounded L2 positive-context dampening (respecting anti-laundering floor) instead
+    /// of double-counting or dropping L2 context signals.
+    /// </remarks>
     public RiskSpectrumBand ApplyL2ContextSignals(double positiveContextScore, bool obfuscationWarning)
     {
         _l2PositiveContextScore = double.IsFinite(positiveContextScore)
@@ -137,14 +145,32 @@ public sealed class PipelineEvidenceEnvelope
             : 0.0;
         _hasL2ObfuscationWarning = _hasL2ObfuscationWarning || obfuscationWarning;
 
-        if (obfuscationWarning)
+        if (obfuscationWarning && !_l2ObfuscationBoostApplied)
         {
+            _l2ObfuscationBoostApplied = true;
             double boostBase = Math.Max(_cumulativeLogOdds, _initialDomainLogOdds);
             _cumulativeLogOdds = Math.Clamp(
                 boostBase + Constants.FusionL2ObfuscationBoostLogOdds,
                 -Constants.FusionMaxTotalLogOdds,
                 Constants.FusionMaxTotalLogOdds);
             _worstSuspiciousLogOdds = Math.Max(_worstSuspiciousLogOdds, _cumulativeLogOdds);
+        }
+        else if (!_hasL2ObfuscationWarning && _l2PositiveContextScore > 0.0 && _worstSuspiciousLogOdds <= _initialDomainLogOdds)
+        {
+            double desiredDampen = Math.Clamp(
+                _l2PositiveContextScore * Constants.FusionL2PositiveContextMaxDampenLogOdds,
+                0.0,
+                Constants.FusionL2PositiveContextMaxDampenLogOdds);
+            double deltaDampen = desiredDampen - _appliedL2PositiveDampening;
+            if (deltaDampen > 0.0)
+            {
+                _appliedL2PositiveDampening = desiredDampen;
+                double floor = Math.Min(_initialDomainLogOdds, Constants.MultiSpectrumNegativeFloorLogOdds);
+                _cumulativeLogOdds = Math.Clamp(
+                    Math.Max(floor, _cumulativeLogOdds - deltaDampen),
+                    -Constants.FusionMaxTotalLogOdds,
+                    Constants.FusionMaxTotalLogOdds);
+            }
         }
 
         RecomputeState();
@@ -229,13 +255,21 @@ public sealed class PipelineEvidenceEnvelope
             : PipelinePriorFusion.FuseLogOdds(in sigCtx);
 
         double cumProb = CumulativeProbability;
+        // SCR-20261213-01 (F-011): Compare cumulative pre-model probability against pre-model
+        // block scale unless L3 visual signal is present (avoiding premature RedConfirmedBlock
+        // on neutral/unknown domains when snapshot Vision threshold is 0.105..0.145).
+        double decisionBlockThreshold = sigCtx.HasL3Signal
+            ? fusion.EffectiveThreshold
+            : Math.Max(fusion.EffectiveThreshold, PipelinePriorFusion.DefaultPreModelBlockBase);
+        double decisionAllowThreshold = Math.Min(fusion.EffectiveAllowThreshold, decisionBlockThreshold - 0.05);
+
         var alignedFusion = fusion with
         {
             FusedProbability = cumProb,
             FusedLogOdds = _cumulativeLogOdds,
-            Decision = cumProb >= fusion.EffectiveThreshold
+            Decision = cumProb >= decisionBlockThreshold
                 ? PriorFusionDecision.FastExitBlock
-                : (cumProb <= fusion.EffectiveAllowThreshold
+                : (cumProb <= decisionAllowThreshold
                     ? PriorFusionDecision.FastExitAllow
                     : PriorFusionDecision.EscalateGrayBand)
         };

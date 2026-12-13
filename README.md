@@ -1,38 +1,39 @@
-# Magen 2.6.2 Hardened — Zero-Knowledge RSA-2048 Recovery, AES-256-GCM Encrypted Config & Cache (0–4 GB), Multi-Spectrum Pipeline & Zero-Outbound Control
+# Magen 3.7.3 Unified — Local Fail-Closed Content Protection Engine (`.NET 10 LTS` / `C# 14`)
 
-**Magen 2.6.2 Hardened** (`.NET 10.0` / `C# 14`, `Release x64`, `0 Warnings`, `0 Errors`, `AV-Safe`) is a local, zero-telemetry, Fail-Closed content-filtering engine for Windows 11 x64.
+**Magen 3.7.3** (`.NET 10.0` / `C# 14`, `Release x64`, `0 Warnings`, `0 Errors`, `AV-Safe`) is a local, zero-telemetry, Fail-Closed content-filtering engine for Windows 11 x64 with 7-tier Halachic modesty calibration (`0..100`), encrypted `MGC2`/`MGD2` storage, AppContainer-isolated ONNX AI inference, and `MAGEN-R2` Zero-Knowledge RSA-2048 recovery.
 
-## Iron Documentation Rule (כלל ברזל לתיעוד)
-> **MANDATORY ACROSS ALL MODULES, UPGRADES, AND FUTURE SESSIONS:**
-> Every engineering action, upgrade, bug fix, and architectural decision MUST be thoroughly documented with **What was done, How it works, and Why it was chosen** (including trade-offs, benchmarks, and invariants) — both inside code (`<summary>` / `<remarks>` XML docs) and in `docs/`. See [`docs/IRON-DOCUMENTATION-RULE.md`](docs/IRON-DOCUMENTATION-RULE.md).
+## System Architecture & Diagrams
+- **Canonical Architecture & Verified Mermaid Diagrams (6 Diagrams):** [`docs/system_design.md`](docs/system_design.md)
+- **Iron Documentation & Governance Rule (`Rule0`–`Rule12`):** [`docs/IRON-DOCUMENTATION-RULE.md`](docs/IRON-DOCUMENTATION-RULE.md)
+- **Latest Shabbat Council QA & Hardening Record:** [`docs/adr/SCR-20261213-01-V373-Comprehensive-QA-Hardening-And-CI-Green-Gate.md`](docs/adr/SCR-20261213-01-V373-Comprehensive-QA-Hardening-And-CI-Green-Gate.md)
+- **Release Changelog (`v3.2` → `v3.7.3`):** [`docs/changelog/v3.7.3-drive-sync.md`](docs/changelog/v3.7.3-drive-sync.md)
 
-## What's New in Magen 2.6.2 Hardened (Full Stack Summary)
-1. **Zero-Knowledge RSA-2048 Password Recovery (`MAGEN-R1`) & Offline Backup Key (`UninstallProtection.cs`, `LoopbackConfigApi.cs`, `recovery-portal/`)**:
-   - Local-only PBKDF2-SHA256 (`600,000` iterations) + DPAPI `LocalMachine` secret storage with persisted exponential backoff lockout, Change Password flow, and single-use 20-char Base32 offline recovery key (`MAGEN-XXXX-XXXX-XXXX-XXXX`).
-   - Zero-budget (`$0`) online recovery via static Cloudflare Pages (`recovery-portal/index.html`) + Google Apps Script RSA-SHA256 signer (`recovery-portal/apps-script/Code.gs`, hardened against `Reply-To` spoofing, `NaN` expiry, and nonce replay). Magen verifies signatures natively via `.NET 10` `RSA.ImportFromPem` (`>= 2048` bits, loaded from SYSTEM-only `%ProgramData%\Magen\secrets\recovery_public.pem`).
-2. **AES-256-GCM Encrypted Personal Lists (`MGD2`) & Config (`MGC2`) + Live `RuntimeUpdatePolicyGate` (`DynamicStatePersistence.cs`, `LoopbackConfigApi.cs`, `MagenOptions.cs`, `DnsSourceFetcher.cs`)**:
-   - Personal whitelists/blacklists (`MGD2`) and dashboard configuration (`MGC2`) are authenticated-encrypted at rest via DPAPI-wrapped 256-bit machine keys, with tamper detection and fail-closed rollback protection.
-   - `RuntimeUpdatePolicyGate` provides an atomic (`GateState` volatile swap) live privacy gate for **Strict Zero-Outbound Mode**, DNS refresh cadence (`6..168h`), and version/model update toggles — hydrated automatically on service boot and enforced inside `DnsSourceFetcher`'s socket `ConnectCallback`.
-3. **5-Band Multi-Spectrum Bidirectional Pipeline (`MultiSpectrumPipeline.cs`, `PipelinePriorFusion.cs`, `InspectionPipelineOrchestrator.cs`, `KestrelMitmProxy.cs`)**:
-   - Continuous 5-band risk spectrum (`GreenClean`, `TealLowRisk`, `AmberSuspicious`, `OrangeHighSuspicion`, `RedConfirmedBlock`) with `ProbabilityToSignedPrior`, strictly monotonic `±20` `Sigmoid`, and NaN fail-safe escalation (`OrangeHighSuspicion`).
-   - Calibrated via 100,000-request Monte-Carlo (`tools/calibrate_multispectrum_pipeline.py`): **`100.00%` Recall**, **`0.000%` FPR**, **`0.61%` L4 AI escalation** (`74×` fewer AI calls), **`0.654 ms/req`** (`46.5×` faster).
-4. **Scientific Disk Saturation Cap: `0 MB` (RAM-Only) to `4 GB` Hard Cap, `1 GB` Recommended Default (`Constants.cs`, `ShardedDiskVerdictStore.cs`)**:
-   - Page-level `AES-256-GCM` + 24-byte AAD + `HMAC-SHA256-128` Blind Indexing (`54.18 B/item` blended, `19.82M` live items/GiB; `83.94%` hit-rate at `1 GB`, `84.00%` saturation wall at `4 GB`). Hardened in Stage 2 with CSPRNG session-prefix nonces, atomic `CipherHolder`, and Cuckoo multiset semantics.
-5. **Hardened End-User Control UI (`ui/index.html`) & Full 3-Stage QA/Devil's Advocate Audit**:
-   - `ui/index.html` includes full Password Setup, Change Password, `MAGEN-R1` Recovery, Offline Key Reset, Update/Zero-Outbound Privacy Gate controls, live `GET /api/config` + `GET /api/auth/status` hydration, and XSS-safe DOM rendering.
-   - Completed a 3-stage audit across all 196 repository files (10 Stage 1 QA agents → 4 Stage 2 Devil's Advocate reviewers → vetted hardening across 75+ files + `Wave28ComprehensiveQaHardeningTests.cs`).
+## Architecture Summary (9 Projects, 6-Layer Fail-Closed Funnel)
+1. **L0 Interception & Process Trust (`Magen.Interception`):** Driverless `WfpAndSystemProxy` default (AV-safe, dynamic WFP session, Defender & CRL/OCSP exemptions, QUIC/DoT/DoQ block) + optional `WinDivert` kernel path with 16-byte unrolled RFC 1071 `PacketOps`, PID-guarded `SocketContextCapture`, and `PersistentSignedProcessTrustLedger`.
+2. **L0.5 / L1 Fast-Path & 793K DNS Ultra-Gate (`Magen.FastPath`):** Signed `793,174`-domain `CategorizedDomainIndex` (`BinaryFuse16` + 16-bit `DnsCategory` + `DualUseRequireDeepInspect 0x8000`), `RadixRuleSet`, isolated `UrlPrefixRuleStore`, `0..4 GB` AES-256-GCM `ShardedDiskVerdictStore` with `PerShardCuckooFilter` and W-TinyLFU, `SiteReputationStore`, and `PerceptualHashIndex` (4×16-bit MIH).
+3. **L1.5 / L2 MITM Proxy, Text & Surgical DOM (`Magen.Inspect`):** `MitmProxyCore` (`127.0.0.1:8080`, ECDSA P-256 leaf CA), RFC 9112 `Http11` framing & `ChunkedDecoder`, `SniExtractor` IP-literal fast-path, `TextScoringEngine` (`O(1)` Hebrew & homoglyph fast-paths, MDIC v2/v3), `DualScoringEngine`, and `DomTreeSurgicalFilter` (CSP nonce + safe surgical blur/hide).
+4. **L3 Visual Heuristics, AVX2 pHash & Video (`Magen.Inspect`):** `ImagePhashChannel` (`Vector256` 8×8 DCT-II, mirror-invariant pHash), `PixelHeuristicsEngine` (Fitzpatrick I–VI, 7-tier calibration, animated frame compositing), `VideoStreamExtractor` (MP4/WebM/TS/HLS/DASH + HTTP 206 `VideoResourceSessionCache`), and `FastVideoFrameScanner` + 1 MB mid-stream re-probe.
+5. **L4 Bayesian Fusion & AppContainer AI Worker (`Magen.Shared`, `Magen.AI`, `Magen.AI.Worker`):** 5-band `MultiSpectrumPipeline` & `PipelinePriorFusion`, lock-free `MmfRingBufferChannel` (`RingProtocol` v2 `MGN2`, 16 × 512 KB slots), `AppContainer` (`MagenAiSandbox`, 0 capabilities), Ed25519-verified ONNX Runtime inference (`vision_mobilenetv3_v4_1_qa_int8.onnx` + `text_dictabert_int8.onnx`, with next-gen `v3.6`/`v4.7` models staged in `models/v3.6-production/`).
+6. **Control Plane, Self-Protection & Recovery (`Magen.Core`, `Magen.Watchdog`, `ui/`, `recovery-portal/`):** `LoopbackConfigApi` (`127.0.0.1:8099`, `MGC2` AES-256-GCM config, `TamperEvidentAuditChain`), Control Studio UI (`ui/app.js` 7-tier calibration curve), `MAGEN-R2` Zero-Knowledge RSA-OAEP/RSA-SHA256 recovery + offline backup keys, and mutual `MagenCore` ↔ `MagenWatchdog` supervision.
 
-## Complete Documentation & File Catalog (Magen 2.6.2 Hardened)
-- **Master QA, Devil's Advocate & Hardening Report:** [`docs/MAGEN-2.6.2-QA-DEVILS-ADVOCATE-AND-HARDENING-REPORT-HE.md`](docs/MAGEN-2.6.2-QA-DEVILS-ADVOCATE-AND-HARDENING-REPORT-HE.md)
-- **Complete File Catalog — Part 1 (Core, Watchdog, FastPath):** [`docs/MAGEN-2.6.2-COMPLETE-FILE-CATALOG-PART1-CORE-WATCHDOG-FASTPATH-HE.md`](docs/MAGEN-2.6.2-COMPLETE-FILE-CATALOG-PART1-CORE-WATCHDOG-FASTPATH-HE.md)
-- **Complete File Catalog — Part 2 (Inspect, Shared, AI, AI.Worker, Interception):** [`docs/MAGEN-2.6.2-COMPLETE-FILE-CATALOG-PART2-INSPECT-SHARED-AI-INTERCEPTION-HE.md`](docs/MAGEN-2.6.2-COMPLETE-FILE-CATALOG-PART2-INSPECT-SHARED-AI-INTERCEPTION-HE.md)
-- **Complete File Catalog — Part 3 (UI, Recovery Portal, Installer, Tools, Training, Artifacts, Docs, Tests, Root):** [`docs/MAGEN-2.6.2-COMPLETE-FILE-CATALOG-PART3-UI-RECOVERY-INFRA-TESTS-HE.md`](docs/MAGEN-2.6.2-COMPLETE-FILE-CATALOG-PART3-UI-RECOVERY-INFRA-TESTS-HE.md)
-- **Architecture Decision Records (ADRs):** [`docs/MAGEN-2.6-MULTISPECTRUM-PIPELINE-ADR-HE.md`](docs/MAGEN-2.6-MULTISPECTRUM-PIPELINE-ADR-HE.md) · [`docs/MAGEN-2.5-ARCHITECTURE-ADR-HE.md`](docs/MAGEN-2.5-ARCHITECTURE-ADR-HE.md) *(superseded on 0–20 GB cap)* · [`recovery-portal/README.md`](recovery-portal/README.md)
+## Documentation & Catalog Index
+- **System Design & Mermaid Diagrams:** [`docs/system_design.md`](docs/system_design.md)
+- **Hebrew Engineering Book (Chapters `00`–`15`):** [`docs/hebrew-book/00-Master-Architecture-Overview-HE.md`](docs/hebrew-book/00-Master-Architecture-Overview-HE.md)
+- **Historical File Catalogs (v2.6.2 baseline):**
+  - Part 1 (Core, FastPath, Shared): [`docs/MAGEN-2.6.2-COMPLETE-FILE-CATALOG-PART1-CORE-FASTPATH-SHARED-HE.md`](docs/MAGEN-2.6.2-COMPLETE-FILE-CATALOG-PART1-CORE-FASTPATH-SHARED-HE.md)
+  - Part 2 (Inspect, AI, Interception, Watchdog): [`docs/MAGEN-2.6.2-COMPLETE-FILE-CATALOG-PART2-INSPECT-AI-INTERCEPTION-WATCHDOG-HE.md`](docs/MAGEN-2.6.2-COMPLETE-FILE-CATALOG-PART2-INSPECT-AI-INTERCEPTION-WATCHDOG-HE.md)
+  - Part 3 (UI, Recovery, Installer, Tests): [`docs/MAGEN-2.6.2-COMPLETE-FILE-CATALOG-PART3-UI-RECOVERY-INFRA-TESTS-HE.md`](docs/MAGEN-2.6.2-COMPLETE-FILE-CATALOG-PART3-UI-RECOVERY-INFRA-TESTS-HE.md)
+- **Architecture Decision Records (ADRs):** [`docs/adr/SCR-20261213-01-V373-Comprehensive-QA-Hardening-And-CI-Green-Gate.md`](docs/adr/SCR-20261213-01-V373-Comprehensive-QA-Hardening-And-CI-Green-Gate.md) · [`docs/adr/SCR-20261129-01-Governance-Iron-Rules-And-Unified-Trunk.md`](docs/adr/SCR-20261129-01-Governance-Iron-Rules-And-Unified-Trunk.md) · [`docs/MAGEN-2.6-MULTISPECTRUM-PIPELINE-ADR-HE.md`](docs/MAGEN-2.6-MULTISPECTRUM-PIPELINE-ADR-HE.md) · [`recovery-portal/README.md`](recovery-portal/README.md)
 
-## Build & Verification
+## Build & CI Verification
 ```powershell
+# Reassemble DictaBERT INT8 model from 24 chunks (required before local publish/runtime):
+.\src\Magen.AI.Worker\models\reassemble_model.ps1
+
+# Build & run full test suite (91 active xUnit v3 test files, 6,370+ verified tests, Rule0–Rule12):
 dotnet build src/Magen.sln -c Release -p:Platform=x64
 dotnet test tests/Magen.Tests/Magen.Tests.csproj -c Release -p:Platform=x64
 ```
-- **Build**: `0 Warnings, 0 Errors` (`TreatWarningsAsErrors=true`, `Version=2.6.2`)
-- **Tests**: Full xUnit v3 + `ArchitectureTests` (5/5 rules) + `Wave24AvComplianceTests` + `Wave27` + `Wave28ComprehensiveQaHardeningTests` (including `CsCheck` property/fuzz tests).
+- **Repository:** `447+` tracked files (`9` projects in `src/Magen.sln`, `91` active test files in `tests/Magen.Tests/`)
+- **Build Gate:** `0 Warnings, 0 Errors` (`TreatWarningsAsErrors=true`, `Version=3.7.3`)
+- **CI Pipeline:** [`.github/workflows/magen-windows-ci.yml`](.github/workflows/magen-windows-ci.yml) (`windows-latest`, `.NET 10`, DictaBERT chunk reassembly, full xUnit v3 + `ArchitectureTests` `Rule0`–`Rule12` + `Wave24AvComplianceTests` + `build.ps1 publish`)

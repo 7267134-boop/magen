@@ -953,6 +953,10 @@ internal sealed class DomTreeSurgicalFilter
             else
             {
                 i = afterName;
+                // SCR-20261213-01 (F-047): Always make forward progress on malformed non-attribute
+                // characters (e.g., stray '/', '"', '!') to prevent an infinite loop DoS.
+                if (i == attrStart && i < openHead.Length)
+                    i++;
             }
 
             if ((stripAutoplay && attrName.Equals("autoplay", StringComparison.OrdinalIgnoreCase)) ||
@@ -962,19 +966,37 @@ internal sealed class DomTreeSurgicalFilter
                 continue;
             }
 
-            if (!hasStyleAttr && hasEquals && quote != '\0' && attrName.Equals("style", StringComparison.OrdinalIgnoreCase))
+            if (!hasStyleAttr && hasEquals && attrName.Equals("style", StringComparison.OrdinalIgnoreCase))
             {
                 hasStyleAttr = true;
-                AppendSpan(openHead.Slice(wsStart, valStart - wsStart), ref rented, ref outPos);
                 ReadOnlySpan<char> existingStyle = openHead.Slice(valStart, valEnd - valStart).Trim();
-                if (!existingStyle.IsEmpty)
+                if (quote != '\0')
                 {
-                    AppendSpan(existingStyle, ref rented, ref outPos);
-                    if (existingStyle[^1] != ';')
-                        AppendChar(';', ref rented, ref outPos);
+                    AppendSpan(openHead.Slice(wsStart, valStart - wsStart), ref rented, ref outPos);
+                    if (!existingStyle.IsEmpty)
+                    {
+                        AppendSpan(existingStyle, ref rented, ref outPos);
+                        if (existingStyle[^1] != ';')
+                            AppendChar(';', ref rented, ref outPos);
+                    }
+                    AppendSpan(blurCss, ref rented, ref outPos);
+                    AppendChar(quote, ref rented, ref outPos);
                 }
-                AppendSpan(blurCss, ref rented, ref outPos);
-                AppendChar(quote, ref rented, ref outPos);
+                else
+                {
+                    // SCR-20261213-01 (F-048): Rewrite unquoted style=... into a properly quoted
+                    // single style attribute so blurCss is never ignored as a duplicate style attr.
+                    AppendSpan(openHead.Slice(wsStart, afterName - wsStart), ref rented, ref outPos);
+                    AppendSpan("=\"", ref rented, ref outPos);
+                    if (!existingStyle.IsEmpty)
+                    {
+                        AppendSpan(existingStyle, ref rented, ref outPos);
+                        if (existingStyle[^1] != ';')
+                            AppendChar(';', ref rented, ref outPos);
+                    }
+                    AppendSpan(blurCss, ref rented, ref outPos);
+                    AppendChar('"', ref rented, ref outPos);
+                }
                 continue;
             }
 

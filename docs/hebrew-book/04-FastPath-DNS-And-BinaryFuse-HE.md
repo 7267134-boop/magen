@@ -86,26 +86,26 @@
   - הוסרו **55 דומייני ענן רב-דייריים** (`googleapis.com`, `cloudfront.net`, `azureedge.net`, `amazonaws.com`, `github.io`, `netlify.app` ועוד) מסיווג `IlEssential` (שבעבר העניק להם היתר עיוור!), והועברו לדגל **`DualUseRequireDeepInspect (0x8000)`**.
   - תוקנו חסימות-שווא (False Positives) על אתרי חדשות וצרכנות ישראליים לגיטימיים (`13news.co.il`, `carrefourclub.co.il`).
 
-### 4.2 מפת 16 סיביות הקטגוריות (`DnsCategory`)
+### 4.2 מפת 16 סיביות הקטגוריות (`DnsCategory` — מאומתת מול `src/Magen.Shared/DnsCategory.cs`)
 
 | ביט (Hex) | שם קטגוריה (`DnsCategory`) | התנהגות ב-`DnsCategoryPolicy.Evaluate` |
 | :---: | :--- | :--- |
-| `0x0001` | `ExplicitAdult` | **Hard Block** בכל 7 הדרגות (`0..100`) — ללא תלות בהקשר |
-| `0x0002` | `Gambling` | **Hard Block** בדרגות 2–7; אזהרה/חסימה לפי מדיניות |
-| `0x0004` | `MalwarePhishing` | **Hard Block** אוניברסלי (אבטחת סייבר) |
-| `0x0008` | `ProxyBypassVpn` | **Hard Block** אוניברסלי (מניעת אתרי Web Proxy / DoH / VPN) |
-| `0x0010` | `DatingImmodest` | חסימה מדרגה 2+ (`Intensity >= 15`) |
-| `0x0020` | `ShortFormVideo` | חסימה אוטומטית בדרגות הגבוהות (`UnifiedPolicy`, ציון `0.95`) |
-| `0x0040` | `SocialMedia` | פיקוח עומק בדרגות 1–4; חסימה בדרגות 5–7 (`ציון 0.90`) |
-| `0x0080` | `NewsPortal` | פיקוח DOM/תמונות כירורגי (מאפשר טקסט חדשותי, מסנן תמונות לא צנועות) |
-| `0x0100` | `ShoppingCatalog` | פיקוח מכויל מול `catalogOnlySwimwear` של הדרגה הפעילה |
-| `0x0200` | `StreamingMedia` | פיקוח וידאו L3/L4 בדרגות נמוכות; חסימה בדרגות מחמירות |
-| `0x0400` | `SearchEngine` | כפיית SafeSearch + פיקוח L2–L4 (TTL מטמון 60 שניות בלבד) |
-| `0x0800` | `ForumUgc` | תוכן גולשים (UGC) — מחייב פיקוח טקסט ותמונות |
-| `0x1000` | `IlEssential` | אתרים ממשלתיים, בנקים, קופות חולים (מותרות; 0 דומייני ענן!) |
-| `0x2000` | `TorahEducation` | אתרי תורה, הלכה ואקדמיה מאומתים (מזין Prior חיובי חסום) |
-| `0x4000` | `TechDevDocs` | תיעוד מפתחים וכלים מקצועיים |
-| `0x8000` | `DualUseRequireDeepInspect` | **מחזיר `Unclear` מפורש בעוצמות `0..85`** — כופה MITM L2–L4 מלא על כל בקשה! |
+| `0x0001` | `IlEssential` | אתרי ממשלה, קופות חולים, בתי חולים, בנקים וחירום (`0..100` **ALWAYS ALLOW** — 0 דומייני ענן!) |
+| `0x0002` | `TorahEdu` | תורה, הלכה, מוסדות לימוד, אוניברסיטאות ישראליות ואקדמיה (`0..100` **ALWAYS ALLOW**) |
+| `0x0004` | `IlCommerceServices` | מסחר, חדשות, תעסוקה, טכנולוגיה ושירותים ישראליים נקיים (`0..85 ALLOW`, `86..100 INSPECT`) |
+| `0x0008` | `GlobalClean` | תשתית גלובלית נקייה ותשתיות OS/PKI מאומתות (`0..85 ALLOW`, `86..100 INSPECT`) |
+| `0x0010` | `Adult` | **Hard Block** אוניברסלי — תוכן מבוגרים / NSFW (`0..100 BLOCK`) |
+| `0x0020` | `MalwarePhishing` | **Hard Block** אוניברסלי — נוזקות, פישינג, C2 והונאות (`0..100 BLOCK`) |
+| `0x0040` | `DohVpnBypass` | **Hard Block** אוניברסלי — DoH/DoT/DoQ, VPN, Tor ועקיפות Proxy (`0..100 BLOCK`) |
+| `0x0080` | `Gambling` | הימורים מקוונים, קזינו ופוקר (`15..100 BLOCK`) |
+| `0x0100` | `PiracyWarez` | פיראטיות, טורנטים וסטרימינג לא-חוקי (`35..100 BLOCK`) |
+| `0x0200` | `AdsTrackers` | פרסומות, חלונות קופצים ועוקבים כולל EasyList Hebrew (`20..100 BLOCK`) |
+| `0x0400` | `SocialMedia` | רשתות חברתיות (`0..75 INSPECT`, `76..100 BLOCK`) |
+| `0x0800` | `ShortFormVideo` | וידאו קצר וסטרימינג לא מאומת (מדורג מ-`Intensity >= 40`) |
+| `0x1000` | `DatingChat` | היכרויות וצ'אט אקראי (`30..100 BLOCK` — מיושר לדרגה 3) |
+| `0x2000` | `DrugsViolence` | סמים, נשק ואלימות (`25..100 BLOCK`) |
+| `0x4000` | `DynDnsShortener` | DynDNS מנוצל ומקצרי קישורים (`70..100 BLOCK`) |
+| `0x8000` | `DualUseRequireDeepInspect` | **פלטפורמות UGC/ענן/חיפוש גלובליות (`0..85 UNCLEAR` → MITM L2–L4 מלא; `86..100` או `WhitelistOnly` → `BLOCK`)** |
 
 ### 4.3 אלגוריתם ירושת סיומת רב-דיירי (`CategorizedDomainIndex.cs`)
 

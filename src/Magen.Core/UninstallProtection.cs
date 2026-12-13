@@ -218,10 +218,33 @@ internal sealed class DpapiMachineSecretStore
         SaveLockoutState(new LockoutState(0, DateTimeOffset.MinValue));
     }
 
-    /// <summary>Returns true once an uninstall/admin password has been provisioned on this machine.</summary>
-    public bool HasPassword() =>
-        File.Exists(Path.Combine(_dir, HashFileName)) &&
-        File.Exists(Path.Combine(_dir, SaltFileName));
+    /// <summary>
+    /// Returns true once an uninstall/admin password has been provisioned on this machine.
+    /// SCR-20261213-01 (F-094): Fails CLOSED (returns true) if the secrets directory exists
+    /// with a SYSTEM-only DACL that denies traversal to the calling process, preventing local
+    /// Admin uninstall bypass via --prepare-uninstall after MagenCore locks down secrets/.
+    /// </summary>
+    public bool HasPassword()
+    {
+        var hashPath = Path.Combine(_dir, HashFileName);
+        var saltPath = Path.Combine(_dir, SaltFileName);
+        if (File.Exists(hashPath) && File.Exists(saltPath))
+            return true;
+
+        if (Directory.Exists(_dir))
+        {
+            try
+            {
+                _ = Directory.EnumerateFileSystemEntries(_dir).FirstOrDefault();
+            }
+            catch (UnauthorizedAccessException)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     /// <summary>Normalizes a recovery email address (trim + lowercase ASCII/UTF-8).</summary>
     public static string NormalizeEmail(string email) =>
@@ -481,6 +504,28 @@ internal sealed class DpapiMachineSecretStore
 
             SaveLockoutState(new LockoutState(nextFailures, lockoutUntil));
             return false;
+        }
+    }
+
+    /// <summary>
+    /// SCR-20261213-01 (F-087): Records a failed external credential verification attempt
+    /// (e.g., invalid /api/auth/recovery/verify token) into the persisted exponential-backoff lockout state.
+    /// </summary>
+    internal void RecordFailedAttempt()
+    {
+        lock (_lockoutGate)
+        {
+            var now = _clock();
+            var state = LoadLockoutState();
+            var nextFailures = state.FailedAttempts + 1;
+            var lockoutUntil = DateTimeOffset.MinValue;
+            if (nextFailures >= FreeAttemptsBeforeBackoff)
+            {
+                var exponent = Math.Min(nextFailures - FreeAttemptsBeforeBackoff, 10);
+                var delaySeconds = Math.Min(MaxBackoffSeconds, BaseBackoffSeconds * (1 << exponent));
+                lockoutUntil = now.AddSeconds(delaySeconds);
+            }
+            SaveLockoutState(new LockoutState(nextFailures, lockoutUntil));
         }
     }
 

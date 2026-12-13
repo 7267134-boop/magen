@@ -141,8 +141,10 @@ function processRecoveryRequestLocked_(challengeCode, legacyEmailHint, expectedS
   }
 
   // Optional HMAC device proof gate (when MAGEN_PORTAL_HMAC_SECRET is configured)
+  // SCR-20261213-01 (F-097): Only enforce web portal HMAC when NOT invoked by authenticated Gmail inbox polling
+  // (pollRecoveryInbox already authenticates expectedSender against the RSA-OAEP decrypted trustee email).
   const hmacSecret = props.getProperty(PROP_PORTAL_HMAC_SECRET);
-  if (hmacSecret) {
+  if (hmacSecret && !expectedSender) {
     const expectedProof = computeHmacSha256Hex_(challengeCode, hmacSecret);
     if (!constantTimeEquals_(String(deviceProof || '').toLowerCase(), expectedProof)) {
       return { ok: false, error: 'Missing or invalid portal authorization proof.' };

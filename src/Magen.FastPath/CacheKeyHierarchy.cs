@@ -156,8 +156,16 @@ internal sealed class CacheKeyHierarchy : IDisposable
     [SupportedOSPlatform("windows")]
     private static bool TryApplySystemOnlyDirectoryAclWindows(string directory)
     {
+        // SCR-20261213-01: Only strip non-SYSTEM ACEs when running as NT AUTHORITY\SYSTEM
+        // (production MagenCore service). Applying SYSTEM-only DACL from an interactive/CI
+        // administrator process (e.g., GitHub Actions runneradmin) locks the caller out of
+        // its own temp directory immediately before LoadOrCreateSealedBlob writes key files.
         try
         {
+            using var currentIdentity = WindowsIdentity.GetCurrent();
+            if (!currentIdentity.IsSystem)
+                return false;
+
             var dirInfo = new DirectoryInfo(directory);
             var security = new DirectorySecurity();
             security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);

@@ -256,7 +256,7 @@ public readonly struct CachedVerdictEntry
             flags |= Constants.VerdictSlotFlagGraylist;
 
         byte riskByte = riskScore.HasValue && double.IsFinite(riskScore.Value)
-            ? (byte)Math.Clamp((int)Math.Round(riskScore.Value * 255.0), 0, 255)
+            ? (byte)Math.Round(Math.Clamp(riskScore.Value, 0.0, 1.0) * 255.0)
             : (isGraylist ? (byte)128 : (verdict == ActionDirective.Allow ? (byte)15 : (byte)242));
         return BuildWithExactFlags(
             keyHash64, secondaryHash64, ns, verdict, intensityBucket, flags, policyEpoch, ttlExpiryUnix, riskByte);

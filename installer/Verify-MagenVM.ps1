@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Magen 3.2 Unified — Automated Windows 11 x64 VM End-to-End QA Verification Script.
 .DESCRIPTION

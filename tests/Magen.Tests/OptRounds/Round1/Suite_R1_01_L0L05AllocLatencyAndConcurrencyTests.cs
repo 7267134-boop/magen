@@ -17,7 +17,7 @@ using Xunit;
 /// </summary>
 public sealed class Suite_R1_01_L0L05AllocLatencyAndConcurrencyTests
 {
-    private const string TelemetryPath = "/tmp/magen_r1_telemetry.jsonl";
+    private static readonly string TelemetryPath = Path.Combine(Path.GetTempPath(), "magen_r1_telemetry.jsonl");
     private static readonly object TelemetryLock = new();
     private static readonly Encoding Utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
 

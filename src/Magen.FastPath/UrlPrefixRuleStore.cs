@@ -105,8 +105,10 @@ internal sealed class UrlPrefixRuleStore : IUrlPrefixRuleStore, IDisposable
 
         if (persistToStore && _verdictStore is not null)
         {
-            // DNS-05: Use keyed ComputeBlindKey consistently with UnifiedFastAccessGate.
-            string canonicalPrefix = BuildCanonicalPrefixKey(host, path);
+            // SCR-20261213-01 (F-029): Isolate explicit persisted prefix rules from UnifiedFastAccessGate
+            // dynamic URL response cache entries in VerdictNamespace.UrlPrefix via a dedicated key prefix
+            // so Graylist / root '/' / multi-tenant cached URLs can never be promoted to wildcard FastAllow.
+            string canonicalPrefix = "rule:" + BuildCanonicalPrefixKey(host, path);
             var (lo, hi) = _verdictStore.ComputeBlindKey(VerdictNamespace.UrlPrefix, canonicalPrefix);
             if (lo != 0UL)
             {
@@ -313,11 +315,13 @@ internal sealed class UrlPrefixRuleStore : IUrlPrefixRuleStore, IDisposable
             while (candidateHost.Contains('.') && !IsBarePublicSuffix(candidateHost.AsSpan()))
             {
                 string prefix = depth == 0
-                    ? candidateHost + "/"
-                    : candidateHost + "/" + string.Join('/', pathSegs.Take(depth)) + "/";
+                    ? "rule:" + candidateHost + "/"
+                    : "rule:" + candidateHost + "/" + string.Join('/', pathSegs.Take(depth)) + "/";
 
                 var (lo, hi) = _verdictStore!.ComputeBlindKey(VerdictNamespace.UrlPrefix, prefix);
-                if (lo != 0UL && _verdictStore.TryGet(VerdictNamespace.UrlPrefix, lo, activeIntensity, out var entry, secondaryHash64: hi))
+                if (lo != 0UL &&
+                    _verdictStore.TryGet(VerdictNamespace.UrlPrefix, lo, activeIntensity, out var entry, secondaryHash64: hi) &&
+                    !entry.IsGraylist)
                 {
                     directive = entry.Directive;
                     return true;

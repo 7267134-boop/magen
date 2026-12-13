@@ -6,10 +6,12 @@
   const csrfToken = csrfMeta ? csrfMeta.getAttribute("content") : "";
   let unlockToken = "";
   let calibrationTiers = [];
+  let calibrationCurve = [];
   let currentConfig = {
     intensity: 50,
     failsafe: "closed",
     resources: { historyMb: 32, scoreCacheMb: 64, whitelistKb: 256, blacklistKb: 1024, diskCacheMb: 1024 },
+    updates: { strictZeroOutboundMode: false, autoCheckVersionUpdates: false, autoUpdateDnsDatabases: true, dnsRefreshIntervalHours: 24, autoUpdateDictionariesAndModels: false },
     whitelist: [],
     blacklist: []
   };
@@ -62,14 +64,23 @@
     if (!svg) return;
     const w = 420, h = 140, pad = 20;
     const pts = [];
+    const lookupThr = (x) => {
+      if (Array.isArray(calibrationCurve) && calibrationCurve.length > 0) {
+        const idx = Math.max(0, Math.min(calibrationCurve.length - 1, Math.round(x)));
+        const entry = calibrationCurve[idx];
+        const v = entry && (entry.onnxBlockProbabilityThreshold ?? entry.calibratedModelThreshold0To100 / 100);
+        if (typeof v === "number" && Number.isFinite(v)) return Math.max(0.05, Math.min(0.95, v));
+      }
+      return 0.85 - 0.745 * (x / 100);
+    };
     for (let x = 0; x <= 100; x += 5) {
       const px = pad + (x / 100) * (w - 2 * pad);
-      const thr = 0.85 - 0.745 * (x / 100);
+      const thr = lookupThr(x);
       const py = pad + (1 - thr) * (h - 2 * pad);
       pts.push(`${px.toFixed(1)},${py.toFixed(1)}`);
     }
     const cx = pad + (activeVal / 100) * (w - 2 * pad);
-    const cy = pad + (1 - (0.85 - 0.745 * (activeVal / 100))) * (h - 2 * pad);
+    const cy = pad + (1 - lookupThr(activeVal)) * (h - 2 * pad);
     svg.innerHTML =
       `<polyline fill="none" stroke="#0f766e" stroke-width="3" points="${pts.join(" ")}" />` +
       `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="6" fill="#115e59" />` +
@@ -102,6 +113,9 @@
 
     if (calRes.ok && Array.isArray(calRes.data.tiers)) {
       calibrationTiers = calRes.data.tiers;
+    }
+    if (calRes.ok && Array.isArray(calRes.data.curve0To100)) {
+      calibrationCurve = calRes.data.curve0To100;
     }
 
     if (cfgRes.ok && cfgRes.data) {
@@ -175,6 +189,7 @@
       intensity,
       failsafe: "closed",
       resources: Object.assign({}, currentConfig.resources || { historyMb: 32, scoreCacheMb: 64, whitelistKb: 256, blacklistKb: 1024 }, { diskCacheMb }),
+      updates: currentConfig.updates || { strictZeroOutboundMode: false, autoCheckVersionUpdates: false, autoUpdateDnsDatabases: true, dnsRefreshIntervalHours: 24, autoUpdateDictionariesAndModels: false },
       whitelist,
       blacklist
     };

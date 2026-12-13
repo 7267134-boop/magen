@@ -23,7 +23,7 @@ using Xunit;
 /// </summary>
 public sealed class Suite_R1_02_L1L2ProtocolHttpAndStreamingPerfTests
 {
-    private const string TelemetryPath = "/tmp/magen_r1_telemetry.jsonl";
+    private static readonly string TelemetryPath = Path.Combine(Path.GetTempPath(), "magen_r1_telemetry.jsonl");
     private static readonly object TelemetryLock = new();
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 

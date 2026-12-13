@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Isolated, hardened build script for Magen 3.2 Unified - AV-Safe Release (.NET 10 LTS, x64).
 .DESCRIPTION
@@ -263,7 +263,8 @@ try {
             Where-Object { $_.FullName -match '\\(bin|publish)\\' -and $_.FullName -match "\\$Configuration\\" })
 
         if ($Command -eq 'publish' -and (Test-Path $stagingDir)) {
-            $stagedBins = @(Get-ChildItem -Path $stagingDir -File -Include Magen*.exe, Magen*.dll)
+            # SCR-20261213-01 (F-098): Trailing \* is required with -Include when -Recurse is not set in PowerShell.
+            $stagedBins = @(Get-ChildItem -Path (Join-Path $stagingDir '*') -File -Include Magen*.exe, Magen*.dll)
             $bins = @($bins + $stagedBins)
         }
 

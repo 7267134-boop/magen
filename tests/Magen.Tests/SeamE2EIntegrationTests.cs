@@ -160,8 +160,8 @@ public sealed class SeamE2EIntegrationTests
         var iss = File.ReadAllText(issPath);
         var prod = File.ReadAllText(prodPath);
 
-        Assert.Contains("3.2.0", wxs, StringComparison.Ordinal);
-        Assert.Contains("3.2.0", iss, StringComparison.Ordinal);
+        Assert.Contains("3.7.3", wxs, StringComparison.Ordinal);
+        Assert.Contains("3.7.3", iss, StringComparison.Ordinal);
         Assert.Contains("publish-staging", wxs, StringComparison.Ordinal);
         Assert.Contains("publish-staging", iss, StringComparison.Ordinal);
         Assert.DoesNotContain(@"bin\Release\", wxs, StringComparison.OrdinalIgnoreCase);

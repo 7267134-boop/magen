@@ -146,11 +146,12 @@ internal sealed class Worker : BackgroundService, ICoreMetricsSink
                 "[PHASE4] Interception started (mode={Mode}, activelyRouting={Active}).",
                 activeMode, routingActive);
 
-            // Phase 5 ([R06-P0-01]): NEVER call OpenDynamicPermits() unconditionally!
+            // Phase 5 ([R06-P0-01], SCR-20261213-01 F-023): NEVER call OpenDynamicPermits() unconditionally;
+            // pass resolved runtime activeMode so InterceptionMode.Auto uses the live interception mode.
             if (routingActive)
             {
-                _wfp.OpenDynamicPermits();
-                _logger.LogInformation("[PHASE5] Verified kernel interception active — dynamic WFP permits open.");
+                _wfp.OpenDynamicPermits(activeMode);
+                _logger.LogInformation("[PHASE5] Verified kernel interception active (mode={Mode}) — dynamic WFP permits open.", activeMode);
             }
             else if (_systemProxyEnforcement is not null &&
                      _systemProxyEnforcement.TryApplySystemProxyEnforcementRules(

@@ -1,6 +1,6 @@
 Microsoft Visual Studio Solution File, Format Version 12.00
 # Visual Studio Version 17
-# Magen 2.1 - Fixed Release (.NET 10 LTS, x64) — Never run kernel/service tests on host without -VMOnly
+# Magen 3.7.3 Unified Release (.NET 10 LTS, x64) — Never run kernel/service tests on host without -VMOnly
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Magen.Shared", "Magen.Shared\Magen.Shared.csproj", "{A1000000-0000-0000-0000-000000000001}"
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Magen.Interception", "Magen.Interception\Magen.Interception.csproj", "{A1000000-0000-0000-0000-000000000002}"

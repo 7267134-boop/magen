@@ -120,6 +120,8 @@ public sealed class EndToEndPipelineAndTiersTests
 
         var verdict = await orch.ProcessAsync(ctx, body, TestContext.Current.CancellationToken);
         Assert.Equal(ActionDirective.Allow, verdict.Directive);
+        // SCR-20261213-01 (T-021): Verify clean page truly bypassed L4 AI without calling StubAiChannel.
+        Assert.Equal(0, ai.CallCount);
     }
 
     [Fact]
@@ -213,6 +215,9 @@ public sealed class EndToEndPipelineAndTiersTests
         var res = filter.FilterHtmlWithCsp(html, snapshot, out string nonce);
         Assert.False(string.IsNullOrWhiteSpace(nonce));
         Assert.Contains("Legitimate text content.", res.Html);
+        // SCR-20261213-01 (T-022): Verify blocked iframe and video tags were actually stripped/replaced.
+        Assert.DoesNotContain("player.vimeo.com", res.Html, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("cdn.example.com/clip.mp4", res.Html, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]

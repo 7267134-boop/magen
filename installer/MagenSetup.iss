@@ -18,7 +18,7 @@
 ; ============================================================================
 
 #ifndef AppVersion
-  #define AppVersion "3.2.0"
+  #define AppVersion "3.7.3"
 #endif
 
 #define AppName "Magen 3.2 Unified"

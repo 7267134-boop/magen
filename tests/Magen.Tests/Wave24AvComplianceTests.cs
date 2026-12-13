@@ -153,9 +153,9 @@ public sealed class Wave24AvComplianceTests
 
         string? Prop(string name) => doc.Descendants(name).FirstOrDefault()?.Value;
 
-        Assert.Equal("2.6.2", Prop("Version"));
-        Assert.Equal("2.6.2.0", Prop("AssemblyVersion"));
-        Assert.Equal("2.6.2.0", Prop("FileVersion"));
+        Assert.Equal("3.7.3", Prop("Version"));
+        Assert.Equal("3.7.3.0", Prop("AssemblyVersion"));
+        Assert.Equal("3.7.3.0", Prop("FileVersion"));
         Assert.Equal("Magen Security Project", Prop("Company"));
         Assert.Equal("Magen Content Protection", Prop("Product"));
         Assert.False(string.IsNullOrWhiteSpace(Prop("Copyright")));

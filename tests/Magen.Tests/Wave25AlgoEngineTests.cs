@@ -188,7 +188,8 @@ public class Wave25AlgoEngineTests
         var res = DictionaryIngestion.LoadAndIngest(dictPath);
         Assert.Contains("classic", res.AllowlistTerms);
         Assert.Contains("אשכולית", res.AllowlistTerms);
-        Assert.True(res.AllowlistTerms.Count >= 40);
+        // SCR-20261213-01 (T-013): Canonical artifacts/dictionary-he-en.json carries 12 curated allowlist terms.
+        Assert.True(res.AllowlistTerms.Count >= 10, $"Expected >= 10 allowlist terms, got {res.AllowlistTerms.Count}");
     }
 
     [Theory]

@@ -570,6 +570,8 @@ internal sealed class MmfRingBufferChannel : IAiInferenceChannel, IDisposable
         var actualJobId = NativeRingAtomics.ReadJobId(_acc, slot);
         if (actualJobId != expectedRequestId)
         {
+            // SCR-20261213-01 (F-062): Reset stale Complete slot to Empty on JobId mismatch so slots never leak.
+            RingProtocol.WriteStatus(_acc, slot, (int)SlotStatus.Empty);
             Interlocked.Increment(ref _droppedLateResults);
             return null;
         }
@@ -639,7 +641,8 @@ internal sealed class MmfRingBufferChannel : IAiInferenceChannel, IDisposable
             if (status == (int)SlotStatus.Complete)
             {
                 var ticks = _acc.ReadInt64(RingProtocol.StatusBase(i) + RingProtocol.OffCompleteTicks);
-                if (ticks != 0 && now - ticks <= graceTicks) continue; // within grace window
+                // SCR-20261213-01 (F-062): Bound OffCompleteTicks against untrusted future timestamps.
+                if (ticks > 0 && ticks <= now + TimeSpan.TicksPerSecond && now - ticks <= graceTicks) continue; // within grace window
 
                 if (NativeRingAtomics.TryCompareExchangeStatus(_acc, i, (int)SlotStatus.Complete, (int)SlotStatus.Empty))
                 {
@@ -647,12 +650,26 @@ internal sealed class MmfRingBufferChannel : IAiInferenceChannel, IDisposable
                     Interlocked.Increment(ref _droppedLateResults);
                 }
             }
-            else if (status == (int)SlotStatus.Filled || status == (int)SlotStatus.Processing || status == (int)SlotStatus.Committing)
+            else if (status == (int)SlotStatus.Filled || status == (int)SlotStatus.Processing)
             {
                 var submitted = _slotSubmittedTicks[i];
                 if (submitted != 0 && now - submitted <= staleInFlightTicks) continue;
 
                 if (NativeRingAtomics.TryCompareExchangeStatus(_acc, i, status, (int)SlotStatus.Empty))
+                {
+                    _slotSubmittedTicks[i] = 0;
+                    Interlocked.Increment(ref _droppedLateResults);
+                }
+            }
+            else if (status == (int)SlotStatus.Committing)
+            {
+                // SCR-20261213-01 (F-063): Never reclaim actively committing slots prematurely (prevents torn verdicts);
+                // only reclaim after an extended worker-crash horizon (>= 30s).
+                var submitted = _slotSubmittedTicks[i];
+                var committingCrashTicks = Math.Max(staleInFlightTicks * 3, TimeSpan.TicksPerSecond * 30);
+                if (submitted != 0 && now - submitted <= committingCrashTicks) continue;
+
+                if (NativeRingAtomics.TryCompareExchangeStatus(_acc, i, (int)SlotStatus.Committing, (int)SlotStatus.Empty))
                 {
                     _slotSubmittedTicks[i] = 0;
                     Interlocked.Increment(ref _droppedLateResults);

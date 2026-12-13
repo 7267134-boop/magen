@@ -121,7 +121,8 @@ public static class DependencyInjection
             dictLoad.SeverityByTerm,
             sp.GetService<TextAnalysisRouter>(),
             dictionaryLoadedOverride: dictLoad.Health.DictionaryLoaded));
-        services.AddSingleton(_ => new DualScoringEngine(flaggedTerms, dictLoad.SeverityByTerm));
+        // SCR-20261213-01 (F-050): Wire AllowlistTerms so DualScoringEngine preserves benign-context allowlist terms.
+        services.AddSingleton(_ => new DualScoringEngine(flaggedTerms, dictLoad.SeverityByTerm, dictLoad.AllowlistTerms));
         services.AddSingleton<CssInjector>();
         services.AddSingleton<DomTreeSurgicalFilter>(sp =>
             new DomTreeSurgicalFilter(sp.GetService<IDomBlockFingerprintCache>()));
@@ -143,6 +144,8 @@ public static class DependencyInjection
         services.AddSingleton(calibrationTable);
         services.AddSingleton(sp => new PixelHeuristicsEngine(
             sp.GetRequiredService<ModestyCalibrationTable>()));
+        // SCR-20261213-01 (F-049): Register SkiaSharp RGB384 seam so Magen.AI can auto-convert >515 KB images.
+        services.AddSingleton<IRgb384ImageDecoder, PixelHeuristicsRgb384Decoder>();
 
         // ── Visual funnel STAGE 2 (v3) ⟲ zero-AI real-time video scanner & extractor ──
         // VideoScannerOptions is a readonly record struct (value type) -> non-generic registration.

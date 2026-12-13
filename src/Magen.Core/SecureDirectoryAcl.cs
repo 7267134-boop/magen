@@ -28,6 +28,15 @@ internal static class SecureDirectoryAcl
 
         if (OperatingSystem.IsWindows())
         {
+            var isSystem = IsRunningAsLocalSystem();
+            // SCR-20261213-01: When running as a non-SYSTEM user/CI process without installer
+            // admin delegation, do not strip the caller's own access from temp directories.
+            if (!isSystem && !allowAdminDuringInstaller)
+            {
+                Directory.CreateDirectory(dir);
+                return;
+            }
+
             try
             {
                 var ds = new DirectorySecurity();
@@ -41,7 +50,7 @@ internal static class SecureDirectoryAcl
                     PropagationFlags.None,
                     AccessControlType.Allow));
 
-                if (allowAdminDuringInstaller && !IsRunningAsLocalSystem())
+                if (allowAdminDuringInstaller && !isSystem)
                 {
                     var sidAdmins = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
                     ds.AddAccessRule(new FileSystemAccessRule(
@@ -78,7 +87,7 @@ internal static class SecureDirectoryAcl
         if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
             return;
 
-        if (!OperatingSystem.IsWindows())
+        if (!OperatingSystem.IsWindows() || !IsRunningAsLocalSystem())
             return;
 
         try

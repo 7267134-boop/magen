@@ -19,8 +19,8 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
 
-  <?define ProductName = "Magen 3.2 Unified" ?>
-  <?define ProductVersion = "3.2.0.0" ?>
+  <?define ProductName = "Magen 3.7.3 Unified" ?>
+  <?define ProductVersion = "3.7.3.0" ?>
   <?define Manufacturer = "Magen Security Project" ?>
   <?define UpgradeCode = "7E3F9C2A-5B14-4E8D-9A60-4D4147454E32" ?>
   <?define StagingDir = "..\artifacts\publish-staging" ?>

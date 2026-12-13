@@ -1,7 +1,7 @@
-# כלל ברזל לתיעוד, ממשל ואכיפה ארכיטקטונית (Iron Documentation & Governance Rule — Magen 3.2)
+# כלל ברזל לתיעוד, ממשל ואכיפה ארכיטקטונית (Iron Documentation & Governance Rule — Magen 3.7.3)
 
-> **חובה הנדסית מחייבת בכל פעולה, שדרוג, תיקון באג או החלטה ארכיטקטונית — בפרויקט מגן (`Magen-3.2-Unified-Production`) ובכל פרויקט אחר.**
-> **עוגן סמכות:** פסק מועצת השבת `SCR-20261129-01` (`docs/adr/SCR-20261129-01-Governance-Iron-Rules-And-Unified-Trunk.md`) ומסמך 24 (חוקת הברזל ותקנון מועצת השבת).
+> **חובה הנדסית מחייבת בכל פעולה, שדרוג, תיקון באג או החלטה ארכיטקטונית — בפרויקט מגן (`Magen v3.7.3`) ובכל פרויקט אחר.**
+> **עוגן סמכות:** פסק מועצת השבת `SCR-20261129-01` (`docs/adr/SCR-20261129-01-Governance-Iron-Rules-And-Unified-Trunk.md`), פסק `SCR-20261213-01` (`docs/adr/SCR-20261213-01-V373-Comprehensive-QA-Hardening-And-CI-Green-Gate.md`), ומפת הארכיטקטורה [`docs/system_design.md`](system_design.md).
 
 ## 1. העיקרון המחייב — `What / How / Why` + פסק מועצת השבת
 אין לבצע שום שינוי קוד, שדרוג אלגוריתמי, שינוי תצורה, עריכת מתקין או הרצת QA ללא השלמת 3 הגלים של מועצת השבת (`shabbat-council-deliberation/SKILL.md`) ותיעוד מלא של ארבעת הממדים:
@@ -10,7 +10,7 @@
 3. **למה נבחרה הדרך הזו (Why):** החלופות שנבחנו ונפסלו (עם מספרים/ראיות), ואיזה איום או צוואר בקבוק הפתרון פותר.
 4. **קישור לפסק מועצת השבת (`SCR-*`):** הפניה מפורשת למזהה פסק מועצת השבת החתום ב-`docs/adr/SCR-YYYYMMDD-NN-*.md`.
 
-## 2. חמשת חוקי הברזל האוטומטיים ב-Build (`ArchitectureTests.cs` — `Rule6`–`Rule10`)
+## 2. שבעת חוקי הברזל האוטומטיים ב-Build (`ArchitectureTests.cs` — `Rule0`, `Rule6`–`Rule12`)
 בנוסף לחוקים הקיימים (`Rule1` DAG, `Rule2` Internal Modules, `Rule3` Unsafe Isolation, `Rule4` Shared Interfaces, `Rule5` Constants.cs) ול-`Wave24AvComplianceTests`, נאכפים אוטומטית ב-`dotnet test` החוקים הבאים:
 
 | חוק | שם החוק | מה נחסם אוטומטית ב-Build |
@@ -21,6 +21,8 @@
 | **`Rule8`** | `Rule8_TierCountAndCalibrationSync` | אוכף סנכרון חוזי יחיד בין מספר הדרגות ב-C# (`HalachicModestyProfile` / `IntensityProfile`), ב-JSON (`artifacts/modesty-calibration-0-100.json`), וב-UI (`ui/index.html` ו-`ui/app.js`). |
 | **`Rule9`** | `Rule9_InstallerAndProdConfigPathIntegrity` | חוסם נתיבי `bin\Release` שאינם `x64`/`win-x64` ב-`Magen.wxs` ו-`MagenSetup.iss`, חוסם הפניות לקבצים חסרים (כגון `flagged.dat`), ומוודא שכל נכס סטטי ב-`installer/` קיים בפועל בעץ המאגר. |
 | **`Rule10`** | `Rule10_SignedModelsOnlyInRelease` | מחייב שלכל `*.onnx` ב-`src/Magen.AI.Worker/models/` יהיו `.sha256` (64 hex) ו-`.sig` (`>= 64 B`), וחוסם מעקפי חתימה (`AllowUnsigned`, `SkipSignatureVerification`) או fallback שקט ב-`ModelIntegrity.cs`/`WorkerLoop.cs` ב-`ReleaseCodeOnly`. |
+| **`Rule11`** | `Rule11_NoHollowSeamTests` | אוכף שכל קובץ `*Seam*Tests.cs` מתייחס ומפעיל לפחות 2 מחלקות ייצור אמיתיות (`Magen.*`), למניעת טסטי תפר חלולים. |
+| **`Rule12`** | `Rule12_CrossProjectRingProtocolParity` | מאמת סנכרון חוזי מלא של `RingProtocol.cs` ו-`NativeRingAtomics.cs` (524,288 B, `OffResultJobTag`, `TryCommitVerdictV2`, `Rgb384`, `VideoKeyframe`) בין `Magen.AI` ל-`Magen.AI.Worker`. |
 
 ## 3. היכן חובה לתעד בכל משימה (`Tasks 1–8`)
 - **בתוך הקוד:** הערות XML `<summary>` ו-`<remarks>` הכוללות `What / How / Why` ומזהה `SCR-*` על כל מחלקה ומתודה שנוספו או שונו.

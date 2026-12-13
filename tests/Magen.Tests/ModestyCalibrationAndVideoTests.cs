@@ -264,12 +264,12 @@ public class ModestyCalibrationAndVideoTests
         Assert.True(preCut.ConsecutiveBurstCount >= 2);
         var preCutEma = preCut.EmaExposure0To100;
 
-        // Clean scene cut should decay EMA (*= 0.35 before EMA update) and reset ConsecutiveBurstCount.
+        // Clean scene cut decays EMA with v3.3+ anti-strobe hysteresis (0.55 pre-decay -> ~44.6% retained) and resets burst.
         var afterCut = scanner.ScanRgba64x64Frame(cleanDark, timestampMs: 1000, isKeyFrame: true, profile);
         Assert.True(afterCut.IsSceneCut);
         Assert.Equal(0, afterCut.ConsecutiveBurstCount);
-        Assert.True(afterCut.EmaExposure0To100 < preCutEma * 0.40,
-            $"Expected decayed EMA ({afterCut.EmaExposure0To100}) < 40% of pre-cut EMA ({preCutEma}).");
+        Assert.True(afterCut.EmaExposure0To100 < preCutEma * 0.60,
+            $"Expected decayed EMA ({afterCut.EmaExposure0To100}) < 60% of pre-cut EMA ({preCutEma}).");
     }
 
     [Fact]
