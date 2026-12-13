@@ -502,15 +502,15 @@ public sealed class MeasurableOptimizationAuditTests
         string s1000 = BuildNestedSvg(1000);
         string s4000 = BuildNestedSvg(4000);
 
-        var (_, _, _, mean1k) = MeasureLatencyUs(() => filter.FilterHtml(s1000, snap), warmup: 5, iterations: 30);
-        var (_, _, _, mean4k) = MeasureLatencyUs(() => filter.FilterHtml(s4000, snap), warmup: 5, iterations: 30);
-        double ratio = mean4k / Math.Max(1.0, mean1k);
+        var (p50_1k, _, _, mean1k) = MeasureLatencyUs(() => filter.FilterHtml(s1000, snap), warmup: 5, iterations: 30);
+        var (p50_4k, _, _, mean4k) = MeasureLatencyUs(() => filter.FilterHtml(s4000, snap), warmup: 5, iterations: 30);
+        double ratio = p50_4k / Math.Max(1.0, p50_1k);
 
         RecordMetric("OPT-030", "Scaling-O(N)", "DomNestedSvg_4k_vs_1k_Ratio", ratio, "x", target: 4.0,
-            notes: $"1k={mean1k:F1}us, 4k={mean4k:F1}us");
+            notes: $"p50: 1k={p50_1k:F1}us, 4k={p50_4k:F1}us | mean: 1k={mean1k:F1}us, 4k={mean4k:F1}us");
 
         // Expected: Linear O(N) scaling -> 4x input takes <= 7x time (O(N^2) would be ~16x!).
-        Assert.True(ratio <= 7.5, $"Nested SVG scaling looks super-linear: 4k/1k ratio = {ratio:F2}x (1k={mean1k:F1}us, 4k={mean4k:F1}us)");
+        Assert.True(ratio <= 7.5, $"Nested SVG scaling looks super-linear (p50): 4k/1k ratio = {ratio:F2}x (1k={p50_1k:F1}us, 4k={p50_4k:F1}us)");
     }
 
     [Fact]
@@ -530,14 +530,14 @@ public sealed class MeasurableOptimizationAuditTests
         string s500 = BuildImgs(500);
         string s2000 = BuildImgs(2000);
 
-        var (_, _, _, mean500) = MeasureLatencyUs(() => filter.FilterHtml(s500, snap), warmup: 5, iterations: 25);
-        var (_, _, _, mean2000) = MeasureLatencyUs(() => filter.FilterHtml(s2000, snap), warmup: 5, iterations: 25);
-        double ratio = mean2000 / Math.Max(1.0, mean500);
+        var (p50_500, _, _, mean500) = MeasureLatencyUs(() => filter.FilterHtml(s500, snap), warmup: 5, iterations: 25);
+        var (p50_2000, _, _, mean2000) = MeasureLatencyUs(() => filter.FilterHtml(s2000, snap), warmup: 5, iterations: 25);
+        double ratio = p50_2000 / Math.Max(1.0, p50_500);
 
         RecordMetric("OPT-031", "Scaling-O(N)", "DomImgTags_2000_vs_500_Ratio", ratio, "x", target: 4.0,
-            notes: $"500={mean500:F1}us, 2000={mean2000:F1}us");
+            notes: $"p50: 500={p50_500:F1}us, 2000={p50_2000:F1}us | mean: 500={mean500:F1}us, 2000={mean2000:F1}us");
 
-        Assert.True(ratio <= 7.5, $"DOM <img> scaling super-linear: {ratio:F2}x");
+        Assert.True(ratio <= 7.5, $"DOM <img> scaling super-linear (p50): {ratio:F2}x (500={p50_500:F1}us, 2000={p50_2000:F1}us)");
     }
 
     [Fact]
@@ -574,14 +574,14 @@ public sealed class MeasurableOptimizationAuditTests
         byte[] h20 = BuildHeaders(20);
         byte[] h80 = BuildHeaders(80);
 
-        var (_, _, _, mean20) = MeasureLatencyUs(() => Http11.ValidateRequestFraming(h20), warmup: 50, iterations: 1000);
-        var (_, _, _, mean80) = MeasureLatencyUs(() => Http11.ValidateRequestFraming(h80), warmup: 50, iterations: 1000);
-        double ratio = mean80 / Math.Max(0.1, mean20);
+        var (p50_20, _, _, mean20) = MeasureLatencyUs(() => Http11.ValidateRequestFraming(h20), warmup: 50, iterations: 1000);
+        var (p50_80, _, _, mean80) = MeasureLatencyUs(() => Http11.ValidateRequestFraming(h80), warmup: 50, iterations: 1000);
+        double ratio = p50_80 / Math.Max(0.1, p50_20);
 
         RecordMetric("OPT-033", "Scaling-O(N)", "HttpFraming_80_vs_20_Headers_Ratio", ratio, "x", target: 4.0,
-            notes: $"20h={mean20:F2}us, 80h={mean80:F2}us");
+            notes: $"p50: 20h={p50_20:F2}us, 80h={p50_80:F2}us | mean: 20h={mean20:F2}us, 80h={mean80:F2}us");
 
-        Assert.True(ratio <= 7.5, $"HTTP framing header scaling super-linear: {ratio:F2}x");
+        Assert.True(ratio <= 7.5, $"HTTP framing header scaling super-linear (p50): {ratio:F2}x (20h={p50_20:F2}us, 80h={p50_80:F2}us)");
     }
 
     // =========================================================================

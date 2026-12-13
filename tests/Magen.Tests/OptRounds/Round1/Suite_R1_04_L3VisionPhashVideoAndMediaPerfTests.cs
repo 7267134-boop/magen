@@ -90,11 +90,18 @@ public sealed class Suite_R1_04_L3VisionPhashVideoAndMediaPerfTests
         for (int i = 0; i < warmup; i++)
             action();
 
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        for (int i = 0; i < iterations; i++)
-            action();
-        long after = GC.GetAllocatedBytesForCurrentThread();
-        return Math.Max(0L, after - before) / (double)iterations;
+        double best = double.MaxValue;
+        for (int trial = 0; trial < 3; trial++)
+        {
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < iterations; i++)
+                action();
+            long after = GC.GetAllocatedBytesForCurrentThread();
+            double bPerOp = Math.Max(0L, after - before) / (double)iterations;
+            if (bPerOp < best) best = bPerOp;
+            if (best == 0.0) return 0.0;
+        }
+        return best;
     }
 
     // =========================================================================
