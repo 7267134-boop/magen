@@ -103,15 +103,21 @@ public sealed class Wave2ARegressionTests
     [Fact]
     public void PriorFusion_FastExitAllow_FastExitBlock_And_GrayBand_ThresholdShifting()
     {
-        // 1. Clean L1+L2+L3 -> Fast-Exit Allow (never invokes L4 AI)
+        // 1. Clean L1+L2+L3 -> Fast-Exit Allow (never invokes L4 AI).
+        // Under Magen 3.3 P0 anti-double-counting, FuseLogOdds shifts EffectiveThreshold strictly by PolicySensitivity.
         var cleanCtx = new StageSignalContext(
             domainReputationPrior: StageSignalContext.TrustedDomainPrior,
             l2TextRiskScore: 0.05,
             l3VisualHeuristicScore: 0.04,
-            policySensitivity: 0.50);
+            policySensitivity: 0.25);
         var cleanRes = PipelinePriorFusion.FuseLogOdds(in cleanCtx);
         Assert.Equal(PriorFusionDecision.FastExitAllow, cleanRes.Decision);
         Assert.True(cleanRes.EffectiveThreshold > cleanRes.BaseThreshold);
+
+        var neutralCleanCtx = cleanCtx with { PolicySensitivity = 0.50 };
+        var neutralCleanRes = PipelinePriorFusion.FuseLogOdds(in neutralCleanCtx);
+        Assert.Equal(PriorFusionDecision.FastExitAllow, neutralCleanRes.Decision);
+        Assert.Equal(neutralCleanRes.BaseThreshold, neutralCleanRes.EffectiveThreshold, precision: 6);
 
         // 2. Strong L1+L2+L3 risk -> Fast-Exit Block (never invokes L4 AI)
         var riskyCtx = new StageSignalContext(

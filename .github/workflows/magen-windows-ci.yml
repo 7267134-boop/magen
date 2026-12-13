@@ -130,7 +130,7 @@ jobs:
           $junitOut = Join-Path $resultsDir 'magen-junit.xml'
           $logOut   = Join-Path $resultsDir 'test-console.log'
 
-          $testArgs = @('-xml', $xmlOut, '-junit', $junitOut, '-nologo')
+          $testArgs = @('-result-xml', $xmlOut, '-result-junit', $junitOut, '-nologo')
 
           Write-Host "Executing: $testExe $($testArgs -join ' ')"
           $ErrorActionPreference = 'Continue'
@@ -169,9 +169,14 @@ jobs:
             $failedNodes = $doc.SelectNodes("//test[@result='Fail']")
             if ($failedNodes.Count -gt 0) {
               $lines += "### Failed Tests ($($failedNodes.Count))"
+              $annotCount = 0
               foreach ($fn in $failedNodes) {
                 $msg = if ($fn.failure -and $fn.failure.message) { ($fn.failure.message -replace "\s+", " ") } else { "No message" }
                 $lines += "- **$($fn.name)**: ``$msg``"
+                if ($annotCount -lt 10) {
+                  Write-Host "::error title=$($fn.name)::$msg"
+                  $annotCount++
+                }
               }
             } else {
               $lines += "✅ **All $passed executed tests passed with 0 failures!**"

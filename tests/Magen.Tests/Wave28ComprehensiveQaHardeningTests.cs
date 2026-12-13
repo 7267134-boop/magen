@@ -359,7 +359,7 @@ public sealed class Wave28ComprehensiveQaHardeningTests : IDisposable
             int newPages = 0;
             foreach (var file in Directory.GetFiles(dir, "verdict_shard_*.mgdb"))
             {
-                var raw = File.ReadAllBytes(file);
+                var raw = ReadAllBytesShared(file);
                 for (int off = 0; off + Constants.VerdictPageSizeBytes <= raw.Length; off += Constants.VerdictPageSizeBytes)
                 {
                     if (raw[off] == (byte)'M' && raw[off + 1] == (byte)'G')
@@ -1108,11 +1108,19 @@ public sealed class Wave28ComprehensiveQaHardeningTests : IDisposable
     // HELPERS & STUBS
     // =========================================================================
 
+    private static byte[] ReadAllBytesShared(string path)
+    {
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        var buf = new byte[fs.Length];
+        fs.ReadExactly(buf);
+        return buf;
+    }
+
     private static void CollectPageNonces(string dir, HashSet<string> target)
     {
         foreach (var file in Directory.GetFiles(dir, "verdict_shard_*.mgdb"))
         {
-            var raw = File.ReadAllBytes(file);
+            var raw = ReadAllBytesShared(file);
             for (int off = 0; off + Constants.VerdictPageSizeBytes <= raw.Length; off += Constants.VerdictPageSizeBytes)
             {
                 if (raw[off] == (byte)'M' && raw[off + 1] == (byte)'G')

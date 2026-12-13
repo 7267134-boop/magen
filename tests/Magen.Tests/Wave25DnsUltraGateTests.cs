@@ -173,23 +173,32 @@ public sealed class Wave25DnsUltraGateTests
         Assert.Null(dynamicLists.Resolve("clean-startup.co.il", now));
         Assert.Equal(1, learning.CleanPromotions);
 
-        // 2. Instant Regression Demotion on violation
-        learning.RecordDownstreamVerdict("clean-startup.co.il", ActionDirective.BlockConnection, 0.95, "ai-nsfw", now + 3 * DnsAdaptiveLearningEngine.CleanTimeWindowTicks, "/bad-page");
-        Assert.Equal(VerdictKind.Block, dynamicLists.Resolve("clean-startup.co.il", now));
+        // 2. Instant Regression Demotion on 1st violation + Domain-wide Blacklist on BlockPromotionQuorum (2 distinct paths, Magen 3.3 P0)
+        long blockTs = now + 3 * DnsAdaptiveLearningEngine.CleanTimeWindowTicks;
+        learning.RecordDownstreamVerdict("clean-startup.co.il", ActionDirective.BlockConnection, 0.95, "ai-nsfw", blockTs, "/bad-page-1");
         Assert.Equal(1, learning.RegressionDemotions);
+        Assert.Null(dynamicLists.Resolve("clean-startup.co.il", now)); // Single-hit anti-poisoning guard
+        learning.RecordDownstreamVerdict("clean-startup.co.il", ActionDirective.BlockConnection, 0.95, "ai-nsfw", blockTs, "/bad-page-2");
+        Assert.Equal(VerdictKind.Block, dynamicLists.Resolve("clean-startup.co.il", now));
 
-        // 3. Parent-Domain Escalation after 3 distinct blocked subdomains
-        learning.RecordDownstreamVerdict("s1.badnetwork.net", ActionDirective.BlockConnection, 0.92, "ai", now);
-        learning.RecordDownstreamVerdict("s2.badnetwork.net", ActionDirective.BlockConnection, 0.92, "ai", now);
+        // 3. Parent-Domain Escalation after 3 distinct blocked subdomains (each reaching BlockPromotionQuorum=2)
+        learning.RecordDownstreamVerdict("s1.badnetwork.net", ActionDirective.BlockConnection, 0.92, "ai", now, "/bad-1");
+        learning.RecordDownstreamVerdict("s1.badnetwork.net", ActionDirective.BlockConnection, 0.92, "ai", now, "/bad-2");
+        learning.RecordDownstreamVerdict("s2.badnetwork.net", ActionDirective.BlockConnection, 0.92, "ai", now, "/bad-1");
+        learning.RecordDownstreamVerdict("s2.badnetwork.net", ActionDirective.BlockConnection, 0.92, "ai", now, "/bad-2");
         Assert.Null(dynamicLists.Resolve("badnetwork.net", now));
-        learning.RecordDownstreamVerdict("s3.badnetwork.net", ActionDirective.BlockConnection, 0.92, "ai", now);
+        learning.RecordDownstreamVerdict("s3.badnetwork.net", ActionDirective.BlockConnection, 0.92, "ai", now, "/bad-1");
+        learning.RecordDownstreamVerdict("s3.badnetwork.net", ActionDirective.BlockConnection, 0.92, "ai", now, "/bad-2");
         Assert.Equal(VerdictKind.Block, dynamicLists.Resolve("badnetwork.net", now));
         Assert.Equal(1, learning.ParentEscalations);
 
         // 4. Shared hosting guard: 3 blocked subdomains on github.io must NOT escalate github.io!
-        learning.RecordDownstreamVerdict("bad1.github.io", ActionDirective.BlockConnection, 0.95, "ai", now);
-        learning.RecordDownstreamVerdict("bad2.github.io", ActionDirective.BlockConnection, 0.95, "ai", now);
-        learning.RecordDownstreamVerdict("bad3.github.io", ActionDirective.BlockConnection, 0.95, "ai", now);
+        learning.RecordDownstreamVerdict("bad1.github.io", ActionDirective.BlockConnection, 0.95, "ai", now, "/bad-1");
+        learning.RecordDownstreamVerdict("bad1.github.io", ActionDirective.BlockConnection, 0.95, "ai", now, "/bad-2");
+        learning.RecordDownstreamVerdict("bad2.github.io", ActionDirective.BlockConnection, 0.95, "ai", now, "/bad-1");
+        learning.RecordDownstreamVerdict("bad2.github.io", ActionDirective.BlockConnection, 0.95, "ai", now, "/bad-2");
+        learning.RecordDownstreamVerdict("bad3.github.io", ActionDirective.BlockConnection, 0.95, "ai", now, "/bad-1");
+        learning.RecordDownstreamVerdict("bad3.github.io", ActionDirective.BlockConnection, 0.95, "ai", now, "/bad-2");
         Assert.Null(dynamicLists.Resolve("github.io", now));
     }
 

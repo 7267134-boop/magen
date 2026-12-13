@@ -213,30 +213,33 @@ public class Wave25EncryptedAiCacheTests
         try
         {
             uint now = 1_800_000_000u;
-            // Single 4 KB page (126 slots) to force eviction under pressure.
-            using var store = new ShardedDiskVerdictStore(
-                dir, maxDiskBytes: 256 * 1024, shardCount: 1, nowUnixSeconds: () => now, enableEncryption: true);
-
             ulong protectedAiKey = 0x9999888877776666UL;
-            store.PutCostAware(
-                VerdictNamespace.AssetHash,
-                protectedAiKey,
-                ActionDirective.BlockConnection,
-                50,
-                ComputeCostTier.L4OnnxVision,
-                ContentVolatility.Immutable);
-
-            // Flood the store with 200 cheap L2 Allow entries (2 hits each to pass W-TinyLFU gate).
-            for (ulong i = 1; i <= 200; i++)
+            // Single 4 KB page (126 slots) to force eviction under pressure.
+            // Dispose writer store before reopening from disk so Windows NTFS shard handles are cleanly released.
+            using (var store = new ShardedDiskVerdictStore(
+                dir, maxDiskBytes: 256 * 1024, shardCount: 1, nowUnixSeconds: () => now, enableEncryption: true))
             {
-                store.PutCostAware(VerdictNamespace.DomBlock, i, ActionDirective.Allow, 50,
-                    ComputeCostTier.L2DomText, ContentVolatility.Volatile);
-                store.PutCostAware(VerdictNamespace.DomBlock, i, ActionDirective.Allow, 50,
-                    ComputeCostTier.L2DomText, ContentVolatility.Volatile);
+                store.PutCostAware(
+                    VerdictNamespace.AssetHash,
+                    protectedAiKey,
+                    ActionDirective.BlockConnection,
+                    50,
+                    ComputeCostTier.L4OnnxVision,
+                    ContentVolatility.Immutable);
+
+                // Flood the store with 200 cheap L2 Allow entries (2 hits each to pass W-TinyLFU gate).
+                for (ulong i = 1; i <= 200; i++)
+                {
+                    store.PutCostAware(VerdictNamespace.DomBlock, i, ActionDirective.Allow, 50,
+                        ComputeCostTier.L2DomText, ContentVolatility.Volatile);
+                    store.PutCostAware(VerdictNamespace.DomBlock, i, ActionDirective.Allow, 50,
+                        ComputeCostTier.L2DomText, ContentVolatility.Volatile);
+                }
+
+                store.Flush();
             }
 
             // Reopen from disk (bypassing RAM LRU) to prove the L4 AI verdict survived on disk!
-            store.Flush();
             using var reopened = new ShardedDiskVerdictStore(
                 dir, maxDiskBytes: 256 * 1024, shardCount: 1, nowUnixSeconds: () => now, enableEncryption: true);
 
@@ -282,15 +285,18 @@ public class Wave25EncryptedAiCacheTests
         var initial = rep.GetReputation("example-news.co.il", "/tech/article");
         Assert.Equal(SiteReputationState.Graylist, initial.State);
 
-        // Record strong safe observations -> promotes to FastAllow.
+        // Record strong safe observations across distinct /tech/ articles (Magen 3.3 anti-poisoning spread) -> promotes to FastAllow.
         SiteReputationSnapshot snap = initial;
         for (int i = 0; i < 15; i++)
-            snap = rep.RecordObservation("example-news.co.il", "/tech/article", isSafe: true, ComputeCostTier.L4OnnxText, 0.02);
+        {
+            now += 301u;
+            snap = rep.RecordObservation("example-news.co.il", $"/tech/article-{i}", isSafe: true, ComputeCostTier.L4OnnxText, 0.02);
+        }
         Assert.Equal(SiteReputationState.FastAllow, snap.State);
         Assert.True(snap.LowerBound95 >= Constants.ReputationFastAllowLowerBound);
 
         // Sudden high-confidence L4 AI Block immediately demotes out of FastAllow!
-        var demoted = rep.RecordObservation("example-news.co.il", "/tech/article", isSafe: false, ComputeCostTier.L4OnnxVision, 0.98);
+        var demoted = rep.RecordObservation("example-news.co.il", "/tech/article-bad", isSafe: false, ComputeCostTier.L4OnnxVision, 0.98);
         Assert.NotEqual(SiteReputationState.FastAllow, demoted.State);
 
         // Idle pre-warming prioritizes Graylist sites.
@@ -496,18 +502,25 @@ public class Wave25EncryptedAiCacheTests
     [Fact]
     public void Magen32_SiteReputationStore_IntensityEscalationResetsFastAllow_AndExcludesCdns()
     {
-        var rep = new SiteReputationStore();
-        // Earn FastAllow at lenient Intensity = 15
+        uint clock = 1_800_000_000u;
+        var rep = new SiteReputationStore(() => clock);
+        // Earn FastAllow at lenient Intensity = 15 across distinct 5-minute windows (Magen 3.3 anti-poisoning spread)
         for (int i = 0; i < 30; i++)
+        {
+            clock += 301u;
             rep.RecordObservationForIntensity("news-portal.example", "/", isSafe: true, ComputeCostTier.L4OnnxVision, 0.02, intensityBucket: 15);
+        }
 
         Assert.Equal(SiteReputationState.FastAllow, rep.GetReputationForIntensity("news-portal.example", "/", activeIntensity: 15).State);
         // Raising to Mehadrin 95 MUST NOT inherit lenient FastAllow ([R09-P1-02])
         Assert.Equal(SiteReputationState.Graylist, rep.GetReputationForIntensity("news-portal.example", "/", activeIntensity: 95).State);
 
-        // Multi-tenant CDN must NEVER receive FastAllow at any intensity
+        // Multi-tenant CDN must NEVER receive FastAllow at any intensity (even with valid time spread)
         for (int i = 0; i < 40; i++)
+        {
+            clock += 301u;
             rep.RecordObservationForIntensity("d123.cloudfront.net", "/", isSafe: true, ComputeCostTier.L4OnnxVision, 0.01, intensityBucket: 50);
+        }
         Assert.NotEqual(SiteReputationState.FastAllow, rep.GetReputationForIntensity("d123.cloudfront.net", "/", activeIntensity: 50).State);
     }
 

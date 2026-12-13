@@ -74,14 +74,19 @@ public sealed class Suite_R3_02_VideoFrameScannerTemporalAndDctPerfTests
     {
         var scanner = new FastVideoFrameScanner();
         var profile = IntensityProfile.FromIntensity(intensity);
-        // SCR-20261213-01 (T-047): Prime frame 0 so subsequent timestamp/keyframe decisions actually exercise 7-tier sampling logic.
-        byte[] primeFrame = MakeSolidRgba64(40, 80, 140);
-        _ = scanner.ScanRgba64x64Frame(primeFrame, timestampMs: 0, isKeyFrame: true, profile);
+        // SCR-20261213-02: For tsMs > 0, prime stream start at ts=0ms so 7-tier interval & keyframe-half-interval
+        // logic is genuinely exercised; for tsMs == 0, test the initial stream-start frame (must always sample).
+        if (tsMs > 0)
+        {
+            byte[] primeFrame = MakeSolidRgba64(40, 80, 140);
+            _ = scanner.ScanRgba64x64Frame(primeFrame, timestampMs: 0, isKeyFrame: true, profile);
+        }
+
         bool decision = scanner.ShouldSampleFrame(tsMs, isKeyFrame, profile);
         if (isKeyFrame)
-            Assert.True(decision, $"Keyframe at ts={tsMs}ms (intensity={intensity}) must always be sampled.");
-        else if (tsMs == 0)
-            Assert.False(decision, $"Non-keyframe at identical ts=0ms (intensity={intensity}) should be skipped.");
+            Assert.True(decision, $"Keyframe at ts={tsMs}ms (intensity={intensity}) must be sampled.");
+        else if (tsMs == 150)
+            Assert.False(decision, $"Non-keyframe at ts=150ms (< 250ms max-fps interval, intensity={intensity}) must be throttled.");
     }
 
     public static IEnumerable<object[]> RgbaFramePatternCases()

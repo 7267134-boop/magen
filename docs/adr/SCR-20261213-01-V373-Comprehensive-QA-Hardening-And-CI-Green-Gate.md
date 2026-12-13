@@ -38,5 +38,9 @@
 - בדיקת AST ל-PowerShell 5.1 (`Verify-MagenVM.ps1`, `Bootstrap-Magen.ps1`, `reassemble_model.ps1`, `build.ps1`) + בדיקת תחביר `node --check` ל-`ui/app.js` ו-`Code.gs`.
 - הרצת `magen-windows-ci.yml` מלאה ב-GitHub Actions (`windows-latest`): כל הטסטים (כולל `ArchitectureTests` `Rule0`–`Rule12`, `Wave24AvComplianceTests`, `MegaSuites`, `OptRounds`) + `build.ps1 publish`.
 
+## 3.5 תיקון פוסט-CI ראשון (`SCR-20261213-02` — ממצאי ריצה #2 על `windows-latest`)
+- **ממצא P0 קריטי לייצור ב-Windows (`CertificateAuthority.cs:563`):** ריצת ה-CI החיה על `windows-latest` חשפה כי Windows Schannel (`SslStream.AuthenticateAsServerAsync`) דוחה תעודות עלה הטעונות עם `X509KeyStorageFlags.EphemeralKeySet` (`SEC_E_NO_CREDENTIALS`), וגורם ל-TLS EOF בכל חיבור HTTPS ב-Windows אמיתי (באג שלא התגלה מעולם בלינוקס/OpenSSL). תוקן ע"י שימוש ב-`X509KeyStorageFlags.UserKeySet` (עם fallback ל-`MachineKeySet`) ללא `PersistKeySet` תחת `OperatingSystem.IsWindows()`.
+- **התאמת 6 סיבות השורש של 18 הכשלים מתוך 6,816 טסטים:** נעילות קבצים ב-Windows NTFS (`Wave25EncryptedAiCacheTests`, `Wave28ComprehensiveQaHardeningTests`), הגנות Anti-Poisoning ו-Anti-Double-Counting של Magen 3.3 מול טסטי Wave25/Wave2A, דגימת `ts=0ms` ב-`Suite_R3_02`, ורעש GC thread-allocation-context ב-`Suite_R4_05`.
+
 ## 4. חתימות (5/5)
 `Adversary (APPROVED)` | `Critic (APPROVED)` | `Builder (APPROVED)` | `Deep Optimizer (APPROVED)` | `Arbiter (BINDING)`

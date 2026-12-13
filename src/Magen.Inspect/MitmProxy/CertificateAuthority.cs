@@ -557,6 +557,29 @@ internal sealed class CertificateAuthority : IDisposable
         var pfx = signedWithKey.Export(X509ContentType.Pfx);
         try
         {
+            // SCR-20261213-02: Windows Schannel (SslStream.AuthenticateAsServerAsync) rejects
+            // certificates loaded with X509KeyStorageFlags.EphemeralKeySet (SEC_E_NO_CREDENTIALS),
+            // causing immediate TLS EOF on every intercepted HTTPS connection.
+            // Use non-persisted UserKeySet (fallback MachineKeySet for profile-less service tokens)
+            // on Windows so Schannel can sign handshakes and Dispose() removes the temp key container.
+            if (OperatingSystem.IsWindows())
+            {
+                try
+                {
+                    return X509CertificateLoader.LoadPkcs12(
+                        pfx,
+                        password: null,
+                        keyStorageFlags: X509KeyStorageFlags.UserKeySet);
+                }
+                catch (CryptographicException)
+                {
+                    return X509CertificateLoader.LoadPkcs12(
+                        pfx,
+                        password: null,
+                        keyStorageFlags: X509KeyStorageFlags.MachineKeySet);
+                }
+            }
+
             return X509CertificateLoader.LoadPkcs12(
                 pfx,
                 password: null,

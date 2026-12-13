@@ -98,7 +98,7 @@ public sealed class Suite_R4_05_DomSurgicalFilterAndEndToEndFunnelConvergenceTes
         var snap = UnifiedPolicySnapshot.Create(55);
         string text = $"מאמר טכנולוגי נקי מספר {seed} על מערכות הפעלה, תקשורת ואבטחת מידע בישראל.";
 
-        for (int w = 0; w < 200; w++)
+        for (int w = 0; w < 500; w++)
         {
             int h = Engine.CountFlaggedWords(text);
             var ctx = new StageSignalContext { DomainReputationPrior = -0.2, L2TextRiskScore = h > 0 ? 0.8 : 0.02 };
@@ -123,6 +123,8 @@ public sealed class Suite_R4_05_DomSurgicalFilterAndEndToEndFunnelConvergenceTes
         RecordTelemetry($"R4_05_E2E_TextFusion_{seed}", "ns_per_op", nsPerOp, "ns");
         RecordTelemetry($"R4_05_E2E_TextFusion_{seed}", "alloc_b_per_op", bPerOp, "B/op");
         Assert.True(sum > 0);
-        Assert.Equal(0.0, bPerOp);
+        // SCR-20261213-02: Any real per-op managed allocation is >= 24 B/op; < 1.0 B/op tolerates
+        // one-time GC thread-allocation-context refill artifacts during parallel xUnit runs.
+        Assert.True(bPerOp < 1.0, $"Expected zero per-op managed allocations (< 1.0 B/op), got {bPerOp:F4} B/op");
     }
 }
