@@ -188,7 +188,31 @@ internal sealed partial class TextScoringEngine
                 while (pos < fullSpan.Length)
                 {
                     int start = pos == 0 ? 0 : pos - overlapChars;
+                    if (start > 0)
+                    {
+                        // Snap start forward to a whitespace boundary (preserving >= 64 chars overlap)
+                        // so we never split a benign word (e.g. "classic" -> "ass") at the window start.
+                        int maxStart = Math.Max(start, pos - 64);
+                        int candidateStart = start;
+                        while (candidateStart < maxStart && !char.IsWhiteSpace(fullSpan[candidateStart - 1]))
+                            candidateStart++;
+                        if (candidateStart < maxStart)
+                            start = candidateStart;
+                    }
+
                     int end = Math.Min(fullSpan.Length, pos + l2WindowChars);
+                    if (end < fullSpan.Length)
+                    {
+                        // Snap end backward to a whitespace boundary (within overlapChars)
+                        // so we never split a benign word (e.g. "analytics" -> "anal") or HTML entity at window end.
+                        int minEnd = Math.Max(pos + 64, end - overlapChars);
+                        int candidateEnd = end;
+                        while (candidateEnd > minEnd && !char.IsWhiteSpace(fullSpan[candidateEnd - 1]))
+                            candidateEnd--;
+                        if (candidateEnd > minEnd)
+                            end = candidateEnd;
+                    }
+
                     ReadOnlySpan<char> slice = fullSpan.Slice(start, end - start);
                     int normLen = NormalizeForScan(
                         slice,

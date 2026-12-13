@@ -2,6 +2,7 @@ extern alias aiworker;
 using System.IO.Compression;
 using System.Text;
 using Magen.FastPath;
+using Magen.Inspect;
 using Magen.Inspect.MitmProxy;
 using VisionAdversarialHeuristicsRef = aiworker::Magen.AI.Worker.VisionAdversarialHeuristics;
 using VisionTierPolicyTableRef = aiworker::Magen.AI.Worker.VisionTierPolicyTable;
@@ -201,5 +202,27 @@ public sealed class Wave36_FourPillarUpgradeVerificationTests
             Assert.True(cur.PerClassMaxProb[classIdx] >= next.PerClassMaxProb[classIdx],
                 $"Tier {tier} -> {tier + 1} violated monotonicity on C{classIdx}");
         }
+    }
+
+    [Fact]
+    public void TextScoringEngine_L2WindowBoundary_SnapsToWhitespace_ZeroFpAndCrossBoundaryRecall()
+    {
+        var engine = new TextScoringEngine(
+            flaggedWords: ["anal", "ass", "porn"],
+            allowlistWords: ["analytics", "classic"]);
+
+        // Construct a 64KB+ document where "analytics" and "classic" straddle exact 32768 / 65536 boundaries.
+        const string unit = "Research &amp; Development &lt;2026&gt; &quot;classic&quot; analytics &nbsp; engineering &apos;safe&apos; benchmark report. ";
+        var sb = new StringBuilder(70_000);
+        while (sb.Length < 65_536)
+            sb.Append(unit);
+        Assert.Equal(0, engine.CountFlaggedWords(sb.ToString()));
+
+        // Verify cross-boundary recall when a flagged token sits directly on the 32,768 boundary.
+        var flaggedSb = new StringBuilder(40_000);
+        flaggedSb.Append(new string('a', 32_760));
+        flaggedSb.Append(" porn ");
+        flaggedSb.Append(new string('b', 4_000));
+        Assert.True(engine.CountFlaggedWords(flaggedSb.ToString()) >= 1);
     }
 }

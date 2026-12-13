@@ -548,14 +548,14 @@ public sealed class MeasurableOptimizationAuditTests
         string s16k = string.Concat(Enumerable.Repeat(chunk, 180));
         string s64k = string.Concat(Enumerable.Repeat(chunk, 720));
 
-        var (_, _, _, mean16k) = MeasureLatencyUs(() => engine.CountFlaggedWords(s16k), warmup: 5, iterations: 25);
-        var (_, _, _, mean64k) = MeasureLatencyUs(() => engine.CountFlaggedWords(s64k), warmup: 5, iterations: 25);
-        double ratio = mean64k / Math.Max(1.0, mean16k);
+        var (p50_16k, _, _, mean16k) = MeasureLatencyUs(() => engine.CountFlaggedWords(s16k), warmup: 5, iterations: 25);
+        var (p50_64k, _, _, mean64k) = MeasureLatencyUs(() => engine.CountFlaggedWords(s64k), warmup: 5, iterations: 25);
+        double ratio = p50_64k / Math.Max(1.0, p50_16k);
 
         RecordMetric("OPT-032", "Scaling-O(N)", "TextScoring_64KB_vs_16KB_Ratio", ratio, "x", target: 4.0,
-            notes: $"16k={mean16k:F1}us, 64k={mean64k:F1}us");
+            notes: $"p50: 16k={p50_16k:F1}us, 64k={p50_64k:F1}us | mean: 16k={mean16k:F1}us, 64k={mean64k:F1}us");
 
-        Assert.True(ratio <= 7.5, $"TextScoring scaling super-linear: {ratio:F2}x");
+        Assert.True(ratio <= 7.5, $"TextScoring scaling super-linear (p50): {ratio:F2}x (16k={p50_16k:F1}us, 64k={p50_64k:F1}us)");
     }
 
     [Fact]

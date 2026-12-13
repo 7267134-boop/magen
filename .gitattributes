@@ -1,0 +1,18 @@
+# Preserve exact byte/LF integrity for cryptographically signed models, manifests, and artifacts across Windows & Linux
+src/Magen.AI.Worker/models/models-manifest.json -text
+src/Magen.AI.Worker/models/vocab.txt -text
+src/Magen.AI.Worker/models/*.sha256 -text
+src/Magen.AI.Worker/models/*.pub -text
+src/Magen.AI.Worker/models/*.sig -text
+src/Magen.AI.Worker/models/*.onnx binary
+models/**/*.json -text
+models/**/*.sha256 -text
+models/**/*.pub -text
+models/**/*.sig -text
+models/**/*.onnx binary
+models/**/*.mdic binary
+artifacts/modesty-calibration-0-100.json -text
+artifacts/**/*.sha256 -text
+artifacts/**/*.pub -text
+artifacts/**/*.sig -text
+artifacts/**/*.gz binary

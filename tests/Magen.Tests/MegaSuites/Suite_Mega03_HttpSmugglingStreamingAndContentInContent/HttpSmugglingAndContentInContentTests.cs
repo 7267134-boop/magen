@@ -374,7 +374,9 @@ public sealed class HttpSmugglingAndContentInContentTests
         Assert.True(hasEnc);
         Assert.Equal("gzip", enc);
         Assert.Throws<NotSupportedException>(() => Http11.DecompressContentEncoding(outerBrotli, "gzip, deflate, br"));
-        Assert.Throws<NotSupportedException>(() => Http11.DecompressContentEncoding(original, "zstd"));
+        Assert.Throws<NotSupportedException>(() => Http11.DecompressContentEncoding(original, "lzma"));
+        // SCR-20261213-07: zstd is now a supported Content-Encoding; corrupt/uncompressed bytes must fail closed with InvalidDataException.
+        Assert.Throws<InvalidDataException>(() => Http11.DecompressContentEncoding(original, "zstd"));
     }
 
     [Fact]
