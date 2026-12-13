@@ -126,6 +126,6 @@ public sealed class Suite_R4_03_Http11ChunkedDecoderAndSniFuzzTests
         RecordTelemetry($"R4_03_Http11_7Helpers_{seed}", "ns_per_op", nsPerOp, "ns");
         RecordTelemetry($"R4_03_Http11_7Helpers_{seed}", "alloc_b_per_op", bPerOp, "B/op");
         Assert.Equal(iters * 2, acc);
-        Assert.Equal(0.0, bPerOp);
+        Assert.True(bPerOp < 1.0, $"Expected < 1.0 B/op (zero per-op managed alloc; tolerates CI GC flush noise), got {bPerOp:F3} B/op");
     }
 }

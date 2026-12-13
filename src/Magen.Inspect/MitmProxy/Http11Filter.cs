@@ -996,6 +996,18 @@ internal static class Http11
             }
         }
 
+        if (encoding == "zstd")
+        {
+            try
+            {
+                return DecompressWithStream(data, static s => new ZstdSharp.DecompressionStream(s), maxOutputBytes);
+            }
+            catch (Exception ex) when (ex is ZstdSharp.ZstdException or EndOfStreamException)
+            {
+                throw new InvalidDataException($"Corrupt or truncated Zstandard HTTP body: {ex.Message}", ex);
+            }
+        }
+
         return encoding switch
         {
             "gzip" or "x-gzip" => DecompressWithStream(data, static s => new GZipStream(s, CompressionMode.Decompress, leaveOpen: false), maxOutputBytes),
@@ -1080,6 +1092,8 @@ internal static class Http11
                 LineIs(trimmed, "transfer-encoding:"u8) ||
                 LineIs(trimmed, "connection:"u8) ||
                 LineIs(trimmed, "keep-alive:"u8) ||
+                LineIs(trimmed, "alt-svc:"u8) ||
+                LineIs(trimmed, "alt-used:"u8) ||
                 (stripContentEncoding && LineIs(trimmed, "content-encoding:"u8)))
             {
                 return;
@@ -1170,6 +1184,8 @@ internal static class Http11
                        !LineIs(trimmed, "transfer-encoding:"u8) &&
                        !LineIs(trimmed, "connection:"u8) &&
                        !LineIs(trimmed, "keep-alive:"u8) &&
+                       !LineIs(trimmed, "alt-svc:"u8) &&
+                       !LineIs(trimmed, "alt-used:"u8) &&
                        (!stripContentEncoding || !LineIs(trimmed, "content-encoding:"u8));
             if (keep)
             {

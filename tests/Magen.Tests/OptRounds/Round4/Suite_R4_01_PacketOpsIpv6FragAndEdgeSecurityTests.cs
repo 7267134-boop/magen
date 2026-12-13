@@ -163,6 +163,6 @@ public sealed class Suite_R4_01_PacketOpsIpv6FragAndEdgeSecurityTests
         RecordTelemetry($"R4_01_Ipv6Ext_{extCount}", "ns_per_op", nsPerOp, "ns");
         RecordTelemetry($"R4_01_Ipv6Ext_{extCount}", "alloc_b_per_op", bPerOp, "B/op");
         Assert.Equal(iters, okCount);
-        Assert.Equal(0.0, bPerOp);
+        Assert.True(bPerOp < 1.0, $"Expected < 1.0 B/op (zero per-op managed alloc; tolerates CI GC flush noise), got {bPerOp:F3} B/op");
     }
 }

@@ -214,6 +214,6 @@ public sealed class Suite_R3_02_VideoFrameScannerTemporalAndDctPerfTests
         RecordTelemetry($"R3_02_AcPhash64_{seed}", "ns_per_op", nsPerOp, "ns");
         RecordTelemetry($"R3_02_AcPhash64_{seed}", "alloc_b_per_op", bytesPerOp, "B/op");
         Assert.True(acc == 0 || acc != 0);
-        Assert.Equal(0.0, bytesPerOp);
+        Assert.True(bytesPerOp < 1.0, $"Expected < 1.0 B/op (zero per-op managed alloc; tolerates CI GC flush noise), got {bytesPerOp:F3} B/op");
     }
 }

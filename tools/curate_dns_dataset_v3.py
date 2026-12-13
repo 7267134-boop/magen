@@ -78,6 +78,15 @@ BIT_NAMES = {
 }
 
 # Verified non-.il Israeli emergency, medical, banking, telecom, and public transit essentials
+# [SCR-20261213-07] Verified Community DNS Feeds aligned 1:1 with DnsSourceCatalog.Defaults (10 feeds)
+VERIFIED_COMMUNITY_FEEDS = {
+    "OISD.Nsfw": ("https://nsfw.oisd.nl/dnsmasq", CAT_ADULT),
+    "HaGeZi.Nsfw": ("https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/nsfw-onlydomains.txt", CAT_ADULT),
+    "HaGeZi.DohVpnProxyBypass": ("https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/doh-vpn-proxy-bypass-onlydomains.txt", CAT_DOH_VPN_BYPASS),
+    "HaGeZi.Gambling": ("https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/gambling-onlydomains.txt", CAT_GAMBLING),
+    "HaGeZi.ThreatIntel": ("https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/tif-onlydomains.txt", CAT_MALWARE_PHISHING),
+}
+
 VERIFIED_NON_IL_ISRAELI_ESSENTIAL = {
     "mdais.org",           # Magen David Adom
     "unitedhatzalah.org",  # United Hatzalah Israel

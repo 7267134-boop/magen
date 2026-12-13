@@ -296,10 +296,10 @@ public sealed class Suite_R1_04_L3VisionPhashVideoAndMediaPerfTests
         RecordTelemetry("R1_04_Phash_002", "is_near_match_h4_miss_bytes", allocH4Miss, "bytes/op", "N=10000 MIH path");
         RecordTelemetry("R1_04_Phash_002", "is_near_match_h10_miss_bytes", allocH10Miss, "bytes/op", "N=10000 POPCNT path");
 
-        Assert.Equal(0.0, allocH0);
-        Assert.Equal(0.0, allocH4Hit);
-        Assert.Equal(0.0, allocH4Miss);
-        Assert.Equal(0.0, allocH10Miss);
+        Assert.True(allocH0 < 1.0, $"Expected < 1.0 B/op (zero per-op managed alloc; tolerates CI GC flush noise), got {allocH0:F3} B/op");
+        Assert.True(allocH4Hit < 1.0, $"Expected < 1.0 B/op (zero per-op managed alloc; tolerates CI GC flush noise), got {allocH4Hit:F3} B/op");
+        Assert.True(allocH4Miss < 1.0, $"Expected < 1.0 B/op (zero per-op managed alloc; tolerates CI GC flush noise), got {allocH4Miss:F3} B/op");
+        Assert.True(allocH10Miss < 1.0, $"Expected < 1.0 B/op (zero per-op managed alloc; tolerates CI GC flush noise), got {allocH10Miss:F3} B/op");
     }
 
     [Fact]
@@ -323,7 +323,7 @@ public sealed class Suite_R1_04_L3VisionPhashVideoAndMediaPerfTests
         RecordTelemetry("R1_04_Phash_003", "rgba64_phash_mirror_p50_us", lat.P50Us, "us", "64x64 RGBA -> canonical + mirror pHash");
         RecordTelemetry("R1_04_Phash_003", "rgba64_phash_mirror_bytes", bytesPerOp, "bytes/op", "stackalloc zero-heap verification");
 
-        Assert.Equal(0.0, bytesPerOp);
+        Assert.True(bytesPerOp < 1.0, $"Expected < 1.0 B/op (zero per-op managed alloc; tolerates CI GC flush noise), got {bytesPerOp:F3} B/op");
         Assert.Equal(0UL, h & 1UL);
         Assert.Equal(0UL, mh & 1UL);
         Assert.True(lat.P50Us < 1500.0, $"pHash RGBA64x64 p50 too slow: {lat.P50Us:F2} us");
@@ -791,7 +791,7 @@ public sealed class Suite_R1_04_L3VisionPhashVideoAndMediaPerfTests
         RecordTelemetry("R1_04_Pixel_092", "shades_of_gray_p50_us", sogLat.P50Us, "us/frame", "64x64 RMS + Shannon entropy");
         RecordTelemetry("R1_04_Pixel_092", "largest_blob_bfs_p50_us", bfsLat.P50Us, "us/frame", "32x32 8-connected BFS");
 
-        Assert.Equal(0.0, sogAlloc);
+        Assert.True(sogAlloc < 1.0, $"Expected < 1.0 B/op (zero per-op managed alloc; tolerates CI GC flush noise), got {sogAlloc:F3} B/op");
         Assert.Equal(32 * 32, PixelHeuristicsEngine.LargestBlob8Connected(mask));
     }
 

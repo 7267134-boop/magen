@@ -1,0 +1,32 @@
+name: Magen 3.7.3 — Security, Access Control, Fail-Closed & Architecture Gate
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  MAGEN_VM_VERIFIED: '1'
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  DOTNET_NOLOGO: '1'
+
+jobs:
+  security-gate:
+    name: Security, Access Control & Architecture Gate (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Build Solution
+        shell: pwsh
+        run: dotnet build src/Magen.sln -c Release -p:Platform=x64 -p:TreatWarningsAsErrors=true
+      - name: Run Architecture, Security, Access Control & MITM Seam Suites
+        shell: pwsh
+        run: |
+          $dll = 'tests\Magen.Tests\bin\x64\Release\net10.0-windows\Magen.Tests.dll'
+          dotnet exec $dll -class Magen.Tests.ArchitectureTests -class Magen.Tests.FinalSecurityRegressionTests -class Magen.Tests.Wave28ComprehensiveQaHardeningTests -class Magen.Tests.Wave29Division7SecurityAndPackagingTests -class Magen.Tests.Wave33.Wave33_01_VisionAndFastPathCriticalDefectsTests -class Magen.Tests.Wave33.Wave33_03_AccessControlSecurityAndProtocolFuzzTests -nologo
+          "## Security, Access Control & Architecture Gate: PASS" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8

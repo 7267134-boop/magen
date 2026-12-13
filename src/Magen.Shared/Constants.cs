@@ -408,4 +408,8 @@ public static class Constants
                      "Magen", "config", "dynamic-filtering.json"),
         Path.Combine("artifacts", "config", "dynamic-filtering.json"),
     };
+
+    // ── TextScoringEngine L2-Cache Windowed Scanning (SCR-20261213-05) ───────────────────
+    public const int TextScanL2WindowChars = 32_768;
+    public const int TextScanL2OverlapChars = 256;
 }

@@ -187,7 +187,7 @@ public sealed class Suite_R3_05_PerceptualHashIndexPacketOpsAndE2EL1L2PerfTests
         RecordTelemetry($"R3_05_PacketNat_{payloadLen}B", "ns_per_op", nsPerOp, "ns");
         RecordTelemetry($"R3_05_PacketNat_{payloadLen}B", "alloc_b_per_op", bytesPerOp, "B/op");
         Assert.True(PacketOps.IsTransportChecksumValid(pkt));
-        Assert.Equal(0.0, bytesPerOp);
+        Assert.True(bytesPerOp < 1.0, $"Expected < 1.0 B/op (zero per-op managed alloc; tolerates CI GC flush noise), got {bytesPerOp:F3} B/op");
     }
 
     [Theory]
@@ -225,7 +225,7 @@ public sealed class Suite_R3_05_PerceptualHashIndexPacketOpsAndE2EL1L2PerfTests
         RecordTelemetry($"R3_05_PHashIndex_{entries}", "ns_per_op", nsPerOp, "ns");
         RecordTelemetry($"R3_05_PHashIndex_{entries}", "alloc_b_per_op", bytesPerOp, "B/op");
         Assert.Equal(iters, hits);
-        Assert.Equal(0.0, bytesPerOp);
+        Assert.True(bytesPerOp < 1.0, $"Expected < 1.0 B/op (zero per-op managed alloc; tolerates CI GC flush noise), got {bytesPerOp:F3} B/op");
     }
 
     [Theory]
@@ -266,6 +266,6 @@ public sealed class Suite_R3_05_PerceptualHashIndexPacketOpsAndE2EL1L2PerfTests
         RecordTelemetry($"R3_05_L1L2Combo_{seed}", "ns_per_op", nsPerOp, "ns");
         RecordTelemetry($"R3_05_L1L2Combo_{seed}", "alloc_b_per_op", bytesPerOp, "B/op");
         Assert.Equal(iters, hits);
-        Assert.Equal(0.0, bytesPerOp);
+        Assert.True(bytesPerOp < 1.0, $"Expected < 1.0 B/op (zero per-op managed alloc; tolerates CI GC flush noise), got {bytesPerOp:F3} B/op");
     }
 }

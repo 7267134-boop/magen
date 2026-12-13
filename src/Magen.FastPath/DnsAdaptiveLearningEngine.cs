@@ -34,8 +34,9 @@ internal sealed class DnsAdaptiveLearningEngine
     public static readonly int MaxTrackedDomains = 16_384;
     public static readonly int MaxTrackedParents = 4_096;
 
-    // Hierarchical PSL + Multi-Tenant Cloud Hosting suffixes that MUST NEVER be parent-escalated.
-    private static readonly string[] SharedHostingAndPublicSuffixes =
+    // Multi-tenant cloud/hosting suffixes: neither the suffix nor any subdomain under it
+    // should be domain-wide blocked or parent-escalated by adaptive learning.
+    private static readonly string[] MultiTenantSharedHostSuffixes =
     [
         "amazonaws.com", "cloudfront.net", "github.io", "gitlab.io", "pages.dev",
         "workers.dev", "vercel.app", "netlify.app", "web.app", "firebaseapp.com",
@@ -47,9 +48,32 @@ internal sealed class DnsAdaptiveLearningEngine
         "storage.googleapis.com", "cdn.discordapp.com", "discordapp.com", "discord.com",
         "telegra.ph", "t.me", "telegram.org", "fly.dev", "onrender.com", "railway.app",
         "replit.app", "glitch.me", "notion.so", "notion.site", "digitaloceanspaces.com",
-        "backblazeb2.com", "b-cdn.net", "akamaized.net", "pastebin.com",
+        "backblazeb2.com", "b-cdn.net", "akamaized.net", "pastebin.com"
+    ];
+
+    // Effective-TLD public suffixes (SCR-20261213-03 P1 fix): ONLY exact matches (e.g. "co.il")
+    // are protected from parent-escalation/blocking — individual registrable domains under them
+    // (e.g. "example.co.il") MUST remain eligible for adaptive blocking and reputation hints.
+    private static readonly string[] PublicSuffixes =
+    [
         "co.il", "org.il", "net.il", "gov.il", "ac.il", "muni.il", "idf.il", "k12.il",
-        "co.uk", "org.uk", "gov.uk", "ac.uk", "com.au", "com.br", "co.jp"
+        "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "net.uk",
+        "com.au", "net.au", "org.au", "edu.au", "gov.au",
+        "co.nz", "org.nz", "net.nz", "govt.nz",
+        "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp",
+        "co.kr", "or.kr", "go.kr", "ac.kr",
+        "com.br", "org.br", "net.br", "gov.br",
+        "com.mx", "org.mx", "gob.mx",
+        "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
+        "com.tw", "org.tw", "gov.tw", "edu.tw",
+        "com.hk", "org.hk", "gov.hk", "edu.hk",
+        "com.sg", "org.sg", "gov.sg", "edu.sg",
+        "co.in", "org.in", "net.in", "gov.in", "ac.in",
+        "co.za", "org.za", "gov.za", "ac.za",
+        "com.tr", "org.tr", "gov.tr", "edu.tr",
+        "com.ar", "org.ar", "gob.ar",
+        "com.ua", "org.ua", "gov.ua",
+        "com.pl", "net.pl", "org.pl", "gov.pl"
     ];
 
     private static readonly string[] IgnoredAssetSuffixes =
@@ -115,9 +139,9 @@ internal sealed class DnsAdaptiveLearningEngine
         if (string.IsNullOrEmpty(parent))
             return true;
 
-        for (int i = 0; i < SharedHostingAndPublicSuffixes.Length; i++)
+        for (int i = 0; i < MultiTenantSharedHostSuffixes.Length; i++)
         {
-            string suffix = SharedHostingAndPublicSuffixes[i];
+            string suffix = MultiTenantSharedHostSuffixes[i];
             if (parent.Equals(suffix, StringComparison.Ordinal))
                 return true;
             if (parent.Length > suffix.Length &&
@@ -126,6 +150,12 @@ internal sealed class DnsAdaptiveLearningEngine
             {
                 return true;
             }
+        }
+
+        for (int i = 0; i < PublicSuffixes.Length; i++)
+        {
+            if (parent.Equals(PublicSuffixes[i], StringComparison.Ordinal))
+                return true;
         }
         return false;
     }

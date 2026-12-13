@@ -183,6 +183,8 @@ internal sealed class DynamicStatePersistence
 
             if (schemaVer == 1)
             {
+                // STOR-12: Reject unauthenticated plaintext v1 downgrade snapshots when encryption is active.
+                if (_encryptionKey32 is not null && !isEncrypted) return Fault();
                 var now = _nowTicks();
                 var exp = now + MigrationDefaultTtl.Ticks;
                 int count = 0;

@@ -60,6 +60,68 @@ internal static class ModelIntegrity
         0x26, 0xE7, 0x1F, 0x7D, 0x65, 0x41, 0x49, 0xC8, 0x61, 0x62, 0xF0, 0xA6, 0xB1, 0xBC, 0xFD, 0xC3
     };
 
+    // SCR-20261213-05: Immutable compiled-in Release Ed25519 Keyring covering all official
+    // Magen v3.2..v3.7.3 signed production artifacts (zero disk .pub trust in Release builds):
+    //   [0] magen-model-signing.pub      (DictaBERT INT8, Vision v4.1, vocab.txt, models-manifest.json)
+    //   [1] magen-vision-v4.7-signing.pub (magen-vision-v4.7-ultra-fp32.onnx)
+    //   [2] magen-meta-v3.6-signing.pub   (magen-meta-combiner-v3.6.onnx)
+    //   [3] magen-v34-text-signing.pub    (student_4096_v2_int8.onnx, magen-lexicon-v3.2.mdic)
+    internal static readonly byte[][] PinnedReleasePublicKeys32 =
+    {
+        PinnedReleasePublicKey32,
+        new byte[]
+        {
+            0x60, 0xF4, 0xA4, 0xE0, 0xCC, 0x3B, 0x4A, 0xF9, 0x11, 0xAE, 0x77, 0xB7, 0xD5, 0x83, 0xD6, 0xF1,
+            0x05, 0xF2, 0x0D, 0x5A, 0x05, 0x57, 0x7F, 0xEA, 0xAC, 0xC6, 0x1B, 0xAC, 0x92, 0xCB, 0xFE, 0xAD
+        },
+        new byte[]
+        {
+            0x2C, 0xC3, 0x05, 0x68, 0x8E, 0xE3, 0x91, 0xEC, 0x90, 0x44, 0xE7, 0x9A, 0x5D, 0xEB, 0xF6, 0x7E,
+            0x14, 0x54, 0xA7, 0xE4, 0xF1, 0xB3, 0x4C, 0xB9, 0x08, 0xB8, 0x43, 0x72, 0xB5, 0x9E, 0x4E, 0xE5
+        },
+        new byte[]
+        {
+            0x7E, 0xFB, 0xD5, 0xDC, 0xFC, 0x1D, 0xDA, 0x0F, 0xC0, 0x2D, 0xE1, 0x08, 0x72, 0x1B, 0x8B, 0xC8,
+            0xF6, 0xB7, 0x78, 0x57, 0xC8, 0xFF, 0x2A, 0x78, 0xBE, 0xDB, 0x98, 0x6A, 0x78, 0x7E, 0x7A, 0xE9
+        }
+    };
+
+    private static string ResolveSignaturePath(string filePath)
+    {
+        var primary = filePath + ".sig";
+        if (File.Exists(primary)) return primary;
+        var ed25519 = filePath + ".ed25519.sig";
+        if (File.Exists(ed25519)) return ed25519;
+        return primary;
+    }
+
+    private static bool VerifyAgainstTrustedKeys(string filePath, byte[] sigBytes, byte[] rawBytes, out bool hasKey)
+    {
+#if !DEBUG
+        hasKey = true;
+        foreach (var pinnedKey in PinnedReleasePublicKeys32)
+        {
+            if (Ed25519Verifier.Verify(pinnedKey, sigBytes, rawBytes))
+                return true;
+        }
+        return false;
+#else
+        if (TryLoadPublicKey(filePath, out var devKey))
+        {
+            hasKey = true;
+            if (Ed25519Verifier.Verify(devKey, sigBytes, rawBytes))
+                return true;
+        }
+        hasKey = true;
+        foreach (var pinnedKey in PinnedReleasePublicKeys32)
+        {
+            if (Ed25519Verifier.Verify(pinnedKey, sigBytes, rawBytes))
+                return true;
+        }
+        return false;
+#endif
+    }
+
     // RFC 8410 Ed25519 SubjectPublicKeyInfo (SPKI) DER 12-byte prefix:
     // SEQUENCE (42) { SEQUENCE (5) { OID 1.3.101.112 }, BIT STRING (33, 0 unused bits) }
     private static readonly byte[] Ed25519SpkiPrefix =
@@ -154,10 +216,10 @@ internal static class ModelIntegrity
         if (!VerifySha256Sidecar(shaSidecar, actualDigest, out error))
             return false;
 
-        // 3. Verify Ed25519 signature (<model>.sig) if present OR if a signing public key is configured.
-        var sigPath = modelPath + ".sig";
+        // 3. Verify Ed25519 signature (<model>.sig or <model>.ed25519.sig) against pinned Release keyring.
+        var sigPath = ResolveSignaturePath(modelPath);
         var hasSig = File.Exists(sigPath);
-        var hasPubKey = TryLoadPublicKey(modelPath, out var publicKeyBytes);
+        var hasPubKey = TryLoadPublicKey(modelPath, out _);
 
         var strictEnv = string.Equals(
             Environment.GetEnvironmentVariable("MAGEN_REQUIRE_MODEL_SIGNATURE"),
@@ -171,18 +233,15 @@ internal static class ModelIntegrity
                 error = $"Ed25519 public key configured/required — signature missing ({sigPath})";
                 return false;
             }
-            if (!hasPubKey)
-            {
-                error = "Ed25519 signature required/present but signing public key not found";
-                return false;
-            }
 
             if (!TryReadSignature(sigPath, out var sigBytes, out error))
                 return false;
 
-            if (!Ed25519Verifier.Verify(publicKeyBytes, sigBytes, rawBytes))
+            if (!VerifyAgainstTrustedKeys(modelPath, sigBytes, rawBytes, out var keyFound))
             {
-                error = "Ed25519 signature INVALID — refusing to load";
+                error = keyFound
+                    ? "Ed25519 signature INVALID — refusing to load"
+                    : "Ed25519 signature required/present but signing public key not found";
                 return false;
             }
         }
@@ -276,26 +335,22 @@ internal static class ModelIntegrity
         if (!VerifySha256Sidecar(shaSidecar, actualDigest, out error))
             return false;
 
-        // 2. Strictly require Ed25519 signature (<file>.sig) + public key
-        var sigPath = filePath + ".sig";
+        // 2. Strictly require Ed25519 signature (<file>.sig or <file>.ed25519.sig) against pinned Release keyring
+        var sigPath = ResolveSignaturePath(filePath);
         if (!File.Exists(sigPath))
         {
             error = $"companion Ed25519 signature missing ({sigPath})";
             return false;
         }
 
-        if (!TryLoadPublicKey(filePath, out var publicKeyBytes))
-        {
-            error = "companion Ed25519 signing public key not found";
-            return false;
-        }
-
         if (!TryReadSignature(sigPath, out var sigBytes, out error))
             return false;
 
-        if (!Ed25519Verifier.Verify(publicKeyBytes, sigBytes, rawBytes))
+        if (!VerifyAgainstTrustedKeys(filePath, sigBytes, rawBytes, out var compKeyFound))
         {
-            error = "companion Ed25519 signature INVALID — refusing to load";
+            error = compKeyFound
+                ? "companion Ed25519 signature INVALID — refusing to load"
+                : "companion Ed25519 signing public key not found";
             return false;
         }
 

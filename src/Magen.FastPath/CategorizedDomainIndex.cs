@@ -414,7 +414,17 @@ internal sealed class CategorizedDomainIndex
             return XxHash64.HashToUInt64(buf[..len]);
         }
 
-        return XxHash64.HashToUInt64(Encoding.UTF8.GetBytes(canonical.ToString()));
+        int fallbackMaxBytes = Encoding.UTF8.GetMaxByteCount(canonical.Length);
+        byte[] rented = ArrayPool<byte>.Shared.Rent(fallbackMaxBytes);
+        try
+        {
+            int written = Encoding.UTF8.GetBytes(canonical, rented);
+            return XxHash64.HashToUInt64(rented.AsSpan(0, written));
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(rented);
+        }
     }
 }
 

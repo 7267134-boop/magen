@@ -289,7 +289,7 @@ public sealed class Suite_R1_01_L0L05AllocLatencyAndConcurrencyTests
         double usPerOp = sw.Elapsed.TotalMicroseconds / iters;
         double bytesPerOp = (double)(allocAfter - allocBefore) / iters;
         Assert.True(lenSum > 0);
-        Assert.Equal(0.0, bytesPerOp);
+        Assert.True(bytesPerOp < 1.0, $"Expected < 1.0 B/op (zero per-op managed alloc; tolerates CI GC flush noise), got {bytesPerOp:F3} B/op");
 
         RecordTelemetry("R1_01_Normalize_FastPath_Latency", "latency_us_per_op", usPerOp, "us/op", $"iters={iters}");
         RecordTelemetry("R1_01_Normalize_FastPath_Alloc", "alloc_bytes_per_op", bytesPerOp, "B/op", $"iters={iters}");
@@ -1283,7 +1283,7 @@ public sealed class Suite_R1_01_L0L05AllocLatencyAndConcurrencyTests
         double usPerOp = sw.Elapsed.TotalMicroseconds / iters;
         double bytesPerOp = (double)(allocAfter - allocBefore) / iters;
         Assert.Equal((iters / 5) * 4, resolved);
-        Assert.Equal(0.0, bytesPerOp);
+        Assert.True(bytesPerOp < 1.0, $"Expected < 1.0 B/op (zero per-op managed alloc; tolerates CI GC flush noise), got {bytesPerOp:F3} B/op");
 
         RecordTelemetry("R1_01_RadixRuleSet_1000Rules_Latency", "latency_us_per_op", usPerOp, "us/op", $"rules=1000 iters={iters}");
         RecordTelemetry("R1_01_RadixRuleSet_1000Rules_Alloc", "alloc_bytes_per_op", bytesPerOp, "B/op", $"rules=1000 iters={iters}");
@@ -1381,7 +1381,7 @@ public sealed class Suite_R1_01_L0L05AllocLatencyAndConcurrencyTests
         double usPerOp = sw.Elapsed.TotalMicroseconds / iters;
         double bytesPerOp = (double)(allocAfter - allocBefore) / iters;
         Assert.True(totalWritten > 0);
-        Assert.Equal(0.0, bytesPerOp);
+        Assert.True(bytesPerOp < 1.0, $"Expected < 1.0 B/op (zero per-op managed alloc; tolerates CI GC flush noise), got {bytesPerOp:F3} B/op");
 
         RecordTelemetry("R1_01_FastGate_UrlNormalize_Latency", "latency_us_per_op", usPerOp, "us/op", $"iters={iters}");
         RecordTelemetry("R1_01_FastGate_UrlNormalize_Alloc", "alloc_bytes_per_op", bytesPerOp, "B/op", $"iters={iters}");

@@ -308,6 +308,7 @@ internal sealed class UnifiedFastAccessGate : IUnifiedFastAccessGate
         //    on non-multi-tenant hosts without query strings.
         bool isRootPath = string.IsNullOrWhiteSpace(pathAndQuery) || pathAndQuery.Trim() == "/";
         bool allowDomainPromote = rep.State == SiteReputationState.FastAllow &&
+                                  intensityBucket <= 75 &&
                                   isRootPath &&
                                   !SiteReputationStore.IsMultiTenantSharedHost(canonicalHost);
         if (rep.State == SiteReputationState.FastBlock || allowDomainPromote)

@@ -1,0 +1,51 @@
+name: Magen 3.7.3 — Hardware Limits & CPU/RAM Envelope (1/2/4 Cores)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  MAGEN_VM_VERIFIED: '1'
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: '1'
+  DOTNET_NOLOGO: '1'
+
+jobs:
+  hardware-limits:
+    name: CPU/RAM Envelope (${{ matrix.os }} | ${{ matrix.cores }}-Core)
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+        cores: [1, 2, 4]
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Strict Build (Release | x64)
+        shell: pwsh
+        run: dotnet build src/Magen.sln -c Release -p:Platform=x64 -p:TreatWarningsAsErrors=true
+
+      - name: Profile Hardware Envelope (${{ matrix.cores }} Core(s))
+        shell: pwsh
+        run: |
+          $outJson = "hw-envelope-${{ matrix.os }}-${{ matrix.cores }}c.json"
+          .\scripts\Measure-MagenHardwareLimits.ps1 -Cores ${{ matrix.cores }} -OutputJson $outJson
+          $r = Get-Content $outJson -Raw | ConvertFrom-Json
+          "| OS | Pinned Cores | Elapsed (s) | Peak Working Set (MB) | Peak Private (MB) | Result |" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          "| :--- | :---: | :---: | :---: | :---: | :---: |" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          "| $($r.os_caption) | $($r.pinned_cores) | $($r.elapsed_seconds) | $($r.peak_working_set_mb) | $($r.peak_private_mb) | $($r.passed) |" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - name: Upload Hardware Envelope JSON
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hw-envelope-${{ matrix.os }}-${{ matrix.cores }}c
+          path: hw-envelope-*.json

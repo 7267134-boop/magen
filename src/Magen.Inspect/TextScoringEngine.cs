@@ -171,24 +171,61 @@ internal sealed partial class TextScoringEngine
         char[]? rentedNorm = null;
         try
         {
-            int bufCap = text.Length + Math.Max(32, text.Length >> 2);
-            Span<char> normBuf = bufCap <= 1024
-                ? stackalloc char[bufCap]
-                : (rentedNorm = ArrayPool<char>.Shared.Rent(bufCap)).AsSpan(0, bufCap);
+            // SCR-20261213-05: L2-cache-friendly overlapping 32KB windowing for large documents (>32KB).
+            // Keeps NormalizeForScan + ScanObfuscatedVariants hot inside L2 cache for strict O(N) scaling
+            // while preserving 100% cross-boundary term detection via 256-char overlap.
+            int l2WindowChars = Constants.TextScanL2WindowChars;
+            int overlapChars = Constants.TextScanL2OverlapChars;
+            int hits = 0;
 
-            int normLen = NormalizeForScan(
-                text.AsSpan(),
-                normBuf,
-                out bool hasLeetCandidate,
-                out bool hasElongation,
-                out bool hasPunctSplit);
-
-            var normSpan = normBuf.Slice(0, normLen);
-            int hits = ScanNormalizedSpan(normSpan, seenBits, carryLen: 0, seenSet: null);
-
-            if (hasLeetCandidate || hasElongation || hasPunctSplit)
+            if (text.Length > l2WindowChars)
             {
-                hits += ScanObfuscatedVariants(normSpan, hasLeetCandidate, hasElongation, hasPunctSplit, seenBits, seenSet: null);
+                int winBufCap = (l2WindowChars + overlapChars) + ((l2WindowChars + overlapChars) >> 2) + 32;
+                rentedNorm = ArrayPool<char>.Shared.Rent(winBufCap);
+                Span<char> normBuf = rentedNorm.AsSpan(0, winBufCap);
+                ReadOnlySpan<char> fullSpan = text.AsSpan();
+                int pos = 0;
+                while (pos < fullSpan.Length)
+                {
+                    int start = pos == 0 ? 0 : pos - overlapChars;
+                    int end = Math.Min(fullSpan.Length, pos + l2WindowChars);
+                    ReadOnlySpan<char> slice = fullSpan.Slice(start, end - start);
+                    int normLen = NormalizeForScan(
+                        slice,
+                        normBuf,
+                        out bool hasLeetCandidate,
+                        out bool hasElongation,
+                        out bool hasPunctSplit);
+                    var normSpan = normBuf.Slice(0, normLen);
+                    hits += ScanNormalizedSpan(normSpan, seenBits, carryLen: 0, seenSet: null);
+                    if (hasLeetCandidate || hasElongation || hasPunctSplit)
+                    {
+                        hits += ScanObfuscatedVariants(normSpan, hasLeetCandidate, hasElongation, hasPunctSplit, seenBits, seenSet: null);
+                    }
+                    pos = end;
+                }
+            }
+            else
+            {
+                int bufCap = text.Length + Math.Max(32, text.Length >> 2);
+                Span<char> normBuf = bufCap <= 1024
+                    ? stackalloc char[bufCap]
+                    : (rentedNorm = ArrayPool<char>.Shared.Rent(bufCap)).AsSpan(0, bufCap);
+
+                int normLen = NormalizeForScan(
+                    text.AsSpan(),
+                    normBuf,
+                    out bool hasLeetCandidate,
+                    out bool hasElongation,
+                    out bool hasPunctSplit);
+
+                var normSpan = normBuf.Slice(0, normLen);
+                hits = ScanNormalizedSpan(normSpan, seenBits, carryLen: 0, seenSet: null);
+
+                if (hasLeetCandidate || hasElongation || hasPunctSplit)
+                {
+                    hits += ScanObfuscatedVariants(normSpan, hasLeetCandidate, hasElongation, hasPunctSplit, seenBits, seenSet: null);
+                }
             }
 
             if (text.IndexOf('\u202E') >= 0)

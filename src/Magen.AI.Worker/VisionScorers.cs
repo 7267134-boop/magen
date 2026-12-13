@@ -61,6 +61,72 @@ internal interface IVisionScorer : IDisposable
 /// Enforces <c>perClassMaxProb[8]</c>, <c>crowdTilingConfig</c>, <c>catalogOnlySwimwear</c>,
 /// and <c>modestWomenPolicy</c> directly during inference.
 /// </summary>
+/// <summary>
+/// [SCR-20261213-07] Zero-allocation, zero-SkiaSharp adversarial heuristics for grayscale/darkened
+/// images (where YCbCr skin-density clustering is blind) and 2x2/2x1/1x2 collage grids with
+/// uniform divider seams (OpenReview Context-Shift &amp; ACM FAccT evasion defense).
+/// </summary>
+internal static class VisionAdversarialHeuristics
+{
+    internal static bool IsDesaturatedOrCollageGridRgb384(ReadOnlySpan<byte> rgb384)
+    {
+        int dim = 384;
+        if (rgb384.Length < dim * dim * 3) return false;
+        int samples = 0, chromatic = 0, litPixels = 0;
+        for (int y = 0; y < dim; y += 12)
+        {
+            int rowBase = y * dim * 3;
+            for (int x = 0; x < dim; x += 12)
+            {
+                int off = rowBase + (x * 3);
+                byte r = rgb384[off], g = rgb384[off + 1], b = rgb384[off + 2];
+                samples++;
+                int maxC = Math.Max(r, Math.Max(g, b));
+                int minC = Math.Min(r, Math.Min(g, b));
+                if (maxC - minC > 15) chromatic++;
+                if (maxC > 75) litPixels++;
+            }
+        }
+        if (samples > 0 && ((float)chromatic / samples < 0.10f || (float)litPixels / samples < 0.15f))
+            return true;
+
+        int mid = dim / 2;
+        int hUniform = 0, vUniform = 0, lineSamples = 0;
+        byte hRefR = rgb384[(mid * dim + 16) * 3];
+        byte hRefG = rgb384[(mid * dim + 16) * 3 + 1];
+        byte hRefB = rgb384[(mid * dim + 16) * 3 + 2];
+        byte vRefR = rgb384[(16 * dim + mid) * 3];
+        byte vRefG = rgb384[(16 * dim + mid) * 3 + 1];
+        byte vRefB = rgb384[(16 * dim + mid) * 3 + 2];
+        int hContrast = 0, vContrast = 0;
+        for (int i = 16; i < dim - 16; i += 8)
+        {
+            lineSamples++;
+            int hOff = (mid * dim + i) * 3;
+            if (Math.Abs(rgb384[hOff] - hRefR) <= 10 && Math.Abs(rgb384[hOff + 1] - hRefG) <= 10 && Math.Abs(rgb384[hOff + 2] - hRefB) <= 10)
+            {
+                hUniform++;
+                int above = ((mid - 6) * dim + i) * 3;
+                int below = ((mid + 6) * dim + i) * 3;
+                if (Math.Abs(rgb384[above] - hRefR) > 25 || Math.Abs(rgb384[below] - hRefR) > 25)
+                    hContrast++;
+            }
+            int vOff = (i * dim + mid) * 3;
+            if (Math.Abs(rgb384[vOff] - vRefR) <= 10 && Math.Abs(rgb384[vOff + 1] - vRefG) <= 10 && Math.Abs(rgb384[vOff + 2] - vRefB) <= 10)
+            {
+                vUniform++;
+                int left = (i * dim + (mid - 6)) * 3;
+                int right = (i * dim + (mid + 6)) * 3;
+                if (Math.Abs(rgb384[left] - vRefR) > 25 || Math.Abs(rgb384[right] - vRefR) > 25)
+                    vContrast++;
+            }
+        }
+        bool hasHDivider = lineSamples > 0 && ((float)hUniform / lineSamples >= 0.88f) && ((float)hContrast / lineSamples >= 0.35f);
+        bool hasVDivider = lineSamples > 0 && ((float)vUniform / lineSamples >= 0.88f) && ((float)vContrast / lineSamples >= 0.35f);
+        return hasHDivider || hasVDivider;
+    }
+}
+
 internal sealed class VisionTierPolicyTable
 {
     internal sealed class TierRule
@@ -515,7 +581,7 @@ internal sealed class OnnxVisionScorer : IVisionScorer
             Span<SKRectI> roiRects = stackalloc SKRectI[6];
             int roiCount = ExtractSkinGuidedRoiRectsRgb384(rgb384, tierRule, roiRects);
 
-            if (roiCount == 0 && tierRule.AllowFallback2x2)
+            if (roiCount == 0 && (tierRule.AllowFallback2x2 || VisionAdversarialHeuristics.IsDesaturatedOrCollageGridRgb384(rgb384)))
                 roiCount = BuildOverlapping2x2Rects(Rgb384Dim, Rgb384Dim, tierRule.OverlapRatio, roiRects);
 
             var best = fullResult;
@@ -663,6 +729,131 @@ internal sealed class OnnxVisionScorer : IVisionScorer
                 idx++;
             }
         }
+    }
+
+    /// <summary>
+    /// [SCR-20261213-07] Zero-allocation adversarial detector for grayscale/darkened/color-tinted
+    /// images (where YCbCr skin-density clustering is blind) and 2x2/2x1/1x2 collage grids with
+    /// uniform divider seams (OpenReview Context-Shift &amp; ACM FAccT evasion defense).
+    /// </summary>
+    internal static bool IsDesaturatedOrCollageGridRgb384(ReadOnlySpan<byte> rgb384)
+    {
+        if (rgb384.Length < Rgb384Dim * Rgb384Dim * 3) return false;
+        int samples = 0, chromatic = 0, litPixels = 0;
+        for (int y = 0; y < Rgb384Dim; y += 12)
+        {
+            int rowBase = y * Rgb384Dim * 3;
+            for (int x = 0; x < Rgb384Dim; x += 12)
+            {
+                int off = rowBase + (x * 3);
+                byte r = rgb384[off], g = rgb384[off + 1], b = rgb384[off + 2];
+                samples++;
+                int maxC = Math.Max(r, Math.Max(g, b));
+                int minC = Math.Min(r, Math.Min(g, b));
+                if (maxC - minC > 15) chromatic++;
+                if (maxC > 75) litPixels++;
+            }
+        }
+        // Grayscale/sepia/cool-monochrome or severely darkened image -> YCbCr skin detector is blind.
+        if (samples > 0 && ((float)chromatic / samples < 0.10f || (float)litPixels / samples < 0.15f))
+            return true;
+
+        // Structured 2x2 / 2x1 / 1x2 collage grid divider check along center horizontal & vertical seams.
+        int mid = Rgb384Dim / 2;
+        int hUniform = 0, vUniform = 0, lineSamples = 0;
+        byte hRefR = rgb384[(mid * Rgb384Dim + 16) * 3];
+        byte hRefG = rgb384[(mid * Rgb384Dim + 16) * 3 + 1];
+        byte hRefB = rgb384[(mid * Rgb384Dim + 16) * 3 + 2];
+        byte vRefR = rgb384[(16 * Rgb384Dim + mid) * 3];
+        byte vRefG = rgb384[(16 * Rgb384Dim + mid) * 3 + 1];
+        byte vRefB = rgb384[(16 * Rgb384Dim + mid) * 3 + 2];
+        int hContrast = 0, vContrast = 0;
+        for (int i = 16; i < Rgb384Dim - 16; i += 8)
+        {
+            lineSamples++;
+            int hOff = (mid * Rgb384Dim + i) * 3;
+            if (Math.Abs(rgb384[hOff] - hRefR) <= 10 && Math.Abs(rgb384[hOff + 1] - hRefG) <= 10 && Math.Abs(rgb384[hOff + 2] - hRefB) <= 10)
+            {
+                hUniform++;
+                int above = ((mid - 6) * Rgb384Dim + i) * 3;
+                int below = ((mid + 6) * Rgb384Dim + i) * 3;
+                if (Math.Abs(rgb384[above] - hRefR) > 25 || Math.Abs(rgb384[below] - hRefR) > 25)
+                    hContrast++;
+            }
+            int vOff = (i * Rgb384Dim + mid) * 3;
+            if (Math.Abs(rgb384[vOff] - vRefR) <= 10 && Math.Abs(rgb384[vOff + 1] - vRefG) <= 10 && Math.Abs(rgb384[vOff + 2] - vRefB) <= 10)
+            {
+                vUniform++;
+                int left = (i * Rgb384Dim + (mid - 6)) * 3;
+                int right = (i * Rgb384Dim + (mid + 6)) * 3;
+                if (Math.Abs(rgb384[left] - vRefR) > 25 || Math.Abs(rgb384[right] - vRefR) > 25)
+                    vContrast++;
+            }
+        }
+        bool hasHDivider = lineSamples > 0 && ((float)hUniform / lineSamples >= 0.88f) && ((float)hContrast / lineSamples >= 0.35f);
+        bool hasVDivider = lineSamples > 0 && ((float)vUniform / lineSamples >= 0.88f) && ((float)vContrast / lineSamples >= 0.35f);
+        return hasHDivider || hasVDivider;
+    }
+
+    internal static bool IsDesaturatedOrCollageGridBitmap(SKBitmap bmp)
+    {
+        int w = bmp.Width, h = bmp.Height;
+        if (w < 64 || h < 64) return false;
+        int stepX = Math.Max(1, w / 32);
+        int stepY = Math.Max(1, h / 32);
+        int samples = 0, chromatic = 0, litPixels = 0;
+        for (int y = 0; y < h; y += stepY)
+        {
+            for (int x = 0; x < w; x += stepX)
+            {
+                var px = bmp.GetPixel(x, y);
+                samples++;
+                int maxC = Math.Max(px.Red, Math.Max(px.Green, px.Blue));
+                int minC = Math.Min(px.Red, Math.Min(px.Green, px.Blue));
+                if (maxC - minC > 15) chromatic++;
+                if (maxC > 75) litPixels++;
+            }
+        }
+        if (samples > 0 && ((float)chromatic / samples < 0.10f || (float)litPixels / samples < 0.15f))
+            return true;
+
+        int midX = w / 2, midY = h / 2;
+        var hRef = bmp.GetPixel(w / 16, midY);
+        var vRef = bmp.GetPixel(midX, h / 16);
+        int hUniform = 0, vUniform = 0, hContrast = 0, vContrast = 0, lineSamples = 0;
+        int marginX = Math.Max(4, w / 16), marginY = Math.Max(4, h / 16);
+        int dx = Math.Max(1, (w - 2 * marginX) / 40);
+        int dy = Math.Max(1, (h - 2 * marginY) / 40);
+        for (int x = marginX; x < w - marginX; x += dx)
+        {
+            lineSamples++;
+            var p = bmp.GetPixel(x, midY);
+            if (Math.Abs(p.Red - hRef.Red) <= 10 && Math.Abs(p.Green - hRef.Green) <= 10 && Math.Abs(p.Blue - hRef.Blue) <= 10)
+            {
+                hUniform++;
+                var above = bmp.GetPixel(x, Math.Max(0, midY - 6));
+                var below = bmp.GetPixel(x, Math.Min(h - 1, midY + 6));
+                if (Math.Abs(above.Red - hRef.Red) > 25 || Math.Abs(below.Red - hRef.Red) > 25)
+                    hContrast++;
+            }
+        }
+        int vLineSamples = 0;
+        for (int y = marginY; y < h - marginY; y += dy)
+        {
+            vLineSamples++;
+            var p = bmp.GetPixel(midX, y);
+            if (Math.Abs(p.Red - vRef.Red) <= 10 && Math.Abs(p.Green - vRef.Green) <= 10 && Math.Abs(p.Blue - vRef.Blue) <= 10)
+            {
+                vUniform++;
+                var left = bmp.GetPixel(Math.Max(0, midX - 6), y);
+                var right = bmp.GetPixel(Math.Min(w - 1, midX + 6), y);
+                if (Math.Abs(left.Red - vRef.Red) > 25 || Math.Abs(right.Red - vRef.Red) > 25)
+                    vContrast++;
+            }
+        }
+        bool hasHDivider = lineSamples > 0 && ((float)hUniform / lineSamples >= 0.88f) && ((float)hContrast / lineSamples >= 0.35f);
+        bool hasVDivider = vLineSamples > 0 && ((float)vUniform / vLineSamples >= 0.88f) && ((float)vContrast / vLineSamples >= 0.35f);
+        return hasHDivider || hasVDivider;
     }
 
     private static bool IsLikelyStudioCatalogRgb384(ReadOnlySpan<byte> rgb384)
@@ -886,14 +1077,15 @@ internal sealed class OnnxVisionScorer : IVisionScorer
 
             // Pass 2: ROI-Guided Overlapping Tiling (active in ALL 7 tiers when dimensions warrant it).
             int maxDim = Math.Max(decoded.Width, decoded.Height);
-            if (!tierRule.CrowdTilingEnabled || maxDim < tierRule.MinImageDim)
+            bool adversarialFallback = maxDim >= 256 && IsDesaturatedOrCollageGridBitmap(decoded);
+            if (!tierRule.CrowdTilingEnabled || (maxDim < tierRule.MinImageDim && !adversarialFallback))
                 return fullResult;
 
             Span<SKRectI> roiRects = stackalloc SKRectI[6];
             int roiCount = ExtractSkinGuidedRoiRects(decoded, tierRule, roiRects);
 
-            // Controlled 2x2 overlapping fallback when skin hotspots were absent (dark/neon/grayscale lighting).
-            if (roiCount == 0 && tierRule.AllowFallback2x2)
+            // Controlled 2x2 overlapping fallback when skin hotspots were absent (dark/neon/grayscale/collage grid).
+            if (roiCount == 0 && (tierRule.AllowFallback2x2 || adversarialFallback))
                 roiCount = BuildOverlapping2x2Rects(decoded.Width, decoded.Height, tierRule.OverlapRatio, roiRects);
 
             var best = fullResult;

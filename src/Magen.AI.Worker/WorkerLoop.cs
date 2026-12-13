@@ -90,11 +90,13 @@ internal static class WorkerMain
     internal static readonly string[] DefaultTextModelCandidates =
     {
         "text_dictabert_int8.onnx",
-        "text_dictabert_v2_int8.onnx"
+        "text_dictabert_v2_int8.onnx",
+        "student_4096_v2_int8.onnx"
     };
 
     internal static readonly string[] DefaultVisionModelCandidates =
     {
+        "magen-vision-v4.7-ultra-fp32.onnx",
         "vision_mobilenetv3_v4_2_int8.onnx",
         "vision_mobilenetv3_v4_1_qa_int8.onnx"
     };

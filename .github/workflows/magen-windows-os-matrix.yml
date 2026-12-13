@@ -1,0 +1,58 @@
+name: Magen 3.7.3 — Windows OS Matrix (2022 & 2025)
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 3 * * 1'
+
+permissions:
+  contents: read
+
+env:
+  MAGEN_VM_VERIFIED: '1'
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: '1'
+  DOTNET_NOLOGO: '1'
+
+jobs:
+  os-matrix:
+    name: Windows Matrix (${{ matrix.os }} | x64 Release)
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Reassemble DictaBERT v2 INT8 ONNX
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $parts = Get-ChildItem -LiteralPath 'models-chunks\dictabert' -Filter 'text_dictabert_v2_int8.onnx.part*' | Sort-Object Name
+          $out = [System.IO.File]::Create('src\Magen.AI.Worker\models\text_dictabert_int8.onnx')
+          try { foreach ($p in $parts) { $b = [System.IO.File]::ReadAllBytes($p.FullName); $out.Write($b, 0, $b.Length) } } finally { $out.Close() }
+
+      - name: Strict Build (Release | x64 | TreatWarningsAsErrors=true)
+        shell: pwsh
+        run: dotnet build src/Magen.sln -c Release -p:Platform=x64 -p:TreatWarningsAsErrors=true
+
+      - name: Run Full xUnit v3 Test Suite
+        shell: pwsh
+        run: |
+          $dll = 'tests\Magen.Tests\bin\x64\Release\net10.0-windows\Magen.Tests.dll'
+          dotnet exec $dll -result-junit "junit-${{ matrix.os }}.xml" -nologo
+          "## Magen OS Matrix — `${{ matrix.os }}`" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          "- **Status:** PASS | **OS:** `${{ matrix.os }}` | **Config:** Release x64" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - name: Upload JUnit Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-${{ matrix.os }}
+          path: junit-${{ matrix.os }}.xml

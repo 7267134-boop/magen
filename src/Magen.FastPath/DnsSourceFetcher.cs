@@ -58,6 +58,21 @@ internal static class DnsSourceCatalog
         new("UT1.Gambling",
             "https://dsi.ut-capitole.fr/blacklists/download/gambling.tar.gz",
             DnsSourceFormat.TarGzOfPlain),
+        new("OISD.Nsfw",
+            "https://nsfw.oisd.nl/dnsmasq",
+            DnsSourceFormat.HostsOrPlain),
+        new("HaGeZi.Nsfw",
+            "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/nsfw-onlydomains.txt",
+            DnsSourceFormat.HostsOrPlain),
+        new("HaGeZi.DohVpnProxyBypass",
+            "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/doh-vpn-proxy-bypass-onlydomains.txt",
+            DnsSourceFormat.HostsOrPlain),
+        new("HaGeZi.Gambling",
+            "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/gambling-onlydomains.txt",
+            DnsSourceFormat.HostsOrPlain),
+        new("HaGeZi.ThreatIntel",
+            "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/tif-onlydomains.txt",
+            DnsSourceFormat.HostsOrPlain),
     ];
 }
 

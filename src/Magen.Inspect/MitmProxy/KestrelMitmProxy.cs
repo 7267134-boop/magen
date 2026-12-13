@@ -2329,6 +2329,19 @@ internal sealed class MitmProxyCore : IDisposable
                                         await browser.FlushAsync(ct).ConfigureAwait(false);
                                         return false;
                                     }
+                                    if (v.Action == PixelVerdictAction.GrayEscalateToAi)
+                                    {
+                                        double svgDomainPrior = ResolveDomainReputationPrior(host);
+                                        var svgAiOutcome = await EscalateGrayImageToAiWithOutcomeAsync(
+                                            embeddedImg.AsMemory(), v, snap, ct, svgDomainPrior).ConfigureAwait(false);
+                                        if (svgAiOutcome == AiImageOutcome.Block ||
+                                            (svgAiOutcome == AiImageOutcome.Error && snap?.Ai.DenyBiasOnGrayZone == true))
+                                        {
+                                            await WriteWithTimeoutAsync(browser, BlockPage.RenderImageBlock(), ct).ConfigureAwait(false);
+                                            await browser.FlushAsync(ct).ConfigureAwait(false);
+                                            return false;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -2550,7 +2563,9 @@ internal sealed class MitmProxyCore : IDisposable
                                 // Stage 2: Calibrated PixelHeuristics with active intensity + real Block enforcement (BUG-01).
                                 if (_pixelHeuristics is not null)
                                 {
-                                    var pxVerdict = _pixelHeuristics.AnalyzeRgba64x64(rgba64, activeIntensity);
+                                    var pxVerdict = (PixelHeuristicsEngine.IsPotentiallyAnimatedHeader(imageSpan)
+                                        ? _pixelHeuristics.AnalyzeWithIntensity(imageSpan, activeIntensity)
+                                        : null) ?? _pixelHeuristics.AnalyzeRgba64x64(rgba64, activeIntensity);
 
                                     if (pxVerdict.Action == PixelVerdictAction.Block)
                                     {
@@ -2594,6 +2609,25 @@ internal sealed class MitmProxyCore : IDisposable
                                     if (!aiErrored)
                                         RecordImageVerdictL05(assetHash64, hasDHash, dHash64, hasPhashPair, phashOrig, phashMirror, ActionDirective.Allow, activeIntensityByte);
                                 }
+                            }
+                        }
+                        else if (!decodedOk && !skippedTinyIcon)
+                        {
+                            // SCR-20261213-04: Fail-closed on decompression bombs (>30MP / >8.38MP) or corrupt/unsupported image streams.
+                            var fallbackImg = decompressedImage is not null
+                                ? decompressedImage.AsMemory()
+                                : inspectStream.GetBuffer().AsMemory(0, (int)inspectStream.Length);
+                            var fallbackOutcome = _aiChannel is not null && fallbackImg.Length <= 515_968
+                                ? await EscalateGrayImageToAiWithOutcomeAsync(
+                                    fallbackImg,
+                                    new PixelHeuristicVerdict(PixelVerdictAction.GrayEscalateToAi, 85.0, 0, 0, 0, 0, 0, 0, activeIntensity, "decode_fallback", false, false),
+                                    snap, ct, ResolveDomainReputationPrior(host)).ConfigureAwait(false)
+                                : AiImageOutcome.Block;
+                            if (fallbackOutcome != AiImageOutcome.Allow)
+                            {
+                                await WriteWithTimeoutAsync(browser, BlockPage.RenderImageBlock(), ct).ConfigureAwait(false);
+                                await browser.FlushAsync(ct).ConfigureAwait(false);
+                                return false;
                             }
                         }
                     }
@@ -2738,7 +2772,12 @@ internal sealed class MitmProxyCore : IDisposable
                         effectiveThreshold,
                         activeIntensity).ConfigureAwait(false);
                 }
-                if (aiRes is { } v && (v.Directive == ActionDirective.BlockConnection || v.ProbabilityScore >= fusion.EffectiveThreshold))
+                if (aiRes is null)
+                {
+                    _logger?.LogWarning("AI image escalation returned null (worker timeout/unavailable); returning Error to avoid L0.5 Allow cache poisoning.");
+                    return AiImageOutcome.Error;
+                }
+                if (aiRes.Directive == ActionDirective.BlockConnection || aiRes.ProbabilityScore >= fusion.EffectiveThreshold)
                     return AiImageOutcome.Block;
             }
             catch (OperationCanceledException) { throw; }

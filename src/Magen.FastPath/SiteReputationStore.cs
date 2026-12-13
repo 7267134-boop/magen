@@ -318,6 +318,7 @@ internal sealed class SiteReputationStore : ISiteReputationStore
         double decay = Math.Pow(Constants.ReputationDailyDecayFactor, elapsedDays);
         state.AlphaSafe = Math.Max(Constants.ReputationPriorAlpha, state.AlphaSafe * decay);
         state.BetaUnsafe = Math.Max(Constants.ReputationPriorBeta, state.BetaUnsafe * decay);
+        state.LastUpdatedUnixSeconds = nowUnixSeconds;
 
         ComputeBounds(state.AlphaSafe, state.BetaUnsafe, out _, out double l95, out double u95, out double nEff);
         if (state.State == SiteReputationState.FastAllow &&
@@ -468,10 +469,12 @@ internal sealed class SiteReputationStore : ISiteReputationStore
             return true;
         }
 
-        int start = trimmed[0] == '/' ? 1 : 0;
-        int nextSlash = trimmed.Slice(start).IndexOf('/');
-        ReadOnlySpan<char> firstSeg = nextSlash > 0 ? trimmed.Slice(start, nextSlash)
-            : (nextSlash == 0 ? ReadOnlySpan<char>.Empty : trimmed.Slice(start));
+        int start = 0;
+        while (start < trimmed.Length && trimmed[start] == '/') start++;
+        ReadOnlySpan<char> rest = trimmed.Slice(start);
+        int nextSlash = rest.IndexOf('/');
+        ReadOnlySpan<char> firstSeg = nextSlash > 0 ? rest.Slice(0, nextSlash)
+            : (nextSlash == 0 ? ReadOnlySpan<char>.Empty : rest);
 
         if (firstSeg.IsEmpty)
         {
@@ -509,7 +512,9 @@ internal sealed class SiteReputationStore : ISiteReputationStore
         if (trimmed.Length == 0 || trimmed == "/")
             return normHost + "/";
 
-        int start = trimmed[0] == '/' ? 1 : 0;
+        int start = 0;
+        while (start < trimmed.Length && trimmed[start] == '/') start++;
+        if (start >= trimmed.Length) return normHost + "/";
         int nextSlash = trimmed.IndexOf('/', start);
         string firstSeg = nextSlash > start ? trimmed[start..nextSlash] : trimmed[start..];
         return firstSeg.Length == 0

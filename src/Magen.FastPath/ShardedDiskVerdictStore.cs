@@ -857,7 +857,6 @@ internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
 
     private void WriteEntryToShardLocked(CachedVerdictEntry newEntry, TimeSpan _)
     {
-        uint epoch = Volatile.Read(ref _policyEpoch);
         uint now = _nowUnixSeconds();
         ulong composite = ComputeCompositeKey(newEntry.VerdictNamespace, newEntry.KeyHash64, newEntry.SecondaryHash64);
         int shardIdx = (int)(composite & (ulong)(_shardCount - 1));
@@ -873,6 +872,10 @@ internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
             try
             {
                 if (Volatile.Read(ref _disposed) != 0)
+                    return;
+
+                uint epoch = Volatile.Read(ref _policyEpoch);
+                if (newEntry.PolicyEpoch != 0 && newEntry.PolicyEpoch != epoch)
                     return;
 
                 Span<byte> diskSpan = pageBuf.AsSpan(0, Constants.VerdictPageSizeBytes);

@@ -109,7 +109,9 @@ public sealed class Wave2ARegressionTests
             domainReputationPrior: StageSignalContext.TrustedDomainPrior,
             l2TextRiskScore: 0.05,
             l3VisualHeuristicScore: 0.04,
-            policySensitivity: 0.25);
+            policySensitivity: 0.25,
+            hasL2Signal: true,
+            hasL3Signal: true);
         var cleanRes = PipelinePriorFusion.FuseLogOdds(in cleanCtx);
         Assert.Equal(PriorFusionDecision.FastExitAllow, cleanRes.Decision);
         Assert.True(cleanRes.EffectiveThreshold > cleanRes.BaseThreshold);
@@ -124,7 +126,9 @@ public sealed class Wave2ARegressionTests
             domainReputationPrior: StageSignalContext.RiskyDomainPrior,
             l2TextRiskScore: 0.92,
             l3VisualHeuristicScore: 0.88,
-            policySensitivity: 0.70);
+            policySensitivity: 0.70,
+            hasL2Signal: true,
+            hasL3Signal: true);
         var riskyRes = PipelinePriorFusion.FuseLogOdds(in riskyCtx);
         Assert.Equal(PriorFusionDecision.FastExitBlock, riskyRes.Decision);
         Assert.True(riskyRes.EffectiveThreshold < riskyRes.BaseThreshold);
@@ -138,12 +142,16 @@ public sealed class Wave2ARegressionTests
             domainReputationPrior: StageSignalContext.TrustedDomainPrior,
             l2TextRiskScore: 0.65,
             l3VisualHeuristicScore: 0.55,
-            policySensitivity: 0.50);
+            policySensitivity: 0.50,
+            hasL2Signal: true,
+            hasL3Signal: true);
         var grayRisky = new StageSignalContext(
             domainReputationPrior: StageSignalContext.RiskyDomainPrior,
             l2TextRiskScore: 0.45,
             l3VisualHeuristicScore: 0.45,
-            policySensitivity: 0.50);
+            policySensitivity: 0.50,
+            hasL2Signal: true,
+            hasL3Signal: true);
 
         double tTrusted = PipelinePriorFusion.ComputeEffectiveThreshold(0.70, in grayTrusted);
         double tRisky = PipelinePriorFusion.ComputeEffectiveThreshold(0.70, in grayRisky);

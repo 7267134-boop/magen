@@ -1,0 +1,33 @@
+name: Magen 3.7.3 — Vision, Text, Media & Calibration 0-100 Gate
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  MAGEN_VM_VERIFIED: '1'
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  DOTNET_NOLOGO: '1'
+
+jobs:
+  vision-text-media:
+    name: Vision + Text + Media + Calibration Gate (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Build Solution
+        shell: pwsh
+        run: dotnet build src/Magen.sln -c Release -p:Platform=x64 -p:TreatWarningsAsErrors=true
+      - name: Run Vision, Text, Media & Wave33 Calibration Suites
+        shell: pwsh
+        run: |
+          $dll = 'tests\Magen.Tests\bin\x64\Release\net10.0-windows\Magen.Tests.dll'
+          dotnet exec $dll -namespace Magen.Tests.Wave33 -nologo
+          dotnet exec $dll -class Magen.Tests.VisionScorerContractTests -class Magen.Tests.ModestyCalibrationAndVideoTests -class Magen.Tests.Wave2ARegressionTests -nologo
+          "## Vision, Text, Media & Calibration 0-100 Gate: PASS" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8

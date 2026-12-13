@@ -200,6 +200,19 @@ public sealed class Wave25DnsUltraGateTests
         learning.RecordDownstreamVerdict("bad3.github.io", ActionDirective.BlockConnection, 0.95, "ai", now, "/bad-1");
         learning.RecordDownstreamVerdict("bad3.github.io", ActionDirective.BlockConnection, 0.95, "ai", now, "/bad-2");
         Assert.Null(dynamicLists.Resolve("github.io", now));
+
+        // 5. Public suffix guard (SCR-20261213-03): 3 blocked registrable .co.il domains are individually
+        //    blocked, but their shared public suffix "co.il" MUST NEVER be parent-escalated!
+        foreach (var ilBad in new[] { "bad-il-1.co.il", "bad-il-2.co.il", "bad-il-3.co.il" })
+        {
+            learning.RecordDownstreamVerdict(ilBad, ActionDirective.BlockConnection, 0.95, "ai", now, "/bad-1");
+            learning.RecordDownstreamVerdict(ilBad, ActionDirective.BlockConnection, 0.95, "ai", now, "/bad-2");
+            Assert.Equal(VerdictKind.Block, dynamicLists.Resolve(ilBad, now));
+        }
+        Assert.Null(dynamicLists.Resolve("co.il", now));
+        Assert.True(DnsAdaptiveLearningEngine.IsSharedHostingOrPublicSuffix("co.il"));
+        Assert.False(DnsAdaptiveLearningEngine.IsSharedHostingOrPublicSuffix("clean-startup.co.il"));
+        Assert.True(DnsAdaptiveLearningEngine.IsSharedHostingOrPublicSuffix("bucket1.s3.eu-central-1.amazonaws.com"));
     }
 
     [Fact]

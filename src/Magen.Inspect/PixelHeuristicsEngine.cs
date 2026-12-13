@@ -898,6 +898,8 @@ internal sealed class PixelHeuristicsEngine
         return false;
     }
 
+    internal static bool IsPotentiallyAnimatedHeader(ReadOnlySpan<byte> bytes) => MayBeAnimatedContainer(bytes);
+
     private static bool MayBeAnimatedContainer(ReadOnlySpan<byte> bytes)
     {
         // GIF87a / GIF89a

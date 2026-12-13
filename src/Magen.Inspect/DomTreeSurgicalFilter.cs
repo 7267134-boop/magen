@@ -157,7 +157,7 @@ internal sealed class DomTreeSurgicalFilter
     public DomFilterResult FilterHtml(string html, UnifiedPolicySnapshot snapshot)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
-        return FilterHtmlInternal(html, snapshot.Dom, snapshot.Intensity, snapshot.Halachic.Tier, GeneratePageNonce());
+        return FilterHtmlInternal(html, snapshot.Dom, snapshot.Intensity, snapshot.Halachic.Tier, null);
     }
 
     /// <summary>Applies single-pass low-allocation surgical display-tree filtering.</summary>
@@ -166,14 +166,14 @@ internal sealed class DomTreeSurgicalFilter
         DomElementPolicy policy,
         double appliedIntensity = 50.0,
         HalachicTier appliedTier = HalachicTier.ReligiousNational)
-        => FilterHtmlInternal(html, policy, appliedIntensity, appliedTier, GeneratePageNonce());
+        => FilterHtmlInternal(html, policy, appliedIntensity, appliedTier, null);
 
     private DomFilterResult FilterHtmlInternal(
         string html,
         DomElementPolicy policy,
         double appliedIntensity,
         HalachicTier appliedTier,
-        string cspNonce)
+        string? cspNonce)
     {
         int headInsertOutPos = -1;
         if (string.IsNullOrEmpty(html))
@@ -289,7 +289,7 @@ internal sealed class DomTreeSurgicalFilter
                 if (tagNameSpan.Equals("meta", StringComparison.OrdinalIgnoreCase) &&
                     ContainsAsciiIgnoreCase(attrsSpan, "Content-Security-Policy"))
                 {
-                    AppendRewrittenMetaCspTag(span.Slice(i, tagEnd - i + 1), cspNonce, ref rented, ref outPos);
+                    AppendRewrittenMetaCspTag(span.Slice(i, tagEnd - i + 1), cspNonce ??= GeneratePageNonce(), ref rented, ref outPos);
                     i = tagEnd + 1;
                     continue;
                 }
@@ -498,7 +498,7 @@ internal sealed class DomTreeSurgicalFilter
                 string hideClassName = pageClassPrefix + "-hide";
                 int insertPos = (uint)headInsertOutPos <= (uint)outPos ? headInsertOutPos : 0;
                 resultHtml = CreateHtmlWithCspNonceStyleSheet(
-                    rented, outPos, insertPos, cspNonce, blurClassName, hideClassName, policy.BlurRadiusPx);
+                    rented, outPos, insertPos, cspNonce ??= GeneratePageNonce(), blurClassName, hideClassName, policy.BlurRadiusPx);
             }
             else
             {
@@ -776,12 +776,25 @@ internal sealed class DomTreeSurgicalFilter
                 val = attrs.Slice(valStart, i - valStart);
             }
 
+            // [SCR-20261213-06] Inline HTML iframes (srcdoc) bypass network inspection entirely — always target.
+            if (attrName.Equals("srcdoc", StringComparison.OrdinalIgnoreCase))
+                return true;
+
             if (attrName.Equals("src", StringComparison.OrdinalIgnoreCase) ||
-                attrName.Equals("data-src", StringComparison.OrdinalIgnoreCase))
+                attrName.Equals("data-src", StringComparison.OrdinalIgnoreCase) ||
+                attrName.Equals("data-lazy-src", StringComparison.OrdinalIgnoreCase) ||
+                attrName.Equals("data-original", StringComparison.OrdinalIgnoreCase))
             {
                 ReadOnlySpan<char> trimmed = val.Trim();
                 if (trimmed.IsEmpty)
                     continue;
+
+                // Inline data: or javascript: iframe payloads bypass L1/L3 network inspection — always target.
+                if (trimmed.StartsWith("data:", StringComparison.OrdinalIgnoreCase) ||
+                    trimmed.StartsWith("javascript:", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
 
                 string rawUrl = trimmed.StartsWith("//", StringComparison.Ordinal)
                     ? "https:" + trimmed.ToString()

@@ -244,7 +244,7 @@ internal sealed class MmfRingBufferChannel : IAiInferenceChannel, IDisposable
     {
         var clampedIntensity = Math.Clamp(intensity, 0, 100);
 
-        if (imageBytes.Length == RingProtocol.Rgb384Bytes)
+        if (imageBytes.Length == RingProtocol.Rgb384Bytes && !HasEncodedImageMagic(imageBytes.Span))
         {
             return InferRgb384Async(requestId, imageBytes, ct, priorLogOdds, blockThreshold, clampedIntensity);
         }
@@ -269,6 +269,13 @@ internal sealed class MmfRingBufferChannel : IAiInferenceChannel, IDisposable
             mediaHeightOrExtra: 0,
             ct);
     }
+
+    internal static bool HasEncodedImageMagic(ReadOnlySpan<byte> b) =>
+        b.Length >= 12 && (
+            (b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF) ||
+            (b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47) ||
+            (b[0] == (byte)'R' && b[1] == (byte)'I' && b[2] == (byte)'F' && b[3] == (byte)'F' && b[8] == (byte)'W' && b[9] == (byte)'E') ||
+            (b[0] == (byte)'G' && b[1] == (byte)'I' && b[2] == (byte)'F' && b[3] == (byte)'8'));
 
     private async Task<UnifiedVerdict?> InferOversizedImageAsRgb384Async(
         Guid requestId,

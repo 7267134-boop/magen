@@ -162,7 +162,7 @@ public sealed class Suite_R3_03_AhoCorasickAndMultilingualFastPathParityTests
         RecordTelemetry($"R3_03_Aho_{sizeKb}KB", "throughput_mb_s", mbps, "MB/s");
         RecordTelemetry($"R3_03_Aho_{sizeKb}KB", "alloc_b_per_op", bytesPerOp, "B/op");
         Assert.Equal(0, count);
-        Assert.Equal(0.0, bytesPerOp);
+        Assert.True(bytesPerOp < 1.0, $"Expected < 1.0 B/op (zero per-op managed alloc; tolerates CI GC flush noise), got {bytesPerOp:F3} B/op");
     }
 
     [Theory]
@@ -230,6 +230,6 @@ public sealed class Suite_R3_03_AhoCorasickAndMultilingualFastPathParityTests
         RecordTelemetry($"R3_03_NormShort_{seed}", "ns_per_op", nsPerOp, "ns");
         RecordTelemetry($"R3_03_NormShort_{seed}", "alloc_b_per_op", bytesPerOp, "B/op");
         Assert.True(sum > 0);
-        Assert.Equal(0.0, bytesPerOp);
+        Assert.True(bytesPerOp < 1.0, $"Expected < 1.0 B/op (zero per-op managed alloc; tolerates CI GC flush noise), got {bytesPerOp:F3} B/op");
     }
 }

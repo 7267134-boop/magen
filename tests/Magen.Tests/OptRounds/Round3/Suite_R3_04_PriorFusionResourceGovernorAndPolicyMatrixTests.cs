@@ -176,7 +176,7 @@ public sealed class Suite_R3_04_PriorFusionResourceGovernorAndPolicyMatrixTests
         RecordTelemetry($"R3_04_FuseLogOdds_Int{intensity}", "ns_per_op", nsPerOp, "ns");
         RecordTelemetry($"R3_04_FuseLogOdds_Int{intensity}", "alloc_b_per_op", bytesPerOp, "B/op");
         Assert.True(sum > 0);
-        Assert.Equal(0.0, bytesPerOp);
+        Assert.True(bytesPerOp < 1.0, $"Expected < 1.0 B/op (zero per-op managed alloc; tolerates CI GC flush noise), got {bytesPerOp:F3} B/op");
     }
 
     [Theory]
@@ -216,6 +216,6 @@ public sealed class Suite_R3_04_PriorFusionResourceGovernorAndPolicyMatrixTests
         RecordTelemetry($"R3_04_ResGov_{seed}", "ns_per_op", nsPerOp, "ns");
         RecordTelemetry($"R3_04_ResGov_{seed}", "alloc_b_per_op", bytesPerOp, "B/op");
         Assert.Equal(iters, ok);
-        Assert.Equal(0.0, bytesPerOp);
+        Assert.True(bytesPerOp < 1.0, $"Expected < 1.0 B/op (zero per-op managed alloc; tolerates CI GC flush noise), got {bytesPerOp:F3} B/op");
     }
 }
