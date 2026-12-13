@@ -240,7 +240,7 @@ const
   CREATE_NO_WINDOW     = $08000000;
   HANDLE_FLAG_INHERIT  = $00000001;
   INFINITE             = $FFFFFFFF;
-  SW_HIDE              = 0;
+  { SW_HIDE is a built-in Inno Setup Pascal Script constant }
 
 function CreatePipe(var hReadPipe, hWritePipe: THandle; var lpPipeAttributes: TSecurityAttributes; nSize: DWORD): BOOL;
   external 'CreatePipe@kernel32.dll stdcall';

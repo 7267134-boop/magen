@@ -45,10 +45,12 @@ jobs:
       - name: Run Full xUnit v3 Test Suite
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           $dll = 'tests\Magen.Tests\bin\x64\Release\net10.0-windows\Magen.Tests.dll'
           dotnet exec $dll -result-junit "junit-${{ matrix.os }}.xml" -nologo
-          "## Magen OS Matrix — `${{ matrix.os }}`" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
-          "- **Status:** PASS | **OS:** `${{ matrix.os }}` | **Config:** Release x64" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          '## Magen OS Matrix — `${{ matrix.os }}`' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          '- **Status:** PASS | **OS:** `${{ matrix.os }}` | **Config:** Release x64' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
       - name: Upload JUnit Report
         if: always()

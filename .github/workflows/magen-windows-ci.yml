@@ -199,8 +199,8 @@ jobs:
           $ErrorActionPreference = 'Stop'
           .\build.ps1 publish -Configuration Release -VMOnly
 
-      - name: Build Inno Setup x64 Installer (Optional)
-        if: ${{ inputs.build_installers == true && (github.event_name == 'push' || inputs.run_publish_staging) }}
+      - name: Build Inno Setup x64 Installer (Unsigned CI Smoke Build)
+        if: ${{ github.event_name == 'push' || (inputs.build_installers == true && inputs.run_publish_staging) }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
