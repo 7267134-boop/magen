@@ -396,8 +396,11 @@ begin
     // Read STDOUT to capture OFFLINE_RECOVERY_KEY=...
     StdOutAll := '';
     SetLength(Chunk, 512);
-    while ReadFile(hOutRead, Chunk, 512, BytesRead, 0) and (BytesRead > 0) do
+    while True do
     begin
+      BytesRead := 0;
+      if not ReadFile(hOutRead, Chunk, 512, BytesRead, 0) then Break;
+      if BytesRead = 0 then Break;
       StdOutAll := StdOutAll + Copy(String(Chunk), 1, BytesRead);
     end;
     CloseHandle(hOutRead);
