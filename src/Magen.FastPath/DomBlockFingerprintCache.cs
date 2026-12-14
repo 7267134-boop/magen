@@ -41,6 +41,8 @@ internal sealed class DomBlockFingerprintCache : IDomBlockFingerprintCache
     private readonly int _ramFallbackCap;
     private int _trimming;
 
+    internal int RamEntryCount => _ramFallback.Count;
+
     public DomBlockFingerprintCache(
         IShardedVerdictStore? verdictStore = null,
         int ramFallbackCap = 16_384)
@@ -204,7 +206,11 @@ internal sealed class DomBlockFingerprintCache : IDomBlockFingerprintCache
         }
 
         if (_ramFallback.Count >= _ramFallbackCap)
+        {
             EvictExpiredOrQuarter();
+            if (_ramFallback.Count >= _ramFallbackCap + (_ramFallbackCap / 4))
+                return; // Hard ceiling under concurrent flood while another thread is trimming
+        }
 
         var key = new TierKey(blockFingerprint, tierIndex);
         _ramFallback[key] = new MemEntry(

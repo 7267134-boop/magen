@@ -117,6 +117,7 @@ internal sealed class VerdictCache : IDisposable
 
             if (e.ExpiresAt > now)
             {
+                System.Threading.Interlocked.Increment(ref e.HitCount);
                 return e.Verdict with
                 {
                     RequestId = currentRequestId,

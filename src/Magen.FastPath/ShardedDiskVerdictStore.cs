@@ -95,6 +95,7 @@ internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
         public readonly SafeFileHandle Handle;
         public readonly ReaderWriterLockSlim Lock = new(LockRecursionPolicy.NoRecursion);
         public readonly object CipherSync = new();
+        private readonly object _hotSync = new();
         public readonly ConcurrentDictionary<HotKey, CachedVerdictEntry> HotLru = new();
         public readonly ConcurrentQueue<HotKey> HotOrder = new();
         public readonly PerShardCuckooFilter Cuckoo;
@@ -194,16 +195,28 @@ internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
             }
         }
 
-        /// <summary>Updates hot RAM cache without enqueuing duplicate keys in HotOrder (STOR-09).</summary>
-        public void PutHot(HotKey key, CachedVerdictEntry entry)
+        /// <summary>Updates hot RAM cache atomically without zombie entries or stale Allow downgrades over Block.</summary>
+        public void PutHot(HotKey key, CachedVerdictEntry entry, bool allowOverwriteBlock = true)
         {
-            if (HotLru.TryAdd(key, entry))
-                HotOrder.Enqueue(key);
-            else
-                HotLru[key] = entry;
+            lock (_hotSync)
+            {
+                if (!allowOverwriteBlock &&
+                    HotLru.TryGetValue(key, out var existing) &&
+                    existing.Directive != ActionDirective.Allow &&
+                    entry.Directive == ActionDirective.Allow &&
+                    existing.PolicyEpoch == entry.PolicyEpoch)
+                {
+                    return;
+                }
 
-            while (HotLru.Count > HotCapacity && HotOrder.TryDequeue(out var evict))
-                HotLru.TryRemove(evict, out _);
+                if (HotLru.TryAdd(key, entry))
+                    HotOrder.Enqueue(key);
+                else
+                    HotLru[key] = entry;
+
+                while (HotLru.Count > HotCapacity && HotOrder.TryDequeue(out var evict))
+                    HotLru.TryRemove(evict, out _);
+            }
         }
 
         public void Dispose()
@@ -243,6 +256,7 @@ internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
     private readonly ReaderWriterLockSlim _topologyLock = new(LockRecursionPolicy.NoRecursion);
 
     // RAM-only hot tier used when ActiveQuotaBytes == 0 (0 GB Disabled mode).
+    private readonly object _ramOnlySync = new();
     private readonly ConcurrentDictionary<HotKey, CachedVerdictEntry> _ramOnlyMap = new();
     private readonly ConcurrentQueue<HotKey> _ramOnlyOrder = new();
 
@@ -360,15 +374,25 @@ internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
         uint next;
         lock (_epochLock)
         {
-            _topologyLock.EnterWriteLock();
+            try
+            {
+                _topologyLock.EnterWriteLock();
+            }
+            catch (ObjectDisposedException) when (Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
             try
             {
                 if (Volatile.Read(ref _disposed) != 0)
                     return;
 
                 next = Interlocked.Increment(ref _policyEpoch);
-                _ramOnlyMap.Clear();
-                while (_ramOnlyOrder.TryDequeue(out _)) { }
+                lock (_ramOnlySync)
+                {
+                    _ramOnlyMap.Clear();
+                    while (_ramOnlyOrder.TryDequeue(out _)) { }
+                }
 
                 for (int i = 0; i < _shards.Length; i++)
                 {
@@ -385,14 +409,14 @@ internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
                         _shards[i].Lock.ExitWriteLock();
                     }
                 }
+
+                if (IsDiskEnabled)
+                    SaveMetadataEpoch(next);
             }
             finally
             {
                 _topologyLock.ExitWriteLock();
             }
-
-            if (IsDiskEnabled)
-                SaveMetadataEpoch(next);
         }
     }
 
@@ -409,10 +433,17 @@ internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
             ? Constants.VerdictStoreDisabledDiskBytes
             : Math.Clamp(newMaxDiskBytes, Constants.VerdictStoreMinDiskBytes, Constants.VerdictStoreMaxDiskBytesCap);
 
-        _topologyLock.EnterWriteLock();
         try
         {
-            if (clampedNew == _activeQuotaBytes)
+            _topologyLock.EnterWriteLock();
+        }
+        catch (ObjectDisposedException) when (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+        try
+        {
+            if (Volatile.Read(ref _disposed) != 0 || clampedNew == _activeQuotaBytes)
                 return;
 
             // Harvest live high-value verdicts (L4 AI + Block) from existing shards before topology change.
@@ -477,15 +508,15 @@ internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
         if (Volatile.Read(ref _disposed) != 0)
             return false;
 
-        uint epoch = Volatile.Read(ref _policyEpoch);
         uint now = _nowUnixSeconds();
         var hotKey = new HotKey(ns, keyHash64, secondaryHash64);
 
         // 0 GB (RAM-Only) fast-path.
         if (Volatile.Read(ref _activeQuotaBytes) == 0)
         {
+            uint ramEpoch = Volatile.Read(ref _policyEpoch);
             if (_ramOnlyMap.TryGetValue(hotKey, out var ramOnly) &&
-                ramOnly.IsLive(epoch, now) &&
+                ramOnly.IsLive(ramEpoch, now) &&
                 ramOnly.IsValidForIntensity(activeIntensity))
             {
                 Interlocked.Increment(ref _ramHitCount);
@@ -509,6 +540,8 @@ internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
         {
             if (Volatile.Read(ref _disposed) != 0 || _shards.Length == 0)
                 return false;
+
+            uint epoch = Volatile.Read(ref _policyEpoch);
 
             ulong composite = ComputeCompositeKey(ns, keyHash64, secondaryHash64);
             int shardIdx = (int)(composite & (ulong)(_shardCount - 1));
@@ -592,7 +625,7 @@ internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
                         candidate.IsValidForIntensity(activeIntensity))
                     {
                         Interlocked.Increment(ref _diskHitCount);
-                        shard.PutHot(hotKey, candidate);
+                        shard.PutHot(hotKey, candidate, allowOverwriteBlock: false);
                         entry = candidate;
                         return true;
                     }
@@ -989,6 +1022,8 @@ internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
                     shard.Cuckoo.Delete(evictedComposite.Value);
                 if (isNewKey)
                     shard.Cuckoo.Add(composite);
+
+                shard.PutHot(new HotKey(newEntry.VerdictNamespace, newEntry.KeyHash64, newEntry.SecondaryHash64), newEntry, allowOverwriteBlock: true);
             }
             finally
             {
@@ -1000,8 +1035,6 @@ internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
             ArrayPool<byte>.Shared.Return(pageBuf);
             ArrayPool<byte>.Shared.Return(plainBuf, clearArray: true);
         }
-
-        shard.PutHot(new HotKey(newEntry.VerdictNamespace, newEntry.KeyHash64, newEntry.SecondaryHash64), newEntry);
     }
 
     private void EncryptPageLocked(
@@ -1320,13 +1353,28 @@ internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
 
     private void PutRamOnly(HotKey key, CachedVerdictEntry entry)
     {
-        if (_ramOnlyMap.TryAdd(key, entry))
-            _ramOnlyOrder.Enqueue(key);
-        else
-            _ramOnlyMap[key] = entry;
+        lock (_ramOnlySync)
+        {
+            if (_ramOnlyMap.TryAdd(key, entry))
+                _ramOnlyOrder.Enqueue(key);
+            else
+                _ramOnlyMap[key] = entry;
 
-        while (_ramOnlyMap.Count > _hotLruCapacity && _ramOnlyOrder.TryDequeue(out var evict))
-            _ramOnlyMap.TryRemove(evict, out _);
+            int probes = 0;
+            while (_ramOnlyMap.Count > _hotLruCapacity && _ramOnlyOrder.TryDequeue(out var evict))
+            {
+                if (probes < 16 &&
+                    _ramOnlyMap.TryGetValue(evict, out var existing) &&
+                    (existing.IsHighCostAi || existing.Directive != ActionDirective.Allow) &&
+                    entry.Directive == ActionDirective.Allow)
+                {
+                    probes++;
+                    _ramOnlyOrder.Enqueue(evict);
+                    continue;
+                }
+                _ramOnlyMap.TryRemove(evict, out _);
+            }
+        }
     }
 
     private static TimeSpan SelectBaseTtl(

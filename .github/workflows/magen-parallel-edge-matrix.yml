@@ -1,4 +1,4 @@
-name: Magen 3.7.3 — 10-Shard Parallel Deep Edge-Case & Full Regression Matrix
+name: Magen 3.7.3 — 12-Shard Parallel Deep Edge-Case & Full Regression Matrix
 
 on:
   workflow_dispatch:
@@ -78,6 +78,16 @@ jobs:
             repeat: 1
             ns_args: ''
             class_args: '-class Magen.Tests.AdmissionControlTests -class Magen.Tests.EngineStateTests -class Magen.Tests.AlgoBenchmarkSuiteTests -class Magen.Tests.ModelIntegrityTests -class Magen.Tests.StreamingBoundaryTests -class Magen.Tests.MutualSupervisionTests -class Magen.Tests.SandboxRestartPolicyTests -class Magen.Tests.RingChannelImprovementTests -class Magen.Tests.BranchUnificationAndTierMatrixTests -class Magen.Tests.CompositionRootDiTests -class Magen.Tests.HeartbeatCodecTests -class Magen.Tests.UninstallVerifierTests -class Magen.Tests.IpcFramingTests -class Magen.Tests.Http11MitmRegressionTests -class Magen.Tests.InterceptionWireTests -class Magen.Tests.Magen22UnifiedAndDomTests -class Magen.Tests.ModestyCalibrationAndVideoTests -class Magen.Tests.SecurityRegressionTests -class Magen.Tests.VisionScorerContractTests -class Magen.Tests.Wave24AvComplianceTests -class Magen.Tests.Wave24UltraFunnelTests -class Magen.Tests.Wave25AlgoEngineTests -class Magen.Tests.Wave25DnsUltraGateTests -class Magen.Tests.Wave25EncryptedAiCacheTests -class Magen.Tests.Wave26MultiSpectrumPipelineTests -class Magen.Tests.Wave27SecurityRecoveryAndUpdatesTests -class Magen.Tests.Wave2ARegressionTests -class Magen.Tests.Wave2BRegressionTests -class Magen.Tests.Wave32Division5MediaAndIpcSeamTests -class Magen.Tests.Wave32NetworkAndMitmSeamTests -class Magen.Tests.Wave3HotfixRegressionTests'
+          - shard: '11'
+            label: 'wave43-adversarial-text-dom-http-tls'
+            repeat: 1
+            ns_args: ''
+            class_args: '-class Magen.Tests.Wave43.Wave43_01_TextBiDiAndOnFloodHardeningTests -class Magen.Tests.Wave43.Wave43_02_DomCssAndHttpSmugglingTests -class Magen.Tests.Wave43.Wave43_03_TlsSniEchDnsAndUrlHardeningTests'
+          - shard: '12'
+            label: 'wave43-flood-concurrency-selfdefense-3x-soak'
+            repeat: 3
+            ns_args: ''
+            class_args: '-class Magen.Tests.Wave43.Wave43_04_VideoSvgAndCacheFloodCapsTests -class Magen.Tests.Wave43.Wave43_05_ConcurrencyRaceAndDisposeStressTests -class Magen.Tests.Wave43.Wave43_06_SelfDefenseAuditWatchdogAndShutdownTests'
 
     steps:
       - uses: actions/checkout@v7

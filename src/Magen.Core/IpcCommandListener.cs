@@ -34,6 +34,7 @@ internal sealed class IpcCommandListener : BackgroundService
     private readonly Queue<DateTimeOffset> _authAttemptWindow = new();
     private DateTimeOffset _backoffUntilUtc = DateTimeOffset.MinValue;
     private int _consecutiveAuthFailures;
+    private int _uninstalling;
 
     [ActivatorUtilitiesConstructor]
     public IpcCommandListener(
@@ -92,6 +93,8 @@ internal sealed class IpcCommandListener : BackgroundService
                 var frameBuf = new byte[frameLen];
                 if (!await ReadExactAsync(pipe, frameBuf, readCt).ConfigureAwait(false)) continue;
                 var frame = MessagePackSerializer.Deserialize<CommandFrame>(frameBuf, SafeMsgPackOptions);
+                if (frame is null)
+                    throw new InvalidDataException("Null IPC command frame.");
 
                 var (response, stopAfterReply) = await DispatchInternalAsync(frame, ct).ConfigureAwait(false);
                 pendingStop = stopAfterReply;
@@ -123,7 +126,12 @@ internal sealed class IpcCommandListener : BackgroundService
             {
                 _logger.LogWarning("IPC client I/O timed out; continuing.");
             }
-            catch (Exception ex) { _logger.LogError(ex, "IPC loop fault; continuing."); }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "IPC loop fault; backing off 250ms before continuing.");
+                try { await Task.Delay(250, ct).ConfigureAwait(false); }
+                catch (OperationCanceledException) { break; }
+            }
             finally
             {
                 if (pipe is not null)
@@ -226,6 +234,9 @@ internal sealed class IpcCommandListener : BackgroundService
                 }
 
                 ResetAuthFailures();
+                if (Interlocked.CompareExchange(ref _uninstalling, 1, 0) != 0)
+                    return (new ResponseFrame { Ok = true, Detail = "UNINSTALLING" }, false);
+
                 _logger.LogWarning("UNINSTALL authorized — beginning ordered teardown.");
                 try { ServiceSecurity.Restore("MagenCore"); }
                 catch (Exception ex) { _logger.LogWarning(ex, "MagenCore SDDL restore skipped."); }

@@ -185,7 +185,7 @@ internal sealed class SiteReputationStore : ISiteReputationStore
 
         if (_sites.Count >= Constants.ReputationMaxTrackedSites && !_sites.ContainsKey(key))
         {
-            EvictOldestSample();
+            EvictOldestBatchIfOverCap();
         }
 
         var state = _sites.GetOrAdd(key, k => new MutableSiteState
@@ -237,6 +237,7 @@ internal sealed class SiteReputationStore : ISiteReputationStore
             uint timeBucket = now / 300U; // 5-minute spread window
             ulong dedupKey = ((ulong)(uint)pathHash << 32) | timeBucket;
 
+            bool isFreshSafeSample = true;
             if (isSafe)
             {
                 // Magen 3.3 P0 Anti-Poisoning: Deduplicate identical path observations within the same
@@ -245,8 +246,8 @@ internal sealed class SiteReputationStore : ISiteReputationStore
                 {
                     EvictOldestSafePathWindowKeysLocked(state, timeBucket);
                 }
-                bool isFreshSafeSample = state.SeenSafePathWindowKeys.Count < MaxSeenSafePathWindowKeys &&
-                                         state.SeenSafePathWindowKeys.Add(dedupKey);
+                isFreshSafeSample = state.SeenSafePathWindowKeys.Count < MaxSeenSafePathWindowKeys &&
+                                    state.SeenSafePathWindowKeys.Add(dedupKey);
                 if (state.DistinctSafePathHashes.Count < 64)
                     state.DistinctSafePathHashes.Add(pathHash);
                 if (state.DistinctSafeTimeBuckets.Count < 32)
@@ -280,16 +281,23 @@ internal sealed class SiteReputationStore : ISiteReputationStore
                 string prefixKey = key;
                 if (hostKey != prefixKey)
                 {
-                    var hostState = _sites.GetOrAdd(hostKey, static k => new MutableSiteState { CanonicalKey = k, IsMultiTenant = false, IsPropagatedRoot = true });
+                    if (_sites.Count >= Constants.ReputationMaxTrackedSites && !_sites.ContainsKey(hostKey))
+                        EvictOldestBatchIfOverCap();
+                    var hostState = _sites.GetOrAdd(hostKey, k => new MutableSiteState { CanonicalKey = k, IsMultiTenant = false, IsPropagatedRoot = true, LastUpdatedUnixSeconds = now });
                     if (!ReferenceEquals(hostState, state))
                     {
                         lock (hostState.Sync)
                         {
                             ApplyTimeDecayLocked(hostState, now);
                             if (isSafe)
-                                hostState.AlphaSafe += evidenceWeight * 0.5;
+                            {
+                                if (isFreshSafeSample)
+                                    hostState.AlphaSafe += evidenceWeight * 0.5;
+                            }
                             else
+                            {
                                 hostState.BetaUnsafe += evidenceWeight;
+                            }
                             hostState.TotalVisits++;
                             Volatile.Write(ref hostState.LastUpdatedUnixSeconds, now);
                             hostState.State = EvaluateHysteresisState(hostState, isSafe, costTier, isMultiTenant: false);
@@ -465,26 +473,44 @@ internal sealed class SiteReputationStore : ISiteReputationStore
             now);
     }
 
-    private void EvictOldestSample()
+    private int _evicting;
+
+    private void EvictOldestBatchIfOverCap()
     {
-        string? oldestKey = null;
-        uint oldestTs = uint.MaxValue;
-        int inspected = 0;
-
-        foreach (var kv in _sites)
+        if (Interlocked.CompareExchange(ref _evicting, 1, 0) != 0)
+            return;
+        try
         {
-            uint ts = Volatile.Read(ref kv.Value.LastUpdatedUnixSeconds);
-            if (ts < oldestTs)
+            int excess = _sites.Count - Constants.ReputationMaxTrackedSites + 64;
+            if (excess <= 0)
+                return;
+            int targetRemove = Math.Min(excess, 512);
+            var sample = new List<(int IsBlock, string Key, uint Ts)>(Math.Min(targetRemove * 4, 2048));
+            int inspected = 0;
+            int maxInspect = Math.Min(_sites.Count, Math.Max(256, targetRemove * 4));
+            foreach (var kv in _sites)
             {
-                oldestTs = ts;
-                oldestKey = kv.Key;
+                int isBlock = kv.Value.State == SiteReputationState.FastBlock ? 1 : 0;
+                sample.Add((isBlock, kv.Key, Volatile.Read(ref kv.Value.LastUpdatedUnixSeconds)));
+                if (++inspected >= maxInspect)
+                    break;
             }
-            if (++inspected >= 32)
-                break;
+            sample.Sort(static (a, b) =>
+            {
+                int cmp = a.IsBlock.CompareTo(b.IsBlock);
+                return cmp != 0 ? cmp : a.Ts.CompareTo(b.Ts);
+            });
+            int removed = 0;
+            for (int i = 0; i < sample.Count && removed < targetRemove; i++)
+            {
+                if (_sites.TryRemove(sample[i].Key, out _))
+                    removed++;
+            }
         }
-
-        if (oldestKey is not null)
-            _sites.TryRemove(oldestKey, out _);
+        finally
+        {
+            Volatile.Write(ref _evicting, 0);
+        }
     }
 
     private static bool IsMultiTenantContainerSegment(ReadOnlySpan<char> seg) =>

@@ -24,6 +24,10 @@ using Magen.Shared;
 internal sealed class UrlPrefixRuleStore : IUrlPrefixRuleStore, IDisposable
 {
     private static readonly int StackBufferChars = 512;
+    private static readonly int MaxTrieNodes = 65_536;
+    private static readonly int MaxHostLabels = 16;
+    private static readonly int MaxPathSegments = 32;
+    private static readonly int MaxPersistedSuffixHops = 16;
 
     // Two-label Public Suffixes (e.g. .co.il, .ac.il, .gov.il) where rules MUST require >= 3 labels
     // so a rule can never match or be registered on a bare public suffix.
@@ -49,7 +53,10 @@ internal sealed class UrlPrefixRuleStore : IUrlPrefixRuleStore, IDisposable
     private readonly TrieNode _root = new();
     private readonly ReaderWriterLockSlim _lock = new(LockRecursionPolicy.NoRecursion);
     private readonly IShardedVerdictStore? _verdictStore;
+    private int _nodeCount;
     private int _disposed;
+
+    internal int NodeCount => System.Threading.Volatile.Read(ref _nodeCount);
 
     public UrlPrefixRuleStore(IShardedVerdictStore? verdictStore = null)
     {
@@ -83,8 +90,11 @@ internal sealed class UrlPrefixRuleStore : IUrlPrefixRuleStore, IDisposable
                 node.Children ??= new Dictionary<string, TrieNode>(StringComparer.Ordinal);
                 if (!node.Children.TryGetValue(tokens[i], out var next))
                 {
+                    if (_nodeCount >= MaxTrieNodes)
+                        return; // Cap trie memory growth under adversarial rule floods
                     next = new TrieNode();
                     node.Children[tokens[i]] = next;
+                    _nodeCount++;
                 }
                 node = next;
             }
@@ -315,7 +325,8 @@ internal sealed class UrlPrefixRuleStore : IUrlPrefixRuleStore, IDisposable
         for (int depth = maxDepth; depth >= 0; depth--)
         {
             string candidateHost = normHost;
-            while (candidateHost.Contains('.') && !IsBarePublicSuffix(candidateHost.AsSpan()))
+            int suffixHops = 0;
+            while (suffixHops++ < MaxPersistedSuffixHops && candidateHost.Contains('.') && !IsBarePublicSuffix(candidateHost.AsSpan()))
             {
                 string prefix = depth == 0
                     ? "rule:" + candidateHost + "/"
@@ -526,10 +537,7 @@ internal sealed class UrlPrefixRuleStore : IUrlPrefixRuleStore, IDisposable
         if (p.Contains('\\', StringComparison.Ordinal))
             p = p.Replace('\\', '/');
 
-        // Re-strip query/fragment if percent-decoding exposed '?' or '#'.
-        int q2 = p.IndexOfAny(['?', '#']);
-        if (q2 >= 0)
-            p = p[..q2];
+        // RFC 3986 §2.2: Percent-decoded %3F ('?') and %23 ('#') are literal path chars, not delimiters.
 
         // Resolve path traversal segments ("/./", "/../", repeated slashes).
         string[] rawSegs = p.Split('/', StringSplitOptions.RemoveEmptyEntries);
@@ -556,18 +564,67 @@ internal sealed class UrlPrefixRuleStore : IUrlPrefixRuleStore, IDisposable
     private static string DecodePercentSafe(string input)
     {
         var sb = new System.Text.StringBuilder(input.Length);
+        Span<byte> utf8Seq = stackalloc byte[4];
+        Span<char> utf16Buf = stackalloc char[2];
         for (int i = 0; i < input.Length; i++)
         {
             if (input[i] == '%' && i + 2 < input.Length &&
                 TryHexVal(input[i + 1], out int hi) &&
                 TryHexVal(input[i + 2], out int lo))
             {
-                int b = (hi << 4) | lo;
-                if (b is >= 0x20 and <= 0x7E)
+                int first = (hi << 4) | lo;
+                if (first < 0x80)
                 {
-                    sb.Append((char)b);
-                    i += 2;
-                    continue;
+                    if (first is >= 0x20 and <= 0x7E)
+                    {
+                        sb.Append((char)first);
+                        i += 2;
+                        continue;
+                    }
+                }
+                else
+                {
+                    int seqLen = first switch
+                    {
+                        >= 0xC2 and <= 0xDF => 2,
+                        >= 0xE0 and <= 0xEF => 3,
+                        >= 0xF0 and <= 0xF4 => 4,
+                        _ => 0
+                    };
+
+                    if (seqLen > 0 && i + seqLen * 3 <= input.Length)
+                    {
+                        utf8Seq[0] = (byte)first;
+                        bool validCont = true;
+                        for (int k = 1; k < seqLen; k++)
+                        {
+                            int off = i + k * 3;
+                            if (input[off] != '%' ||
+                                !TryHexVal(input[off + 1], out int chi) ||
+                                !TryHexVal(input[off + 2], out int clo))
+                            {
+                                validCont = false;
+                                break;
+                            }
+                            byte cb = (byte)((chi << 4) | clo);
+                            if ((cb & 0xC0) != 0x80)
+                            {
+                                validCont = false;
+                                break;
+                            }
+                            utf8Seq[k] = cb;
+                        }
+
+                        if (validCont &&
+                            System.Text.Rune.DecodeFromUtf8(utf8Seq.Slice(0, seqLen), out var rune, out int consumed) == System.Buffers.OperationStatus.Done &&
+                            consumed == seqLen)
+                        {
+                            int written = rune.EncodeToUtf16(utf16Buf);
+                            sb.Append(utf16Buf.Slice(0, written));
+                            i += seqLen * 3 - 1;
+                            continue;
+                        }
+                    }
                 }
             }
             sb.Append(input[i]);
@@ -588,13 +645,15 @@ internal sealed class UrlPrefixRuleStore : IUrlPrefixRuleStore, IDisposable
     {
         var tokens = new List<string>(8);
         string[] labels = normHost.Split('.', StringSplitOptions.RemoveEmptyEntries);
-        for (int i = labels.Length - 1; i >= 0; i--)
+        int labelLimit = Math.Min(labels.Length, MaxHostLabels);
+        for (int i = labels.Length - 1; i >= labels.Length - labelLimit; i--)
             tokens.Add(labels[i]);
 
         tokens.Add("/");
 
         var segs = SplitPathSegments(normPath);
-        for (int i = 0; i < segs.Count; i++)
+        int segLimit = Math.Min(segs.Count, MaxPathSegments);
+        for (int i = 0; i < segLimit; i++)
             tokens.Add(segs[i]);
 
         return tokens;

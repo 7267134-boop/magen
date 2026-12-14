@@ -361,10 +361,15 @@ internal sealed class MitmProxyCore : IDisposable
             string? sni = null;
             if (isTls)
             {
-                if (!SniExtractor.TryExtractSniStrict(peekBuf.AsSpan(0, peekLen), out sni, out var sniMalformed) &&
+                if (!SniExtractor.TryExtractSniStrict(peekBuf.AsSpan(0, peekLen), out sni, out var sniMalformed, out var hasEch) &&
                     sniMalformed)
                 {
                     _logger?.LogWarning("Malformed or spoofed TLS ClientHello/SNI detected — fail-closed.");
+                    return;
+                }
+                if (hasEch)
+                {
+                    _logger?.LogWarning("TLS 1.3 ECH (0xFE0D) extension detected in ClientHello — fail-closed.");
                     return;
                 }
 
@@ -2289,6 +2294,7 @@ internal sealed class MitmProxyCore : IDisposable
             var snap = _policyProvider?.Invoke();
             double activeIntensity = snap?.Intensity ?? 50.0;
             int searchPos = 0;
+            int embeddedBase64Count = 0;
             while (searchPos < svgText.Length)
             {
                 int idx = svgText.IndexOf("data:image/", searchPos, StringComparison.OrdinalIgnoreCase);
@@ -2307,7 +2313,15 @@ internal sealed class MitmProxyCore : IDisposable
                 searchPos = dataEnd;
 
                 int b64Len = dataEnd - dataStart;
-                if (b64Len >= 32 && b64Len <= MaxSvgInspectBytes)
+                if (++embeddedBase64Count > 8 || b64Len > MaxSvgInspectBytes)
+                {
+                    _logger?.LogWarning("Blocked SVG with excessive/oversized embedded base64 payload (count={Count}, len={Len}) for {Host}.",
+                        embeddedBase64Count, b64Len, host);
+                    await WriteWithTimeoutAsync(browser, BlockPage.RenderImageBlock(), ct).ConfigureAwait(false);
+                    await browser.FlushAsync(ct).ConfigureAwait(false);
+                    return false;
+                }
+                if (b64Len >= 32)
                 {
                     try
                     {

@@ -46,6 +46,8 @@ internal sealed class MmfRingBufferChannel : IAiInferenceChannel, IDisposable
     private readonly long[] _slotSubmittedTicks;
     private int _nextSlot;
     private int _disposed;
+    private int _activeOps;
+    private int _handlesReleased;
     private long _droppedLateResults;
 
     public MmfRingBufferChannel(
@@ -423,7 +425,13 @@ internal sealed class MmfRingBufferChannel : IAiInferenceChannel, IDisposable
         ushort mediaHeightOrExtra,
         CancellationToken ct)
     {
-        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        // Wave43 F10: Ref-counted active operation prevents native MMF/EventWaitHandle use-after-free during Dispose().
+        Interlocked.Increment(ref _activeOps);
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            ReleaseActiveOp();
+            throw new ObjectDisposedException(nameof(MmfRingBufferChannel));
+        }
 
         // AI-09: Guard TryClaimSlot() inside try/catch(ObjectDisposedException) so concurrent Dispose() never throws unhandled.
         var slot = -1;
@@ -504,6 +512,7 @@ internal sealed class MmfRingBufferChannel : IAiInferenceChannel, IDisposable
         {
             if (slot >= 0)
                 ReleaseSlotOwnership(slot);
+            ReleaseActiveOp();
         }
     }
 
@@ -763,20 +772,30 @@ internal sealed class MmfRingBufferChannel : IAiInferenceChannel, IDisposable
         if (string.IsNullOrEmpty(text) || maxBytes <= 0)
             return Array.Empty<byte>();
 
-        var bytes = Encoding.UTF8.GetBytes(text);
-        if (bytes.Length <= maxBytes)
-            return bytes;
+        int maxChars = Math.Min(text.Length, maxBytes);
+        ReadOnlySpan<char> slice = text.AsSpan(0, maxChars);
+        if (slice.Length > 0 && char.IsHighSurrogate(slice[^1]))
+            slice = slice[..^1];
 
-        var len = maxBytes;
-        if ((bytes[len] & 0xC0) == 0x80)
+        int exactBytes = Encoding.UTF8.GetByteCount(slice);
+        if (exactBytes <= maxBytes)
         {
-            while (len > 0 && (bytes[len - 1] & 0xC0) == 0x80)
-                len--;
-            if (len > 0)
-                len--; // exclude the incomplete lead byte
+            var result = new byte[exactBytes];
+            Encoding.UTF8.GetBytes(slice, result);
+            return result;
         }
 
-        return bytes.AsSpan(0, len).ToArray();
+        var buf = new byte[maxBytes];
+        var status = System.Text.Unicode.Utf8.FromUtf16(
+            slice,
+            buf,
+            out _,
+            out int bytesUsed,
+            replaceInvalidSequences: true,
+            isFinalBlock: true);
+        if (status == System.Buffers.OperationStatus.InvalidData || bytesUsed == 0)
+            return Array.Empty<byte>();
+        return bytesUsed == maxBytes ? buf : buf[..bytesUsed];
     }
 
     private const int SeKernelObject = 6;
@@ -1009,28 +1028,56 @@ internal sealed class MmfRingBufferChannel : IAiInferenceChannel, IDisposable
 
     public string RingName => _ringName;
 
-    public void Dispose()
+    private void ReleaseActiveOp()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        if (Interlocked.Decrement(ref _activeOps) == 0 && Volatile.Read(ref _disposed) != 0)
+            TryReleaseHandlesOnce();
+    }
+
+    private void TryReleaseHandlesOnce()
+    {
+        if (Interlocked.Exchange(ref _handlesReleased, 1) != 0)
             return;
 
+        try { _acc.Dispose(); } catch { }
+        try { _mmf.Dispose(); } catch { }
+        try { _shutdown.Dispose(); } catch { }
+        try { _jobReady.Dispose(); } catch { }
+        try { _resultReady.Dispose(); } catch { }
+        foreach (var e in _slotEvents)
+        {
+            try { e?.Dispose(); } catch { }
+        }
+    }
+
+    public void Dispose()
+    {
+        Interlocked.Increment(ref _activeOps);
         try
         {
-            Thread.MemoryBarrier();
-            _acc.Write(RingProtocol.OffShutdown, 1);
-            Thread.MemoryBarrier();
-            _shutdown.Set();
-        }
-        catch
-        {
-            // Best-effort worker shutdown signal on dispose.
-        }
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+                return;
 
-        _acc.Dispose();
-        _mmf.Dispose();
-        _shutdown.Dispose();
-        _jobReady.Dispose();
-        _resultReady.Dispose();
-        foreach (var e in _slotEvents) e?.Dispose();
+            try
+            {
+                Thread.MemoryBarrier();
+                _acc.Write(RingProtocol.OffShutdown, 1);
+                Thread.MemoryBarrier();
+                _shutdown.Set();
+                _resultReady.Set();
+                foreach (var e in _slotEvents)
+                {
+                    try { e?.Set(); } catch { }
+                }
+            }
+            catch
+            {
+                // Best-effort worker shutdown signal on dispose.
+            }
+        }
+        finally
+        {
+            ReleaseActiveOp();
+        }
     }
 }

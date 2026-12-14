@@ -184,16 +184,30 @@ internal sealed class SystemProxyConfigurer : IDisposable
 
         if (_snapshotCaptured)
         {
-            key.SetValue(ProxyEnableValueName, _previousProxyEnable, RegistryValueKind.DWord);
-            if (_previousProxyServer is not null)
-                key.SetValue(ProxyServerValueName, _previousProxyServer, RegistryValueKind.String);
-            else
-                key.DeleteValue(ProxyServerValueName, throwOnMissingValue: false);
+            // Wave43 G8: If pre-existing snapshot pointed to Magen's own loopback proxy (e.g. after prior crash),
+            // disable proxy cleanly rather than leaving browsers blackholed on shutdown.
+            bool snapshotWasSelfLoopback = _previousProxyEnable != 0 &&
+                !string.IsNullOrWhiteSpace(_previousProxyServer) &&
+                _previousProxyServer.Contains(ProxyEndpoint, StringComparison.OrdinalIgnoreCase);
 
-            if (_previousProxyOverride is not null)
-                key.SetValue(ProxyOverrideValueName, _previousProxyOverride, RegistryValueKind.String);
+            if (snapshotWasSelfLoopback)
+            {
+                key.SetValue(ProxyEnableValueName, ProxyDisabledFlag, RegistryValueKind.DWord);
+                key.DeleteValue(ProxyServerValueName, throwOnMissingValue: false);
+            }
             else
-                key.DeleteValue(ProxyOverrideValueName, throwOnMissingValue: false);
+            {
+                key.SetValue(ProxyEnableValueName, _previousProxyEnable, RegistryValueKind.DWord);
+                if (_previousProxyServer is not null)
+                    key.SetValue(ProxyServerValueName, _previousProxyServer, RegistryValueKind.String);
+                else
+                    key.DeleteValue(ProxyServerValueName, throwOnMissingValue: false);
+
+                if (_previousProxyOverride is not null)
+                    key.SetValue(ProxyOverrideValueName, _previousProxyOverride, RegistryValueKind.String);
+                else
+                    key.DeleteValue(ProxyOverrideValueName, throwOnMissingValue: false);
+            }
         }
         else
         {

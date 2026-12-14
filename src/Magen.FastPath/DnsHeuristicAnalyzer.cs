@@ -88,6 +88,9 @@ internal static class DnsHeuristicAnalyzer
     private static readonly HashSet<string> KnownDohEndpoints = new(StringComparer.Ordinal)
     {
         "1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4", "9.9.9.9", "149.112.112.112",
+        "2606:4700:4700::1111", "2606:4700:4700::1001",
+        "2001:4860:4860::8888", "2001:4860:4860::8844",
+        "2620:fe::fe", "2620:fe::9",
         "dns.google", "dns.google.com", "cloudflare-dns.com", "mozilla.cloudflare-dns.com",
         "dns.quad9.net", "doh.opendns.com", "doh.cleanbrowsing.org", "dns.adguard.com", "dns.nextdns.io"
     };
@@ -103,8 +106,8 @@ internal static class DnsHeuristicAnalyzer
         if (string.IsNullOrEmpty(canonical) || canonical.Length < 4)
             return DnsDecision.Unclear;
 
-        // 0. IP-literal & Known Public DoH bypass endpoints (SCR-20261214-17).
-        if (KnownDohEndpoints.Contains(canonical))
+        // 0. IP-literal & Known Public DoH bypass endpoints (exact + subdomain suffix match).
+        if (IsKnownDohEndpoint(canonical))
         {
             return new DnsDecision(
                 VerdictKind.Block,
@@ -441,7 +444,20 @@ internal static class DnsHeuristicAnalyzer
                 '\u0456' or '\u03B9' => 'i',
                 '\u043A' or '\u03BA' => 'k',
                 '\u043C' => 'm',
-                '\u0442' => 't',
+                '\u0442' or '\u03C4' => 't',
+                '\u0455' => 's',
+                '\u0458' => 'j',
+                '\u04BB' or '\u043D' => 'h',
+                '\u0501' => 'd',
+                '\u0432' => 'b',
+                '\u0433' or '\u044F' => 'r',
+                '\u0454' => 'e',
+                '\u0457' => 'i',
+                '\u04CF' or '\u04C0' => 'l',
+                '\u043F' => 'n',
+                '\u03BD' => 'v',
+                '\u03C5' => 'u',
+                '\u03C9' => 'w',
                 var c => c
             };
         }
@@ -501,17 +517,47 @@ internal static class DnsHeuristicAnalyzer
         return false;
     }
 
+    private static bool IsKnownDohEndpoint(string canonical)
+    {
+        if (KnownDohEndpoints.Contains(canonical))
+            return true;
+        string trimmedIp = canonical.Length >= 2 && canonical[0] == '[' && canonical[^1] == ']' ? canonical[1..^1] : canonical;
+        if (IPAddress.TryParse(trimmedIp, out var ip))
+        {
+            if (ip.IsIPv4MappedToIPv6)
+                ip = ip.MapToIPv4();
+            if (KnownDohEndpoints.Contains(ip.ToString()))
+                return true;
+        }
+        int dot = canonical.IndexOf('.');
+        int hops = 0;
+        while (dot > 0 && dot + 1 < canonical.Length && hops++ < 12)
+        {
+            string suffix = canonical[(dot + 1)..];
+            if (KnownDohEndpoints.Contains(suffix))
+                return true;
+            int next = suffix.IndexOf('.');
+            if (next < 0) break;
+            dot = dot + 1 + next;
+        }
+        return false;
+    }
+
     private static bool IsIpLiteral(string host)
     {
-        if (host.Length < 7)
+        if (host.Length < 2)
             return false;
         string trimmed = host.Length >= 2 && host[0] == '[' && host[^1] == ']' ? host[1..^1] : host;
         if (!IPAddress.TryParse(trimmed, out var ip))
             return false;
-        // Allow local loopback and RFC1918 private LAN addresses.
-        if (IPAddress.IsLoopback(ip))
+        if (ip.IsIPv4MappedToIPv6)
+            ip = ip.MapToIPv4();
+        // Allow local loopback, IPv6 link-local/ULA, and RFC1918 private LAN addresses.
+        if (IPAddress.IsLoopback(ip) || ip.IsIPv6LinkLocal)
             return false;
         byte[] bytes = ip.GetAddressBytes();
+        if (bytes.Length == 16 && (bytes[0] & 0xFE) == 0xFC)
+            return false; // IPv6 ULA fc00::/7
         if (bytes.Length == 4 &&
             (bytes[0] == 10 ||
              (bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31) ||
@@ -523,33 +569,43 @@ internal static class DnsHeuristicAnalyzer
     private static bool IsHighEntropySubdomain(ReadOnlySpan<char> canonical, out string reason)
     {
         reason = string.Empty;
-        int firstDot = canonical.IndexOf('.');
-        if (firstDot < 24)
-            return false;
-        int secondDot = canonical[(firstDot + 1)..].IndexOf('.');
-        if (secondDot < 0)
-            return false; // Not a subdomain (only 2 labels)
+        // Inspect ALL subdomain labels (not just the leftmost label) so prefixing "a." cannot hide tunneling.
+        int lastDot = canonical.LastIndexOf('.');
+        if (lastDot <= 0) return false;
+        int sldDot = canonical[..lastDot].LastIndexOf('.');
+        if (sldDot <= 0) return false; // Only 2 labels (no subdomain)
 
-        ReadOnlySpan<char> sub = canonical[..firstDot];
-        bool allHex = true;
-        for (int i = 0; i < sub.Length; i++)
+        ReadOnlySpan<char> subPart = canonical[..sldDot];
+        int cursor = 0;
+        while (cursor < subPart.Length)
         {
-            char c = sub[i];
-            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+            int relDot = subPart[cursor..].IndexOf('.');
+            ReadOnlySpan<char> sub = relDot < 0 ? subPart[cursor..] : subPart.Slice(cursor, relDot);
+            cursor = relDot < 0 ? subPart.Length : cursor + relDot + 1;
+
+            if (sub.Length < 24)
+                continue;
+
+            bool allHex = true;
+            for (int i = 0; i < sub.Length; i++)
             {
-                allHex = false;
-                break;
+                char c = sub[i];
+                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+                {
+                    allHex = false;
+                    break;
+                }
             }
-        }
-        if (allHex && sub.Length >= 24)
-        {
-            reason = "HexTunnel:subdomain";
-            return true;
-        }
-        if (sub.Length >= 28 && ComputeShannonEntropy(sub) >= 4.15)
-        {
-            reason = "SubdomainDga:high-entropy";
-            return true;
+            if (allHex)
+            {
+                reason = "HexTunnel:subdomain";
+                return true;
+            }
+            if (sub.Length >= 28 && ComputeShannonEntropy(sub) >= 4.15)
+            {
+                reason = "SubdomainDga:high-entropy";
+                return true;
+            }
         }
         return false;
     }

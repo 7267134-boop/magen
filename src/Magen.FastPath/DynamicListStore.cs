@@ -45,6 +45,7 @@ internal sealed class DynamicListStore : IDisposable
     private readonly Dictionary<string, DynamicEntry> _whitelist = new(StringComparer.Ordinal);
     private readonly Dictionary<string, DynamicEntry> _blacklist = new(StringComparer.Ordinal);
     private readonly ResourceGovernor _governor;
+    private static readonly int MaxReasonLength = 512;
     private int _totalCount;
 
     public DynamicListStore(ResourceGovernor governor)
@@ -62,8 +63,14 @@ internal sealed class DynamicListStore : IDisposable
         // so "www.example.com" / "example.com." entries always match DNS queries.
         var canonical = DomainVerdictEngine.Normalize(entry.Domain);
         if (canonical.Length == 0) return false;
-        if (!string.Equals(canonical, entry.Domain, StringComparison.Ordinal))
-            entry = entry with { Domain = canonical };
+        string? clampedReason = entry.Reason is { Length: > 0 } r && r.Length > MaxReasonLength
+            ? r[..MaxReasonLength]
+            : entry.Reason;
+        if (!string.Equals(canonical, entry.Domain, StringComparison.Ordinal) ||
+            !ReferenceEquals(clampedReason, entry.Reason))
+        {
+            entry = entry with { Domain = canonical, Reason = clampedReason! };
+        }
 
         var map = kind == ListKind.Whitelist ? _whitelist : _blacklist;
         var ns = kind == ListKind.Whitelist
@@ -89,7 +96,7 @@ internal sealed class DynamicListStore : IDisposable
 
             while (!_governor.TryReserveAndCommit(ns, bytes))
             {
-                if (!EvictLowestLocked(kind, ns, nowTicks))
+                if (!EvictLowestLocked(kind, ns, nowTicks, entry.Priority))
                 {
                     if (old is not null && _governor.TryReserveAndCommit(ns, old.EstimateBytes))
                         map[canonical] = old;
@@ -292,7 +299,7 @@ internal sealed class DynamicListStore : IDisposable
         return expired.Count;
     }
 
-    private bool EvictLowestLocked(ListKind kind, CacheNamespace ns, long nowTicks)
+    private bool EvictLowestLocked(ListKind kind, CacheNamespace ns, long nowTicks, int incomingPriority)
     {
         var map = kind == ListKind.Whitelist ? _whitelist : _blacklist;
 
@@ -304,6 +311,10 @@ internal sealed class DynamicListStore : IDisposable
         {
             var entry = kv.Value;
             var isExpired = entry.ExpiresUtc.UtcTicks <= nowTicks;
+
+            // Never let lower-priority floods evict live higher-priority (e.g. PriorityAdmin) entries!
+            if (!isExpired && entry.Priority > incomingPriority)
+                continue;
 
             if (victim == null)
             {

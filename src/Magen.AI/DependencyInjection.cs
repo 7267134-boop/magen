@@ -49,10 +49,10 @@ public static class DependencyInjection
             var policyProvider = sp.GetService<IUnifiedPolicyProvider>();
             Func<bool> isReady = () => supervisor.IsWorkerHealthy;
 
-            var router = new MultimodalRouter();
-            router.Register(new IpcMultimodalAnalyzer(Modality.Text, channel, "ipc-text-analyzer", isReady, policyProvider));
-            router.Register(new IpcMultimodalAnalyzer(Modality.Image, channel, "ipc-image-analyzer", isReady, policyProvider));
-            router.Register(new IpcMultimodalAnalyzer(Modality.Video, channel, "ipc-video-analyzer", isReady, policyProvider));
+            var router = new MultimodalRouter(failClosedOnUnavailable: true);
+            router.Register(new IpcMultimodalAnalyzer(Modality.Text, channel, "ipc-text-analyzer", isReady, policyProvider, failClosedOnTimeout: true));
+            router.Register(new IpcMultimodalAnalyzer(Modality.Image, channel, "ipc-image-analyzer", isReady, policyProvider, failClosedOnTimeout: true));
+            router.Register(new IpcMultimodalAnalyzer(Modality.Video, channel, "ipc-video-analyzer", isReady, policyProvider, failClosedOnTimeout: true));
             return router;
         });
 

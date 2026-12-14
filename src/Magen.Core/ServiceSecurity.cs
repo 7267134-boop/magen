@@ -89,11 +89,154 @@ internal static class ServiceSecurity
             return true;
 
         var sddl = TryQuerySddl(serviceName);
+        return IsHardenedSddl(sddl);
+    }
+
+    private static readonly string[] RequiredDenyRights = ["WP", "DT", "DC", "WD", "WO", "SD"];
+    private static readonly string[] DangerousAllowRights = ["FA", "GA", "GW", "WP", "DT", "DC", "WD", "WO", "SD"];
+
+    /// <summary>
+    /// Wave43 G5: Parses SDDL DACL ACEs in order to verify protected DACL (D:P),
+    /// reject ACE-reordering bypasses where Allow precedes Deny for BA/BU, and verify
+    /// all 6 required service-tamper deny rights (WP, DT, DC, WD, WO, SD) regardless of ordering.
+    /// </summary>
+    internal static bool IsHardenedSddl(string? sddl)
+    {
         if (string.IsNullOrWhiteSpace(sddl))
             return false;
 
-        return sddl.Contains("(D;;WPDTDCWDWOSD;;;BA)", StringComparison.OrdinalIgnoreCase) &&
-               sddl.Contains("(D;;WPDTDCWDWOSD;;;BU)", StringComparison.OrdinalIgnoreCase);
+        int dIdx = sddl.IndexOf("D:", StringComparison.OrdinalIgnoreCase);
+        if (dIdx < 0)
+            return false;
+
+        int firstParen = sddl.IndexOf('(', dIdx + 2);
+        if (firstParen < 0)
+            return false;
+
+        ReadOnlySpan<char> daclFlags = sddl.AsSpan(dIdx + 2, firstParen - (dIdx + 2));
+        if (daclFlags.IndexOf('P') < 0 && daclFlags.IndexOf('p') < 0)
+            return false;
+
+        bool baDenied = false;
+        bool buDenied = false;
+
+        int pos = firstParen;
+        while (pos < sddl.Length)
+        {
+            if (sddl[pos] != '(')
+            {
+                // Stop if we reached another SDDL section (e.g. S: SACL)
+                if (pos + 1 < sddl.Length && sddl[pos + 1] == ':')
+                    break;
+                pos++;
+                continue;
+            }
+
+            int close = sddl.IndexOf(')', pos + 1);
+            if (close < 0)
+                return false;
+
+            string ace = sddl.Substring(pos + 1, close - pos - 1);
+            pos = close + 1;
+
+            string[] fields = ace.Split(';');
+            if (fields.Length < 6)
+                continue;
+
+            string aceType = fields[0].Trim();
+            string aceFlags = fields[1].Trim();
+            string rights = fields[2].Trim();
+            string sid = fields[5].Trim();
+
+            bool isInheritOnly = aceFlags.Contains("IO", StringComparison.OrdinalIgnoreCase);
+            bool isBa = sid.Equals("BA", StringComparison.OrdinalIgnoreCase) ||
+                        sid.Equals("S-1-5-32-544", StringComparison.OrdinalIgnoreCase);
+            bool isBu = sid.Equals("BU", StringComparison.OrdinalIgnoreCase) ||
+                        sid.Equals("S-1-5-32-545", StringComparison.OrdinalIgnoreCase);
+            bool isBroadNonAdmin = sid.Equals("WD", StringComparison.OrdinalIgnoreCase) ||
+                                   sid.Equals("S-1-1-0", StringComparison.OrdinalIgnoreCase) ||
+                                   sid.Equals("AU", StringComparison.OrdinalIgnoreCase) ||
+                                   sid.Equals("S-1-5-11", StringComparison.OrdinalIgnoreCase) ||
+                                   sid.Equals("IU", StringComparison.OrdinalIgnoreCase) ||
+                                   sid.Equals("S-1-5-4", StringComparison.OrdinalIgnoreCase);
+
+            bool isAllowAce = aceType.Equals("A", StringComparison.OrdinalIgnoreCase) ||
+                              aceType.Equals("XA", StringComparison.OrdinalIgnoreCase);
+            bool isDenyAce = aceType.Equals("D", StringComparison.OrdinalIgnoreCase) ||
+                             aceType.Equals("XD", StringComparison.OrdinalIgnoreCase);
+
+            if (isAllowAce && !isInheritOnly)
+            {
+                // Allow ACE granting dangerous rights BEFORE the matching Deny ACE (or to Everyone/AU/IU) bypasses hardening!
+                if ((isBa && !baDenied) || (isBu && !buDenied) || isBroadNonAdmin)
+                {
+                    if (ContainsAnyDangerousRight(rights))
+                        return false;
+                }
+            }
+            else if (isDenyAce && !isInheritOnly && (isBa || isBu))
+            {
+                if (ContainsAllRightTokens(rights, RequiredDenyRights))
+                {
+                    if (isBa) baDenied = true;
+                    if (isBu) buDenied = true;
+                }
+            }
+        }
+
+        return baDenied && buDenied;
+    }
+
+    private static readonly uint DangerousServiceMaskBits =
+        0x10000000u | // GENERIC_ALL
+        0x40000000u | // GENERIC_WRITE
+        0x00010000u | // DELETE (SD)
+        0x00040000u | // WRITE_DAC (WD)
+        0x00080000u | // WRITE_OWNER (WO)
+        0x00000002u | // SERVICE_CHANGE_CONFIG (DC)
+        0x00000020u | // SERVICE_STOP (DT)
+        0x00000040u;  // SERVICE_PAUSE_CONTINUE (WP)
+
+    private static bool ContainsAnyDangerousRight(string rights)
+    {
+        if (rights.StartsWith("0x", StringComparison.OrdinalIgnoreCase) &&
+            uint.TryParse(rights.AsSpan(2), System.Globalization.NumberStyles.HexNumber, null, out uint mask))
+        {
+            return (mask & DangerousServiceMaskBits) != 0;
+        }
+        return ContainsAnyRightToken(rights, DangerousAllowRights);
+    }
+
+    private static bool ContainsAllRightTokens(string rights, string[] required)
+    {
+        foreach (var req in required)
+        {
+            if (!ContainsRightToken(rights, req))
+                return false;
+        }
+        return true;
+    }
+
+    private static bool ContainsAnyRightToken(string rights, string[] tokens)
+    {
+        foreach (var tok in tokens)
+        {
+            if (ContainsRightToken(rights, tok))
+                return true;
+        }
+        return false;
+    }
+
+    private static bool ContainsRightToken(string rights, string twoCharToken)
+    {
+        if (rights.Length < 2 || (rights.Length & 1) != 0)
+            return false;
+        for (int i = 0; i < rights.Length; i += 2)
+        {
+            if (string.Compare(rights, i, twoCharToken, 0, 2, StringComparison.OrdinalIgnoreCase) == 0)
+                return true;
+        }
+        return false;
     }
 
     internal static string? TryQuerySddl(string serviceName)

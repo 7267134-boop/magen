@@ -412,11 +412,10 @@ internal sealed class DualScoringEngine
                 continue;
             }
 
-            // 1) HTML comment <!-- ... -->
+            // 1) HTML comment <!-- ... --> or <!-- ... --!> (HTML5 comment-end-bang state)
             if (i + 3 < n && src[i + 1] == '!' && src[i + 2] == '-' && src[i + 3] == '-')
             {
-                int endRel = src.Slice(i + 4).IndexOf("-->", StringComparison.Ordinal);
-                i = endRel < 0 ? n : i + 4 + endRel + 3;
+                i = FindHtmlCommentEnd(src, i);
                 if (w < dst.Length) dst[w++] = ' ';
                 continue;
             }
@@ -489,13 +488,30 @@ internal sealed class DualScoringEngine
         if (ContainsHiddenClassToken(attrs))
             return true;
 
-        // Check inline style hiding tricks (case-insensitive, whitespace-tolerant, incl. opacity:0.0 / .0)
-        if (ContainsCssDecl(attrs, "display", "none") ||
-            ContainsCssDecl(attrs, "visibility", "hidden") ||
-            ContainsCssDecl(attrs, "opacity", "0") ||
-            ContainsCssDecl(attrs, "font-size", "0"))
+        // Check inline style hiding tricks (strip CSS comments /*...*/ first to block display/*x*/:none bypass)
+        ReadOnlySpan<char> cssAttrs = attrs;
+        char[]? rentedClean = null;
+        try
         {
-            return true;
+            if (attrs.Contains("/*", StringComparison.Ordinal))
+            {
+                rentedClean = System.Buffers.ArrayPool<char>.Shared.Rent(attrs.Length);
+                int cleanLen = StripCssComments(attrs, rentedClean);
+                cssAttrs = rentedClean.AsSpan(0, cleanLen);
+            }
+
+            if (ContainsCssDecl(cssAttrs, "display", "none") ||
+                ContainsCssDecl(cssAttrs, "visibility", "hidden") ||
+                ContainsCssDecl(cssAttrs, "opacity", "0") ||
+                ContainsCssDecl(cssAttrs, "font-size", "0"))
+            {
+                return true;
+            }
+        }
+        finally
+        {
+            if (rentedClean is not null)
+                System.Buffers.ArrayPool<char>.Shared.Return(rentedClean);
         }
 
         return false;
@@ -704,19 +720,61 @@ internal sealed class DualScoringEngine
         return -1;
     }
 
+    private static int FindHtmlCommentEnd(ReadOnlySpan<char> src, int commentStart)
+    {
+        if (commentStart + 4 < src.Length && src[commentStart + 4] == '>')
+            return commentStart + 5;
+        if (commentStart + 5 < src.Length && src[commentStart + 4] == '-' && src[commentStart + 5] == '>')
+            return commentStart + 6;
+        int search = commentStart + 4;
+        if (search >= src.Length) return src.Length;
+        ReadOnlySpan<char> tail = src.Slice(search);
+        int relStd = tail.IndexOf("-->", StringComparison.Ordinal);
+        int relBang = tail.IndexOf("--!>", StringComparison.Ordinal);
+        if (relStd < 0 && relBang < 0) return src.Length;
+        if (relStd >= 0 && (relBang < 0 || relStd <= relBang))
+            return search + relStd + 3;
+        return search + relBang + 4;
+    }
+
+    private static int StripCssComments(ReadOnlySpan<char> src, Span<char> dst)
+    {
+        int w = 0;
+        int i = 0;
+        while (i < src.Length)
+        {
+            if (i + 1 < src.Length && src[i] == '/' && src[i + 1] == '*')
+            {
+                int endRel = src.Slice(i + 2).IndexOf("*/", StringComparison.Ordinal);
+                i = endRel < 0 ? src.Length : i + 2 + endRel + 2;
+                continue;
+            }
+            dst[w++] = src[i++];
+        }
+        return w;
+    }
+
     private static int SkipToClosingTag(ReadOnlySpan<char> src, int startIdx, ReadOnlySpan<char> tagName)
     {
         int depth = 1;
         int i = startIdx;
-        int limit = Math.Min(src.Length, startIdx + 65_536);
+        int n = src.Length;
 
-        while (i < limit)
+        while (i < n)
         {
-            int lt = src.Slice(i, limit - i).IndexOf('<');
-            if (lt < 0) return limit;
+            int lt = src.Slice(i).IndexOf('<');
+            if (lt < 0) return n;
             int pos = i + lt;
+
+            // Skip HTML comments inside hidden blocks so <!-- </div> --> cannot terminate hiding early
+            if (pos + 3 < n && src[pos + 1] == '!' && src[pos + 2] == '-' && src[pos + 3] == '-')
+            {
+                i = FindHtmlCommentEnd(src, pos);
+                continue;
+            }
+
             int gt = FindTagClose(src, pos);
-            if (gt < 0) return limit;
+            if (gt < 0) return n;
 
             if (pos + 2 < gt && src[pos + 1] == '/')
             {
@@ -740,13 +798,13 @@ internal sealed class DualScoringEngine
                 {
                     depth++;
                     if (depth > 64)
-                        return gt + 1;
+                        return n; // Fail-closed on excessive nesting inside hidden block
                 }
             }
 
             i = gt + 1;
         }
-        return limit;
+        return n;
     }
 }
 

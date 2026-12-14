@@ -34,6 +34,7 @@ internal sealed class DnsSinkholeResponder : IDnsSinkhole, IDnsFeedbackReporter
     public const int QTypeA = 1;
     public const int QTypeCname = 5;
     public const int QTypeAaaa = 28;
+    public static readonly int QTypeDname = 39;
     public const int QTypeSvcb = 64;
     public const int QTypeHttps = 65;
 
@@ -356,7 +357,11 @@ internal sealed class DnsSinkholeResponder : IDnsSinkhole, IDnsFeedbackReporter
     internal bool HasBlockedCnameTarget(ReadOnlySpan<byte> response, out string? blockedTarget)
     {
         blockedTarget = null;
-        var cnames = ExtractAnswerCnames(response);
+        if (!TryExtractAnswerCnames(response, out var cnames))
+        {
+            blockedTarget = "malformed-dns-answer";
+            return true; // Fail-closed on malformed/overflow/looping DNS answers
+        }
         for (var i = 0; i < cnames.Count; i++)
         {
             var target = cnames[i];
@@ -371,51 +376,60 @@ internal sealed class DnsSinkholeResponder : IDnsSinkhole, IDnsFeedbackReporter
 
     internal static List<string> ExtractAnswerCnames(ReadOnlySpan<byte> packet)
     {
-        var result = new List<string>();
+        TryExtractAnswerCnames(packet, out var result);
+        return result;
+    }
+
+    internal static bool TryExtractAnswerCnames(ReadOnlySpan<byte> packet, out List<string> result)
+    {
+        result = new List<string>();
         if (packet.Length < MinHeaderBytes)
-            return result;
+            return false;
 
         int qdCount = (packet[4] << 8) | packet[5];
         int anCount = (packet[6] << 8) | packet[7];
-        if (anCount == 0 || anCount > 64)
-            return result;
+        if (anCount == 0)
+            return true;
+        if (anCount > 64)
+            return false;
 
         int offset = MinHeaderBytes;
 
         for (var q = 0; q < qdCount; q++)
         {
             if (!TrySkipWireName(packet, ref offset))
-                return result;
+                return false;
             if (offset + 4 > packet.Length)
-                return result;
+                return false;
             offset += 4;
         }
 
         for (var a = 0; a < anCount; a++)
         {
             if (!TrySkipWireName(packet, ref offset))
-                break;
+                return false;
             if (offset + 10 > packet.Length)
-                break;
+                return false;
 
             int rrType = (packet[offset] << 8) | packet[offset + 1];
             int rdLen = (packet[offset + 8] << 8) | packet[offset + 9];
             offset += 10;
 
             if (offset + rdLen > packet.Length)
-                break;
+                return false;
 
-            if (rrType == QTypeCname && rdLen > 0)
+            if ((rrType == QTypeCname || rrType == QTypeDname) && rdLen > 0)
             {
-                var cname = ReadCompressedWireName(packet, offset);
-                if (!string.IsNullOrEmpty(cname))
-                    result.Add(cname);
+                var target = ReadCompressedWireName(packet, offset);
+                if (string.IsNullOrEmpty(target))
+                    return false;
+                result.Add(target);
             }
 
             offset += rdLen;
         }
 
-        return result;
+        return true;
     }
 
     private static bool TrySkipWireName(ReadOnlySpan<byte> packet, ref int offset)

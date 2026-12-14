@@ -156,11 +156,26 @@ internal sealed partial class TextScoringEngine
     public static double PointsToProbability(double points) =>
         ScoringContext.Sigmoid((points - 50.0) / 12.0);
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int ComputeNormBufferCapacity(int srcLen) => Math.Min(int.MaxValue / 4, srcLen * 4 + 64);
+
+    private static readonly System.Buffers.SearchValues<char> BidiTriggerChars =
+        System.Buffers.SearchValues.Create(['\u202E', '\u2067', '\u202B', '\u202D']);
+
+    private static bool ContainsBidiEntityHint(ReadOnlySpan<char> span) =>
+        span.IndexOf('&') >= 0 &&
+        (span.IndexOf("202e", StringComparison.OrdinalIgnoreCase) >= 0 ||
+         span.IndexOf("8238", StringComparison.Ordinal) >= 0 ||
+         span.IndexOf("2067", StringComparison.OrdinalIgnoreCase) >= 0 ||
+         span.IndexOf("8295", StringComparison.Ordinal) >= 0 ||
+         span.IndexOf("202b", StringComparison.OrdinalIgnoreCase) >= 0 ||
+         span.IndexOf("8235", StringComparison.Ordinal) >= 0 ||
+         span.IndexOf("202d", StringComparison.OrdinalIgnoreCase) >= 0 ||
+         span.IndexOf("8237", StringComparison.Ordinal) >= 0);
+
     public int CountFlaggedWords(string text)
     {
         if (_matcher.PatternCount == 0 || string.IsNullOrWhiteSpace(text)) return 0;
-        if (text.IndexOf('%') >= 0) text = DecodeUrlPercent(text);
-        if (text.Contains("\\u", StringComparison.Ordinal)) text = DecodeJsonUnicode(text);
 
         int patCount = _matcher.PatternCount;
         int wordCount = (patCount + 63) >> 6;
@@ -182,7 +197,7 @@ internal sealed partial class TextScoringEngine
 
             if (text.Length > l2WindowChars)
             {
-                int winBufCap = (l2WindowChars + overlapChars) + ((l2WindowChars + overlapChars) >> 2) + 32;
+                int winBufCap = ComputeNormBufferCapacity(l2WindowChars + overlapChars);
                 rentedNorm = ArrayPool<char>.Shared.Rent(winBufCap);
                 Span<char> normBuf = rentedNorm.AsSpan(0, winBufCap);
                 ReadOnlySpan<char> fullSpan = text.AsSpan();
@@ -192,8 +207,6 @@ internal sealed partial class TextScoringEngine
                     int start = pos == 0 ? 0 : pos - overlapChars;
                     if (start > 0)
                     {
-                        // Snap start forward to a whitespace boundary (preserving >= 64 chars overlap)
-                        // so we never split a benign word (e.g. "classic" -> "ass") at the window start.
                         int maxStart = Math.Max(start, pos - 64);
                         int candidateStart = start;
                         while (candidateStart < maxStart && !char.IsWhiteSpace(fullSpan[candidateStart - 1]))
@@ -205,8 +218,6 @@ internal sealed partial class TextScoringEngine
                     int end = Math.Min(fullSpan.Length, pos + l2WindowChars);
                     if (end < fullSpan.Length)
                     {
-                        // Snap end backward to a whitespace boundary (within overlapChars)
-                        // so we never split a benign word (e.g. "analytics" -> "anal") or HTML entity at window end.
                         int minEnd = Math.Max(pos + 64, end - overlapChars);
                         int candidateEnd = end;
                         while (candidateEnd > minEnd && !char.IsWhiteSpace(fullSpan[candidateEnd - 1]))
@@ -216,8 +227,15 @@ internal sealed partial class TextScoringEngine
                     }
 
                     ReadOnlySpan<char> slice = fullSpan.Slice(start, end - start);
+                    string? decodedWin = null;
+                    if (slice.IndexOf('%') >= 0)
+                        decodedWin = DecodeUrlPercent(slice.ToString());
+                    if ((decodedWin is not null ? decodedWin.AsSpan() : slice).Contains("\\u", StringComparison.Ordinal))
+                        decodedWin = DecodeJsonUnicode(decodedWin ?? slice.ToString());
+                    ReadOnlySpan<char> effectiveSlice = decodedWin is not null ? decodedWin.AsSpan() : slice;
+
                     int normLen = NormalizeForScan(
-                        slice,
+                        effectiveSlice,
                         normBuf,
                         out bool hasLeetCandidate,
                         out bool hasElongation,
@@ -228,18 +246,24 @@ internal sealed partial class TextScoringEngine
                     {
                         hits += ScanObfuscatedVariants(normSpan, hasLeetCandidate, hasElongation, hasPunctSplit, seenBits, seenSet: null);
                     }
+                    hits += ScanBidiSliceIfNeeded(effectiveSlice, seenBits, seenSet: null);
                     pos = end;
                 }
             }
             else
             {
-                int bufCap = text.Length + Math.Max(32, text.Length >> 2);
-                Span<char> normBuf = bufCap <= 1024
+                string effectiveText = text;
+                if (effectiveText.IndexOf('%') >= 0) effectiveText = DecodeUrlPercent(effectiveText);
+                if (effectiveText.Contains("\\u", StringComparison.Ordinal)) effectiveText = DecodeJsonUnicode(effectiveText);
+                ReadOnlySpan<char> effectiveSpan = effectiveText.AsSpan();
+
+                int bufCap = ComputeNormBufferCapacity(effectiveSpan.Length);
+                Span<char> normBuf = bufCap <= 2048
                     ? stackalloc char[bufCap]
                     : (rentedNorm = ArrayPool<char>.Shared.Rent(bufCap)).AsSpan(0, bufCap);
 
                 int normLen = NormalizeForScan(
-                    text.AsSpan(),
+                    effectiveSpan,
                     normBuf,
                     out bool hasLeetCandidate,
                     out bool hasElongation,
@@ -252,30 +276,7 @@ internal sealed partial class TextScoringEngine
                 {
                     hits += ScanObfuscatedVariants(normSpan, hasLeetCandidate, hasElongation, hasPunctSplit, seenBits, seenSet: null);
                 }
-            }
-
-            if (text.IndexOf('\u202E') >= 0)
-            {
-                hits += ScanBidiRloVariant(text.AsSpan(), seenBits, seenSet: null);
-            }
-            else if (text.IndexOf('&') >= 0 &&
-                     (text.IndexOf("202e", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                      text.IndexOf("8238", StringComparison.Ordinal) >= 0))
-            {
-                char[]? rentedDec = null;
-                Span<char> decSpan = text.Length <= 1024
-                    ? stackalloc char[text.Length]
-                    : (rentedDec = ArrayPool<char>.Shared.Rent(text.Length)).AsSpan(0, text.Length);
-                try
-                {
-                    int decLen = DecodeHtmlEntitiesInPlace(text.AsSpan(), decSpan, preserveBidiControls: true);
-                    if (decLen > 0 && decSpan.Slice(0, decLen).IndexOf('\u202E') >= 0)
-                        hits += ScanBidiRloVariant(decSpan.Slice(0, decLen), seenBits, seenSet: null);
-                }
-                finally
-                {
-                    if (rentedDec is not null) ArrayPool<char>.Shared.Return(rentedDec);
-                }
+                hits += ScanBidiSliceIfNeeded(effectiveSpan, seenBits, seenSet: null);
             }
 
             return hits;
@@ -298,7 +299,8 @@ internal sealed partial class TextScoringEngine
         if (string.IsNullOrWhiteSpace(text))
             return TextScanAnalysis.Clean;
 
-        var detectedScript = ScriptDetector.Detect(text);
+        string scriptSample = text.Length > Constants.TextScanL2WindowChars ? text.Substring(0, Constants.TextScanL2WindowChars) : text;
+        var detectedScript = ScriptDetector.Detect(scriptSample);
         bool requiresNonDictaBert = !ScriptDetector.IsDictaBertSupported(detectedScript);
 
         if (_matcher.PatternCount == 0)
@@ -326,49 +328,133 @@ internal sealed partial class TextScoringEngine
         char[]? rentedNorm = null;
         try
         {
-            int bufCap = text.Length + Math.Max(32, text.Length >> 2);
-            Span<char> normBuf = bufCap <= 1024
-                ? stackalloc char[bufCap]
-                : (rentedNorm = ArrayPool<char>.Shared.Rent(bufCap)).AsSpan(0, bufCap);
-
-            int normLen = NormalizeForScan(
-                text.AsSpan(),
-                normBuf,
-                out bool hasLeetCandidate,
-                out bool hasElongation,
-                out bool hasPunctSplit);
-
-            var normSpan = normBuf.Slice(0, normLen);
-            int primaryHits = ScanNormalizedSpan(normSpan, seenBits, carryLen: 0, seenSet: null);
-
+            int l2WindowChars = Constants.TextScanL2WindowChars;
+            int overlapChars = Constants.TextScanL2OverlapChars;
+            int primaryHits = 0;
             int obfHits = 0;
-            if (hasLeetCandidate || hasElongation || hasPunctSplit)
-            {
-                obfHits += ScanObfuscatedVariants(normSpan, hasLeetCandidate, hasElongation, hasPunctSplit, seenBits, seenSet: null);
-            }
 
-            if (text.IndexOf('\u202E') >= 0)
+            if (text.Length > l2WindowChars)
             {
-                obfHits += ScanBidiRloVariant(text.AsSpan(), seenBits, seenSet: null);
+                int winBufCap = ComputeNormBufferCapacity(l2WindowChars + overlapChars);
+                rentedNorm = ArrayPool<char>.Shared.Rent(winBufCap);
+                Span<char> normBuf = rentedNorm.AsSpan(0, winBufCap);
+                ReadOnlySpan<char> fullSpan = text.AsSpan();
+                int pos = 0;
+                while (pos < fullSpan.Length)
+                {
+                    int start = pos == 0 ? 0 : pos - overlapChars;
+                    if (start > 0)
+                    {
+                        int maxStart = Math.Max(start, pos - 64);
+                        int candidateStart = start;
+                        while (candidateStart < maxStart && !char.IsWhiteSpace(fullSpan[candidateStart - 1]))
+                            candidateStart++;
+                        if (candidateStart < maxStart)
+                            start = candidateStart;
+                    }
+
+                    int end = Math.Min(fullSpan.Length, pos + l2WindowChars);
+                    if (end < fullSpan.Length)
+                    {
+                        int minEnd = Math.Max(pos + 64, end - overlapChars);
+                        int candidateEnd = end;
+                        while (candidateEnd > minEnd && !char.IsWhiteSpace(fullSpan[candidateEnd - 1]))
+                            candidateEnd--;
+                        if (candidateEnd > minEnd)
+                            end = candidateEnd;
+                    }
+
+                    ReadOnlySpan<char> slice = fullSpan.Slice(start, end - start);
+                    string? decodedWin = null;
+                    bool hadEncodedObf = false;
+                    if (slice.IndexOf('%') >= 0)
+                    {
+                        string rawStr = slice.ToString();
+                        string dec = DecodeUrlPercent(rawStr, out bool decodedWordChar);
+                        if (!string.Equals(dec, rawStr, StringComparison.Ordinal))
+                        {
+                            decodedWin = dec;
+                            if (decodedWordChar) hadEncodedObf = true;
+                        }
+                    }
+                    if ((decodedWin is not null ? decodedWin.AsSpan() : slice).Contains("\\u", StringComparison.Ordinal))
+                    {
+                        string baseStr = decodedWin ?? slice.ToString();
+                        string dec = DecodeJsonUnicode(baseStr);
+                        if (!string.Equals(dec, baseStr, StringComparison.Ordinal))
+                        {
+                            decodedWin = dec;
+                            hadEncodedObf = true;
+                        }
+                    }
+                    ReadOnlySpan<char> effectiveSlice = decodedWin is not null ? decodedWin.AsSpan() : slice;
+
+                    int normLen = NormalizeForScan(
+                        effectiveSlice,
+                        normBuf,
+                        out bool hasLeetCandidate,
+                        out bool hasElongation,
+                        out bool hasPunctSplit);
+                    var normSpan = normBuf.Slice(0, normLen);
+                    int winPrimary = ScanNormalizedSpan(normSpan, seenBits, carryLen: 0, seenSet: null);
+                    if (hadEncodedObf) obfHits += winPrimary;
+                    else primaryHits += winPrimary;
+
+                    if (hasLeetCandidate || hasElongation || hasPunctSplit)
+                    {
+                        obfHits += ScanObfuscatedVariants(normSpan, hasLeetCandidate, hasElongation, hasPunctSplit, seenBits, seenSet: null);
+                    }
+                    obfHits += ScanBidiSliceIfNeeded(effectiveSlice, seenBits, seenSet: null);
+                    pos = end;
+                }
             }
-            else if (text.IndexOf('&') >= 0 &&
-                     (text.IndexOf("202e", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                      text.IndexOf("8238", StringComparison.Ordinal) >= 0))
+            else
             {
-                char[]? rentedDec = null;
-                Span<char> decSpan = text.Length <= 1024
-                    ? stackalloc char[text.Length]
-                    : (rentedDec = ArrayPool<char>.Shared.Rent(text.Length)).AsSpan(0, text.Length);
-                try
+                string effectiveText = text;
+                bool hadEncodedObf = false;
+                if (effectiveText.IndexOf('%') >= 0)
                 {
-                    int decLen = DecodeHtmlEntitiesInPlace(text.AsSpan(), decSpan, preserveBidiControls: true);
-                    if (decLen > 0 && decSpan.Slice(0, decLen).IndexOf('\u202E') >= 0)
-                        obfHits += ScanBidiRloVariant(decSpan.Slice(0, decLen), seenBits, seenSet: null);
+                    string dec = DecodeUrlPercent(effectiveText, out bool decodedWordChar);
+                    if (!string.Equals(dec, effectiveText, StringComparison.Ordinal))
+                    {
+                        effectiveText = dec;
+                        if (decodedWordChar) hadEncodedObf = true;
+                    }
                 }
-                finally
+                if (effectiveText.Contains("\\u", StringComparison.Ordinal))
                 {
-                    if (rentedDec is not null) ArrayPool<char>.Shared.Return(rentedDec);
+                    string dec = DecodeJsonUnicode(effectiveText);
+                    if (!string.Equals(dec, effectiveText, StringComparison.Ordinal))
+                    {
+                        effectiveText = dec;
+                        hadEncodedObf = true;
+                    }
                 }
+                ReadOnlySpan<char> effectiveSpan = effectiveText.AsSpan();
+
+                int bufCap = ComputeNormBufferCapacity(effectiveSpan.Length);
+                Span<char> normBuf = bufCap <= 2048
+                    ? stackalloc char[bufCap]
+                    : (rentedNorm = ArrayPool<char>.Shared.Rent(bufCap)).AsSpan(0, bufCap);
+
+                int normLen = NormalizeForScan(
+                    effectiveSpan,
+                    normBuf,
+                    out bool hasLeetCandidate,
+                    out bool hasElongation,
+                    out bool hasPunctSplit);
+
+                var normSpan = normBuf.Slice(0, normLen);
+                int hitCount = ScanNormalizedSpan(normSpan, seenBits, carryLen: 0, seenSet: null);
+                if (hadEncodedObf) obfHits += hitCount;
+                else primaryHits += hitCount;
+
+                if (hasLeetCandidate || hasElongation || hasPunctSplit)
+                {
+                    obfHits += ScanObfuscatedVariants(normSpan, hasLeetCandidate, hasElongation, hasPunctSplit, seenBits, seenSet: null);
+                }
+
+                obfHits += ScanBidiSliceIfNeeded(effectiveSpan, seenBits, seenSet: null);
             }
 
             int total = primaryHits + obfHits;
@@ -438,6 +524,31 @@ internal sealed partial class TextScoringEngine
         }
     }
 
+    private int ScanBidiSliceIfNeeded(ReadOnlySpan<char> slice, Span<ulong> seenBits, HashSet<int>? seenSet)
+    {
+        if (slice.IndexOfAny(BidiTriggerChars) >= 0)
+            return ScanBidiRloVariant(slice, seenBits, seenSet);
+
+        if (ContainsBidiEntityHint(slice))
+        {
+            char[]? rentedDec = null;
+            Span<char> decSpan = slice.Length <= 1024
+                ? stackalloc char[slice.Length]
+                : (rentedDec = ArrayPool<char>.Shared.Rent(slice.Length)).AsSpan(0, slice.Length);
+            try
+            {
+                int decLen = DecodeHtmlEntitiesInPlace(slice, decSpan, preserveBidiControls: true);
+                if (decLen > 0 && decSpan.Slice(0, decLen).IndexOfAny(BidiTriggerChars) >= 0)
+                    return ScanBidiRloVariant(decSpan.Slice(0, decLen), seenBits, seenSet);
+            }
+            finally
+            {
+                if (rentedDec is not null) ArrayPool<char>.Shared.Return(rentedDec);
+            }
+        }
+        return 0;
+    }
+
     public int CountFlaggedWordsStreaming(string chunk, ref string carry, HashSet<int>? seenPatterns)
     {
         string nonNullCarry = carry ?? string.Empty;
@@ -480,10 +591,10 @@ internal sealed partial class TextScoringEngine
             }
             ReadOnlySpan<char> rawCombined = rawCarry.Length == 0 ? chunk : rawBuf;
 
-            bool chunkHasRlo = rawCombined.IndexOf('\u202E') >= 0;
+            bool chunkHasRlo = rawCombined.IndexOfAny(BidiTriggerChars) >= 0;
 
-            int bufCap = rawCombined.Length + Math.Max(32, rawCombined.Length >> 2);
-            Span<char> normBuf = bufCap <= 1024
+            int bufCap = ComputeNormBufferCapacity(rawCombined.Length);
+            Span<char> normBuf = bufCap <= 2048
                 ? stackalloc char[bufCap]
                 : (rentedNorm = ArrayPool<char>.Shared.Rent(bufCap)).AsSpan(0, bufCap);
 
@@ -645,8 +756,8 @@ internal sealed partial class TextScoringEngine
             int revLen = BuildBidiRloVisualOrder(rawSpan, revBuf);
             if (revLen == 0) return 0;
 
-            int normCap = revLen + Math.Max(32, revLen >> 2);
-            Span<char> normBuf = normCap <= 1024
+            int normCap = ComputeNormBufferCapacity(revLen);
+            Span<char> normBuf = normCap <= 2048
                 ? stackalloc char[normCap]
                 : (rentedNorm = ArrayPool<char>.Shared.Rent(normCap)).AsSpan(0, normCap);
 
@@ -680,8 +791,8 @@ internal sealed partial class TextScoringEngine
         int i = 0;
         while (i < src.Length && w < dst.Length)
         {
-            // Handle RLO (\u202E), RLI (\u2067), and RLE (\u202B) while preserving UTF-16 Surrogate pairs.
-            if (src[i] is '\u202E' or '\u2067' or '\u202B')
+            // Handle RLO (\u202E), RLI (\u2067), RLE (\u202B), and LRO (\u202D) while preserving UTF-16 Surrogate pairs.
+            if (src[i] is '\u202E' or '\u2067' or '\u202B' or '\u202D')
             {
                 i++; // skip BiDi override/isolate control char
                 int segStart = i;
@@ -1125,7 +1236,10 @@ internal sealed partial class TextScoringEngine
             {
                 char dc = decomposed[k];
                 if (!IsIgnorableOrDiacritic(dc))
-                    return FoldNonAsciiChar(dc);
+                {
+                    if (dc == c) return char.ToLowerInvariant(c);
+                    return dc < 128 ? AsciiLowerTable[dc] : FoldNonAsciiChar(dc);
+                }
             }
             return c;
         }
@@ -1177,6 +1291,7 @@ internal sealed partial class TextScoringEngine
                 if (CharUnicodeInfo.GetUnicodeCategory(dc) == UnicodeCategory.NonSpacingMark)
                     continue;
                 if (dc < 128) return AsciiLowerTable[dc];
+                if (dc == c) return char.ToLowerInvariant(c);
                 return FoldNonAsciiChar(dc);
             }
             return char.ToLowerInvariant(c);
@@ -1272,8 +1387,8 @@ internal sealed partial class TextScoringEngine
                 continue;
             }
 
-            // Up to 24 chars lookahead to handle leading-zero numeric entities (e.g. &#0000000112;)
-            int maxLook = Math.Min(n, i + 24);
+            // Wave 43 [A6]: up to 64 chars lookahead for leading-zero numeric entities
+            int maxLook = Math.Min(n, i + 64);
             int semi = -1;
             for (int j = i + 2; j < maxLook; j++)
             {
@@ -1287,7 +1402,7 @@ internal sealed partial class TextScoringEngine
                 if (TryDecodeEntityCodePoint(ent, out int codePoint, out bool omit))
                 {
                     anyDecoded = true;
-                    if (!omit || (preserveBidiControls && codePoint is 0x202E or 0x202C))
+                    if (!omit || (preserveBidiControls && codePoint is 0x202E or 0x202C or 0x2067 or 0x2069 or 0x202B or 0x202D))
                     {
                         if (codePoint <= 0xFFFF)
                         {
@@ -1559,6 +1674,8 @@ internal sealed partial class TextScoringEngine
             int w = 0;
             char prev = '\0';
             int runLen = 0;
+            int cachedDigitRunEnd = -1;
+            bool cachedDigitRunIsVersion = false;
 
             for (int i = 0; i < effectiveSrc.Length && w < dst.Length; i++)
             {
@@ -1602,21 +1719,31 @@ internal sealed partial class TextScoringEngine
                         bool isVersionSuffixDigit = false;
                         if (char.IsDigit(c))
                         {
-                            int rStart = i;
-                            while (rStart > 0 && char.IsDigit(effectiveSrc[rStart - 1])) rStart--;
-                            int rEnd = i;
-                            while (rEnd + 1 < effectiveSrc.Length && char.IsDigit(effectiveSrc[rEnd + 1])) rEnd++;
-                            bool letterBefore = rStart > 0 && IsLetterFast(effectiveSrc[rStart - 1]);
-                            bool endsAtWordBoundary = rEnd + 1 >= effectiveSrc.Length || !IsWordCharFast(effectiveSrc[rEnd + 1]);
-                            int runLenDigits = rEnd - rStart + 1;
-                            bool hasEarlierLeetInToken = false;
-                            for (int k = rStart - 1; k >= 0 && IsWordCharFast(effectiveSrc[k]); k--)
+                            if (i <= cachedDigitRunEnd)
                             {
-                                if (IsLeetChar(effectiveSrc[k])) { hasEarlierLeetInToken = true; break; }
+                                isVersionSuffixDigit = cachedDigitRunIsVersion;
                             }
-                            bool shortTagPrefix = !(rStart >= 3 && IsLetterFast(effectiveSrc[rStart - 2]) && IsLetterFast(effectiveSrc[rStart - 3]));
-                            isVersionSuffixDigit = !hasEarlierLeetInToken && endsAtWordBoundary && letterBefore &&
-                                (runLenDigits >= 2 || shortTagPrefix || c is '4' or '8' or '0');
+                            else
+                            {
+                                int rStart = i;
+                                while (rStart > 0 && char.IsDigit(effectiveSrc[rStart - 1])) rStart--;
+                                int rEnd = i;
+                                while (rEnd + 1 < effectiveSrc.Length && char.IsDigit(effectiveSrc[rEnd + 1])) rEnd++;
+                                bool letterBefore = rStart > 0 && IsLetterFast(effectiveSrc[rStart - 1]);
+                                bool endsAtWordBoundary = rEnd + 1 >= effectiveSrc.Length || !IsWordCharFast(effectiveSrc[rEnd + 1]);
+                                int runLenDigits = rEnd - rStart + 1;
+                                bool hasEarlierLeetInToken = false;
+                                int lookbackFloor = Math.Max(0, rStart - 64);
+                                for (int k = rStart - 1; k >= lookbackFloor && IsWordCharFast(effectiveSrc[k]); k--)
+                                {
+                                    if (IsLeetChar(effectiveSrc[k])) { hasEarlierLeetInToken = true; break; }
+                                }
+                                bool shortTagPrefix = !(rStart >= 3 && IsLetterFast(effectiveSrc[rStart - 2]) && IsLetterFast(effectiveSrc[rStart - 3]));
+                                cachedDigitRunEnd = rEnd;
+                                cachedDigitRunIsVersion = !hasEarlierLeetInToken && endsAtWordBoundary && letterBefore &&
+                                    (runLenDigits >= 2 || shortTagPrefix || c is '4' or '8' or '0');
+                                isVersionSuffixDigit = cachedDigitRunIsVersion;
+                            }
                         }
 
                         if (!isVersionSuffixDigit &&
@@ -1709,17 +1836,20 @@ internal sealed partial class TextScoringEngine
                 }
 
                 // Arabic Presentation Forms-A/B (U+FB50..FDFF, U+FE70..FEFC) — supports ligatures like ﻻ -> لا
+                // Wave 43 [A2]: cap per-char ligature expansion at 4 chars so U+FDFA (18 chars) cannot truncate buffer.
                 if ((raw is >= '\uFB50' and <= '\uFDFF') || (raw is >= '\uFE70' and <= '\uFEFC'))
                 {
                     string decomposed = raw.ToString().Normalize(NormalizationForm.FormKD);
-                    for (int k = 0; k < decomposed.Length && w < dst.Length; k++)
+                    int emitted = 0;
+                    for (int k = 0; k < decomposed.Length && emitted < 4 && w < dst.Length; k++)
                     {
                         char dc = decomposed[k];
                         if (IsIgnorableOrDiacritic(dc)) continue;
-                        char fc = dc < 128 ? lowerTable[dc] : FoldNonAsciiChar(dc);
+                        char fc = dc < 128 ? lowerTable[dc] : (dc == raw ? char.ToLowerInvariant(raw) : FoldNonAsciiChar(dc));
                         dst[w++] = fc;
                         prev = fc;
                         runLen = 1;
+                        emitted++;
                     }
                     continue;
                 }
@@ -1816,6 +1946,8 @@ internal sealed partial class TextScoringEngine
         int w = 0;
         char prev = '\0';
         int runLen = 0;
+        int cachedRunEnd = -1;
+        bool cachedTrailingVersion = false;
 
         for (int i = 0; i < src.Length && w < dst.Length; i++)
         {
@@ -1825,23 +1957,33 @@ internal sealed partial class TextScoringEngine
                 bool isTrailingVersionDigit = false;
                 if (char.IsDigit(c))
                 {
-                    int runStart = i;
-                    while (runStart > 0 && char.IsDigit(src[runStart - 1])) runStart--;
-                    int runEnd = i;
-                    while (runEnd + 1 < src.Length && char.IsDigit(src[runEnd + 1])) runEnd++;
-                    bool hasLetterBeforeRun = runStart > 0 && IsLetterFast(src[runStart - 1]);
-                    bool runAtTokenEnd = runEnd + 1 >= src.Length || !IsWordCharFast(src[runEnd + 1]);
-                    int digitRunLen = runEnd - runStart + 1;
-                    bool hasEarlierLeetInToken = false;
-                    for (int k = runStart - 1; k >= 0 && IsWordCharFast(src[k]); k--)
+                    if (i <= cachedRunEnd)
                     {
-                        if (IsLeetChar(src[k])) { hasEarlierLeetInToken = true; break; }
+                        isTrailingVersionDigit = cachedTrailingVersion;
                     }
-                    int alphaRun = 0;
-                    for (int k = runStart - 1; k >= 0 && IsLetterFast(src[k]); k--) alphaRun++;
-                    bool isShortVersionToken = alphaRun <= 2;
-                    isTrailingVersionDigit = !hasEarlierLeetInToken && runAtTokenEnd && hasLetterBeforeRun &&
-                        (digitRunLen >= 2 || isShortVersionToken);
+                    else
+                    {
+                        int runStart = i;
+                        while (runStart > 0 && char.IsDigit(src[runStart - 1])) runStart--;
+                        int runEnd = i;
+                        while (runEnd + 1 < src.Length && char.IsDigit(src[runEnd + 1])) runEnd++;
+                        bool hasLetterBeforeRun = runStart > 0 && IsLetterFast(src[runStart - 1]);
+                        bool runAtTokenEnd = runEnd + 1 >= src.Length || !IsWordCharFast(src[runEnd + 1]);
+                        int digitRunLen = runEnd - runStart + 1;
+                        bool hasEarlierLeetInToken = false;
+                        int lookbackFloor = Math.Max(0, runStart - 64);
+                        for (int k = runStart - 1; k >= lookbackFloor && IsWordCharFast(src[k]); k--)
+                        {
+                            if (IsLeetChar(src[k])) { hasEarlierLeetInToken = true; break; }
+                        }
+                        int alphaRun = 0;
+                        for (int k = runStart - 1; k >= lookbackFloor && IsLetterFast(src[k]); k--) alphaRun++;
+                        bool isShortVersionToken = alphaRun <= 2;
+                        cachedRunEnd = runEnd;
+                        cachedTrailingVersion = !hasEarlierLeetInToken && runAtTokenEnd && hasLetterBeforeRun &&
+                            (digitRunLen >= 2 || isShortVersionToken);
+                        isTrailingVersionDigit = cachedTrailingVersion;
+                    }
                 }
                 bool adjLetter = !isTrailingVersionDigit &&
                                  ((i > 0 && (IsLetterFast(src[i - 1]) || IsLeetChar(src[i - 1]))) ||
@@ -2078,26 +2220,107 @@ internal sealed partial class TextScoringEngine
     private static bool IsMixedSplitDelimiter(char c) => IsSplitDelim(c);
 
     internal static string DecodeUrlPercent(string input)
+        => DecodeUrlPercent(input, out _);
+
+    internal static string DecodeUrlPercent(string input, out bool decodedWordChar)
     {
+        decodedWordChar = false;
         if (string.IsNullOrEmpty(input) || input.IndexOf('%') < 0)
             return input;
-        var sb = new System.Text.StringBuilder(input.Length);
-        for (int i = 0; i < input.Length; i++)
+
+        string current = input;
+        Span<byte> utf8Seq = stackalloc byte[4];
+        Span<char> utf16Buf = stackalloc char[2];
+        for (int pass = 0; pass < 2; pass++)
         {
-            if (input[i] == '%' && i + 2 < input.Length &&
-                TryHexNibble(input[i + 1], out int hi) && TryHexNibble(input[i + 2], out int lo))
+            if (current.IndexOf('%') < 0)
+                break;
+
+            var sb = new System.Text.StringBuilder(current.Length);
+            bool changed = false;
+            int i = 0;
+            while (i < current.Length)
             {
-                int val = (hi << 4) | lo;
-                if (val >= 0x20 && val <= 0x7E)
+                if (current[i] == '%' && i + 2 < current.Length &&
+                    TryHexNibble(current[i + 1], out int hi) && TryHexNibble(current[i + 2], out int lo))
                 {
-                    sb.Append((char)val);
-                    i += 2;
-                    continue;
+                    int firstByte = (hi << 4) | lo;
+                    if (firstByte < 0x80)
+                    {
+                        if (firstByte >= 0x20 && firstByte <= 0x7E)
+                        {
+                            char ascii = (char)firstByte;
+                            sb.Append(ascii);
+                            if (char.IsLetterOrDigit(ascii) || ascii is '@' or '$' or '!' or '.' or '-' or '_' or '*')
+                                decodedWordChar = true;
+                            i += 3;
+                            changed = true;
+                            continue;
+                        }
+                        if (firstByte == 0 || firstByte < 0x20 || firstByte == 0x7F)
+                        {
+                            i += 3;
+                            changed = true;
+                            continue;
+                        }
+                    }
+                    else
+                    {
+                        int seqLen = firstByte switch
+                        {
+                            >= 0xC2 and <= 0xDF => 2,
+                            >= 0xE0 and <= 0xEF => 3,
+                            >= 0xF0 and <= 0xF4 => 4,
+                            _ => 0
+                        };
+
+                        if (seqLen > 0 && i + seqLen * 3 <= current.Length)
+                        {
+                            utf8Seq[0] = (byte)firstByte;
+                            bool validCont = true;
+                            for (int k = 1; k < seqLen; k++)
+                            {
+                                int off = i + k * 3;
+                                if (current[off] != '%' ||
+                                    !TryHexNibble(current[off + 1], out int chi) ||
+                                    !TryHexNibble(current[off + 2], out int clo))
+                                {
+                                    validCont = false;
+                                    break;
+                                }
+                                byte cb = (byte)((chi << 4) | clo);
+                                if ((cb & 0xC0) != 0x80)
+                                {
+                                    validCont = false;
+                                    break;
+                                }
+                                utf8Seq[k] = cb;
+                            }
+
+                            if (validCont &&
+                                System.Text.Rune.DecodeFromUtf8(utf8Seq.Slice(0, seqLen), out var rune, out int consumed) == System.Buffers.OperationStatus.Done &&
+                                consumed == seqLen)
+                            {
+                                int written = rune.EncodeToUtf16(utf16Buf);
+                                sb.Append(utf16Buf.Slice(0, written));
+                                if (System.Text.Rune.IsLetterOrDigit(rune) || rune.Value >= 0x80)
+                                    decodedWordChar = true;
+                                i += seqLen * 3;
+                                changed = true;
+                                continue;
+                            }
+                        }
+                    }
                 }
+                sb.Append(current[i]);
+                i++;
             }
-            sb.Append(input[i]);
+
+            if (!changed)
+                break;
+            current = sb.ToString();
         }
-        return sb.ToString();
+        return current;
     }
 
     internal static string DecodeJsonUnicode(string input)

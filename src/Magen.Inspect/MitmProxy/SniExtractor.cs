@@ -23,29 +23,37 @@ internal static class SniExtractor
     private const byte TlsHandshakeContentType = 0x16;
     public const ushort TlsExtensionEch = 0xFE0D;
 
-    /// <summary>Detects TLS 1.3 Encrypted Client Hello (ECH, extension 0xFE0D) for policy enforcement.</summary>
+    /// <summary>Detects TLS 1.3 Encrypted Client Hello (ECH, extension 0xFE0D) including across fragmented TLS records.</summary>
     public static bool HasEchExtension(ReadOnlySpan<byte> clientHello)
     {
-        if (clientHello.Length < 43 || clientHello[0] != TlsHandshakeContentType)
+        TryExtractSniStrict(clientHello, out _, out _, out bool hasEch);
+        if (hasEch)
+            return true;
+
+        // Fallback single-record extension scan for minimal/synthetic ClientHello buffers without populated record length headers.
+        if (clientHello.Length < 48 || clientHello[0] != TlsHandshakeContentType)
             return false;
         int pos = 43;
-        if (pos + 1 > clientHello.Length) return false;
-        pos += 1 + clientHello[pos]; // session id
+        if (pos >= clientHello.Length) return false;
+        int sessionIdLen = clientHello[pos++];
+        pos += sessionIdLen;
         if (pos + 2 > clientHello.Length) return false;
-        pos += 2 + BinaryPrimitives.ReadUInt16BigEndian(clientHello.Slice(pos, 2)); // cipher suites
-        if (pos + 1 > clientHello.Length) return false;
-        pos += 1 + clientHello[pos]; // compression methods
+        int cipherSuitesLen = BinaryPrimitives.ReadUInt16BigEndian(clientHello.Slice(pos, 2));
+        pos += 2 + cipherSuitesLen;
+        if (pos >= clientHello.Length) return false;
+        int compLen = clientHello[pos++];
+        pos += compLen;
         if (pos + 2 > clientHello.Length) return false;
-        int extTotalLen = BinaryPrimitives.ReadUInt16BigEndian(clientHello.Slice(pos, 2));
+        int extLen = BinaryPrimitives.ReadUInt16BigEndian(clientHello.Slice(pos, 2));
         pos += 2;
-        int extEnd = Math.Min(clientHello.Length, pos + extTotalLen);
+        int extEnd = Math.Min(clientHello.Length, pos + extLen);
         while (pos + 4 <= extEnd)
         {
             ushort extType = BinaryPrimitives.ReadUInt16BigEndian(clientHello.Slice(pos, 2));
-            ushort extLen = BinaryPrimitives.ReadUInt16BigEndian(clientHello.Slice(pos + 2, 2));
+            ushort len = BinaryPrimitives.ReadUInt16BigEndian(clientHello.Slice(pos + 2, 2));
             if (extType == TlsExtensionEch)
                 return true;
-            pos += 4 + extLen;
+            pos += 4 + len;
         }
         return false;
     }
@@ -175,13 +183,18 @@ internal static class SniExtractor
     /// </remarks>
     public static bool TryExtractSniStrict(
         ReadOnlySpan<byte> clientHello, out string? sni, out bool isMalformed)
-        => TryExtractSniStrictCore(clientHello, allowReassembly: true, out sni, out isMalformed);
+        => TryExtractSniStrictCore(clientHello, allowReassembly: true, out sni, out isMalformed, out _);
+
+    public static bool TryExtractSniStrict(
+        ReadOnlySpan<byte> clientHello, out string? sni, out bool isMalformed, out bool hasEch)
+        => TryExtractSniStrictCore(clientHello, allowReassembly: true, out sni, out isMalformed, out hasEch);
 
     private static bool TryExtractSniStrictCore(
-        ReadOnlySpan<byte> clientHello, bool allowReassembly, out string? sni, out bool isMalformed)
+        ReadOnlySpan<byte> clientHello, bool allowReassembly, out string? sni, out bool isMalformed, out bool hasEch)
     {
         sni = null;
         isMalformed = false;
+        hasEch = false;
 
         // Guard: minimum viable ClientHello frame (5B record + 4B handshake + 2B version + 32B random = 43B).
         if (clientHello.Length < 43)
@@ -211,26 +224,31 @@ internal static class SniExtractor
         }
 
         var recordEnd = Math.Min(clientHello.Length, TlsRecordHeaderLength + recordLength);
-        if (recordEnd < 43)
+
+        // Wave43 C1: Reassemble multi-record fragmented ClientHello BEFORE checking recordEnd < 43
+        // so small first TLS records (e.g., 1-byte or 10-byte initial fragments) are reassembled cleanly.
+        bool needsSmallFirstRecordReassembly = allowReassembly && recordEnd < 43 && clientHello.Length > TlsRecordHeaderLength + recordLength;
+        bool needsHandshakeReassembly = false;
+        int handshakeLen = 0;
+        if (!needsSmallFirstRecordReassembly)
         {
-            isMalformed = true;
-            return false;
+            if (recordEnd < 43)
+            {
+                isMalformed = true;
+                return false;
+            }
+            if (clientHello[5] != 0x01) // HandshakeType != ClientHello
+            {
+                isMalformed = true;
+                return false;
+            }
+            handshakeLen = (clientHello[6] << 16) | (clientHello[7] << 8) | clientHello[8];
+            needsHandshakeReassembly = allowReassembly && handshakeLen > recordLength - 4 && clientHello.Length > TlsRecordHeaderLength + recordLength;
         }
 
-        if (clientHello[5] != 0x01) // HandshakeType != ClientHello
+        if (needsSmallFirstRecordReassembly || needsHandshakeReassembly)
         {
-            isMalformed = true;
-            return false;
-        }
-
-        // Handshake message length (uint24 big-endian at bytes 6..8).
-        var handshakeLen = (clientHello[6] << 16) | (clientHello[7] << 8) | clientHello[8];
-
-        // BUG-12 + MITM-07 fix: reassemble fragmented ClientHello once with strict MaxPeekBytes cap
-        // and allowReassembly=false so malformed records can never trigger infinite recursion.
-        if (allowReassembly && handshakeLen > recordLength - 4 && clientHello.Length > TlsRecordHeaderLength + recordLength)
-        {
-            int maxWrite = Math.Min(MaxPeekBytes, 9 + handshakeLen);
+            int maxWrite = needsHandshakeReassembly ? Math.Min(MaxPeekBytes, 9 + handshakeLen) : MaxPeekBytes;
             byte[] rented = ArrayPool<byte>.Shared.Rent(maxWrite);
             try
             {
@@ -241,6 +259,11 @@ internal static class SniExtractor
                 while (srcOff + TlsRecordHeaderLength <= clientHello.Length && written < maxWrite)
                 {
                     if (clientHello[srcOff] != TlsHandshakeContentType) break;
+                    if (clientHello[srcOff + 1] != 0x03 || clientHello[srcOff + 2] > 0x04)
+                    {
+                        isMalformed = true;
+                        return false;
+                    }
                     int segLen = BinaryPrimitives.ReadUInt16BigEndian(clientHello.Slice(srcOff + 3, 2));
                     if (segLen <= 0 || segLen > MaxTlsRecordPayload)
                     {
@@ -256,7 +279,7 @@ internal static class SniExtractor
                 }
                 int combinedRecLen = Math.Min(MaxTlsRecordPayload, Math.Max(0, written - TlsRecordHeaderLength));
                 BinaryPrimitives.WriteUInt16BigEndian(rented.AsSpan(3, 2), (ushort)combinedRecLen);
-                return TryExtractSniStrictCore(rented.AsSpan(0, written), allowReassembly: false, out sni, out isMalformed);
+                return TryExtractSniStrictCore(rented.AsSpan(0, written), allowReassembly: false, out sni, out isMalformed, out hasEch);
             }
             finally
             {
@@ -264,7 +287,12 @@ internal static class SniExtractor
             }
         }
 
-        var handshakeEnd = Math.Min(recordEnd, 9 + handshakeLen);
+        if (9 + handshakeLen > recordEnd)
+        {
+            isMalformed = true;
+            return false;
+        }
+        var handshakeEnd = 9 + handshakeLen;
         if (handshakeEnd < 43)
         {
             isMalformed = true;
@@ -328,7 +356,11 @@ internal static class SniExtractor
                 return false;
             }
 
-            if (extType == 0x0000)
+            if (extType == TlsExtensionEch)
+            {
+                hasEch = true;
+            }
+            else if (extType == 0x0000)
             {
                 if (seenSniExtension)
                 {

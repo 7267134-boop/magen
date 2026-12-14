@@ -75,12 +75,16 @@ internal sealed class AdmissionControl
         if (pageProbability > allowT && pageProbability < blockT
             && IsClassEligible(elementType))
         {
-            if (Interlocked.Increment(ref _inFlight) <= effectiveMaxInFlight)
-                return AdmissionDecision.Escalate();
+            // Wave43 F7: Lock-free CAS loop so _inFlight NEVER transiently exceeds effectiveMaxInFlight.
+            while (true)
+            {
+                int current = Volatile.Read(ref _inFlight);
+                if (current >= effectiveMaxInFlight)
+                    return AdmissionDecision.SafeDefault(ReasonCode.SafeDefaultOverload, requestId);
 
-            Interlocked.Decrement(ref _inFlight);
-            // Saturation => safe-default BLOCK + HITL evidence (never silent allow)
-            return AdmissionDecision.SafeDefault(ReasonCode.SafeDefaultOverload, requestId);
+                if (Interlocked.CompareExchange(ref _inFlight, current + 1, current) == current)
+                    return AdmissionDecision.Escalate();
+            }
         }
 
         return AdmissionDecision.Terminal(); // deterministic evidence already decisive

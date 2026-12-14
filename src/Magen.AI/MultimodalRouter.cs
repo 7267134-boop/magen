@@ -72,19 +72,22 @@ internal sealed class IpcMultimodalAnalyzer : IAsyncMultimodalAnalyzer
     private readonly IAiInferenceChannel _channel;
     private readonly Func<bool> _isReady;
     private readonly IUnifiedPolicyProvider? _policyProvider;
+    private readonly bool _failClosedOnTimeout;
 
     public IpcMultimodalAnalyzer(
         Modality modality,
         IAiInferenceChannel channel,
         string analyzerId,
         Func<bool>? isReady = null,
-        IUnifiedPolicyProvider? policyProvider = null)
+        IUnifiedPolicyProvider? policyProvider = null,
+        bool failClosedOnTimeout = false)
     {
         Modality = modality;
         _channel = channel ?? throw new ArgumentNullException(nameof(channel));
         AnalyzerId = analyzerId;
         _isReady = isReady ?? (() => true);
         _policyProvider = policyProvider;
+        _failClosedOnTimeout = failClosedOnTimeout;
     }
 
     public Modality Modality { get; }
@@ -177,6 +180,15 @@ internal sealed class IpcMultimodalAnalyzer : IAsyncMultimodalAnalyzer
 
         if (verdict is null)
         {
+            if (_failClosedOnTimeout)
+            {
+                return new MultimodalEvidence(
+                    Modality,
+                    LikelihoodRatio: 100.0,
+                    IsDecisive: true,
+                    DecisiveAction: ActionDirective.BlockConnection,
+                    AnalyzerId: AnalyzerId + ":timeout-failclosed");
+            }
             return new MultimodalEvidence(
                 Modality,
                 LikelihoodRatio: 1.0,
@@ -213,6 +225,26 @@ internal sealed class IpcMultimodalAnalyzer : IAsyncMultimodalAnalyzer
 internal sealed class MultimodalRouter
 {
     private readonly ConcurrentDictionary<Modality, IMultimodalAnalyzer> _analyzers = new();
+    private readonly bool _failClosedOnUnavailable;
+
+    public MultimodalRouter(bool failClosedOnUnavailable = false)
+    {
+        _failClosedOnUnavailable = failClosedOnUnavailable;
+    }
+
+    private MultimodalEvidence BuildUnavailableEvidence(Modality modality, ReadOnlySpan<byte> payload, string suffix)
+    {
+        if (_failClosedOnUnavailable)
+        {
+            return new MultimodalEvidence(
+                modality,
+                LikelihoodRatio: 100.0,
+                IsDecisive: true,
+                DecisiveAction: ActionDirective.BlockConnection,
+                AnalyzerId: suffix);
+        }
+        return NeutralMultimodalAnalyzer.For(modality).Analyze(payload);
+    }
 
     /// <summary>Registers/replaces the analyzer for a modality (DI composition time).</summary>
     public MultimodalRouter Register(IMultimodalAnalyzer analyzer)
@@ -232,7 +264,7 @@ internal sealed class MultimodalRouter
     public MultimodalEvidence Analyze(Modality modality, ReadOnlySpan<byte> payload)
     {
         if (!_analyzers.TryGetValue(modality, out var analyzer) || !analyzer.IsReady)
-            return NeutralMultimodalAnalyzer.For(modality).Analyze(payload);
+            return BuildUnavailableEvidence(modality, payload, "unavailable:failclosed");
 
         try
         {
@@ -240,14 +272,15 @@ internal sealed class MultimodalRouter
         }
         catch (Exception)
         {
-            return new MultimodalEvidence(modality, 1.0, false, null,
-                analyzer.AnalyzerId + ":error");
+            return _failClosedOnUnavailable
+                ? new MultimodalEvidence(modality, 100.0, true, ActionDirective.BlockConnection, analyzer.AnalyzerId + ":error-failclosed")
+                : new MultimodalEvidence(modality, 1.0, false, null, analyzer.AnalyzerId + ":error");
         }
     }
 
     /// <summary>
-    /// Async dispatch with neutral fallback for non-blocking IPC routing, preserving the
-    /// analyzer's default <see cref="StageSignalContext"/> snapshot (AI-14).
+    /// Async dispatch with neutral or fail-closed fallback for non-blocking IPC routing, preserving the
+    /// analyzer's default <see cref="StageSignalContext"/> snapshot (AI-14 / Wave43 G6).
     /// </summary>
     public async Task<MultimodalEvidence> AnalyzeAsync(
         Modality modality,
@@ -255,7 +288,7 @@ internal sealed class MultimodalRouter
         CancellationToken ct)
     {
         if (!_analyzers.TryGetValue(modality, out var analyzer) || !analyzer.IsReady)
-            return NeutralMultimodalAnalyzer.For(modality).Analyze(payload.Span);
+            return BuildUnavailableEvidence(modality, payload.Span, "unavailable:failclosed");
 
         try
         {
@@ -267,14 +300,15 @@ internal sealed class MultimodalRouter
         catch (OperationCanceledException) { throw; }
         catch (Exception)
         {
-            return new MultimodalEvidence(modality, 1.0, false, null,
-                analyzer.AnalyzerId + ":error");
+            return _failClosedOnUnavailable
+                ? new MultimodalEvidence(modality, 100.0, true, ActionDirective.BlockConnection, analyzer.AnalyzerId + ":error-failclosed")
+                : new MultimodalEvidence(modality, 1.0, false, null, analyzer.AnalyzerId + ":error");
         }
     }
 
     /// <summary>
     /// Async dispatch carrying upstream <see cref="StageSignalContext"/> into L4 AI
-    /// for cross-stage prior propagation (1C-BUG-02).
+    /// for cross-stage prior propagation (1C-BUG-02 / Wave43 G6).
     /// </summary>
     public async Task<MultimodalEvidence> AnalyzeAsync(
         Modality modality,
@@ -283,7 +317,7 @@ internal sealed class MultimodalRouter
         CancellationToken ct)
     {
         if (!_analyzers.TryGetValue(modality, out var analyzer) || !analyzer.IsReady)
-            return NeutralMultimodalAnalyzer.For(modality).Analyze(payload.Span);
+            return BuildUnavailableEvidence(modality, payload.Span, "unavailable:failclosed");
 
         try
         {
@@ -295,8 +329,9 @@ internal sealed class MultimodalRouter
         catch (OperationCanceledException) { throw; }
         catch (Exception)
         {
-            return new MultimodalEvidence(modality, 1.0, false, null,
-                analyzer.AnalyzerId + ":error");
+            return _failClosedOnUnavailable
+                ? new MultimodalEvidence(modality, 100.0, true, ActionDirective.BlockConnection, analyzer.AnalyzerId + ":error-failclosed")
+                : new MultimodalEvidence(modality, 1.0, false, null, analyzer.AnalyzerId + ":error");
         }
     }
 }

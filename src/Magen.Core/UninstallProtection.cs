@@ -108,6 +108,7 @@ internal sealed class DpapiMachineSecretStore
     private readonly Func<byte[], DataProtectionScope, byte[]> _unprotect;
     private readonly Func<DateTimeOffset> _clock;
     private readonly object _lockoutGate = new();
+    private DateTimeOffset _lastSeenUtcWatermark = DateTimeOffset.MinValue;
 
     public bool ApplyAcl { get; }
 
@@ -209,13 +210,16 @@ internal sealed class DpapiMachineSecretStore
     /// <summary>Derive + protect + persist at installer boundary.</summary>
     public void SavePassword(string password)
     {
-        // BUG-15: Lock down directory BEFORE writing any secret files (eliminates ACL TOCTOU).
-        Directory.CreateDirectory(_dir);
-        if (ApplyAcl) LockDownDirectory(_dir);
-        var (hash, salt) = UninstallVerifier.SeedPassword(password, (d, s) => _protect(d, s));
-        WriteAtomic(Path.Combine(_dir, HashFileName), hash);
-        WriteAtomic(Path.Combine(_dir, SaltFileName), salt);
-        SaveLockoutState(new LockoutState(0, DateTimeOffset.MinValue));
+        lock (_lockoutGate)
+        {
+            // BUG-15: Lock down directory BEFORE writing any secret files (eliminates ACL TOCTOU).
+            Directory.CreateDirectory(_dir);
+            if (ApplyAcl) LockDownDirectory(_dir);
+            var (hash, salt) = UninstallVerifier.SeedPassword(password, (d, s) => _protect(d, s));
+            WriteAtomic(Path.Combine(_dir, HashFileName), hash);
+            WriteAtomic(Path.Combine(_dir, SaltFileName), salt);
+            SaveLockoutState(new LockoutState(0, DateTimeOffset.MinValue, _clock()));
+        }
     }
 
     /// <summary>
@@ -228,7 +232,8 @@ internal sealed class DpapiMachineSecretStore
     {
         var hashPath = Path.Combine(_dir, HashFileName);
         var saltPath = Path.Combine(_dir, SaltFileName);
-        if (File.Exists(hashPath) && File.Exists(saltPath))
+        // Wave43 G3: Fail closed if EITHER hash or salt file exists (partial deletion cannot bypass auth).
+        if (File.Exists(hashPath) || File.Exists(saltPath))
             return true;
 
         if (Directory.Exists(_dir))
@@ -295,29 +300,35 @@ internal sealed class DpapiMachineSecretStore
         if (string.IsNullOrWhiteSpace(newPassword) || newPassword.Length < MinPasswordLength)
             return (false, $"New password must be at least {MinPasswordLength} characters.");
 
-        if (!VerifyPassword(currentPassword))
-            return (false, "Current password is incorrect or account is temporarily locked out.");
-
-        if (!string.IsNullOrWhiteSpace(newRecoveryEmail))
+        lock (_lockoutGate)
         {
-            var normEmail = NormalizeEmail(newRecoveryEmail);
-            if (!normEmail.Contains('@') || !normEmail.Contains('.'))
-                return (false, "Invalid recovery email address.");
-            SaveRecoveryEmail(normEmail);
-        }
+            if (!VerifyPassword(currentPassword))
+                return (false, "Current password is incorrect or account is temporarily locked out.");
 
-        SavePassword(newPassword);
-        return (true, null);
+            if (!string.IsNullOrWhiteSpace(newRecoveryEmail))
+            {
+                var normEmail = NormalizeEmail(newRecoveryEmail);
+                if (!normEmail.Contains('@') || !normEmail.Contains('.'))
+                    return (false, "Invalid recovery email address.");
+                SaveRecoveryEmail(normEmail);
+            }
+
+            SavePassword(newPassword);
+            return (true, null);
+        }
     }
 
     /// <summary>Persists the user's recovery email encrypted at rest via DPAPI LocalMachine + SYSTEM ACL.</summary>
     public void SaveRecoveryEmail(string recoveryEmail)
     {
         var norm = NormalizeEmail(recoveryEmail);
-        Directory.CreateDirectory(_dir);
-        if (ApplyAcl) LockDownDirectory(_dir);
-        var protectedBytes = _protect(Encoding.UTF8.GetBytes(norm), DataProtectionScope.LocalMachine);
-        WriteAtomic(Path.Combine(_dir, RecoveryEmailFileName), protectedBytes);
+        lock (_lockoutGate)
+        {
+            Directory.CreateDirectory(_dir);
+            if (ApplyAcl) LockDownDirectory(_dir);
+            var protectedBytes = _protect(Encoding.UTF8.GetBytes(norm), DataProtectionScope.LocalMachine);
+            WriteAtomic(Path.Combine(_dir, RecoveryEmailFileName), protectedBytes);
+        }
     }
 
     /// <summary>Returns the SHA-256 hex digest of the stored recovery email, or null if not configured.</summary>
@@ -370,12 +381,15 @@ internal sealed class DpapiMachineSecretStore
         }
         var key = sb.ToString();
 
-        Directory.CreateDirectory(_dir);
-        if (ApplyAcl) LockDownDirectory(_dir);
-        var (hash, salt) = UninstallVerifier.SeedPassword(key, (d, s) => _protect(d, s));
-        WriteAtomic(Path.Combine(_dir, RecoveryKeyHashFileName), hash);
-        WriteAtomic(Path.Combine(_dir, RecoveryKeySaltFileName), salt);
-        return key;
+        lock (_lockoutGate)
+        {
+            Directory.CreateDirectory(_dir);
+            if (ApplyAcl) LockDownDirectory(_dir);
+            var (hash, salt) = UninstallVerifier.SeedPassword(key, (d, s) => _protect(d, s));
+            WriteAtomic(Path.Combine(_dir, RecoveryKeyHashFileName), hash);
+            WriteAtomic(Path.Combine(_dir, RecoveryKeySaltFileName), salt);
+            return key;
+        }
     }
 
     /// <summary>
@@ -625,20 +639,40 @@ internal sealed class DpapiMachineSecretStore
     private LockoutState LoadLockoutState()
     {
         var path = Path.Combine(_dir, LockoutFileName);
-        if (!File.Exists(path)) return new LockoutState(0, DateTimeOffset.MinValue);
+        var now = _clock();
+        if (!File.Exists(path)) return new LockoutState(0, DateTimeOffset.MinValue, now);
 
         try
         {
             var raw = _unprotect(File.ReadAllBytes(path), DataProtectionScope.LocalMachine);
-            return JsonSerializer.Deserialize<LockoutState>(raw)
-                   ?? new LockoutState(0, DateTimeOffset.MinValue);
+            var loaded = JsonSerializer.Deserialize<LockoutState>(raw);
+            if (loaded is null)
+                return new LockoutState(0, DateTimeOffset.MinValue, now);
+
+            if (loaded.LastSeenUtc > _lastSeenUtcWatermark)
+                _lastSeenUtcWatermark = loaded.LastSeenUtc;
+
+            // Wave43 G3: Monotonic clock-rollback guard — if system clock was rolled back behind LastSeenUtc,
+            // enforce fail-closed cooldown rather than letting lockout expire early.
+            if (loaded.LastSeenUtc > now + TimeSpan.FromSeconds(5))
+            {
+                MagenTelemetry.Tamper("uninstall-lockout-clock-rollback");
+                var penaltyUntil = now.AddSeconds(BaseBackoffSeconds);
+                var effectiveUntil = loaded.LockoutUntilUtc > penaltyUntil ? loaded.LockoutUntilUtc : penaltyUntil;
+                return new LockoutState(Math.Max(loaded.FailedAttempts, FreeAttemptsBeforeBackoff), effectiveUntil, loaded.LastSeenUtc);
+            }
+
+            return loaded;
         }
         catch (Exception ex) when (ex is IOException or CryptographicException
                                        or JsonException or UnauthorizedAccessException)
         {
-            // Tampered or unreadable lockout state: fail safe with temporary cooldown.
+            // Wave43 G3: Tampered or unreadable lockout state — persist a finite fail-safe cooldown so
+            // brute-force is blocked immediately AND legitimate recovery is not permanently bricked.
             MagenTelemetry.Tamper("uninstall-lockout-state-corrupted");
-            return new LockoutState(FreeAttemptsBeforeBackoff, _clock().AddSeconds(BaseBackoffSeconds));
+            var repaired = new LockoutState(FreeAttemptsBeforeBackoff, now.AddSeconds(BaseBackoffSeconds), now);
+            SaveLockoutState(repaired);
+            return repaired;
         }
     }
 
@@ -646,9 +680,15 @@ internal sealed class DpapiMachineSecretStore
     {
         try
         {
+            var now = _clock();
+            var monotonicFloor = _lastSeenUtcWatermark > now ? _lastSeenUtcWatermark : now;
+            var stamped = state.LastSeenUtc >= monotonicFloor
+                ? state
+                : state with { LastSeenUtc = monotonicFloor };
+            _lastSeenUtcWatermark = stamped.LastSeenUtc;
             Directory.CreateDirectory(_dir);
             if (ApplyAcl) LockDownDirectory(_dir);
-            var raw = JsonSerializer.SerializeToUtf8Bytes(state);
+            var raw = JsonSerializer.SerializeToUtf8Bytes(stamped);
             var protectedBytes = _protect(raw, DataProtectionScope.LocalMachine);
             WriteAtomic(Path.Combine(_dir, LockoutFileName), protectedBytes);
         }
@@ -668,7 +708,7 @@ internal sealed class DpapiMachineSecretStore
             if (File.Exists(path))
                 File.Replace(tmp, path, destinationBackupFileName: null);
             else
-                File.Move(tmp, path);
+                File.Move(tmp, path, overwrite: true);
         }
         catch
         {
@@ -729,7 +769,7 @@ internal sealed class DpapiMachineSecretStore
         }
     }
 
-    internal sealed record LockoutState(int FailedAttempts, DateTimeOffset LockoutUntilUtc);
+    internal sealed record LockoutState(int FailedAttempts, DateTimeOffset LockoutUntilUtc, DateTimeOffset LastSeenUtc = default);
 }
 
 /// <summary>
@@ -815,7 +855,8 @@ internal sealed class OfflineChallengeResponseVerifier
 
     internal static void EvictOldestIfAtCapacity(ConcurrentDictionary<string, DateTimeOffset> map, int maxEntries)
     {
-        while (map.Count >= maxEntries)
+        int guard = Math.Max(16, maxEntries * 4);
+        while (map.Count >= maxEntries && guard-- > 0)
         {
             string? oldestKey = null;
             DateTimeOffset oldestExp = DateTimeOffset.MaxValue;
@@ -827,8 +868,11 @@ internal sealed class OfflineChallengeResponseVerifier
                     oldestKey = kv.Key;
                 }
             }
-            if (oldestKey is null || !map.TryRemove(oldestKey, out _))
+            if (oldestKey is null)
                 break;
+            // Wave43 F3: Continue on concurrent removal instead of breaking above capacity.
+            if (!map.TryRemove(oldestKey, out _))
+                continue;
         }
     }
 }
@@ -852,9 +896,24 @@ internal sealed class RsaRecoveryChallengeVerifier
     private static readonly int MaxPendingChallenges = 32;
     private static readonly int MinRsaKeyBits = 2048;
 
+    private sealed class ChallengeRecord
+    {
+        public readonly object Gate = new();
+        public readonly DateTimeOffset ExpiresAt;
+        public readonly string EmailHashHex;
+        public int FailedAttempts;
+        public bool Consumed;
+
+        public ChallengeRecord(DateTimeOffset expiresAt, string emailHashHex)
+        {
+            ExpiresAt = expiresAt;
+            EmailHashHex = emailHashHex;
+        }
+    }
+
     private readonly RSAParameters? _validatedKeyParams;
     private readonly Func<DateTimeOffset> _clock;
-    private readonly ConcurrentDictionary<string, DateTimeOffset> _pendingChallenges = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, ChallengeRecord> _challenges = new(StringComparer.Ordinal);
 
     public RsaRecoveryChallengeVerifier(
         string? publicKeyPem = null,
@@ -876,8 +935,6 @@ internal sealed class RsaRecoveryChallengeVerifier
     /// </summary>
     public const string ProtocolPrefixV2 = "MAGEN-R2.";
     public const int MaxAttemptsPerChallenge = 5;
-    private readonly ConcurrentDictionary<string, int> _challengeAttempts = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, string> _challengeEmailHashes = new(StringComparer.Ordinal);
 
     /// <summary>
     /// Issues a MAGEN-R2 challenge where the registered trustee email is RSA-OAEP-SHA256 encrypted
@@ -894,7 +951,7 @@ internal sealed class RsaRecoveryChallengeVerifier
         var cleanDevice = string.IsNullOrWhiteSpace(deviceId) ? "local-device" : deviceId.Trim();
 
         PruneExpired();
-        OfflineChallengeResponseVerifier.EvictOldestIfAtCapacity(_pendingChallenges, MaxPendingChallenges);
+        EvictOldestChallengeIfAtCapacity();
         var nonce = Base64UrlEncode(RandomNumberGenerator.GetBytes(16));
         var expiresAt = _clock().Add(ttl ?? DefaultChallengeTtl);
         var inner = $"MAGEN-R2|{nonce}|{cleanDevice}|{normEmail}|{expiresAt.ToUnixTimeSeconds()}";
@@ -903,9 +960,7 @@ internal sealed class RsaRecoveryChallengeVerifier
         rsa.ImportParameters(_validatedKeyParams.Value);
         var sealedBytes = rsa.Encrypt(Encoding.UTF8.GetBytes(inner), RSAEncryptionPadding.OaepSHA256);
         var challengeCode = ProtocolPrefixV2 + Base64UrlEncode(sealedBytes);
-        _pendingChallenges[challengeCode] = expiresAt;
-        _challengeAttempts[challengeCode] = 0;
-        _challengeEmailHashes[challengeCode] = DpapiMachineSecretStore.HashEmailHex(normEmail);
+        _challenges[challengeCode] = new ChallengeRecord(expiresAt, DpapiMachineSecretStore.HashEmailHex(normEmail));
         return challengeCode;
     }
 
@@ -915,24 +970,21 @@ internal sealed class RsaRecoveryChallengeVerifier
             throw new ArgumentException("Recovery email hash must be at least 16 hex characters.", nameof(recoveryEmailHashHex));
 
         PruneExpired();
-        OfflineChallengeResponseVerifier.EvictOldestIfAtCapacity(_pendingChallenges, MaxPendingChallenges);
+        EvictOldestChallengeIfAtCapacity();
         var nonce = Base64UrlEncode(RandomNumberGenerator.GetBytes(16));
         var emailHash16 = recoveryEmailHashHex[..16].ToLowerInvariant();
         var expiresAt = _clock().Add(ttl ?? DefaultChallengeTtl);
         var payload = $"MAGEN-R1|{nonce}|{emailHash16}|{expiresAt.ToUnixTimeSeconds()}";
         var challengeCode = ProtocolPrefix + Base64UrlEncode(Encoding.UTF8.GetBytes(payload));
-        _pendingChallenges[challengeCode] = expiresAt;
-        _challengeAttempts[challengeCode] = 0;
-        _challengeEmailHashes[challengeCode] = recoveryEmailHashHex.ToLowerInvariant();
+        _challenges[challengeCode] = new ChallengeRecord(expiresAt, recoveryEmailHashHex.ToLowerInvariant());
         return challengeCode;
     }
 
     /// <summary>
     /// Verifies an RSA-SHA256 signature (Base64 or Base64Url) over the exact challengeCode string
     /// (supports MAGEN-R2 and legacy MAGEN-R1).
-    /// What/How/Why (QA-07 [R07-P0-04]): Uses TryGetValue + bounded attempt counter (MaxAttemptsPerChallenge = 5)
-    /// and removes the challenge via TryRemove ONLY after cryptographic verification succeeds, expires,
-    /// or reaches 5 failed attempts — preventing a single paste typo from destroying a valid 15-minute challenge.
+    /// Wave43 F3: Single atomic ChallengeRecord per challenge with per-record lock (eliminates cross-map
+    /// orphans and concurrent attempt-counter TOCTOU while preserving exact 5-attempt budget &amp; single-winner guarantee).
     /// </summary>
     public bool VerifySignedResetToken(
         string challengeCode,
@@ -943,104 +995,124 @@ internal sealed class RsaRecoveryChallengeVerifier
             return false;
 
         var cleanChallenge = challengeCode.Trim();
-        if (!_pendingChallenges.TryGetValue(cleanChallenge, out var expiresAt))
+        if (!_challenges.TryGetValue(cleanChallenge, out var rec))
             return false;
 
-        if (_clock() > expiresAt)
+        lock (rec.Gate)
         {
-            RemoveChallengeState(cleanChallenge);
-            return false;
-        }
+            if (rec.Consumed)
+                return false;
 
-        if (_challengeAttempts.TryGetValue(cleanChallenge, out var priorFailures) && priorFailures >= MaxAttemptsPerChallenge)
-        {
-            RemoveChallengeState(cleanChallenge);
-            return false;
-        }
-
-        try
-        {
-            if (!string.IsNullOrWhiteSpace(expectedEmailHashHex))
+            if (_clock() > rec.ExpiresAt)
             {
-                if (expectedEmailHashHex.Length < 16)
-                {
-                    RecordFailedAttempt(cleanChallenge);
-                    return false;
-                }
+                rec.Consumed = true;
+                _challenges.TryRemove(new KeyValuePair<string, ChallengeRecord>(cleanChallenge, rec));
+                return false;
+            }
 
-                if (cleanChallenge.StartsWith(ProtocolPrefixV2, StringComparison.Ordinal))
+            if (rec.FailedAttempts >= MaxAttemptsPerChallenge)
+            {
+                rec.Consumed = true;
+                _challenges.TryRemove(new KeyValuePair<string, ChallengeRecord>(cleanChallenge, rec));
+                return false;
+            }
+
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(expectedEmailHashHex))
                 {
-                    if (!_challengeEmailHashes.TryGetValue(cleanChallenge, out var boundHash) ||
-                        !string.Equals(boundHash[..16], expectedEmailHashHex[..16], StringComparison.OrdinalIgnoreCase))
+                    if (expectedEmailHashHex.Length < 16)
                     {
-                        RecordFailedAttempt(cleanChallenge);
+                        RecordFailedAttemptLocked(cleanChallenge, rec);
+                        return false;
+                    }
+
+                    if (cleanChallenge.StartsWith(ProtocolPrefixV2, StringComparison.Ordinal))
+                    {
+                        if (rec.EmailHashHex.Length < 16 ||
+                            !string.Equals(rec.EmailHashHex[..16], expectedEmailHashHex[..16], StringComparison.OrdinalIgnoreCase))
+                        {
+                            RecordFailedAttemptLocked(cleanChallenge, rec);
+                            return false;
+                        }
+                    }
+                    else if (cleanChallenge.StartsWith(ProtocolPrefix, StringComparison.Ordinal))
+                    {
+                        var decodedPayload = Encoding.UTF8.GetString(Base64UrlDecode(cleanChallenge[ProtocolPrefix.Length..]));
+                        var parts = decodedPayload.Split('|');
+                        if (parts.Length != 4 || parts[0] != "MAGEN-R1" ||
+                            !string.Equals(parts[2], expectedEmailHashHex[..16], StringComparison.OrdinalIgnoreCase))
+                        {
+                            RecordFailedAttemptLocked(cleanChallenge, rec);
+                            return false;
+                        }
+                    }
+                    else
+                    {
+                        RecordFailedAttemptLocked(cleanChallenge, rec);
                         return false;
                     }
                 }
-                else if (cleanChallenge.StartsWith(ProtocolPrefix, StringComparison.Ordinal))
+
+                var sigBytes = Base64UrlDecode(signatureBase64OrUrl.Trim());
+                using var rsa = RSA.Create();
+                rsa.ImportParameters(_validatedKeyParams.Value);
+                var verified = rsa.VerifyData(
+                    Encoding.UTF8.GetBytes(cleanChallenge),
+                    sigBytes,
+                    HashAlgorithmName.SHA256,
+                    RSASignaturePadding.Pkcs1);
+
+                if (verified)
                 {
-                    var decodedPayload = Encoding.UTF8.GetString(Base64UrlDecode(cleanChallenge[ProtocolPrefix.Length..]));
-                    var parts = decodedPayload.Split('|');
-                    if (parts.Length != 4 || parts[0] != "MAGEN-R1" ||
-                        !string.Equals(parts[2], expectedEmailHashHex[..16], StringComparison.OrdinalIgnoreCase))
-                    {
-                        RecordFailedAttempt(cleanChallenge);
-                        return false;
-                    }
+                    rec.Consumed = true;
+                    _challenges.TryRemove(new KeyValuePair<string, ChallengeRecord>(cleanChallenge, rec));
+                    return true;
                 }
-                else
-                {
-                    RecordFailedAttempt(cleanChallenge);
-                    return false;
-                }
+
+                RecordFailedAttemptLocked(cleanChallenge, rec);
+                return false;
             }
-
-            var sigBytes = Base64UrlDecode(signatureBase64OrUrl.Trim());
-            using var rsa = RSA.Create();
-            rsa.ImportParameters(_validatedKeyParams.Value);
-            var verified = rsa.VerifyData(
-                Encoding.UTF8.GetBytes(cleanChallenge),
-                sigBytes,
-                HashAlgorithmName.SHA256,
-                RSASignaturePadding.Pkcs1);
-
-            if (verified)
+            catch (Exception)
             {
-                // Atomic single-use consumption ONLY after cryptographic verification succeeds.
-                var consumed = _pendingChallenges.TryRemove(cleanChallenge, out _);
-                if (consumed)
-                {
-                    _challengeAttempts.TryRemove(cleanChallenge, out _);
-                    _challengeEmailHashes.TryRemove(cleanChallenge, out _);
-                }
-                return consumed;
+                RecordFailedAttemptLocked(cleanChallenge, rec);
+                return false;
             }
-
-            RecordFailedAttempt(cleanChallenge);
-            return false;
         }
-        catch (Exception)
+    }
+
+    private void RecordFailedAttemptLocked(string cleanChallenge, ChallengeRecord rec)
+    {
+        rec.FailedAttempts++;
+        if (rec.FailedAttempts >= MaxAttemptsPerChallenge)
         {
-            RecordFailedAttempt(cleanChallenge);
-            return false;
+            rec.Consumed = true;
+            _challenges.TryRemove(new KeyValuePair<string, ChallengeRecord>(cleanChallenge, rec));
         }
     }
 
-    private void RecordFailedAttempt(string cleanChallenge)
+    private void EvictOldestChallengeIfAtCapacity()
     {
-        if (!_pendingChallenges.ContainsKey(cleanChallenge))
-            return;
-
-        var failures = _challengeAttempts.AddOrUpdate(cleanChallenge, 1, (_, prev) => prev + 1);
-        if (failures >= MaxAttemptsPerChallenge || !_pendingChallenges.ContainsKey(cleanChallenge))
-            RemoveChallengeState(cleanChallenge);
-    }
-
-    private void RemoveChallengeState(string cleanChallenge)
-    {
-        _pendingChallenges.TryRemove(cleanChallenge, out _);
-        _challengeAttempts.TryRemove(cleanChallenge, out _);
-        _challengeEmailHashes.TryRemove(cleanChallenge, out _);
+        int guard = Math.Max(16, MaxPendingChallenges * 4);
+        while (_challenges.Count >= MaxPendingChallenges && guard-- > 0)
+        {
+            string? oldestKey = null;
+            ChallengeRecord? oldestRec = null;
+            DateTimeOffset oldestExp = DateTimeOffset.MaxValue;
+            foreach (var kv in _challenges)
+            {
+                if (kv.Value.ExpiresAt < oldestExp)
+                {
+                    oldestExp = kv.Value.ExpiresAt;
+                    oldestKey = kv.Key;
+                    oldestRec = kv.Value;
+                }
+            }
+            if (oldestKey is null || oldestRec is null)
+                break;
+            if (!_challenges.TryRemove(new KeyValuePair<string, ChallengeRecord>(oldestKey, oldestRec)))
+                continue;
+        }
     }
 
     private static RSAParameters? TryParseAndValidateRsaPublicKey(string? pem)
@@ -1080,10 +1152,10 @@ internal sealed class RsaRecoveryChallengeVerifier
     private void PruneExpired()
     {
         var now = _clock();
-        foreach (var kv in _pendingChallenges)
+        foreach (var kv in _challenges)
         {
-            if (kv.Value <= now)
-                _pendingChallenges.TryRemove(kv.Key, out _);
+            if (kv.Value.ExpiresAt <= now)
+                _challenges.TryRemove(new KeyValuePair<string, ChallengeRecord>(kv.Key, kv.Value));
         }
     }
 

@@ -949,8 +949,8 @@ internal sealed class VideoStreamExtractor
 
                 case BoxData:
                     // Embedded cover/thumbnail atom inside covr/data (8 bytes type+locale header).
-                    // Cap cover art to at most 1 frame and never let covr stuffing exhaust MaxFramesPerStream for mdat keyframes.
-                    if (payloadLength > 12 && state.CoverFramesExtracted < 1)
+                    // Cap cover art to at most 1 frame ONLY inside an actual covr box, and never let covr stuffing exhaust MaxFramesPerStream.
+                    if (state.InsideCovr && payloadLength > 12 && state.CoverFramesExtracted < 1)
                     {
                         int beforeCount = frames.Count;
                         ExtractRgb64FrameFromPayload(
@@ -1607,8 +1607,19 @@ internal sealed class VideoStreamExtractor
         List<PooledVideoFrame> frames,
         bool isCoverArt = false)
     {
-        int effectiveCap = isCoverArt ? _options.MaxFramesPerStream + 1 : _options.MaxFramesPerStream + 1;
-        if (rawPayload.IsEmpty || (!isCoverArt && frames.Count >= effectiveCap))
+        bool hasCoverArt = false;
+        for (int f = 0; f < frames.Count; f++)
+        {
+            if (frames[f].Descriptor.SourceTag.Contains("covr", StringComparison.OrdinalIgnoreCase))
+            {
+                hasCoverArt = true;
+                break;
+            }
+        }
+        int effectiveCap = (isCoverArt != hasCoverArt)
+            ? _options.MaxFramesPerStream + 1
+            : _options.MaxFramesPerStream;
+        if (rawPayload.IsEmpty || frames.Count >= effectiveCap)
         {
             return;
         }
@@ -2329,8 +2340,8 @@ internal sealed class VideoResourceSessionCache
                 return VideoVerdictState.Unknown;
             }
 
-            // Refresh LRU access timestamp on cache hit
-            _entries[canonicalUrl] = entry with { LastAccessUtcTicks = nowTicks };
+            // Refresh LRU access timestamp atomically via TryUpdate so a concurrent Record(Blocked) is never overwritten.
+            _entries.TryUpdate(canonicalUrl, entry with { LastAccessUtcTicks = nowTicks }, entry);
             codecExtradata = entry.CodecExtradata;
             return entry.State;
         }
@@ -2345,7 +2356,16 @@ internal sealed class VideoResourceSessionCache
         {
             EvictExpiredAndLru(nowTicks);
         }
-        _entries[canonicalUrl] = new SessionEntry(state, codecExtradata, nowTicks, nowTicks);
+        var incoming = new SessionEntry(state, codecExtradata, nowTicks, nowTicks);
+        _entries.AddOrUpdate(
+            canonicalUrl,
+            incoming,
+            (_, existing) =>
+                existing.State == VideoVerdictState.Blocked &&
+                state != VideoVerdictState.Blocked &&
+                (nowTicks - existing.UpdatedUtcTicks) <= _ttlTicks
+                    ? existing with { LastAccessUtcTicks = nowTicks, CodecExtradata = existing.CodecExtradata ?? codecExtradata }
+                    : incoming);
     }
 
     private void EvictExpiredAndLru(long nowTicks)

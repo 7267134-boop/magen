@@ -61,9 +61,14 @@ internal sealed class LoopbackConfigApi : BackgroundService
     private readonly TamperEvidentAuditChain _auditChain;
     private readonly ConcurrentDictionary<string, DateTimeOffset> _unlockSessions = new(StringComparer.Ordinal);
     private static readonly TimeSpan UnlockSessionTtl = TimeSpan.FromMinutes(5);
+    private static readonly int MaxUnlockSessions = 64;
+    private readonly ConcurrentDictionary<int, Task> _activeHandlers = new();
+    private int _nextHandlerId;
+    private int _disposed;
     private readonly string? _uiDirectoryOverride;
     private readonly string? _calibrationFileOverride;
     private TcpListener? _listener;
+    private CancellationTokenSource? _shutdownCts;
 
     internal string SessionToken { get; }
     internal TamperEvidentAuditChain AuditChain => _auditChain;
@@ -210,49 +215,88 @@ internal sealed class LoopbackConfigApi : BackgroundService
         HydratePersistedConfig();
         PersistSessionToken();
 
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        _shutdownCts = linkedCts;
+        var loopCt = linkedCts.Token;
+
         _listener = new TcpListener(IPAddress.Loopback, _opts.Port);
         _listener.Start();
         _logger.LogInformation(
             "Authenticated Loopback API listening on http://127.0.0.1:{Port}/api/config, /api/audit/recent, and /api/auth/*",
             _opts.Port);
 
-        while (!ct.IsCancellationRequested)
+        while (!loopCt.IsCancellationRequested)
         {
             TcpClient client;
-            try { client = await _listener.AcceptTcpClientAsync(ct).ConfigureAwait(false); }
+            try { client = await _listener.AcceptTcpClientAsync(loopCt).ConfigureAwait(false); }
             catch (OperationCanceledException) { break; }
+            catch (ObjectDisposedException) { break; }
             catch (SocketException ex)
             {
                 // CORE-18: Transient accept socket faults must not permanently kill the loopback API.
                 _logger.LogWarning(ex, "Loopback API accept fault; retrying.");
-                try { await Task.Delay(50, ct).ConfigureAwait(false); }
+                try { await Task.Delay(50, loopCt).ConfigureAwait(false); }
                 catch (OperationCanceledException) { break; }
                 continue;
             }
 
             // BUG-19: Bound concurrent connections via SemaphoreSlim(16) to prevent ThreadPool exhaustion.
-            if (!_connGate.Wait(0))
+            bool gateAcquired = false;
+            try
+            {
+                gateAcquired = Volatile.Read(ref _disposed) == 0 && _connGate.Wait(0);
+            }
+            catch (ObjectDisposedException)
+            {
+                client.Dispose();
+                break;
+            }
+            if (!gateAcquired)
             {
                 client.Dispose();
                 continue;
             }
+            int handlerId = Interlocked.Increment(ref _nextHandlerId);
+            var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _activeHandlers[handlerId] = tcs.Task;
             _ = Task.Run(async () =>
             {
-                try { await HandleAsync(client, ct).ConfigureAwait(false); }
-                finally { _connGate.Release(); }
+                try { await HandleAsync(client, loopCt).ConfigureAwait(false); }
+                finally
+                {
+                    _activeHandlers.TryRemove(handlerId, out _);
+                    tcs.TrySetResult();
+                    try { _connGate.Release(); }
+                    catch (ObjectDisposedException) { }
+                }
             }, CancellationToken.None);
         }
     }
 
     public override async Task StopAsync(CancellationToken ct)
     {
-        _listener?.Stop();
+        try { _shutdownCts?.Cancel(); } catch (ObjectDisposedException) { }
+        try { _listener?.Stop(); } catch (ObjectDisposedException) { }
         TryDeleteSessionToken();
         await base.StopAsync(ct).ConfigureAwait(false);
+        var pending = _activeHandlers.Values.ToArray();
+        if (pending.Length > 0)
+        {
+            try
+            {
+                await Task.WhenAny(Task.WhenAll(pending), Task.Delay(TimeSpan.FromSeconds(2), ct))
+                    .ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) { }
+        }
     }
 
     public override void Dispose()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
+        try { _shutdownCts?.Cancel(); } catch (ObjectDisposedException) { }
+        try { _listener?.Stop(); } catch (ObjectDisposedException) { }
         _connGate.Dispose();
         base.Dispose();
     }
@@ -368,6 +412,14 @@ internal sealed class LoopbackConfigApi : BackgroundService
                 return;
             }
 
+            // Wave43 F2: Reject cross-site browser requests pre-auth via Sec-Fetch-Site.
+            if (string.Equals(req.SecFetchSite, "cross-site", StringComparison.OrdinalIgnoreCase))
+            {
+                await WriteResponseAsync(stream, 403, """{"error":"forbidden cross-site request"}""",
+                    corsOrigin: null, isPreflight: false, cts.Token).ConfigureAwait(false);
+                return;
+            }
+
             var allowedCorsOrigin = isNullOrigin ? "null" : (isLoopbackOrigin ? expectedOrigin : null);
 
             // 2b) Static UI assets served directly from http://127.0.0.1:{port}/ with strict CSP + CSRF meta injection [R07-P0-03].
@@ -422,9 +474,24 @@ internal sealed class LoopbackConfigApi : BackgroundService
 
                     case "PUT":
                     {
-                        if (_secretStore is not null && _secretStore.HasPassword() &&
-                            RequiresPasswordUnlock(req.Body ?? string.Empty) &&
-                            !IsValidUnlockToken(req.XMagenUnlock))
+                        bool unlockDenied = false;
+                        (bool ok, string? error) applyResult = (false, null);
+                        // Wave43 F2: Serialize RequiresPasswordUnlock + ApplyConfig under _writeLock to prevent TOCTOU.
+                        lock (_writeLock)
+                        {
+                            if (_secretStore is not null && _secretStore.HasPassword() &&
+                                RequiresPasswordUnlock(req.Body ?? string.Empty) &&
+                                !IsValidUnlockToken(req.XMagenUnlock))
+                            {
+                                unlockDenied = true;
+                            }
+                            else
+                            {
+                                applyResult = ApplyConfig(req.Body!);
+                            }
+                        }
+
+                        if (unlockDenied)
                         {
                             _auditChain.Append("AUTH", "config-relax-denied", "PUT /api/config policy relaxation rejected without valid password unlock session");
                             await WriteResponseAsync(stream, 403,
@@ -433,7 +500,7 @@ internal sealed class LoopbackConfigApi : BackgroundService
                             break;
                         }
 
-                        var (ok, error) = ApplyConfig(req.Body!);
+                        var (ok, error) = applyResult;
                         _logger.LogInformation("Config PUT applied={Ok} ({Error}).", ok, error ?? "-");
                         if (ok) _auditChain.Append("CONFIG", "config-updated", "dynamic-filtering.json updated via authenticated PUT /api/config");
                         await WriteResponseAsync(stream, ok ? 200 : 400,
@@ -619,6 +686,7 @@ internal sealed class LoopbackConfigApi : BackgroundService
         string? Query,
         string Host,
         string? Origin,
+        string? SecFetchSite,
         string? Authorization,
         string? XMagenToken,
         string? XMagenUnlock,
@@ -665,7 +733,10 @@ internal sealed class LoopbackConfigApi : BackgroundService
         var query = qIdx >= 0 ? rawTarget[(qIdx + 1)..] : null;
 
         var host = string.Empty;
+        bool seenHost = false, seenOrigin = false, seenSecFetchSite = false, seenAuth = false;
+        bool seenMagenToken = false, seenMagenUnlock = false, seenContentLength = false, seenContentType = false;
         string? origin = null;
+        string? secFetchSite = null;
         string? authorization = null;
         string? xMagenToken = null;
         string? xMagenUnlock = null;
@@ -679,19 +750,58 @@ internal sealed class LoopbackConfigApi : BackgroundService
             var name = line[..idx].Trim();
             var value = line[(idx + 1)..].Trim();
 
-            if (name.Equals("Host", StringComparison.OrdinalIgnoreCase)) host = value;
-            else if (name.Equals("Origin", StringComparison.OrdinalIgnoreCase)) origin = value;
-            else if (name.Equals("Authorization", StringComparison.OrdinalIgnoreCase)) authorization = value;
-            else if (name.Equals("X-Magen-Token", StringComparison.OrdinalIgnoreCase)) xMagenToken = value;
-            else if (name.Equals("X-Magen-Unlock", StringComparison.OrdinalIgnoreCase)) xMagenUnlock = value;
+            // Wave43 F2: Reject Transfer-Encoding (unsupported smuggling vector) and duplicate security/framing headers.
+            if (name.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase))
+                return null;
+            if (name.Equals("Host", StringComparison.OrdinalIgnoreCase))
+            {
+                if (seenHost) return null;
+                seenHost = true;
+                host = value;
+            }
+            else if (name.Equals("Origin", StringComparison.OrdinalIgnoreCase))
+            {
+                if (seenOrigin) return null;
+                seenOrigin = true;
+                origin = value;
+            }
+            else if (name.Equals("Sec-Fetch-Site", StringComparison.OrdinalIgnoreCase))
+            {
+                if (seenSecFetchSite) return null;
+                seenSecFetchSite = true;
+                secFetchSite = value;
+            }
+            else if (name.Equals("Authorization", StringComparison.OrdinalIgnoreCase))
+            {
+                if (seenAuth) return null;
+                seenAuth = true;
+                authorization = value;
+            }
+            else if (name.Equals("X-Magen-Token", StringComparison.OrdinalIgnoreCase))
+            {
+                if (seenMagenToken) return null;
+                seenMagenToken = true;
+                xMagenToken = value;
+            }
+            else if (name.Equals("X-Magen-Unlock", StringComparison.OrdinalIgnoreCase))
+            {
+                if (seenMagenUnlock) return null;
+                seenMagenUnlock = true;
+                xMagenUnlock = value;
+            }
             else if (name.Equals("Content-Length", StringComparison.OrdinalIgnoreCase))
             {
-                // CORE-13: reject malformed Content-Length instead of silently treating as 0.
-                if (!int.TryParse(value, out contentLength))
+                // CORE-13 + Wave43 F2: reject duplicate or malformed Content-Length.
+                if (seenContentLength || !int.TryParse(value, out contentLength))
                     return null;
+                seenContentLength = true;
             }
             else if (name.Equals("Content-Type", StringComparison.OrdinalIgnoreCase))
+            {
+                if (seenContentType) return null;
+                seenContentType = true;
                 contentType = value;
+            }
         }
 
         if (contentLength < 0 || contentLength > _opts.MaxBodyBytes) return null;
@@ -723,7 +833,7 @@ internal sealed class LoopbackConfigApi : BackgroundService
             body = Encoding.UTF8.GetString(bodyBuf);
         }
 
-        return new ParsedRequest(method, path, query, host, origin, authorization, xMagenToken, xMagenUnlock, body);
+        return new ParsedRequest(method, path, query, host, origin, secFetchSite, authorization, xMagenToken, xMagenUnlock, body);
     }
 
     // -- Config store (atomic swap with unique temp filename) --
@@ -750,6 +860,7 @@ internal sealed class LoopbackConfigApi : BackgroundService
 
     internal string LoadConfigJson()
     {
+        lock (_writeLock)
         try
         {
             var path = ResolveConfigPath();
@@ -802,6 +913,15 @@ internal sealed class LoopbackConfigApi : BackgroundService
             {
                 MagenTelemetry.Tamper("config-decrypt-failed");
                 _auditChain.Append("TAMPER", "gcm-auth-failed", "MGC2 AES-256-GCM authentication failed; enforcing Intensity=100");
+                return JsonSerializer.Serialize(TamperFallback, JsonOpts);
+            }
+
+            // Fail-closed when existing or post-init config cannot be read due to lock/ACL/I/O error.
+            if ((_configEncryptionKey32 is not null && _secretStore?.HasPassword() == true) ||
+                File.Exists(ResolveConfigPath()))
+            {
+                MagenTelemetry.Tamper("config-read-io-fail-closed");
+                _auditChain.Append("TAMPER", "config-read-failed", "Failed reading persisted config; enforcing Intensity=100");
                 return JsonSerializer.Serialize(TamperFallback, JsonOpts);
             }
         }
@@ -865,22 +985,26 @@ internal sealed class LoopbackConfigApi : BackgroundService
             var nowTicks = now.UtcTicks;
             var expires = now.AddDays(365);
 
-            // CORE-06: Evict previously saved ui-config entries so removed domains take effect immediately.
+            // CORE-06: Add new entries BEFORE removing stale ui-config entries so blocked domains
+            // never experience a transient fail-open window during Update/ApplyConfig.
+            var newWl = new HashSet<string>(normalized.Whitelist ?? Array.Empty<string>(), StringComparer.OrdinalIgnoreCase);
+            var newBl = new HashSet<string>(normalized.Blacklist ?? Array.Empty<string>(), StringComparer.OrdinalIgnoreCase);
+
+            foreach (var d in newWl)
+                _dynamicLists.Add(ListKind.Whitelist, new DynamicListStore.DynamicEntry(d, false, DynamicListStore.PriorityAdmin, "ui-config", now, expires, "dashboard"), nowTicks);
+            foreach (var d in newBl)
+                _dynamicLists.Add(ListKind.Blacklist, new DynamicListStore.DynamicEntry(d, true, DynamicListStore.PriorityAdmin, "ui-config", now, expires, "dashboard"), nowTicks);
+
             foreach (var existing in _dynamicLists.Export(ListKind.Whitelist, nowTicks))
             {
-                if (string.Equals(existing.Source, "ui-config", StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(existing.Source, "ui-config", StringComparison.OrdinalIgnoreCase) && !newWl.Contains(existing.Domain))
                     _dynamicLists.Remove(ListKind.Whitelist, existing.Domain);
             }
             foreach (var existing in _dynamicLists.Export(ListKind.Blacklist, nowTicks))
             {
-                if (string.Equals(existing.Source, "ui-config", StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(existing.Source, "ui-config", StringComparison.OrdinalIgnoreCase) && !newBl.Contains(existing.Domain))
                     _dynamicLists.Remove(ListKind.Blacklist, existing.Domain);
             }
-
-            foreach (var d in normalized.Whitelist ?? Array.Empty<string>())
-                _dynamicLists.Add(ListKind.Whitelist, new DynamicListStore.DynamicEntry(d, false, DynamicListStore.PriorityAdmin, "ui-config", now, expires, "dashboard"), nowTicks);
-            foreach (var d in normalized.Blacklist ?? Array.Empty<string>())
-                _dynamicLists.Add(ListKind.Blacklist, new DynamicListStore.DynamicEntry(d, true, DynamicListStore.PriorityAdmin, "ui-config", now, expires, "dashboard"), nowTicks);
         }
     }
 
@@ -1132,6 +1256,7 @@ internal sealed class LoopbackConfigApi : BackgroundService
                     var req = JsonSerializer.Deserialize<ChangePasswordRequest>(body ?? "{}", JsonOpts);
                     if (req is null) return (400, """{"error":"invalid payload"}""");
                     var (ok, err) = _secretStore.ChangePassword(req.CurrentPassword, req.NewPassword, req.RecoveryEmail);
+                    if (ok) _unlockSessions.Clear();
                     return ok
                         ? (200, JsonSerializer.Serialize(new { ok = true, maskedRecoveryEmail = _secretStore.GetMaskedRecoveryEmail() }, JsonOpts))
                         : (403, JsonSerializer.Serialize(new { error = err }, JsonOpts));
@@ -1175,6 +1300,7 @@ internal sealed class LoopbackConfigApi : BackgroundService
                         return (403, JsonSerializer.Serialize(new { error = "invalid or expired reset token" }, JsonOpts));
                     }
                     _secretStore.SavePassword(req.NewPassword);
+                    _unlockSessions.Clear();
                     return (200, """{"ok":true}""");
                 }
 
@@ -1183,6 +1309,7 @@ internal sealed class LoopbackConfigApi : BackgroundService
                     var req = JsonSerializer.Deserialize<OfflineKeyResetRequest>(body ?? "{}", JsonOpts);
                     if (req is null) return (400, """{"error":"invalid payload"}""");
                     var (ok, err) = _secretStore.VerifyOfflineRecoveryKeyAndResetPassword(req.OfflineRecoveryKey, req.NewPassword);
+                    if (ok) _unlockSessions.Clear();
                     return ok
                         ? (200, """{"ok":true}""")
                         : (403, JsonSerializer.Serialize(new { error = err }, JsonOpts));
@@ -1203,6 +1330,7 @@ internal sealed class LoopbackConfigApi : BackgroundService
     internal string IssueUnlockToken()
     {
         PruneExpiredUnlockTokens();
+        OfflineChallengeResponseVerifier.EvictOldestIfAtCapacity(_unlockSessions, MaxUnlockSessions);
         var tok = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
         _unlockSessions[tok] = DateTimeOffset.UtcNow.Add(UnlockSessionTtl);
         return tok;
@@ -1251,16 +1379,24 @@ internal sealed class LoopbackConfigApi : BackgroundService
                     return true;
             }
 
-            // SCR-20261213-01 (F-082): Protect Updates/RecoveryPortalUrl relaxation under password unlock as well.
-            if (current.Updates is not null)
+            // SCR-20261213-01 (F-082): Protect Updates/RecoveryPortalUrl relaxation under password unlock even when current.Updates is null.
+            var curUpdates = current.Updates ?? new UpdatePreferences();
+            if (incoming.Updates is null)
             {
-                if (current.Updates.StrictZeroOutboundMode && (incoming.Updates is null || !incoming.Updates.StrictZeroOutboundMode))
+                if (curUpdates.StrictZeroOutboundMode || !string.IsNullOrEmpty(curUpdates.RecoveryPortalUrl))
                     return true;
-                if (!current.Updates.AutoCheckVersionUpdates && incoming.Updates?.AutoCheckVersionUpdates == true)
+            }
+            else
+            {
+                if (curUpdates.StrictZeroOutboundMode && !incoming.Updates.StrictZeroOutboundMode)
                     return true;
-                if (!current.Updates.AutoUpdateDictionariesAndModels && incoming.Updates?.AutoUpdateDictionariesAndModels == true)
+                if (!curUpdates.AutoCheckVersionUpdates && incoming.Updates.AutoCheckVersionUpdates)
                     return true;
-                if (!string.Equals(current.Updates.RecoveryPortalUrl ?? "", incoming.Updates?.RecoveryPortalUrl ?? current.Updates.RecoveryPortalUrl ?? "", StringComparison.OrdinalIgnoreCase))
+                if (!curUpdates.AutoUpdateDictionariesAndModels && incoming.Updates.AutoUpdateDictionariesAndModels)
+                    return true;
+                if (curUpdates.AutoUpdateDnsDatabases && !incoming.Updates.AutoUpdateDnsDatabases)
+                    return true;
+                if (!string.Equals(curUpdates.RecoveryPortalUrl ?? "", incoming.Updates.RecoveryPortalUrl ?? "", StringComparison.OrdinalIgnoreCase))
                     return true;
             }
 

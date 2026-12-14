@@ -255,15 +255,33 @@ internal sealed class MagenInspectV3Bridge : IFastVideoFrameScannerSink, IDispos
     {
 
         using VideoExtractionResult extraction = _extractor.ExtractFromSpan(payload, cancellationToken);
+        if (extraction.IsEncryptedOrDrmProtected)
+        {
+            return new VideoBridgeScanReport(
+                VideoScanDecision.Block,
+                extraction.Status,
+                extraction.Metadata,
+                0,
+                extraction.Elapsed,
+                $"Encrypted/DRM video stream blocked ({extraction.DrmScheme ?? "drm"}).");
+        }
+
         if (extraction.Frames.Count == 0)
         {
-            // INSP-05: Fail-closed on explicit container DoS violations rather than returning Skipped.
+            // INSP-05 + Wave43 D1: Fail-closed on container DoS violations, and on malformed/timed-out streams
+            // at strict Halachic profiles (preserving Skipped for benign/low-intensity profiles).
             bool isDosViolation = extraction.Status is
                 VideoExtractionStatus.DoSMaxBoxSizeExceeded or
                 VideoExtractionStatus.DoSMaxBoxCountExceeded or
                 VideoExtractionStatus.DoSMaxDepthExceeded;
+            bool isStrictFailure = (extraction.Status is
+                VideoExtractionStatus.MalformedHeader or
+                VideoExtractionStatus.TimedOut) &&
+                ActiveProfile.HumanPresencePolicy is
+                    HumanPresencePolicy.DenyBiasUnverifiedFigures or
+                    HumanPresencePolicy.WhitelistOnlyImages;
             return new VideoBridgeScanReport(
-                isDosViolation ? VideoScanDecision.Block : VideoScanDecision.Skipped,
+                (isDosViolation || isStrictFailure) ? VideoScanDecision.Block : VideoScanDecision.Skipped,
                 extraction.Status,
                 extraction.Metadata,
                 0,

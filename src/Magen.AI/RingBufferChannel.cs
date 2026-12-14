@@ -62,10 +62,14 @@ internal sealed class RingBufferChannel : IAiInferenceChannel, IDisposable
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
-        if (Interlocked.Increment(ref _inFlight) > _capacity)
+        // Wave43 F7: CAS-bounded admission so _inFlight never transiently exceeds _capacity.
+        while (true)
         {
-            Interlocked.Decrement(ref _inFlight);
-            return null; // admission refused
+            int cur = Volatile.Read(ref _inFlight);
+            if (cur >= _capacity)
+                return null; // admission refused
+            if (Interlocked.CompareExchange(ref _inFlight, cur + 1, cur) == cur)
+                break;
         }
 
         Slot? slot = null;
@@ -76,6 +80,13 @@ internal sealed class RingBufferChannel : IAiInferenceChannel, IDisposable
             if (!_slots.TryAdd(requestId, slot))
             {
                 slot = null;
+                return null;
+            }
+
+            // Wave43 F7: Re-check _disposed after TryAdd so concurrent Dispose() never strands this slot.
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                slot.TryComplete(null);
                 return null;
             }
 

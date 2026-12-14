@@ -81,6 +81,7 @@ internal sealed class VisitHistoryCache : IDisposable
         public VisitRecord Record = null!;
         public long ExpiresTicks;
         public long Version;
+        public byte ClockCredit;
     }
 
     private readonly ReaderWriterLockSlim _rwLock = new(LockRecursionPolicy.NoRecursion);
@@ -164,6 +165,7 @@ internal sealed class VisitHistoryCache : IDisposable
                 slot.Record = updated;
                 slot.ExpiresTicks = expires;
                 slot.Version++;
+                slot.ClockCredit = (byte)Math.Min(4, updated.VisitCount);
                 EnqueueExpiryLocked(key, slot.Version, expires);
                 return true;
             }
@@ -191,7 +193,7 @@ internal sealed class VisitHistoryCache : IDisposable
                 EvictOldestLocked(nowTicks);
             }
 
-            var newSlot = new Slot { Record = record, ExpiresTicks = expires, Version = 1 };
+            var newSlot = new Slot { Record = record, ExpiresTicks = expires, Version = 1, ClockCredit = (byte)Math.Min(4, Math.Max(0, record.VisitCount - 1)) };
             _map[key] = newSlot;
             EnqueueExpiryLocked(key, newSlot.Version, expires);
             return true;
@@ -383,6 +385,7 @@ internal sealed class VisitHistoryCache : IDisposable
     private void EvictOldestLocked(long nowTicks, CacheKey? excludeKey = null)
     {
         (CacheKey Key, long Version, long Priority)? deferredExcluded = null;
+        int secondChanceProbes = 0;
 
         while (_expiryHeap.TryDequeue(out var entry, out var prio))
         {
@@ -395,11 +398,12 @@ internal sealed class VisitHistoryCache : IDisposable
                 continue;
             }
 
-            // SCR-20261214-17: Respect VisitCount for frequently visited domains (second-chance promotion).
-            if (slot.Record.VisitCount > 2 && slot.ExpiresTicks > nowTicks && _map.Count > 4)
+            // Wave43 E4: Use separate bounded ClockCredit (never mutate VisitRecord.VisitCount!) with max-probe cap.
+            if (slot.ClockCredit > 0 && secondChanceProbes < 16 && slot.ExpiresTicks > nowTicks && _map.Count > 4)
             {
-                slot.Record = slot.Record with { VisitCount = slot.Record.VisitCount >> 1 };
+                slot.ClockCredit--;
                 slot.Version++;
+                secondChanceProbes++;
                 _expiryHeap.Enqueue((entry.Key, slot.Version), prio + TimeSpan.FromMinutes(30).Ticks);
                 continue;
             }

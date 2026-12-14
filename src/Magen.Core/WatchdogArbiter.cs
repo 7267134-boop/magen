@@ -21,7 +21,16 @@ internal sealed class WatchdogArbiter
     private bool _inLockdown;
     private DateTimeOffset? _lockdownUntil;
     private DateTimeOffset? _upgradeWindowUntil;
+    private DateTimeOffset _maxSeenUtc = DateTimeOffset.MinValue;
     private int _consecutiveStartupFailures;
+
+    private DateTimeOffset NormalizeNowLocked(DateTimeOffset nowUtc)
+    {
+        if (nowUtc < _maxSeenUtc)
+            return _maxSeenUtc;
+        _maxSeenUtc = nowUtc;
+        return nowUtc;
+    }
 
     public bool InLockdown
     {
@@ -50,7 +59,8 @@ internal sealed class WatchdogArbiter
         var clamped = duration <= TimeSpan.Zero ? maxDur : (duration > maxDur ? maxDur : duration);
         lock (_gate)
         {
-            _upgradeWindowUntil = nowUtc + clamped;
+            var effectiveNow = NormalizeNowLocked(nowUtc);
+            _upgradeWindowUntil = effectiveNow + clamped;
         }
     }
 
@@ -59,7 +69,8 @@ internal sealed class WatchdogArbiter
     {
         lock (_gate)
         {
-            return _upgradeWindowUntil.HasValue && nowUtc < _upgradeWindowUntil.Value;
+            var effectiveNow = NormalizeNowLocked(nowUtc);
+            return _upgradeWindowUntil.HasValue && effectiveNow < _upgradeWindowUntil.Value;
         }
     }
 
@@ -82,30 +93,31 @@ internal sealed class WatchdogArbiter
     {
         lock (_gate)
         {
-            if (_upgradeWindowUntil.HasValue && nowUtc < _upgradeWindowUntil.Value)
+            var effectiveNow = NormalizeNowLocked(nowUtc);
+            if (_upgradeWindowUntil.HasValue && effectiveNow < _upgradeWindowUntil.Value)
                 return false;
 
             _consecutiveStartupFailures++;
 
             if (_inLockdown)
             {
-                if (nowUtc >= _lockdownUntil)
+                if (effectiveNow >= _lockdownUntil)
                 {
                     _inLockdown = false;
                     _recentRestarts.Clear();
                     for (int i = 0; i < BudgetMaxRestarts; i++)
-                        _recentRestarts.Enqueue(nowUtc);
+                        _recentRestarts.Enqueue(effectiveNow);
                     return true;
                 }
                 return false;
             }
 
-            _recentRestarts.Enqueue(nowUtc);
-            TrimWindow(nowUtc);
+            _recentRestarts.Enqueue(effectiveNow);
+            TrimWindow(effectiveNow);
 
             if (_recentRestarts.Count > BudgetMaxRestarts)
             {
-                EnterLockdown(nowUtc);
+                EnterLockdown(effectiveNow);
                 return false;
             }
             return true;
@@ -116,10 +128,11 @@ internal sealed class WatchdogArbiter
     {
         lock (_gate)
         {
+            var effectiveNow = NormalizeNowLocked(nowUtc);
             _inLockdown = false;
             _consecutiveStartupFailures = 0;
             while (_recentRestarts.Count > 0 &&
-                   nowUtc - _recentRestarts.Peek() > BudgetWindow * 2)
+                   effectiveNow - _recentRestarts.Peek() > BudgetWindow * 2)
             {
                 _recentRestarts.Dequeue();
             }

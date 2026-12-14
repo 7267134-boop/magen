@@ -259,12 +259,14 @@ internal sealed class PerceptualHashIndex : IPerceptualHashIndex, IDisposable
         uint ttlSec = (uint)Math.Clamp((long)Math.Ceiling(ttl.TotalSeconds), 1L, 365L * 86400L * 10L);
         uint expiry = (uint)Math.Min((ulong)uint.MaxValue, (ulong)now + ttlSec);
 
+        uint capturedEpoch = 0;
         _lock.EnterWriteLock();
         try
         {
             if (_verdictStore is not null)
             {
                 uint currentEpoch = _verdictStore.CurrentPolicyEpoch;
+                capturedEpoch = currentEpoch;
                 if (currentEpoch != _lastEpoch)
                 {
                     ResetRingLocked();
@@ -279,12 +281,15 @@ internal sealed class PerceptualHashIndex : IPerceptualHashIndex, IDisposable
             _lock.ExitWriteLock();
         }
 
-        _verdictStore?.Put(
-            VerdictNamespace.PerceptualDHash,
-            GetDiskStoreKey(hash64, normalizedSpace),
-            verdict,
-            clampedIntensity,
-            ttl);
+        if (_verdictStore is not null && capturedEpoch == _verdictStore.CurrentPolicyEpoch)
+        {
+            _verdictStore.Put(
+                VerdictNamespace.PerceptualDHash,
+                GetDiskStoreKey(hash64, normalizedSpace),
+                verdict,
+                clampedIntensity,
+                ttl);
+        }
     }
 
     private void UpsertRingSlotLocked(
@@ -307,9 +312,23 @@ internal sealed class PerceptualHashIndex : IPerceptualHashIndex, IDisposable
             return;
         }
 
-        // 2. Allocate next ring slot in O(1), evicting ONLY the single oldest slot if occupied!
+        // 2. Allocate next ring slot in O(1), protecting live Block slots against Allow floods (bounded 64-probe scan).
         ushort slotIdx = (ushort)_ringHead;
-        _ringHead = (_ringHead + 1) & (RingCapacity - 1);
+        if (verdict == ActionDirective.Allow)
+        {
+            uint nowSec = _nowUnixSeconds();
+            for (int p = 0; p < 64; p++)
+            {
+                ushort cand = (ushort)((_ringHead + p) & (RingCapacity - 1));
+                ref readonly MihSlot cur = ref _ring[cand];
+                if (cur.Occupied == 0 || cur.Verdict == (byte)ActionDirective.Allow || cur.ExpiresUnixSeconds <= nowSec)
+                {
+                    slotIdx = cand;
+                    break;
+                }
+            }
+        }
+        _ringHead = (slotIdx + 1) & (RingCapacity - 1);
 
         if (_ring[slotIdx].Occupied != 0)
         {

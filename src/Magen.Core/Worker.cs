@@ -51,6 +51,8 @@ internal sealed class Worker : BackgroundService, ICoreMetricsSink
     private readonly DpapiMachineSecretStore? _secretStore;
     private readonly DateTimeOffset _startedUtc = DateTimeOffset.UtcNow;
 
+    private readonly object _permitGate = new();
+    private bool _stopped;
     private long _flowsProcessed;
     private long _aiJobs;
     private int _hardenedSuccessfully;
@@ -146,31 +148,37 @@ internal sealed class Worker : BackgroundService, ICoreMetricsSink
                 "[PHASE4] Interception started (mode={Mode}, activelyRouting={Active}).",
                 activeMode, routingActive);
 
-            // Phase 5 ([R06-P0-01], SCR-20261213-01 F-023): NEVER call OpenDynamicPermits() unconditionally;
-            // pass resolved runtime activeMode so InterceptionMode.Auto uses the live interception mode.
-            if (routingActive)
+            // Phase 5 ([R06-P0-01], SCR-20261213-01 F-023, Wave43 G1): NEVER call OpenDynamicPermits()
+            // unconditionally or after StopAsync has begun.
+            lock (_permitGate)
             {
-                _wfp.OpenDynamicPermits(activeMode);
-                _logger.LogInformation("[PHASE5] Verified kernel interception active (mode={Mode}) — dynamic WFP permits open.", activeMode);
-            }
-            else if (_systemProxyEnforcement is not null &&
-                     _systemProxyEnforcement.TryApplySystemProxyEnforcementRules(
-                         Environment.ProcessId,
-                         Constants.MitmProxyPort,
-                         Constants.DnsSinkholePort))
-            {
-                _logger.LogInformation(
-                    "[PHASE5] SystemProxy per-app WFP enforcement active (PID={Pid}, proxy=:{Proxy}, dns=:{Dns}).",
-                    Environment.ProcessId, Constants.MitmProxyPort, Constants.DnsSinkholePort);
-            }
-            else
-            {
-                // Fail-Closed: do NOT open universal WFP permits while traffic is unrouted!
-                MagenTelemetry.Tamper("worker-interception-unverified-staying-fail-closed");
-                _logger.LogCritical(
-                    "[PHASE5] BLOCKED OpenDynamicPermits(): mode={Mode} reported IsActivelyRoutingTraffic=false " +
-                    "and no SystemProxy enforcement succeeded. Remaining in WFP Fail-Closed lockdown.",
-                    activeMode);
+                if (_stopped || ct.IsCancellationRequested)
+                    return;
+
+                if (routingActive)
+                {
+                    _wfp.OpenDynamicPermits(activeMode);
+                    _logger.LogInformation("[PHASE5] Verified kernel interception active (mode={Mode}) — dynamic WFP permits open.", activeMode);
+                }
+                else if (_systemProxyEnforcement is not null &&
+                         _systemProxyEnforcement.TryApplySystemProxyEnforcementRules(
+                             Environment.ProcessId,
+                             Constants.MitmProxyPort,
+                             Constants.DnsSinkholePort))
+                {
+                    _logger.LogInformation(
+                        "[PHASE5] SystemProxy per-app WFP enforcement active (PID={Pid}, proxy=:{Proxy}, dns=:{Dns}).",
+                        Environment.ProcessId, Constants.MitmProxyPort, Constants.DnsSinkholePort);
+                }
+                else
+                {
+                    // Fail-Closed: do NOT open universal WFP permits while traffic is unrouted!
+                    MagenTelemetry.Tamper("worker-interception-unverified-staying-fail-closed");
+                    _logger.LogCritical(
+                        "[PHASE5] BLOCKED OpenDynamicPermits(): mode={Mode} reported IsActivelyRoutingTraffic=false " +
+                        "and no SystemProxy enforcement succeeded. Remaining in WFP Fail-Closed lockdown.",
+                        activeMode);
+                }
             }
 
             await Task.Delay(Timeout.InfiniteTimeSpan, ct).ConfigureAwait(false);
@@ -190,8 +198,12 @@ internal sealed class Worker : BackgroundService, ICoreMetricsSink
     {
         _logger.LogInformation("[TEARDOWN] Reverse-order shutdown initiated.");
 
-        try { _wfp.RemovePermits(); _logger.LogInformation("[T1] WFP permits removed."); }
-        catch (Exception ex) { _logger.LogError(ex, "[T1] permit removal fault (deny-all still holds)."); }
+        lock (_permitGate)
+        {
+            _stopped = true;
+            try { _wfp.RemovePermits(); _logger.LogInformation("[T1] WFP permits removed."); }
+            catch (Exception ex) { _logger.LogError(ex, "[T1] permit removal fault (deny-all still holds)."); }
+        }
 
         try { await _interceptor.StopAsync().ConfigureAwait(false); _logger.LogInformation("[T2] Interception stopped."); }
         catch (Exception ex) { _logger.LogError(ex, "[T2] interception stop fault."); }

@@ -34,7 +34,7 @@ internal sealed class PersistentSignedProcessTrustLedger : IPersistentProcessTru
     private readonly Func<long> _nowUtcTicks;
     private readonly ConcurrentDictionary<string, LedgerRecord> _entries = new(StringComparer.Ordinal);
     private readonly object _ioLock = new();
-    private volatile bool _dirty;
+    private int _dirty;
     private int _disposed;
 
     public PersistentSignedProcessTrustLedger(
@@ -73,8 +73,8 @@ internal sealed class PersistentSignedProcessTrustLedger : IPersistentProcessTru
 
         if (_nowUtcTicks() >= rec.ExpiresUtcTicks)
         {
-            _entries.TryRemove(key, out _);
-            _dirty = true;
+            _entries.TryRemove(new KeyValuePair<string, LedgerRecord>(key, rec));
+            Volatile.Write(ref _dirty, 1);
             return false;
         }
 
@@ -83,16 +83,16 @@ internal sealed class PersistentSignedProcessTrustLedger : IPersistentProcessTru
             rec.Identity.LastWriteTimeUtcTicks != identity.LastWriteTimeUtcTicks ||
             rec.Identity.PeHeaderXxHash64 != identity.PeHeaderXxHash64)
         {
-            _entries.TryRemove(key, out _);
-            _dirty = true;
+            _entries.TryRemove(new KeyValuePair<string, LedgerRecord>(key, rec));
+            Volatile.Write(ref _dirty, 1);
             return false;
         }
 
         if (!string.IsNullOrEmpty(identity.CertSha256Thumbprint) &&
             !string.Equals(rec.Identity.CertSha256Thumbprint, identity.CertSha256Thumbprint, StringComparison.OrdinalIgnoreCase))
         {
-            _entries.TryRemove(key, out _);
-            _dirty = true;
+            _entries.TryRemove(new KeyValuePair<string, LedgerRecord>(key, rec));
+            Volatile.Write(ref _dirty, 1);
             return false;
         }
 
@@ -119,17 +119,17 @@ internal sealed class PersistentSignedProcessTrustLedger : IPersistentProcessTru
 
         long expires = _nowUtcTicks() + _recordTtl.Ticks;
         _entries[key] = new LedgerRecord(normalizedId, decision, expires);
-        _dirty = true;
+        Volatile.Write(ref _dirty, 1);
     }
 
     public void Flush()
     {
-        if (!_dirty)
+        if (Volatile.Read(ref _dirty) == 0)
             return;
 
         lock (_ioLock)
         {
-            if (!_dirty)
+            if (Interlocked.Exchange(ref _dirty, 0) == 0)
                 return;
 
             try
@@ -172,19 +172,26 @@ internal sealed class PersistentSignedProcessTrustLedger : IPersistentProcessTru
                 byte[] payload = ms.ToArray();
                 byte[] tag = HMACSHA256.HashData(_hmacKey, payload);
 
-                string tmpPath = _ledgerFilePath + ".tmp";
-                using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                string tmpPath = $"{_ledgerFilePath}.{Guid.NewGuid():N}.tmp";
+                try
                 {
-                    fs.Write(payload, 0, payload.Length);
-                    fs.Write(tag, 0, tag.Length);
-                    fs.Flush(flushToDisk: true);
-                }
+                    using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                    {
+                        fs.Write(payload, 0, payload.Length);
+                        fs.Write(tag, 0, tag.Length);
+                        fs.Flush(flushToDisk: true);
+                    }
 
-                File.Move(tmpPath, _ledgerFilePath, overwrite: true);
-                _dirty = false;
+                    File.Move(tmpPath, _ledgerFilePath, overwrite: true);
+                }
+                finally
+                {
+                    try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+                }
             }
             catch (Exception)
             {
+                Volatile.Write(ref _dirty, 1);
                 // Fail-closed: disk persistence error never crashes routing.
             }
         }

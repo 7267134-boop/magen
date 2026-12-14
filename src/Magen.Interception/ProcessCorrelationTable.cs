@@ -26,7 +26,16 @@ internal sealed class ProcessCorrelationTable : IDisposable
         public long LastSeenTicks
         {
             get => Volatile.Read(ref _lastSeenTicks);
-            set => Interlocked.Exchange(ref _lastSeenTicks, value);
+            set
+            {
+                // Wave43 F4: Monotonic CAS update prevents out-of-order stale ticks from moving LastSeenTicks backward.
+                while (true)
+                {
+                    long cur = Volatile.Read(ref _lastSeenTicks);
+                    if (value <= cur) return;
+                    if (Interlocked.CompareExchange(ref _lastSeenTicks, value, cur) == cur) return;
+                }
+            }
         }
 
         public CorrelationEntry(
@@ -52,11 +61,13 @@ internal sealed class ProcessCorrelationTable : IDisposable
     private readonly ConcurrentQueue<(uint src, ushort port, byte proto)> _insertionOrder = new();
     // [R08-P1-03] Dual-Stack IPv6 correlation table keyed by allocation-free UInt128 address.
     private readonly ConcurrentDictionary<(UInt128 srcV6, ushort port, byte proto), CorrelationEntry> _bySourceV6 = new();
+    private readonly ConcurrentQueue<(UInt128 srcV6, ushort port, byte proto)> _insertionOrderV6 = new();
     private readonly Func<uint, bool> _classifyHeadless;
     private readonly TimeSpan _ttl;
     private readonly int _capacity;
     private readonly Timer? _sweepTimer;
     private int _evicting;
+    private int _evictingV6;
     private int _disposed;
 
     public int Count => _bySource.Count + _bySourceV6.Count;
@@ -85,10 +96,10 @@ internal sealed class ProcessCorrelationTable : IDisposable
                 return;
             }
         }
-        if (_bySourceV6.Count >= _capacity)
-            EvictExpired(nowTicks);
+        EnsureCapacityV6(nowTicks);
         var key = (ToCanonicalAddress128(srcAddress), srcPort, proto);
         _bySourceV6[key] = new CorrelationEntry(pid, _classifyHeadless(pid), trustedOrKnown: false, nowTicks);
+        EnqueueBoundedV6(key);
     }
 
     /// <summary>Resolves an IPv6 (or Dual-Stack) flow entry from the correlation table ([R08-P1-03]).</summary>
@@ -110,7 +121,7 @@ internal sealed class ProcessCorrelationTable : IDisposable
         }
         if (nowTicks - e.LastSeenTicks > _ttl.Ticks)
         {
-            _bySourceV6.TryRemove(key, out _);
+            _bySourceV6.TryRemove(new KeyValuePair<(UInt128, ushort, byte), CorrelationEntry>(key, e));
             pid = 0;
             isHeadless = false;
             return false;
@@ -201,7 +212,7 @@ internal sealed class ProcessCorrelationTable : IDisposable
 
         if (nowTicks - e.LastSeenTicks > _ttl.Ticks)
         {
-            _bySource.TryRemove((srcAddr, srcPort, proto), out _);
+            _bySource.TryRemove(new KeyValuePair<(uint, ushort, byte), CorrelationEntry>((srcAddr, srcPort, proto), e));
             pid = 0;
             isHeadless = false;
             return false;
@@ -219,7 +230,7 @@ internal sealed class ProcessCorrelationTable : IDisposable
         foreach (var kv in _bySource)
         {
             if (nowTicks - kv.Value.LastSeenTicks > _ttl.Ticks &&
-                _bySource.TryRemove(kv.Key, out _))
+                _bySource.TryRemove(new KeyValuePair<(uint, ushort, byte), CorrelationEntry>(kv.Key, kv.Value)))
             {
                 removed++;
             }
@@ -227,7 +238,7 @@ internal sealed class ProcessCorrelationTable : IDisposable
         foreach (var kv in _bySourceV6)
         {
             if (nowTicks - kv.Value.LastSeenTicks > _ttl.Ticks &&
-                _bySourceV6.TryRemove(kv.Key, out _))
+                _bySourceV6.TryRemove(new KeyValuePair<(UInt128, ushort, byte), CorrelationEntry>(kv.Key, kv.Value)))
             {
                 removed++;
             }
@@ -280,7 +291,7 @@ internal sealed class ProcessCorrelationTable : IDisposable
 
         if (nowTicks - e.LastSeenTicks > _ttl.Ticks)
         {
-            _bySource.TryRemove((srcAddr, srcPort, proto), out _);
+            _bySource.TryRemove(new KeyValuePair<(uint, ushort, byte), CorrelationEntry>((srcAddr, srcPort, proto), e));
             pid = 0;
             isHeadless = false;
             trustedOrKnown = false;
@@ -323,7 +334,7 @@ internal sealed class ProcessCorrelationTable : IDisposable
 
         if (nowTicks - e.LastSeenTicks > _ttl.Ticks)
         {
-            _bySource.TryRemove(matchedKey, out _);
+            _bySource.TryRemove(new KeyValuePair<(uint, ushort, byte), CorrelationEntry>(matchedKey, e));
             pid = 0;
             isHeadless = false;
             hasDecision = false;
@@ -381,12 +392,23 @@ internal sealed class ProcessCorrelationTable : IDisposable
     /// </summary>
     private void EnsureCapacity(long nowTicks)
     {
-        if (_bySource.Count < _capacity) return;
-        if (Interlocked.CompareExchange(ref _evicting, 1, 0) != 0) return;
+        int count = _bySource.Count;
+        if (count < _capacity) return;
+        if (Interlocked.CompareExchange(ref _evicting, 1, 0) != 0)
+        {
+            // Cooperative hard-ceiling backpressure under multi-thread flood.
+            if (count >= _capacity + Math.Max(16, _capacity / 4))
+            {
+                for (int k = 0; k < 2 && _insertionOrder.TryDequeue(out var oldKey); k++)
+                    _bySource.TryRemove(oldKey, out _);
+            }
+            return;
+        }
 
         try
         {
-            int targetRemove = Math.Max(1, _capacity / 10);
+            int excess = Math.Max(0, _bySource.Count - _capacity);
+            int targetRemove = excess + Math.Max(1, _capacity / 10);
             int removed = 0;
 
             // Fast O(1) ring/FIFO drain first.
@@ -413,6 +435,63 @@ internal sealed class ProcessCorrelationTable : IDisposable
         finally
         {
             Volatile.Write(ref _evicting, 0);
+        }
+    }
+
+    private void EnqueueBoundedV6((UInt128 srcV6, ushort port, byte proto) key)
+    {
+        int maxQueue = Math.Max(64, _capacity * 2);
+        if (_insertionOrderV6.Count >= maxQueue)
+        {
+            int budget = Math.Max(16, _capacity / 4);
+            while (budget-- > 0 && _insertionOrderV6.Count >= maxQueue && _insertionOrderV6.TryDequeue(out _)) { }
+        }
+        _insertionOrderV6.Enqueue(key);
+    }
+
+    private void EnsureCapacityV6(long nowTicks)
+    {
+        int count = _bySourceV6.Count;
+        if (count < _capacity) return;
+        if (Interlocked.CompareExchange(ref _evictingV6, 1, 0) != 0)
+        {
+            // Cooperative hard-ceiling backpressure under multi-thread flood.
+            if (count >= _capacity + Math.Max(16, _capacity / 4))
+            {
+                for (int k = 0; k < 2 && _insertionOrderV6.TryDequeue(out var oldKey); k++)
+                    _bySourceV6.TryRemove(oldKey, out _);
+            }
+            return;
+        }
+
+        try
+        {
+            int excess = Math.Max(0, _bySourceV6.Count - _capacity);
+            int targetRemove = excess + Math.Max(1, _capacity / 10);
+            int removed = 0;
+
+            while (removed < targetRemove && _insertionOrderV6.TryDequeue(out var key))
+            {
+                if (_bySourceV6.TryRemove(key, out _))
+                    removed++;
+            }
+
+            if (_bySourceV6.Count >= _capacity)
+            {
+                foreach (var kv in _bySourceV6)
+                {
+                    if (removed >= targetRemove) break;
+                    if (nowTicks - kv.Value.LastSeenTicks > _ttl.Ticks || _bySourceV6.Count >= _capacity)
+                    {
+                        if (_bySourceV6.TryRemove(new KeyValuePair<(UInt128, ushort, byte), CorrelationEntry>(kv.Key, kv.Value)))
+                            removed++;
+                    }
+                }
+            }
+        }
+        finally
+        {
+            Volatile.Write(ref _evictingV6, 0);
         }
     }
 

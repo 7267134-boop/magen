@@ -115,12 +115,17 @@ internal static class Http11
     public static HttpFramingResult ValidateResponseFraming(ReadOnlySpan<byte> headers)
         => ValidateFramingCore(headers, isRequest: false);
 
+    private static readonly int MaxHeaderBlockBytes = 65_536;
+    private static readonly int MaxHeaderLines = 256;
+
     private static HttpFramingResult ValidateFramingCore(ReadOnlySpan<byte> headers, bool isRequest)
     {
         if (headers.Length < 4)
             return new HttpFramingResult(HttpFramingKind.Invalid, 0, "Truncated header block.");
+        if (headers.Length > MaxHeaderBlockBytes)
+            return new HttpFramingResult(HttpFramingKind.Invalid, 0, "HTTP header block exceeded 64 KB safety cap.");
 
-        // 1) Verify strict CRLF line delimiters: reject bare CR or bare LF anywhere in head.
+        // 1) Verify strict CRLF line delimiters and reject C0/DEL control bytes anywhere in head.
         for (var i = 0; i < headers.Length; i++)
         {
             var b = headers[i];
@@ -137,6 +142,10 @@ internal static class Http11
             else if (b == 0)
             {
                 return new HttpFramingResult(HttpFramingKind.Invalid, 0, "NUL byte in HTTP header block.");
+            }
+            else if ((b < 32 && b != 9) || b == 127)
+            {
+                return new HttpFramingResult(HttpFramingKind.Invalid, 0, "Illegal control byte in HTTP header block.");
             }
         }
 
@@ -183,6 +192,12 @@ internal static class Http11
             pos = nextPos;
 
             var currentIndex = lineIndex++;
+            if (currentIndex >= MaxHeaderLines)
+            {
+                syntaxInvalid = true;
+                syntaxError = "HTTP header line count exceeded safety cap.";
+                break;
+            }
             if (currentIndex == 0)
             {
                 if (line.IsEmpty)
@@ -191,17 +206,18 @@ internal static class Http11
                     syntaxError = "Empty HTTP start-line.";
                     break;
                 }
+                var startLineTrimmed = TrimOws(line);
                 if (isRequest)
                 {
-                    if (line.Length >= 8 && EqualsIgnoreCase(line[^8..], "http/1.0"u8))
+                    if (startLineTrimmed.Length >= 8 && EqualsIgnoreCase(startLineTrimmed[^8..], "http/1.0"u8))
                         isHttp10 = true;
-                    if ((line.Length >= 8 && EqualsIgnoreCase(line[..8], "options "u8)) ||
-                        (line.Length >= 6 && EqualsIgnoreCase(line[..6], "trace "u8)))
+                    if ((startLineTrimmed.Length >= 8 && EqualsIgnoreCase(startLineTrimmed[..8], "options "u8)) ||
+                        (startLineTrimmed.Length >= 6 && EqualsIgnoreCase(startLineTrimmed[..6], "trace "u8)))
                         isOptionsRequest = true;
                 }
                 else
                 {
-                    if (line.Length >= 8 && EqualsIgnoreCase(line[..8], "http/1.0"u8))
+                    if (startLineTrimmed.Length >= 8 && EqualsIgnoreCase(startLineTrimmed[..8], "http/1.0"u8))
                         isHttp10 = true;
                 }
                 continue;
@@ -239,6 +255,12 @@ internal static class Http11
             if (isRequest && EqualsIgnoreCase(rawName, "host"u8))
             {
                 hostCount++;
+                if (value.IsEmpty || value.IndexOf((byte)' ') >= 0 || value.IndexOf((byte)'\t') >= 0)
+                {
+                    syntaxInvalid = true;
+                    syntaxError = "Empty or malformed Host header value.";
+                    break;
+                }
             }
             else if (EqualsIgnoreCase(rawName, "transfer-encoding"u8))
             {
@@ -302,6 +324,12 @@ internal static class Http11
                 {
                     clInvalid = true;
                     clError = "Empty Content-Length header.";
+                    continue;
+                }
+                if (value[^1] == (byte)',')
+                {
+                    clInvalid = true;
+                    clError = "Trailing comma in Content-Length header.";
                     continue;
                 }
 
@@ -971,6 +999,14 @@ internal static class Http11
         if (tokens.Length > 2)
             throw new NotSupportedException($"Unsupported stacked Content-Encoding depth ({tokens.Length}): '{encoding}'.");
 
+        // Validate all encoding tokens BEFORE allocating/copying compressed input bytes.
+        for (int i = 0; i < tokens.Length; i++)
+        {
+            var tok = tokens[i].ToLowerInvariant();
+            if (tok is not ("identity" or "gzip" or "x-gzip" or "deflate" or "br" or "zstd"))
+                throw new NotSupportedException($"Unsupported HTTP Content-Encoding: '{tok}'.");
+        }
+
         byte[] current = compressed.ToArray();
         for (int i = tokens.Length - 1; i >= 0; i--)
         {
@@ -990,7 +1026,7 @@ internal static class Http11
             {
                 return DecompressWithStream(data, static s => new ZLibStream(s, CompressionMode.Decompress, leaveOpen: false), maxOutputBytes);
             }
-            catch (InvalidDataException)
+            catch (InvalidDataException ex) when (!ex.Message.Contains("exceeded safety cap", StringComparison.Ordinal))
             {
                 // Fallback for legacy non-RFC servers emitting raw deflate without zlib wrapper.
                 return DecompressWithStream(data, static s => new DeflateStream(s, CompressionMode.Decompress, leaveOpen: false), maxOutputBytes);
@@ -1158,12 +1194,18 @@ internal static class Http11
                 while (i < val.Length && (val[i] == (byte)' ' || val[i] == (byte)'\t')) i++;
                 long acc = 0;
                 bool anyDigit = false;
-                while (i < val.Length && val[i] >= (byte)'0' && val[i] <= (byte)'9')
+                try
                 {
-                    anyDigit = true;
-                    acc = (acc * 10) + (val[i] - (byte)'0');
-                    if (acc < 0) return;
-                    i++;
+                    while (i < val.Length && val[i] >= (byte)'0' && val[i] <= (byte)'9')
+                    {
+                        anyDigit = true;
+                        acc = checked((acc * 10L) + (val[i] - (byte)'0'));
+                        i++;
+                    }
+                }
+                catch (OverflowException)
+                {
+                    return;
                 }
                 if (anyDigit)
                     parsedStart = acc;
@@ -1473,9 +1515,21 @@ internal static class Http11
     /// <summary>True when an HTTP request is a DNS-over-HTTPS (DoH) query (/dns-query or application/dns-message).</summary>
     public static bool IsDohRequest(ReadOnlySpan<byte> reqHead, string requestTarget)
     {
-        if (!string.IsNullOrEmpty(requestTarget) &&
-            requestTarget.Contains("/dns-query", StringComparison.OrdinalIgnoreCase))
-            return true;
+        if (!string.IsNullOrEmpty(requestTarget))
+        {
+            if (requestTarget.Contains("/dns-query", StringComparison.OrdinalIgnoreCase))
+                return true;
+            if (requestTarget.Contains('%'))
+            {
+                try
+                {
+                    string decodedTarget = Uri.UnescapeDataString(requestTarget);
+                    if (decodedTarget.Contains("/dns-query", StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+                catch (UriFormatException) { }
+            }
+        }
 
         var e = new HeaderFieldEnumerator(reqHead);
         while (e.MoveNext())
@@ -1542,7 +1596,7 @@ internal sealed class ChunkedDecoder
     public const int MaxTrailerBytes = 16 * 1024;       // 16 KB trailer cap
     private const int MaxSizeHexDigits = 8;             // up to 0xFFFFFFFF, further capped by MaxChunkSize
 
-    private enum Phase { Size, SizeExt, SizeCr, Data, DataCr, DataLf, Trailer }
+    private enum Phase { Size, SizeBws, SizeExt, SizeCr, Data, DataCr, DataLf, Trailer }
     private Phase _phase = Phase.Size;
     private long _remaining;
     private int _sizeDigits;
@@ -1579,12 +1633,19 @@ internal sealed class ChunkedDecoder
                             throw new InvalidDataException("Malformed chunked framing: empty chunk size.");
                         _phase = Phase.SizeCr;
                     }
-                    else if (b == (byte)';' || b == (byte)' ' || b == (byte)'\t')
+                    else if (b == (byte)';')
                     {
                         if (_sizeDigits == 0)
                             throw new InvalidDataException("Malformed chunked framing: missing chunk size digits.");
                         _sizeExtBytes = 1;
                         _phase = Phase.SizeExt;
+                    }
+                    else if (b == (byte)' ' || b == (byte)'\t')
+                    {
+                        if (_sizeDigits == 0)
+                            throw new InvalidDataException("Malformed chunked framing: missing chunk size digits.");
+                        _sizeExtBytes = 1;
+                        _phase = Phase.SizeBws;
                     }
                     else if (TryHexValue(b, out var hex))
                     {
@@ -1604,6 +1665,26 @@ internal sealed class ChunkedDecoder
                     else
                     {
                         throw new InvalidDataException($"Malformed chunked framing: unexpected byte 0x{b:X2} in chunk size.");
+                    }
+                    break;
+
+                case Phase.SizeBws:
+                    if (b == 13)
+                    {
+                        _phase = Phase.SizeCr;
+                    }
+                    else if (b == (byte)';')
+                    {
+                        _phase = Phase.SizeExt;
+                    }
+                    else if (b == (byte)' ' || b == (byte)'\t')
+                    {
+                        if (++_sizeExtBytes > MaxSizeExtBytes)
+                            throw new InvalidDataException("Malformed chunked framing: chunk extension exceeded maximum cap.");
+                    }
+                    else
+                    {
+                        throw new InvalidDataException($"Malformed chunked framing: unexpected byte 0x{b:X2} before ';' after chunk size.");
                     }
                     break;
 
@@ -1664,6 +1745,12 @@ internal sealed class ChunkedDecoder
                 case Phase.Trailer:
                     if (++_trailerBytes > MaxTrailerBytes)
                         throw new InvalidDataException("Malformed chunked framing: trailer section exceeded maximum cap.");
+                    if (b == 0)
+                        throw new InvalidDataException("Malformed chunked framing: NUL byte in trailer.");
+                    if (_winLen > 0 && _win[_winLen - 1] == 13 && b != 10)
+                        throw new InvalidDataException("Malformed chunked framing: bare CR in trailer.");
+                    if (b == 10 && (_winLen == 0 || _win[_winLen - 1] != 13))
+                        throw new InvalidDataException("Malformed chunked framing: bare LF in trailer.");
                     Shift(b);
                     if (_winLen == 4 && _win[0] == 13 && _win[1] == 10 && _win[2] == 13 && _win[3] == 10)
                         Done = true;

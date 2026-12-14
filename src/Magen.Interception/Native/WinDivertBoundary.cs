@@ -500,9 +500,8 @@ internal sealed class WinDivertBoundary : IInterceptionEngine, ITrafficSteeringE
             _activelyRoutingTraffic = false;
             cts = Interlocked.Exchange(ref _cts, null);
             captureTask = Interlocked.Exchange(ref _captureTask, null);
+            _systemProxyConfigurer?.Disable();
         }
-
-        _systemProxyConfigurer?.Disable();
 
         cts?.Cancel();
 
