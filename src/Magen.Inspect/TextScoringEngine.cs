@@ -1905,23 +1905,29 @@ internal sealed partial class TextScoringEngine
                 IsMixedSplitDelimiter(src[i + 3]) && IsSplitTokenChar(src[i + 4]) &&
                 (i + 5 >= src.Length || !IsSplitTokenChar(src[i + 5])))
             {
-                int j = i;
-                while (j < src.Length && IsSplitTokenChar(src[j]) && w < dst.Length)
+                bool spaceSplitOnly = src[i + 1] == ' ';
+                if (spaceSplitOnly ? src[i + 3] == ' ' : src[i + 3] != ' ')
                 {
-                    dst[w++] = src[j];
-                    if (j + 2 < src.Length && IsMixedSplitDelimiter(src[j + 1]) && IsSplitTokenChar(src[j + 2]) &&
-                        (j + 3 >= src.Length || !IsSplitTokenChar(src[j + 3])))
+                    int j = i;
+                    while (j < src.Length && IsSplitTokenChar(src[j]) && w < dst.Length)
                     {
-                        j += 2;
+                        dst[w++] = src[j];
+                        if (j + 2 < src.Length &&
+                            (spaceSplitOnly ? src[j + 1] == ' ' : (src[j + 1] != ' ' && IsMixedSplitDelimiter(src[j + 1]))) &&
+                            IsSplitTokenChar(src[j + 2]) &&
+                            (j + 3 >= src.Length || !IsSplitTokenChar(src[j + 3])))
+                        {
+                            j += 2;
+                        }
+                        else
+                        {
+                            j++;
+                            break;
+                        }
                     }
-                    else
-                    {
-                        j++;
-                        break;
-                    }
+                    i = j;
+                    continue;
                 }
-                i = j;
-                continue;
             }
 
             if (src[i] == '"' && i > 0 && IsHebrewLetter(src[i - 1]) &&

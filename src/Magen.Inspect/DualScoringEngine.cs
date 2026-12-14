@@ -271,8 +271,11 @@ internal sealed class DualScoringEngine
                     if (sev >= SeverityExplicitVeto)
                     {
                         severeNonSuppressible++;
-                        // EarlyHaltGuard: Multiple distinct explicit Sev3 hits cannot be suppressed by Torah/Medical stuffing.
-                        if (verifiedKosherContext && severeNonSuppressible == 1 && negative < NegativeBlockThreshold)
+                        // EarlyHaltGuard: Weak decoy or >=3 Sev3 hits cannot be suppressed by Torah/Medical stuffing;
+                        // genuine multi-anchor kosher/clinical texts (>=3 allowlist + PositiveAllowThreshold) may suppress up to 2 Sev3 hits.
+                        if (verifiedKosherContext &&
+                            negative + NegativeStep < NegativeBlockThreshold &&
+                            (severeNonSuppressible == 1 || (allowlistHits >= 3 && positive >= PositiveAllowThreshold)))
                         {
                             negative += NegativeStep;
                             continue;
