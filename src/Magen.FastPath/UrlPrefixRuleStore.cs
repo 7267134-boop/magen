@@ -50,7 +50,6 @@ internal sealed class UrlPrefixRuleStore : IUrlPrefixRuleStore, IDisposable
     private readonly ReaderWriterLockSlim _lock = new(LockRecursionPolicy.NoRecursion);
     private readonly IShardedVerdictStore? _verdictStore;
     private int _disposed;
-    private int _persistedRuleCount;
 
     public UrlPrefixRuleStore(IShardedVerdictStore? verdictStore = null)
     {
@@ -117,7 +116,6 @@ internal sealed class UrlPrefixRuleStore : IUrlPrefixRuleStore, IDisposable
                     ? Constants.DiskCacheTtlDomainAllow
                     : Constants.DiskCacheTtlDomainBlock;
                 _verdictStore.Put(VerdictNamespace.UrlPrefix, lo, directive, clampedIntensity, ttl, secondaryHash64: hi);
-                Interlocked.Increment(ref _persistedRuleCount);
             }
         }
     }
@@ -306,7 +304,7 @@ internal sealed class UrlPrefixRuleStore : IUrlPrefixRuleStore, IDisposable
         out ActionDirective directive)
     {
         directive = ActionDirective.Allow;
-        if (_verdictStore is null || Volatile.Read(ref _persistedRuleCount) == 0)
+        if (_verdictStore is null)
             return false;
 
         var pathSegs = SplitPathSegments(normPath);

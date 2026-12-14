@@ -1132,11 +1132,11 @@ public sealed class Suite_R1_01_L0L05AllocLatencyAndConcurrencyTests
     [InlineData("sub.ok.block.example.com", VerdictKind.Allow)]
     [InlineData("bad.ok.block.example.com", VerdictKind.Block)]
     [InlineData("leaf.bad.ok.block.example.com", VerdictKind.Block)]
-    // Same-node tie: Allow wins over Block regardless of insertion order
-    [InlineData("tie-ab.example.com", VerdictKind.Allow)]
-    [InlineData("sub.tie-ab.example.com", VerdictKind.Allow)]
-    [InlineData("tie-ba.example.com", VerdictKind.Allow)]
-    [InlineData("sub.tie-ba.example.com", VerdictKind.Allow)]
+    // Same-node tie: Deny-Bias (Block wins over Allow regardless of insertion order; aligned with Wave41/M02_031)
+    [InlineData("tie-ab.example.com", VerdictKind.Block)]
+    [InlineData("sub.tie-ab.example.com", VerdictKind.Block)]
+    [InlineData("tie-ba.example.com", VerdictKind.Block)]
+    [InlineData("sub.tie-ba.example.com", VerdictKind.Block)]
     // Partial label & sibling non-matches MUST return Unclear
     [InlineData("notallow.example.com", VerdictKind.Unclear)]
     [InlineData("myblock.example.com", VerdictKind.Unclear)]

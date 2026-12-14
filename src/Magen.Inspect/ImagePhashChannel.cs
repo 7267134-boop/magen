@@ -609,9 +609,9 @@ internal sealed class ImagePhashChannel
 
         ActionDirective vMirror = ActionDirective.Allow;
         int dMirror = int.MaxValue;
-        bool hitOrig = idx.TryFindNearMatchPHash(hash, activeIntensity, maxHammingDistance, out var vOrig, out int dOrig);
+        bool hitOrig = idx.TryFindNearMatch(hash, activeIntensity, maxHammingDistance, out var vOrig, out int dOrig);
         bool hitMirror = mirrorHash != hash &&
-            idx.TryFindNearMatchPHash(mirrorHash, activeIntensity, maxHammingDistance, out vMirror, out dMirror);
+            idx.TryFindNearMatch(mirrorHash, activeIntensity, maxHammingDistance, out vMirror, out dMirror);
 
         if (!hitOrig && !hitMirror)
             return false;
@@ -648,8 +648,8 @@ internal sealed class ImagePhashChannel
     {
         var idx = indexOverride ?? _perceptualHashIndex;
         if (idx is null) return;
-        idx.IndexPHash(hash, directive, intensityBucket, ttl);
+        idx.Index(hash, directive, intensityBucket, ttl);
         if (mirrorHash != hash)
-            idx.IndexPHash(mirrorHash, directive, intensityBucket, ttl);
+            idx.Index(mirrorHash, directive, intensityBucket, ttl);
     }
 }

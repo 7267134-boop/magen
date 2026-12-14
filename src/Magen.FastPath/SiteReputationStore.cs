@@ -56,6 +56,7 @@ internal sealed class SiteReputationStore : ISiteReputationStore
         public uint LastDecayUnixSeconds;
         public byte MinEvaluatedTier;
         public bool HasTierObservation;
+        public bool IsPropagatedRoot;
         public readonly HashSet<ulong> SeenSafePathWindowKeys = new();
         public readonly HashSet<int> DistinctSafePathHashes = new();
         public readonly HashSet<uint> DistinctSafeTimeBuckets = new();
@@ -267,6 +268,7 @@ internal sealed class SiteReputationStore : ISiteReputationStore
                     + (1.0 - Constants.ReputationEwmaLambdaBlock) * state.EwmaRisk;
             }
 
+            state.IsPropagatedRoot = false;
             state.TotalVisits++;
             Volatile.Write(ref state.LastUpdatedUnixSeconds, now);
             state.State = EvaluateHysteresisState(state, isSafe, costTier, isMultiTenant);
@@ -278,7 +280,7 @@ internal sealed class SiteReputationStore : ISiteReputationStore
                 string prefixKey = key;
                 if (hostKey != prefixKey)
                 {
-                    var hostState = _sites.GetOrAdd(hostKey, static k => new MutableSiteState { CanonicalKey = k, IsMultiTenant = false });
+                    var hostState = _sites.GetOrAdd(hostKey, static k => new MutableSiteState { CanonicalKey = k, IsMultiTenant = false, IsPropagatedRoot = true });
                     if (!ReferenceEquals(hostState, state))
                     {
                         lock (hostState.Sync)
@@ -315,6 +317,8 @@ internal sealed class SiteReputationStore : ISiteReputationStore
             double ageHours;
             lock (state.Sync)
             {
+                if (state.IsPropagatedRoot)
+                    continue;
                 ageHours = now > state.LastUpdatedUnixSeconds
                     ? (now - state.LastUpdatedUnixSeconds) / 3600.0
                     : 0.0;

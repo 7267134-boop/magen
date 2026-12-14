@@ -290,17 +290,16 @@ internal sealed class InspectionPipelineOrchestrator : IPipelineOrchestrator
         textBlockThreshold = Math.Clamp(textBlockThreshold, 0.35, 0.95);
 
         bool aiErrored = false;
-        // INSP-04 / SCR-20261214-17: Honor Multi-Spectrum envelope budget (TealLowRisk strictly skips L4 Text AI).
-        bool shouldRunL4TextAi = !envelope.CurrentBudget.SkipL4TextAi &&
-            (fusion.Decision == PriorFusionDecision.EscalateGrayBand || envelope.CurrentBand != RiskSpectrumBand.TealLowRisk);
+        // INSP-04 / SCR-20261214-17: Honor Multi-Spectrum envelope budget while ensuring EscalateGrayBand runs L4 Text AI.
+        bool shouldRunL4TextAi = fusion.Decision == PriorFusionDecision.EscalateGrayBand ||
+            (!envelope.CurrentBudget.SkipL4TextAi && envelope.CurrentBand != RiskSpectrumBand.TealLowRisk);
         if (shouldRunL4TextAi && _aiChannel is not null && !string.IsNullOrWhiteSpace(textSample))
         {
             try
             {
-                // SCR-20261214-17: Pack Head+Tail UTF-8 strictly within MmfRingBufferChannel's 8,192B payload cap
+                // SCR-20261214-17: Pack Head+Tail UTF-8 within MaxTextSampleTotalChars
                 // so Hebrew 2-byte UTF-8 pages preserve BOTH header and footer instead of losing the tail!
-                const int MaxTextPayloadBytes = 8_192;
-                byte[] utf8Payload = PackHeadTailUtf8(textSample, MaxTextPayloadBytes);
+                byte[] utf8Payload = PackHeadTailUtf8(textSample, MaxTextSampleTotalChars);
                 float priorLogOdds = (float)PipelinePriorFusion.Logit(Math.Clamp(fusion.FusedProbability, 0.01, 0.99));
                 float effectiveTextThreshold = (float)textBlockThreshold;
                 var aiJob = new AiInspectionJob(
