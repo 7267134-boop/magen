@@ -32,9 +32,16 @@ public sealed class Suite_R1_01_L0L05AllocLatencyAndConcurrencyTests
             CultureInfo.InvariantCulture,
             $"{{\"round\":1,\"suite\":\"R1_01\",\"testId\":\"{safeId}\",\"metric\":\"{safeMetric}\",\"value\":{cleanVal:F4},\"unit\":\"{safeUnit}\",\"notes\":\"{safeNotes}\"}}\n");
 
-        lock (TelemetryLock)
+        try
         {
-            File.AppendAllText(TelemetryPath, json, Utf8NoBom);
+            lock (TelemetryLock)
+            {
+                File.AppendAllText(TelemetryPath, json, Utf8NoBom);
+            }
+        }
+        catch (IOException)
+        {
+            // Non-fatal parallel telemetry contention across test collections.
         }
     }
 

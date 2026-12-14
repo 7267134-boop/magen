@@ -42,15 +42,22 @@ public sealed class Suite_R1_02_L1L2ProtocolHttpAndStreamingPerfTests
         var entry = new TelemetryEntry(1, "R1_02", testId, metric, safeValue, unit, notes);
         var json = JsonSerializer.Serialize(entry);
 
-        lock (TelemetryLock)
+        try
         {
-            var dir = Path.GetDirectoryName(TelemetryPath);
-            if (!string.IsNullOrEmpty(dir))
+            lock (TelemetryLock)
             {
-                Directory.CreateDirectory(dir);
-            }
+                var dir = Path.GetDirectoryName(TelemetryPath);
+                if (!string.IsNullOrEmpty(dir))
+                {
+                    Directory.CreateDirectory(dir);
+                }
 
-            File.AppendAllText(TelemetryPath, json + "\n", Utf8NoBom);
+                File.AppendAllText(TelemetryPath, json + "\n", Utf8NoBom);
+            }
+        }
+        catch (IOException)
+        {
+            // Non-fatal parallel telemetry contention across test collections.
         }
     }
 

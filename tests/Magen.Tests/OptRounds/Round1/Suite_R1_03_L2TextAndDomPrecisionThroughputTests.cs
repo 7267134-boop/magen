@@ -83,9 +83,16 @@ public sealed class Suite_R1_03_L2TextAndDomPrecisionThroughputTests
             notes
         };
         string jsonLine = JsonSerializer.Serialize(payload);
-        lock (TelemetryLock)
+        try
         {
-            File.AppendAllText(TelemetryPath, jsonLine + "\n", Utf8NoBom);
+            lock (TelemetryLock)
+            {
+                File.AppendAllText(TelemetryPath, jsonLine + "\n", Utf8NoBom);
+            }
+        }
+        catch (IOException)
+        {
+            // Non-fatal parallel telemetry contention across test collections.
         }
     }
 
