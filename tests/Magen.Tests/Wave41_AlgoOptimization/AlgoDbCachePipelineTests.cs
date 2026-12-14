@@ -71,13 +71,13 @@ public sealed class AlgoDbCachePipelineTests
     public void Http11Filter_BlocksH2cUpgradeSmuggling_AndTrailingCommaContentLength()
     {
         byte[] h2c = Encoding.ASCII.GetBytes("GET / HTTP/1.1\r\nHost: x.com\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n");
-        Assert.False(Http11Filter.IsWebSocketUpgradeRequest(h2c));
+        Assert.False(Http11.IsWebSocketUpgradeRequest(h2c));
 
         byte[] ws = Encoding.ASCII.GetBytes("GET / HTTP/1.1\r\nHost: x.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n");
-        Assert.True(Http11Filter.IsWebSocketUpgradeRequest(ws));
+        Assert.True(Http11.IsWebSocketUpgradeRequest(ws));
 
         byte[] badCl = Encoding.ASCII.GetBytes("POST / HTTP/1.1\r\nHost: x.com\r\nContent-Length: 42,\r\n\r\n");
-        Assert.False(Http11Filter.TryGetContentLength(badCl, out _));
+        Assert.False(Http11.TryGetContentLength(badCl, out _));
     }
 
     [Fact]
@@ -182,14 +182,14 @@ public sealed class AlgoDbCachePipelineTests
 
         try
         {
-            using (var writer = new PerceptualHashIndex(capacity: 64))
+            using (var writer = new PerceptualHashIndex())
             {
                 writer.Index(0xA5A5_5A5A_3C3C_C3C3UL, ActionDirective.BlockConnection, 50, TimeSpan.FromHours(1));
                 int saved = writer.SaveEncryptedSnapshot(tempFile, key32);
                 Assert.Equal(1, saved);
             }
 
-            using (var reader = new PerceptualHashIndex(capacity: 64))
+            using (var reader = new PerceptualHashIndex())
             {
                 int loaded = reader.LoadEncryptedSnapshot(tempFile, key32);
                 Assert.Equal(1, loaded);
