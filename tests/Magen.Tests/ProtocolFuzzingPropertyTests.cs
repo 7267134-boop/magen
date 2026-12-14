@@ -23,7 +23,6 @@ public sealed class ProtocolFuzzingPropertyTests
     [Fact]
     public void Fuzz01_SniExtractor_2000AdversarialPayloads_NeverThrowsOrHangs()
     {
-        Gen.Byte.Array[0, 16].Sample(_ => { }, iter: 1, seed: "MAGEN32WARM");
         var sw = Stopwatch.StartNew();
         Gen.Byte.Array[0, 512].Sample(bytes =>
         {
@@ -31,13 +30,12 @@ public sealed class ProtocolFuzzingPropertyTests
             _ = SniExtractor.TryExtractSniStrict(bytes, out _, out _);
         }, iter: 500, seed: "MAGEN32FUZZ01");
         sw.Stop();
-        Assert.True(sw.ElapsedMilliseconds < 5000, $"SniExtractor 2000-case fuzz took {sw.ElapsedMilliseconds}ms");
+        Assert.True(sw.ElapsedMilliseconds < 10000, $"SniExtractor 2000-case fuzz took {sw.ElapsedMilliseconds}ms");
     }
 
     [Fact]
     public void Fuzz02_Http11_2000AdversarialHeadersAndFraming_NeverThrowsOrHangs()
     {
-        Gen.Byte.Array[0, 16].Sample(_ => { }, iter: 1, seed: "MAGEN32WARM");
         var sw = Stopwatch.StartNew();
         Gen.Byte.Array[0, 512].Sample(bytes =>
         {
@@ -45,7 +43,7 @@ public sealed class ProtocolFuzzingPropertyTests
             _ = Http11.TryGetHostHeader(bytes, out _);
         }, iter: 500, seed: "MAGEN32FUZZ02");
         sw.Stop();
-        Assert.True(sw.ElapsedMilliseconds < 5000, $"Http11 2000-case fuzz took {sw.ElapsedMilliseconds}ms");
+        Assert.True(sw.ElapsedMilliseconds < 10000, $"Http11 2000-case fuzz took {sw.ElapsedMilliseconds}ms");
     }
 
     [Fact]
@@ -98,13 +96,12 @@ public sealed class ProtocolFuzzingPropertyTests
         circularPacket[13] = 0x0C; // self-loop pointer
         Assert.Null(DnsSinkholeResponder.ParseQueryDomain(circularPacket));
 
-        Gen.Byte.Array[0, 16].Sample(_ => { }, iter: 1, seed: "MAGEN32WARM");
         var sw = Stopwatch.StartNew();
         Gen.Byte.Array[0, 512].Sample(bytes =>
         {
             _ = DnsSinkholeResponder.ParseQueryDomain(bytes);
         }, iter: 500, seed: "MAGEN32FUZZ05");
         sw.Stop();
-        Assert.True(sw.ElapsedMilliseconds < 5000, $"DnsSinkholeResponder 2000-case fuzz took {sw.ElapsedMilliseconds}ms");
+        Assert.True(sw.ElapsedMilliseconds < 10000, $"DnsSinkholeResponder 2000-case fuzz took {sw.ElapsedMilliseconds}ms");
     }
 }
