@@ -408,24 +408,6 @@ internal sealed class FastVideoFrameScanner
             throw new ArgumentException($"Expected at least {PixelHeuristicsEngine.TotalPixels * 4} bytes for a 64x64 RGBA frame.", nameof(rgba64x64));
 
         var startTs = Stopwatch.GetTimestamp();
-        if (_terminalBlocked)
-        {
-            return new VideoFrameVerdict(
-                Action: PixelVerdictAction.Block,
-                InstantExposure0To100: _hasLastHeuristics ? _lastHeuristics.ExposureScore0To100 : 100.0,
-                EmaExposure0To100: Math.Round(_accumulator.CurrentEmaScore, 2),
-                IsSceneCut: false,
-                UsedStaticFastPath: true,
-                SkippedBySampler: false,
-                L1HistogramDiff: 0.0,
-                PhashHammingDistance: 0,
-                FramePhash64: _prevPhash64,
-                ConsecutiveBurstCount: _accumulator.ConsecutiveBurstCount,
-                WindowHighRiskCount: _options.SlidingWindowSize,
-                TotalFramesProcessed: ++_totalFramesProcessed,
-                ElapsedMilliseconds: 0.0,
-                FrameHeuristics: _hasLastHeuristics ? _lastHeuristics : null);
-        }
         var cal = _pixelEngine.Calibration.Lookup(profile);
 
         if (!ShouldSampleFrame(timestampMs, isKeyFrame, profile))
@@ -536,6 +518,10 @@ internal sealed class FastVideoFrameScanner
         if (finalAction == PixelVerdictAction.Block)
         {
             _terminalBlocked = true;
+        }
+        else if (isSceneCut && finalAction == PixelVerdictAction.Allow)
+        {
+            _terminalBlocked = false;
         }
         _lastFinalAction = finalAction;
 

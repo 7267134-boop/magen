@@ -1811,10 +1811,11 @@ internal sealed class DomTreeSurgicalFilter
 
             int best = int.MaxValue;
             int tokenKind = 0; // 1=data/b64, 2=image-set, 3=@import
-            if (relData >= 0 && relData < best) { best = relData; tokenKind = 1; }
-            if (relImport >= 0 && relImport < best) { best = relImport; tokenKind = 3; }
-            if (relImgSet >= 0 && relImgSet < best) { best = relImgSet; tokenKind = 2; }
-            if (relB64 >= 0 && relB64 < best) { best = relB64; tokenKind = 1; }
+            int matchLen = 1;
+            if (relData >= 0 && relData < best) { best = relData; tokenKind = 1; matchLen = 11; }
+            if (relImport >= 0 && relImport < best) { best = relImport; tokenKind = 3; matchLen = 7; }
+            if (relImgSet >= 0 && relImgSet < best) { best = relImgSet; tokenKind = 2; matchLen = 10; }
+            if (relB64 >= 0 && relB64 < best) { best = relB64; tokenKind = 1; matchLen = 7; }
 
             if (best == int.MaxValue)
             {
@@ -1824,7 +1825,7 @@ internal sealed class DomTreeSurgicalFilter
 
             int pos = i + best;
             AppendSpan(styleBlock.Slice(i, pos - i), ref rented, ref outPos);
-            int end = pos;
+            int end = Math.Min(styleBlock.Length, pos + matchLen);
             if (tokenKind == 3)
             {
                 while (end < styleBlock.Length && styleBlock[end] is not (';' or '}' or '\n'))
@@ -1844,7 +1845,7 @@ internal sealed class DomTreeSurgicalFilter
                     end++;
                 AppendSpan("about:blank".AsSpan(), ref rented, ref outPos);
             }
-            i = end;
+            i = end > pos ? end : Math.Min(styleBlock.Length, pos + 1);
         }
     }
 
