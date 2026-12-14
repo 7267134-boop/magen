@@ -2,6 +2,12 @@ name: Magen 3.7.3 — Hardware Limits & CPU/RAM Envelope (1/2/4 Cores)
 
 on:
   workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths:
+      - 'src/**'
+      - 'scripts/Measure-MagenHardwareLimits.ps1'
+      - '.github/workflows/magen-hardware-limits-benchmark.yml'
 
 permissions:
   contents: read
@@ -24,28 +30,35 @@ jobs:
         cores: [1, 2, 4]
 
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: '10.0.x'
 
       - name: Strict Build (Release | x64)
         shell: pwsh
-        run: dotnet build src/Magen.sln -c Release -p:Platform=x64 -p:TreatWarningsAsErrors=true
+        run: |
+          $ErrorActionPreference = 'Stop'
+          dotnet build src/Magen.sln -c Release -p:Platform=x64 -p:TreatWarningsAsErrors=true
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Profile Hardware Envelope (${{ matrix.cores }} Core(s))
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           $outJson = "hw-envelope-${{ matrix.os }}-${{ matrix.cores }}c.json"
           .\scripts\Measure-MagenHardwareLimits.ps1 -Cores ${{ matrix.cores }} -OutputJson $outJson
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $r = Get-Content $outJson -Raw | ConvertFrom-Json
+          if (-not $r.passed) { throw "Hardware envelope run reported passed=false" }
+          if ($r.peak_working_set_mb -gt 1024) { throw "PeakWorkingSet exceeded 1024MB RAM budget: $($r.peak_working_set_mb) MB" }
           "| OS | Pinned Cores | Elapsed (s) | Peak Working Set (MB) | Peak Private (MB) | Result |" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           "| :--- | :---: | :---: | :---: | :---: | :---: |" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           "| $($r.os_caption) | $($r.pinned_cores) | $($r.elapsed_seconds) | $($r.peak_working_set_mb) | $($r.peak_private_mb) | $($r.passed) |" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
       - name: Upload Hardware Envelope JSON
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: hw-envelope-${{ matrix.os }}-${{ matrix.cores }}c
           path: hw-envelope-*.json

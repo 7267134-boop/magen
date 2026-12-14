@@ -1,4 +1,4 @@
-name: Magen Vision v5 Adversarial ONNX & Multi-Spectrum Calibration Gate
+name: Magen Vision v4.1 & v7.0 Adversarial ONNX + Calibration Gate
 
 on:
   workflow_dispatch:
@@ -10,25 +10,30 @@ on:
       - 'tools/train_vision_v5_targeted.py'
       - 'tools/calibrate_multispectrum_pipeline.py'
       - 'artifacts/modesty-calibration-0-100.json'
+      - '.github/workflows/magen-vision-v5-eval-and-calibration.yml'
   pull_request:
     branches: [ main ]
+    paths:
+      - 'src/Magen.AI.Worker/**'
+      - 'tools/benchmark_vision_adversarial_onnx.py'
+      - 'artifacts/modesty-calibration-0-100.json'
 
 jobs:
   vision-onnx-and-calibration-gate:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Python 3.11
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.11'
 
       - name: Install ONNX Runtime & NumPy
         run: python -m pip install --upgrade pip onnxruntime numpy
 
-      - name: Run Live ONNX Adversarial & Hard-Negative Benchmark (135 frames)
+      - name: Run Live ONNX Adversarial & Edge-Case Benchmark (Vision v4.1 + v7.0, 360 frames)
         run: python tools/benchmark_vision_adversarial_onnx.py
 
       - name: Validate Vision v5 Targeted Training Plan (Dry-Run)

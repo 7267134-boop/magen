@@ -61,6 +61,8 @@ internal static class OnnxSessionFactory
             IntraOpNumThreads = 1,
             InterOpNumThreads = 1,
         };
+        cpuOptions.AddSessionConfigEntry("session.use_env_allocators", "1");
+        cpuOptions.AddSessionConfigEntry("session.intra_op.allow_spinning", "0");
         var cpuSession = new InferenceSession(modelBytes, cpuOptions);
         try
         {

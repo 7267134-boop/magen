@@ -216,6 +216,9 @@ try {
                 'models\magen-dict-signing.pub',
                 'models\vision_mobilenetv3_v4_1_qa_int8.onnx',
                 'models\vision_mobilenetv3_v4_1_qa_int8.onnx.sig',
+                'models\magen-vision-v7.0-ultra-int8-fast.onnx',
+                'models\magen-vision-v7.0-ultra-int8-fast.onnx.sig',
+                'models\magen-vision-v7.0-ultra-int8-fast.onnx.sha256',
                 'models\text_dictabert_int8.onnx',
                 'models\text_dictabert_int8.onnx.sig',
                 'models\vocab.txt',
@@ -239,7 +242,7 @@ try {
                 Write-Error ("FATAL [Publish-Staging Integrity]: Missing required signed production assets in {0}:`n  - {1}" -f $stagingDir, ($missing -join "`n  - "))
                 $code = 6
             } else {
-                Write-Host "== Unified publish-staging populated & verified (20/20 required assets present) at $stagingDir ==" -ForegroundColor Green
+                Write-Host "== Unified publish-staging populated & verified ($($requiredStagedAssets.Count)/$($requiredStagedAssets.Count) required assets present) at $stagingDir ==" -ForegroundColor Green
             }
         }
     } else {

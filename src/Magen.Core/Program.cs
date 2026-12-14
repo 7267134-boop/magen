@@ -147,7 +147,7 @@ internal static class Program
         var cfgDir = Path.GetDirectoryName(targetCfg)!;
         SecureDirectoryAcl.EnsureSystemOnlyDirectory(cfgDir, allowAdminDuringInstaller: true);
 
-        var api = new LoopbackConfigApi(
+        using var api = new LoopbackConfigApi(
             Microsoft.Extensions.Options.Options.Create(new ConfigApiOptions { ConfigFilePath = targetCfg }),
             Microsoft.Extensions.Logging.Abstractions.NullLogger<LoopbackConfigApi>.Instance,
             tokenFilePath: Path.Combine(cfgDir, "ui-session.token"),

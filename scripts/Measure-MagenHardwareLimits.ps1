@@ -25,7 +25,7 @@ Write-Host "[MAGEN-HW] OS=$osCaption | LogicalCPUs=$logical | PinnedCores=$effec
 
 $psi = [System.Diagnostics.ProcessStartInfo]::new()
 $psi.FileName = "dotnet"
-$psi.Arguments = "exec `"$TestDll`" -namespace Magen.Tests.Wave33 -nologo"
+$psi.Arguments = "exec `"$TestDll`" -namespace Magen.Tests.Wave33 -namespace Magen.Tests.Wave40 -namespace Magen.Tests.Wave41_AlgoOptimization -nologo"
 $psi.UseShellExecute = $false
 $psi.RedirectStandardOutput = $true
 $psi.RedirectStandardError = $true
@@ -37,6 +37,10 @@ try {
 } catch {
     Write-Warning "ProcessorAffinity hint skipped: $($_.Exception.Message)"
 }
+
+# Drain stdout/stderr asynchronously before WaitForExit to prevent buffer pipe deadlocks on heavy suites.
+$stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+$stderrTask = $proc.StandardError.ReadToEndAsync()
 
 $peakWsMb = 0.0
 $peakPrivateMb = 0.0
@@ -50,9 +54,10 @@ while (-not $proc.HasExited) {
     } catch {}
     Start-Sleep -Milliseconds 100
 }
+$proc.WaitForExit()
 $sw.Stop()
-$stdout = $proc.StandardOutput.ReadToEnd()
-$stderr = $proc.StandardError.ReadToEnd()
+$stdout = $stdoutTask.GetAwaiter().GetResult()
+$stderr = $stderrTask.GetAwaiter().GetResult()
 
 $result = [ordered]@{
     timestamp_utc       = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")

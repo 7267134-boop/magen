@@ -651,7 +651,7 @@ internal sealed class OnnxVisionScorer : IVisionScorer
         if (modelBytes is null || modelBytes.Length == 0)
             throw new ArgumentException("Verified ONNX model bytes are required.", nameof(modelBytes));
 
-        var opts = new SessionOptions
+        using var opts = new SessionOptions
         {
             GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL,
             ExecutionMode = ExecutionMode.ORT_SEQUENTIAL,
@@ -678,6 +678,7 @@ internal sealed class OnnxVisionScorer : IVisionScorer
         {
             _session.Dispose();
             _srcOverPaint.Dispose();
+            if (_ownsYoloEngine) _yoloEngine?.Dispose();
             throw new InvalidDataException($"Incompatible ONNX vision input_norm='{normTag}'; expected 'div255_0_1'.");
         }
     }

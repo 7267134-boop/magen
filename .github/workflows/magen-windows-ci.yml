@@ -43,17 +43,17 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup .NET 10 SDK
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@v6
         with:
           dotnet-version: '10.0.x'
 
-      - name: Setup Node.js 20 (for Lab 10 Crypto & UI checks)
-        uses: actions/setup-node@v4
+      - name: Setup Node.js 24 (for Lab 10 Crypto & UI checks)
+        uses: actions/setup-node@v7
         with:
-          node-version: '20'
+          node-version: '24'
 
       - name: Verify toolchain
         shell: pwsh
@@ -192,7 +192,7 @@ jobs:
 
           $lines -join "`n" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
-      - name: Publish Staging & Verify 20/20 Signed Production Assets
+      - name: Publish Staging & Verify 23/23 Signed Production Assets
         if: ${{ github.event_name == 'push' || inputs.run_publish_staging }}
         shell: pwsh
         run: |
@@ -229,9 +229,110 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
           Remove-Item -LiteralPath $ciIssPath -Force -ErrorAction SilentlyContinue
 
+      - name: Live Compiled Binary, DPAPI/MGC2, AppContainer ACL, Root CA & Installer Smoke Test
+        if: ${{ github.event_name == 'push' || inputs.run_publish_staging }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (Get-Variable -Name PSNativeCommandUseErrorActionPreference -ErrorAction SilentlyContinue) {
+            $PSNativeCommandUseErrorActionPreference = $false
+          }
+          $resultsDir = Join-Path $env:GITHUB_WORKSPACE 'TestResults'
+          New-Item -ItemType Directory -Force -Path $resultsDir | Out-Null
+          $smokeLog = Join-Path $resultsDir 'live-binary-smoke.log'
+          $staging = Join-Path $env:GITHUB_WORKSPACE 'artifacts\publish-staging'
+          $coreExe = Join-Path $staging 'Magen.Core.exe'
+          $workerExe = Join-Path $staging 'Magen.AI.Worker.exe'
+
+          # 1. Installer PE header & minimum size verification
+          if ($env:GITHUB_EVENT_NAME -eq 'push' -or '${{ inputs.build_installers }}' -eq 'true') {
+            $setupExe = Join-Path $env:GITHUB_WORKSPACE 'installer-output\MagenSetup-3.7.3-x64.exe'
+            if (-not (Test-Path -LiteralPath $setupExe)) { throw "Missing compiled installer: $setupExe" }
+            $setupInfo = Get-Item -LiteralPath $setupExe
+            if ($setupInfo.Length -lt 100MB) { throw "Installer too small ($($setupInfo.Length) B): $setupExe" }
+            $peHdr = [System.IO.File]::ReadAllBytes($setupExe)[0..1]
+            if ($peHdr[0] -ne 0x4D -or $peHdr[1] -ne 0x5A) { throw "Installer does not have PE MZ signature!" }
+          }
+
+          # 2. Signed Vision v7.0 asset verification inside publish-staging
+          $v7Path = Join-Path $staging 'models\magen-vision-v7.0-ultra-int8-fast.onnx'
+          $v7Actual = (Get-FileHash -LiteralPath $v7Path -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($v7Actual -ne 'f545c93981fd1d45f38dc63f7828a5efc1a62623dcf734384e9766f4b87bd4b3') {
+            throw "Staged Vision v7.0 SHA-256 mismatch: $v7Actual"
+          }
+          if ((Get-Item -LiteralPath "$v7Path.sig").Length -ne 64) {
+            throw "Staged Vision v7.0 .sig length != 64 bytes"
+          }
+
+          # 3. Live Magen.Core.exe credential seeding, MGC2 encryption, uninstall gating, AppContainer ACL & Root CA lifecycle
+          $ErrorActionPreference = 'Continue'
+          $null = & $coreExe --seed-install-credentials --password=bad
+          $ecCliReject = $LASTEXITCODE
+          if ($ecCliReject -ne 4) { throw "Expected exit 4 on CLI --password rejection, got $ecCliReject" }
+
+          $seedOut = ("MagenCiSmoke!2026`nci-trustee@magen.local`n65`n" | & $coreExe --seed-install-credentials)
+          $ecSeed = $LASTEXITCODE
+          if ($ecSeed -ne 0) { throw "Seed credentials failed with exit code $ecSeed" }
+          $seedLine = ($seedOut | Where-Object { $_ -match '^OFFLINE_RECOVERY_KEY=' } | Select-Object -First 1)
+          if (-not $seedLine) { throw "Missing OFFLINE_RECOVERY_KEY output from --seed-install-credentials" }
+          $offlineKey = ($seedLine -replace '^OFFLINE_RECOVERY_KEY=', '').Trim()
+
+          $cfgFile = 'C:\ProgramData\Magen\config\dynamic-filtering.json'
+          if (-not (Test-Path -LiteralPath $cfgFile)) { throw "Missing seeded MGC2 config at $cfgFile" }
+          $cfgHdr = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($cfgFile)[0..3])
+          if ($cfgHdr -ne 'MGC2') { throw "Expected MGC2 encrypted header in $cfgFile, got '$cfgHdr'" }
+
+          "WrongPass!123`n" | & $coreExe --verify-uninstall
+          if ($LASTEXITCODE -ne 1) { throw "Expected exit 1 on wrong uninstall password, got $LASTEXITCODE" }
+
+          "MagenCiSmoke!2026`n" | & $coreExe --verify-uninstall
+          if ($LASTEXITCODE -ne 0) { throw "Expected exit 0 on valid uninstall password, got $LASTEXITCODE" }
+
+          "WrongRecoveryKey`n" | & $coreExe --prepare-uninstall
+          if ($LASTEXITCODE -ne 1) { throw "Expected exit 1 on invalid recovery key, got $LASTEXITCODE" }
+
+          "$offlineKey`n" | & $coreExe --prepare-uninstall
+          if ($LASTEXITCODE -ne 0) { throw "Expected exit 0 on valid offline recovery key, got $LASTEXITCODE" }
+
+          & $coreExe --grant-sandbox-acls
+          if ($LASTEXITCODE -ne 0) { throw "AppContainer ACL grant failed with exit code $LASTEXITCODE" }
+
+          & $coreExe --install-ca
+          if ($LASTEXITCODE -ne 0) { throw "Root CA install failed with exit code $LASTEXITCODE" }
+          $caFound = Get-ChildItem Cert:\LocalMachine\Root | Where-Object { $_.Subject -like '*Magen Local Filtering CA*' }
+          if (-not $caFound) { throw "Magen Local Filtering CA not found in Cert:\LocalMachine\Root after --install-ca" }
+
+          & $coreExe --uninstall-ca
+          if ($LASTEXITCODE -ne 0) { throw "Root CA uninstall failed with exit code $LASTEXITCODE" }
+          $caLeft = Get-ChildItem Cert:\LocalMachine\Root | Where-Object { $_.Subject -like '*Magen Local Filtering CA*' }
+          if ($caLeft) { throw "Magen Local Filtering CA still present in Cert:\LocalMachine\Root after --uninstall-ca" }
+
+          foreach ($sb in @('MagenCore', 'MagenWatchdog', 'WinDivert')) {
+            if (Test-Path "HKLM:\SYSTEM\CurrentControlSet\Control\SafeBoot\Network\$sb") {
+              throw "Forbidden SafeBoot key detected: $sb"
+            }
+          }
+
+          # 4. Native Magen.AI.Worker.exe boot check (clean exit code 2 on missing MMF ring)
+          & $workerExe --ring MagenCiSmokeNoRing
+          $ecWorker = $LASTEXITCODE
+          if ($ecWorker -ne 2) { throw "Expected exit 2 from Magen.AI.Worker.exe missing-ring probe, got $ecWorker" }
+          $ErrorActionPreference = 'Stop'
+
+          $summaryLines = @(
+            "### Live Compiled Binary & Installer Smoke Test: PASS",
+            "- Installer PE MZ & size verified",
+            "- Staged Vision v7.0 Ed25519 .sig (64B) & SHA-256 verified",
+            "- CLI --password= rejection (exit=4), STDIN DPAPI+MGC2 seed (MGC2 verified), wrong/valid uninstall password (1/0), recovery key (1/0) verified",
+            "- AppContainer ACL grant (exit=0), LocalMachine\\Root CA install + clean uninstall verified, SafeBoot=0",
+            "- Magen.AI.Worker.exe native boot probe clean exit=2"
+          )
+          $summaryLines | Set-Content -Path $smokeLog -Encoding utf8
+          $summaryLines -join "`n" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
       - name: Upload TestResults & Artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: magen-3.7.3-windows-ci-results
           path: |

@@ -78,6 +78,7 @@ public sealed class Wave34_01_Ed25519ReleaseKeyringAndVisionModelsTests : IDispo
     [InlineData("models/v3.6-production/magen-meta-combiner-v3.6.onnx")]
     [InlineData("models/v3.6-production/student_4096_v2_int8.onnx")]
     [InlineData("src/Magen.AI.Worker/models/vision_mobilenetv3_v4_1_qa_int8.onnx")]
+    [InlineData("src/Magen.AI.Worker/models/magen-vision-v7.0-ultra-int8-fast.onnx")]
     public void SignedProductionOnnxModels_VerifyCleanlyWithPinnedReleaseKeyring(string relativePath)
     {
         string fullPath = Path.Combine(_repoRoot, relativePath.Replace('/', Path.DirectorySeparatorChar));

@@ -146,6 +146,10 @@ Source: "{#StagingDir}\models\dictionary_v2.mdic"; DestDir: "{app}\models"; Flag
 Source: "{#StagingDir}\models\dictionary_v2.mdic.sha256"; DestDir: "{app}\models"; Flags: ignoreversion
 Source: "{#StagingDir}\models\dictionary_v2.manifest.json"; DestDir: "{app}\models"; Flags: ignoreversion
 Source: "{#StagingDir}\models\magen-dict-signing.pub"; DestDir: "{app}\models"; Flags: ignoreversion
+; Explicit fail-fast packaging of signed Vision v7.0 Ultra INT8-Fast + signature + SHA-256 [SCR-20261214-16]
+Source: "{#StagingDir}\models\magen-vision-v7.0-ultra-int8-fast.onnx"; DestDir: "{app}\models"; Flags: ignoreversion
+Source: "{#StagingDir}\models\magen-vision-v7.0-ultra-int8-fast.onnx.sig"; DestDir: "{app}\models"; Flags: ignoreversion
+Source: "{#StagingDir}\models\magen-vision-v7.0-ultra-int8-fast.onnx.sha256"; DestDir: "{app}\models"; Flags: ignoreversion
 ; Explicit fail-fast packaging of signed 793K DNS v3.2 database + signature + public key [R2-P1-01]
 Source: "..\artifacts\dns\magen-dns-v3.2-categorized.tsv.gz"; DestDir: "{app}\artifacts\dns"; Flags: ignoreversion
 Source: "..\artifacts\dns\magen-dns-v3.2-categorized.tsv.gz.sig"; DestDir: "{app}\artifacts\dns"; Flags: ignoreversion

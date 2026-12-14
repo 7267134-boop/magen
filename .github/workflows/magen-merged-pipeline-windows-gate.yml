@@ -7,6 +7,8 @@ on:
     paths:
       - 'src/**'
       - 'tests/**'
+      - 'build.ps1'
+      - 'installer/**'
       - '.github/workflows/magen-merged-pipeline-windows-gate.yml'
 
 permissions:
@@ -25,16 +27,17 @@ jobs:
     timeout-minutes: 35
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup .NET 10 SDK
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@v6
         with:
           dotnet-version: '10.0.x'
 
-      - name: Verify Signed Vision v7.0 & DictaBERT Assets Presence
+      - name: Verify Signed Vision v7.0 & DictaBERT Assets Presence & Checksums
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           $modelsDir = 'src\Magen.AI.Worker\models'
           Get-ChildItem -Path $modelsDir -File | Select-Object Name, Length | Format-Table -AutoSize
           $onnxFiles = Get-ChildItem -Path $modelsDir -Filter '*.onnx'
@@ -42,37 +45,53 @@ jobs:
             $sha = "$($f.FullName).sha256"
             $sig = "$($f.FullName).sig"
             if (-not (Test-Path $sha)) { throw "Missing SHA-256 sidecar for $($f.Name)" }
-            if (-not (Test-Path $sig)) { throw "Missing Ed25519 .sig sidecar for $($f.Name)" }
+            if (-not (Test-Path $sig) -or (Get-Item -LiteralPath $sig).Length -ne 64) { throw "Missing or invalid 64B Ed25519 .sig sidecar for $($f.Name)" }
+            $expected = ((Get-Content -LiteralPath $sha -Raw).Trim() -split '\s+')[0].ToLowerInvariant()
+            $actual = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $expected) { throw "SHA-256 mismatch for $($f.Name): expected $expected, got $actual" }
           }
-          Write-Host "All ONNX models have .sha256 and .sig sidecars."
+          $v7 = Join-Path $modelsDir 'magen-vision-v7.0-ultra-int8-fast.onnx'
+          if (-not (Test-Path -LiteralPath $v7)) { throw "Missing Vision v7.0 model: $v7" }
+          Write-Host "All ONNX models (including Vision v7.0) verified against .sha256 and 64B .sig sidecars."
 
       - name: Strict Build (Release | x64 | TreatWarningsAsErrors=true)
         shell: pwsh
-        run: dotnet build src/Magen.sln -c Release -p:Platform=x64 -p:TreatWarningsAsErrors=true
+        run: |
+          $ErrorActionPreference = 'Stop'
+          dotnet build src/Magen.sln -c Release -p:Platform=x64 -p:TreatWarningsAsErrors=true
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Gate 1 — ArchitectureTests (Rules 0-12 Strict Gate)
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           $dll = 'tests\Magen.Tests\bin\x64\Release\net10.0-windows\Magen.Tests.dll'
           dotnet exec $dll -class Magen.Tests.ArchitectureTests -nologo
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Gate 2 — SCR-16 Vision v7.0, Ed25519 Keyring & YOLO-1C Suites (Wave34/37-40)
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           $dll = 'tests\Magen.Tests\bin\x64\Release\net10.0-windows\Magen.Tests.dll'
           dotnet exec $dll -namespace Magen.Tests.Wave34 -namespace Magen.Tests.Wave37 -namespace Magen.Tests.Wave38 -namespace Magen.Tests.Wave39 -namespace Magen.Tests.Wave40 -nologo
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Gate 3 — SCR-17 Algorithmic, DB, Cache, Eviction & Cross-Patch ABI Parity (Wave41)
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           $dll = 'tests\Magen.Tests\bin\x64\Release\net10.0-windows\Magen.Tests.dll'
           dotnet exec $dll -namespace Magen.Tests.Wave41_AlgoOptimization -nologo
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Gate 4 — Core Security, MITM Seam & Modesty Calibration Regression
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           $dll = 'tests\Magen.Tests\bin\x64\Release\net10.0-windows\Magen.Tests.dll'
-          dotnet exec $dll -class Magen.Tests.FinalSecurityRegressionTests -class Magen.Tests.ModestyCalibrationAndVideoTests -class Magen.Tests.VisionScorerContractTests -nologo
+          dotnet exec $dll -class Magen.Tests.FinalSecurityRegressionTests -class Magen.Tests.ModestyCalibrationAndVideoTests -class Magen.Tests.VisionScorerContractTests -class Magen.Tests.SeamE2EIntegrationTests -nologo
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Write Merged Gate Summary
         shell: pwsh
@@ -81,9 +100,10 @@ jobs:
           ## Magen 3.7.3 — Merged Pipeline Windows Gated CI: PASS
           | Gate | Suite | Target | Status |
           |---|---|---|---|
+          | Assets | Signed Vision v7.0 & ONNX SHA-256/Ed25519 Check | src/Magen.AI.Worker/models | PASS |
           | Build | Magen.sln (Release x64, TreatWarningsAsErrors) | net10.0-windows | PASS |
           | Gate 1 | ArchitectureTests (Rules 0-12, MAGEN_STRICT_GATE=1) | Windows | PASS |
           | Gate 2 | Wave34 / Wave37 / Wave38 / Wave39 / Wave40 (SCR-16 Vision v7.0) | Windows | PASS |
-          | Gate 3 | Wave41_AlgoOptimization (SCR-17 Algo/DB/Cache + CodecTag ABI) | Windows | PASS |
-          | Gate 4 | FinalSecurityRegression + ModestyCalibration + VisionScorerContract | Windows | PASS |
+          | Gate 3 | Wave41_AlgoOptimization (SCR-17 + EdgeCaseHardeningTests) | Windows | PASS |
+          | Gate 4 | FinalSecurity + ModestyCalibration + VisionScorer + SeamE2E | Windows | PASS |
           "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
