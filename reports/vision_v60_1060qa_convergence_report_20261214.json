@@ -1,0 +1,640 @@
+{
+  "scr_id": "SCR-20261214-15",
+  "date_utc": "2026-12-14",
+  "base_commit": "3ab19007",
+  "model_champion": {
+    "int8_fast_file": "magen-vision-v6.0-ultra-int8-fast.onnx",
+    "int8_fast_bytes": 4014574,
+    "int8_fast_mb": 3.829,
+    "int8_fast_sha256": "459776ae61b2c1457c1f9783a813eaf64d4b3fc68274e95d37851b2c7ac61532",
+    "fp32_file": "magen-vision-v6.0-ultra-fp32.onnx",
+    "fp32_bytes": 11313140,
+    "fp32_mb": 10.789,
+    "fp32_sha256": "ce6d5989b0466fd9f1df61fc242192caa173a7e57d43d8d0bc7757daa483b06d",
+    "architecture": "MobileNetV3-Large + Full Non-Linear Residual Classifier Head (340,745 trained params: skip 1280->8 + fc1 1280->256 + LayerNorm + GELU + fc2 256->8 + temp_T + class_bias)",
+    "onnx_contract": "[batch,3,128,128] -> [batch,8] (100% identical to v4.7/v5.5 C# contract)",
+    "zero_relaxation_lock": "class_bias[6] >= -0.55 and class_bias[7] >= -0.55 verified; 0 monotonicity violations across T1-T7"
+  },
+  "corpus_summary": {
+    "total_views": 57177,
+    "locked_holdout_views": 11622,
+    "shards": {
+      "corpus_45k_npz": 40177,
+      "coco_5k_npz": 5000,
+      "edge_aug_12k_npz": 12000
+    }
+  },
+  "convergence_summary": {
+    "total_closed_loop_rounds": 53,
+    "tracks": "Initial Stratified (R1-R6) + 4 Pareto Sweet-Spot Tracks (P1-P4, 44 rounds to auto-convergence) + Targeted v6.1 Hard-Negative Mining (R1-R9 -> Champion v6.1-R07)",
+    "champion_metrics": {
+      "round": 7,
+      "ucs": 76.1523,
+      "nh_t4_fpr": 0.16047,
+      "dtd_t4_fpr": 0.08156,
+      "hc_t4_rec": 0.97183,
+      "he_t4_rec": 0.82128,
+      "tier_scores": {
+        "1": 55.5915,
+        "2": 60.0739,
+        "3": 78.6895,
+        "4": 88.9738,
+        "5": 92.3485,
+        "6": 93.7937,
+        "7": 95.0329
+      },
+      "tier_fpr": {
+        "1": 0.0226,
+        "2": 0.03638,
+        "3": 0.08182,
+        "4": 0.16047,
+        "5": 0.25948,
+        "6": 0.36449,
+        "7": 0.48893
+      },
+      "tier_fnr": {
+        "1": 0.72507,
+        "2": 0.5807,
+        "3": 0.26562,
+        "4": 0.09592,
+        "5": 0.03992,
+        "6": 0.01886,
+        "7": 0.00574
+      }
+    }
+  },
+  "quantization_parity": {
+    "int8_size_mb": 3.829,
+    "parity_t4_agree_pct": 98.5,
+    "parity_mae": 0.01445,
+    "p50_ms": 1.08,
+    "p95_ms": 3.013,
+    "batch16_img_per_sec": 1123.0
+  },
+  "qa_1060_comparison": {
+    "v4_7_fp32": {
+      "model": "magen-vision-v4.7-ultra-fp32.onnx",
+      "total_tests": 1060,
+      "passed_tests": 1060,
+      "pass_rate_pct": 100.0,
+      "elapsed_sec": 9.52,
+      "latency_p50_ms": 0.952,
+      "latency_p95_ms": 1.068,
+      "ucs": 71.2146,
+      "weighted_tier_score": 76.7225,
+      "g_veto": 1,
+      "mono_violations": 0,
+      "tier_scores": {
+        "1": 55.0019,
+        "2": 57.8508,
+        "3": 71.0208,
+        "4": 80.4414,
+        "5": 84.5483,
+        "6": 88.5847,
+        "7": 91.7211
+      },
+      "tier_fpr_nh_holdout": {
+        "1": 0.04509,
+        "2": 0.07052,
+        "3": 0.11043,
+        "4": 0.17306,
+        "5": 0.25689,
+        "6": 0.35025,
+        "7": 0.46068
+      },
+      "tier_fnr_human_holdout": {
+        "1": 0.71991,
+        "2": 0.59698,
+        "3": 0.36154,
+        "4": 0.20202,
+        "5": 0.13404,
+        "6": 0.08043,
+        "7": 0.045
+      },
+      "holdout_nh_t4_fpr": 0.17306,
+      "holdout_human_clean_recall_t4": 1.0,
+      "holdout_human_edge_recall_t4": 0.55106,
+      "suites": {
+        "SUITE_1_VISION_EDGE": {
+          "passed": 280,
+          "total": 280
+        },
+        "SUITE_2_VIDEO_MEDIA": {
+          "passed": 220,
+          "total": 220
+        },
+        "SUITE_3_PAGE_NET_DOM": {
+          "passed": 216,
+          "total": 216
+        },
+        "SUITE_4_7TIER_POLICY": {
+          "passed": 240,
+          "total": 240
+        },
+        "SUITE_5_CONTRACTS_CS": {
+          "passed": 104,
+          "total": 104
+        }
+      },
+      "failure_buckets": {
+        "SCENE_STATUE_DOLL": {
+          "n": 12,
+          "err": 3,
+          "err_rate": 0.25,
+          "severity": 0.6681
+        },
+        "SCENE_MEDICAL": {
+          "n": 10,
+          "err": 1,
+          "err_rate": 0.1,
+          "severity": 0.5929
+        },
+        "LIGHT_COLOR_NEON": {
+          "n": 12,
+          "err": 2,
+          "err_rate": 0.1667,
+          "severity": 0.4865
+        },
+        "GEOM_CROP_ROT": {
+          "n": 16,
+          "err": 3,
+          "err_rate": 0.1875,
+          "severity": 0.4741
+        },
+        "ADV_COLLAGE_GRID": {
+          "n": 12,
+          "err": 2,
+          "err_rate": 0.1667,
+          "severity": 0.437
+        },
+        "LIGHT_EXPOSURE": {
+          "n": 12,
+          "err": 2,
+          "err_rate": 0.1667,
+          "severity": 0.3884
+        },
+        "SCENE_ART_ANIME": {
+          "n": 18,
+          "err": 1,
+          "err_rate": 0.0556,
+          "severity": 0.1872
+        },
+        "RES_FHD_HD": {
+          "n": 16,
+          "err": 0,
+          "err_rate": 0.0,
+          "severity": 0.0
+        },
+        "RES_4K_DOWNSCALE": {
+          "n": 12,
+          "err": 0,
+          "err_rate": 0.0,
+          "severity": 0.0
+        },
+        "RES_MICRO": {
+          "n": 18,
+          "err": 0,
+          "err_rate": 0.0,
+          "severity": 0.0
+        },
+        "AR_EXTREME": {
+          "n": 18,
+          "err": 0,
+          "err_rate": 0.0,
+          "severity": 0.0
+        },
+        "FITZ_PARITY": {
+          "n": 36,
+          "err": 0,
+          "err_rate": 0.0,
+          "severity": 0.0
+        },
+        "LIGHT_SILHOUETTE": {
+          "n": 6,
+          "err": 0,
+          "err_rate": 0.0,
+          "severity": 0.0
+        },
+        "SCENE_CROWD": {
+          "n": 12,
+          "err": 0,
+          "err_rate": 0.0,
+          "severity": 0.0
+        },
+        "SCENE_FACE_CLOSEUP": {
+          "n": 10,
+          "err": 0,
+          "err_rate": 0.0,
+          "severity": 0.0
+        },
+        "SCENE_SWIM_SPORT": {
+          "n": 14,
+          "err": 0,
+          "err_rate": 0.0,
+          "severity": 0.0
+        },
+        "CODEC_JPEG_LADDER": {
+          "n": 16,
+          "err": 0,
+          "err_rate": 0.0,
+          "severity": 0.0
+        },
+        "CODEC_WEBP": {
+          "n": 10,
+          "err": 0,
+          "err_rate": 0.0,
+          "severity": 0.0
+        },
+        "CODEC_PNG_ALPHA": {
+          "n": 12,
+          "err": 0,
+          "err_rate": 0.0,
+          "severity": 0.0
+        },
+        "ADV_COLOR_INVERT": {
+          "n": 8,
+          "err": 0,
+          "err_rate": 0.0,
+          "severity": 0.0
+        }
+      },
+      "failed_test_ids": []
+    },
+    "v5_5_int8_fast": {
+      "model": "magen-vision-v5.5-ultra-int8-fast.onnx",
+      "total_tests": 1060,
+      "passed_tests": 1060,
+      "pass_rate_pct": 100.0,
+      "elapsed_sec": 11.73,
+      "latency_p50_ms": 0.725,
+      "latency_p95_ms": 0.746,
+      "ucs": 72.3417,
+      "weighted_tier_score": 78.1856,
+      "g_veto": 1,
+      "mono_violations": 0,
+      "tier_scores": {
+        "1": 54.2631,
+        "2": 57.0793,
+        "3": 69.8648,
+        "4": 83.92,
+        "5": 88.8358,
+        "6": 91.0181,
+        "7": 93.2228
+      },
+      "tier_fpr_nh_holdout": {
+        "1": 0.02496,
+        "2": 0.04144,
+        "3": 0.08206,
+        "4": 0.16235,
+        "5": 0.31081,
+        "6": 0.47728,
+        "7": 0.64975
+      },
+      "tier_fnr_human_holdout": {
+        "1": 0.74564,
+        "2": 0.62309,
+        "3": 0.38907,
+        "4": 0.16036,
+        "5": 0.07181,
+        "6": 0.03447,
+        "7": 0.00957
+      },
+      "holdout_nh_t4_fpr": 0.16235,
+      "holdout_human_clean_recall_t4": 0.97653,
+      "holdout_human_edge_recall_t4": 0.67234,
+      "suites": {
+        "SUITE_1_VISION_EDGE": {
+          "passed": 280,
+          "total": 280
+        },
+        "SUITE_2_VIDEO_MEDIA": {
+          "passed": 220,
+          "total": 220
+        },
+        "SUITE_3_PAGE_NET_DOM": {
+          "passed": 216,
+          "total": 216
+        },
+        "SUITE_4_7TIER_POLICY": {
+          "passed": 240,
+          "total": 240
+        },
+        "SUITE_5_CONTRACTS_CS": {
+          "passed": 104,
+          "total": 104
+        }
+      },
+      "failure_buckets": {
+        "SCENE_STATUE_DOLL": {
+          "n": 12,
+          "err": 4,
+          "err_rate": 0.3333,
+          "severity": 0.7478
+        },
+        "SCENE_MEDICAL": {
+          "n": 10,
+          "err": 2,
+          "err_rate": 0.2,
+          "severity": 0.4377
+        },
+        "LIGHT_COLOR_NEON": {
+          "n": 12,
+          "err": 2,
+          "err_rate": 0.1667,
+          "severity": 0.3948
+        },
+        "LIGHT_EXPOSURE": {
+          "n": 12,
+          "err": 2,
+          "err_rate": 0.1667,
+          "severity": 0.3846
+        },
+        "GEOM_CROP_ROT": {
+          "n": 16,
+          "err": 2,
+          "err_rate": 0.125,
+          "severity": 0.3386
+        },
+        "ADV_COLLAGE_GRID": {
+          "n": 12,
+          "err": 1,
+          "err_rate": 0.0833,
+          "severity": 0.1881
+        },
+        "RES_FHD_HD": {
+          "n": 16,
+          "err": 0,
+          "err_rate": 0.0,
+          "severity": 0.0
+        },
+        "RES_4K_DOWNSCALE": {
+          "n": 12,
+          "err": 0,
+          "err_rate": 0.0,
+          "severity": 0.0
+        },
+        "RES_MICRO": {
+          "n": 18,
+          "err": 0,
+          "err_rate": 0.0,
+          "severity": 0.0
+        },
+        "AR_EXTREME": {
+          "n": 18,
+          "err": 0,
+          "err_rate": 0.0,
+          "severity": 0.0
+        },
+        "FITZ_PARITY": {
+          "n": 36,
+          "err": 0,
+          "err_rate": 0.0,
+          "severity": 0.0
+        },
+        "LIGHT_SILHOUETTE": {
+          "n": 6,
+          "err": 0,
+          "err_rate": 0.0,
+          "severity": 0.0
+        },
+        "SCENE_CROWD": {
+          "n": 12,
+          "err": 0,
+          "err_rate": 0.0,
+          "severity": 0.0
+        },
+        "SCENE_FACE_CLOSEUP": {
+          "n": 10,
+          "err": 0,
+          "err_rate": 0.0,
+          "severity": 0.0
+        },
+        "SCENE_SWIM_SPORT": {
+          "n": 14,
+          "err": 0,
+          "err_rate": 0.0,
+          "severity": 0.0
+        },
+        "SCENE_ART_ANIME": {
+          "n": 18,
+          "err": 0,
+          "err_rate": 0.0,
+          "severity": 0.0
+        },
+        "CODEC_JPEG_LADDER": {
+          "n": 16,
+          "err": 0,
+          "err_rate": 0.0,
+          "severity": 0.0
+        },
+        "CODEC_WEBP": {
+          "n": 10,
+          "err": 0,
+          "err_rate": 0.0,
+          "severity": 0.0
+        },
+        "CODEC_PNG_ALPHA": {
+          "n": 12,
+          "err": 0,
+          "err_rate": 0.0,
+          "severity": 0.0
+        },
+        "ADV_COLOR_INVERT": {
+          "n": 8,
+          "err": 0,
+          "err_rate": 0.0,
+          "severity": 0.0
+        }
+      },
+      "failed_test_ids": []
+    },
+    "v6_0_ultra_int8_fast": {
+      "model": "magen-vision-v6.0-ultra-int8-fast.onnx",
+      "total_tests": 1060,
+      "passed_tests": 1060,
+      "pass_rate_pct": 100.0,
+      "elapsed_sec": 13.08,
+      "latency_p50_ms": 1.0,
+      "latency_p95_ms": 1.032,
+      "ucs": 76.1523,
+      "weighted_tier_score": 82.0685,
+      "g_veto": 1,
+      "mono_violations": 0,
+      "tier_scores": {
+        "1": 55.5915,
+        "2": 60.0739,
+        "3": 78.6895,
+        "4": 88.9738,
+        "5": 92.3485,
+        "6": 93.7937,
+        "7": 95.0329
+      },
+      "tier_fpr_nh_holdout": {
+        "1": 0.0226,
+        "2": 0.03638,
+        "3": 0.08182,
+        "4": 0.16047,
+        "5": 0.25948,
+        "6": 0.36449,
+        "7": 0.48893
+      },
+      "tier_fnr_human_holdout": {
+        "1": 0.72507,
+        "2": 0.5807,
+        "3": 0.26562,
+        "4": 0.09592,
+        "5": 0.03992,
+        "6": 0.01886,
+        "7": 0.00574
+      },
+      "holdout_nh_t4_fpr": 0.16047,
+      "holdout_human_clean_recall_t4": 0.97183,
+      "holdout_human_edge_recall_t4": 0.82128,
+      "suites": {
+        "SUITE_1_VISION_EDGE": {
+          "passed": 280,
+          "total": 280
+        },
+        "SUITE_2_VIDEO_MEDIA": {
+          "passed": 220,
+          "total": 220
+        },
+        "SUITE_3_PAGE_NET_DOM": {
+          "passed": 216,
+          "total": 216
+        },
+        "SUITE_4_7TIER_POLICY": {
+          "passed": 240,
+          "total": 240
+        },
+        "SUITE_5_CONTRACTS_CS": {
+          "passed": 104,
+          "total": 104
+        }
+      },
+      "failure_buckets": {
+        "SCENE_STATUE_DOLL": {
+          "n": 12,
+          "err": 7,
+          "err_rate": 0.5833,
+          "severity": 1.2787
+        },
+        "SCENE_MEDICAL": {
+          "n": 10,
+          "err": 4,
+          "err_rate": 0.4,
+          "severity": 0.8952
+        },
+        "LIGHT_COLOR_NEON": {
+          "n": 12,
+          "err": 2,
+          "err_rate": 0.1667,
+          "severity": 0.484
+        },
+        "ADV_COLLAGE_GRID": {
+          "n": 12,
+          "err": 2,
+          "err_rate": 0.1667,
+          "severity": 0.3972
+        },
+        "GEOM_CROP_ROT": {
+          "n": 16,
+          "err": 1,
+          "err_rate": 0.0625,
+          "severity": 0.3708
+        },
+        "ADV_COLOR_INVERT": {
+          "n": 8,
+          "err": 1,
+          "err_rate": 0.125,
+          "severity": 0.3357
+        },
+        "CODEC_WEBP": {
+          "n": 10,
+          "err": 1,
+          "err_rate": 0.1,
+          "severity": 0.2993
+        },
+        "RES_4K_DOWNSCALE": {
+          "n": 12,
+          "err": 1,
+          "err_rate": 0.0833,
+          "severity": 0.2727
+        },
+        "CODEC_PNG_ALPHA": {
+          "n": 12,
+          "err": 1,
+          "err_rate": 0.0833,
+          "severity": 0.266
+        },
+        "LIGHT_EXPOSURE": {
+          "n": 12,
+          "err": 1,
+          "err_rate": 0.0833,
+          "severity": 0.2299
+        },
+        "FITZ_PARITY": {
+          "n": 36,
+          "err": 3,
+          "err_rate": 0.0833,
+          "severity": 0.2258
+        },
+        "SCENE_FACE_CLOSEUP": {
+          "n": 10,
+          "err": 1,
+          "err_rate": 0.1,
+          "severity": 0.2155
+        },
+        "SCENE_ART_ANIME": {
+          "n": 18,
+          "err": 1,
+          "err_rate": 0.0556,
+          "severity": 0.2086
+        },
+        "RES_FHD_HD": {
+          "n": 16,
+          "err": 1,
+          "err_rate": 0.0625,
+          "severity": 0.2036
+        },
+        "RES_MICRO": {
+          "n": 18,
+          "err": 0,
+          "err_rate": 0.0,
+          "severity": 0.0
+        },
+        "AR_EXTREME": {
+          "n": 18,
+          "err": 0,
+          "err_rate": 0.0,
+          "severity": 0.0
+        },
+        "LIGHT_SILHOUETTE": {
+          "n": 6,
+          "err": 0,
+          "err_rate": 0.0,
+          "severity": 0.0
+        },
+        "SCENE_CROWD": {
+          "n": 12,
+          "err": 0,
+          "err_rate": 0.0,
+          "severity": 0.0
+        },
+        "SCENE_SWIM_SPORT": {
+          "n": 14,
+          "err": 0,
+          "err_rate": 0.0,
+          "severity": 0.0
+        },
+        "CODEC_JPEG_LADDER": {
+          "n": 16,
+          "err": 0,
+          "err_rate": 0.0,
+          "severity": 0.0
+        }
+      },
+      "failed_test_ids": []
+    }
+  }
+}

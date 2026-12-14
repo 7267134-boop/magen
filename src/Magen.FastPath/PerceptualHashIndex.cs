@@ -233,6 +233,16 @@ internal sealed class PerceptualHashIndex : IPerceptualHashIndex, IDisposable
     /// Indexes a perceptual hash into the specified namespace (<see cref="PerceptualHashSpace.DHash"/> or
     /// <see cref="PerceptualHashSpace.PHash"/>) with O(1) ring eviction and thread-safe PolicyEpoch tracking.
     /// </summary>
+    public static readonly int MinIndexableQualityScore = 15;
+
+    public static bool IsDegenerateHash(ulong hash64)
+    {
+        if (hash64 == 0UL || hash64 == ulong.MaxValue)
+            return true;
+        int pop = System.Numerics.BitOperations.PopCount(hash64);
+        return pop <= 2 || pop >= 62;
+    }
+
     public void Index(
         ulong hash64,
         PerceptualHashSpace space,
@@ -240,7 +250,7 @@ internal sealed class PerceptualHashIndex : IPerceptualHashIndex, IDisposable
         byte intensityBucket,
         TimeSpan ttl)
     {
-        if (Volatile.Read(ref _disposed) != 0)
+        if (Volatile.Read(ref _disposed) != 0 || IsDegenerateHash(hash64))
             return;
 
         PerceptualHashSpace normalizedSpace = NormalizeSpace(space);

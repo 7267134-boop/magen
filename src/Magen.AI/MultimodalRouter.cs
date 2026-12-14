@@ -264,6 +264,7 @@ internal sealed class MultimodalRouter
 
             return analyzer.Analyze(payload.Span);
         }
+        catch (OperationCanceledException) { throw; }
         catch (Exception)
         {
             return new MultimodalEvidence(modality, 1.0, false, null,
@@ -291,6 +292,7 @@ internal sealed class MultimodalRouter
 
             return analyzer.Analyze(payload.Span);
         }
+        catch (OperationCanceledException) { throw; }
         catch (Exception)
         {
             return new MultimodalEvidence(modality, 1.0, false, null,

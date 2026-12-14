@@ -1,3 +1,5 @@
+> **[HISTORICAL / SUPERSEDED BY Magen v3.7.3]** מסמך זה נשמר לארכיון היסטורי (כלל Zero-Deletion). לתיעוד העדכני של `v3.7.3` עיין ב-`docs/system_design.md`, `docs/ALGORITHMIC-LAYER-SPEC-HE.md`, `docs/DB-CACHE-EVICTION-SPEC-HE.md` ו-`docs/STAGE-IO-CONTRACTS-HE.md`.
+
 # דוח-העל: ביקורת QA, איפכא מסתברא (Devil's Advocate) והקשחת Magen 2.6.2 Hardened
 
 - **גרסה מוסמכת:** Magen 2.6.2 Hardened (`.NET 10.0` / `C# 14` / `Release x64` / `AV-Safe`)

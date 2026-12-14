@@ -294,6 +294,16 @@ internal sealed class DomTreeSurgicalFilter
                     continue;
                 }
 
+                // 3b2. Neutralize <meta http-equiv="refresh"> redirect bypass vectors (SCR-20261214-17).
+                if (tagNameSpan.Equals("meta", StringComparison.OrdinalIgnoreCase) &&
+                    IsMetaRefreshTag(attrsSpan))
+                {
+                    removed++;
+                    AppendSpan("<!-- magen-meta-refresh-blocked -->".AsSpan(), ref rented, ref outPos);
+                    i = tagEnd + 1;
+                    continue;
+                }
+
                 // 3c. [R13-P1-02] Additional embedded media bypass vectors: <embed>, <input type="image">, SVG <image>
                 if (tagNameSpan.Equals("embed", StringComparison.OrdinalIgnoreCase) ||
                     tagNameSpan.Equals("image", StringComparison.OrdinalIgnoreCase) ||
@@ -1485,15 +1495,33 @@ internal sealed class DomTreeSurgicalFilter
         int depth = 1;
         int scan = startAfterOpenTag;
         int tagLen = tagName.Length;
+        bool inQuote = false;
+        char quoteChar = '\0';
 
-        // Single-pass O(N) linear scan over '<' delimiters (prevents O(N^2) on 10,000+ nested <svg> tags).
+        // Single-pass O(N) attribute-quote-aware scan (blocks </svg> injection inside attribute strings).
         while (scan < html.Length && depth > 0)
         {
-            int rel = html.Slice(scan).IndexOf('<');
-            if (rel < 0)
-                return -1;
+            char cur = html[scan];
+            if (inQuote)
+            {
+                if (cur == quoteChar) inQuote = false;
+                scan++;
+                continue;
+            }
+            if (cur is '"' or '\'')
+            {
+                inQuote = true;
+                quoteChar = cur;
+                scan++;
+                continue;
+            }
+            if (cur != '<')
+            {
+                scan++;
+                continue;
+            }
 
-            int lt = scan + rel;
+            int lt = scan;
             if (lt + 1 >= html.Length)
                 return -1;
 
@@ -1764,6 +1792,9 @@ internal sealed class DomTreeSurgicalFilter
         AppendSpan(metaTag.Slice(valEnd), ref rented, ref outPos);
     }
 
+    private static bool IsMetaRefreshTag(ReadOnlySpan<char> attrsSpan) =>
+        ContainsAsciiIgnoreCase(attrsSpan, "http-equiv") && ContainsAsciiIgnoreCase(attrsSpan, "refresh");
+
     private static void AppendSanitizedStyleBlock(
         ReadOnlySpan<char> styleBlock,
         ref char[] rented,
@@ -1772,19 +1803,49 @@ internal sealed class DomTreeSurgicalFilter
         int i = 0;
         while (i < styleBlock.Length)
         {
-            int rel = IndexOfAsciiIgnoreCase(styleBlock.Slice(i), "data:image/");
-            if (rel < 0)
+            ReadOnlySpan<char> slice = styleBlock.Slice(i);
+            int relData = IndexOfAsciiIgnoreCase(slice, "data:image/");
+            int relUrl = IndexOfAsciiIgnoreCase(slice, "url(");
+            int relImport = IndexOfAsciiIgnoreCase(slice, "@import");
+            int relImgSet = IndexOfAsciiIgnoreCase(slice, "image-set(");
+            int relB64 = IndexOfAsciiIgnoreCase(slice, ";base64");
+
+            int best = int.MaxValue;
+            int tokenKind = 0; // 1=data/b64, 2=url/image-set, 3=@import
+            if (relData >= 0 && relData < best) { best = relData; tokenKind = 1; }
+            if (relUrl >= 0 && relUrl < best) { best = relUrl; tokenKind = 2; }
+            if (relImport >= 0 && relImport < best) { best = relImport; tokenKind = 3; }
+            if (relImgSet >= 0 && relImgSet < best) { best = relImgSet; tokenKind = 2; }
+            if (relB64 >= 0 && relB64 < best) { best = relB64; tokenKind = 1; }
+
+            if (best == int.MaxValue)
             {
-                AppendSpan(styleBlock.Slice(i), ref rented, ref outPos);
+                AppendSpan(slice, ref rented, ref outPos);
                 break;
             }
 
-            int pos = i + rel;
+            int pos = i + best;
             AppendSpan(styleBlock.Slice(i, pos - i), ref rented, ref outPos);
             int end = pos;
-            while (end < styleBlock.Length && styleBlock[end] is not (')' or '"' or '\'' or ';' or '}'))
-                end++;
-            AppendSpan("about:blank".AsSpan(), ref rented, ref outPos);
+            if (tokenKind == 3)
+            {
+                while (end < styleBlock.Length && styleBlock[end] is not (';' or '}' or '\n'))
+                    end++;
+                AppendSpan("/* magen-import-blocked */".AsSpan(), ref rented, ref outPos);
+            }
+            else if (tokenKind == 2)
+            {
+                while (end < styleBlock.Length && styleBlock[end] != ')' && styleBlock[end] != '}')
+                    end++;
+                if (end < styleBlock.Length && styleBlock[end] == ')') end++;
+                AppendSpan("url(about:blank)".AsSpan(), ref rented, ref outPos);
+            }
+            else
+            {
+                while (end < styleBlock.Length && styleBlock[end] is not (')' or '"' or '\'' or ';' or '}'))
+                    end++;
+                AppendSpan("about:blank".AsSpan(), ref rented, ref outPos);
+            }
             i = end;
         }
     }

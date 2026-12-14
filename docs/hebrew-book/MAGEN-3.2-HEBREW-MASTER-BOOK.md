@@ -1,3 +1,5 @@
+> **[HISTORICAL / SUPERSEDED BY Magen v3.7.3]** מסמך זה נשמר לארכיון היסטורי (כלל Zero-Deletion). לתיעוד העדכני של `v3.7.3` עיין ב-`docs/system_design.md`, `docs/ALGORITHMIC-LAYER-SPEC-HE.md`, `docs/DB-CACHE-EVICTION-SPEC-HE.md` ו-`docs/STAGE-IO-CONTRACTS-HE.md`.
+
 # ספר ההנדסה המאוחד של מערכת מגן 3.2 (MAGEN 3.2 UNIFIED — HEBREW MASTER ENGINEERING BOOK)
 
 > **גרסה:** Magen 3.2 Unified Production | **תאריך הפקה:** 2026-11-30 | **סבב תיקון:** סבב ב' — תיקון מוקשח 4 מתוך 5 (`[R2-P1-03]` & `[R2-P1-04]`)

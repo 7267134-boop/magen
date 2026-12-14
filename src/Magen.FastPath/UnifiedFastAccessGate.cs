@@ -70,10 +70,30 @@ internal sealed class UnifiedFastAccessGate : IUnifiedFastAccessGate
                 NeedsBackgroundRevalidation: false);
         }
 
-        // 1. L1 Bidirectional Categorized DNS (intensity-aware when backed by DomainVerdictEngine).
-        VerdictKind dnsVerdict = _dnsEngine is DomainVerdictEngine concreteDns
-            ? concreteDns.EvaluateDomain(canonical, activeIntensity)
-            : _dnsEngine.EvaluateDomain(canonical);
+        // 1. L1 Bidirectional Categorized DNS (intensity-aware, preserving DualUseRequireDeepInspect).
+        VerdictKind dnsVerdict;
+        if (_dnsEngine is DomainVerdictEngine concreteDns)
+        {
+            var detailed = concreteDns.EvaluateDetailed(canonical, activeIntensity);
+            if ((detailed.Categories & DnsCategory.DualUseRequireDeepInspect) != 0 && detailed.Verdict != VerdictKind.Block)
+            {
+                return new FastAccessDecision(
+                    IsResolved: false,
+                    Directive: ActionDirective.Allow,
+                    DomainVerdict: VerdictKind.Unclear,
+                    ReputationState: SiteReputationState.Graylist,
+                    ConfidenceScore: 0.5,
+                    SourceStage: "L1_DualUseRequireDeepInspect",
+                    NeedsBackgroundRevalidation: false,
+                    ContinuousRiskPrior: Math.Max(0.45, detailed.Confidence),
+                    SpectrumBand: RiskSpectrumBand.AmberUncertain);
+            }
+            dnsVerdict = detailed.Verdict;
+        }
+        else
+        {
+            dnsVerdict = _dnsEngine.EvaluateDomain(canonical);
+        }
         return EvaluateDomainFastCore(canonical, activeIntensity, dnsVerdict);
     }
 

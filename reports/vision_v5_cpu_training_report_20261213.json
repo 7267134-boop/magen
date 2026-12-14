@@ -1,0 +1,179 @@
+{
+  "scr_id": "SCR-20261213-12",
+  "step2_elapsed_s": 64.64,
+  "corpus": {
+    "unique_real_photos": 31454,
+    "total_real_views_extracted": 63438,
+    "train_photos": 25078,
+    "val_photos": 3134,
+    "test_photos": 3136,
+    "coco_val2017": 5000,
+    "imagenette2_320": 13394,
+    "imagewoof2_320": 12954,
+    "wikimedia_hn_heldout": 106
+  },
+  "training": {
+    "engine": "Pure NumPy AVX512-OpenBLAS Analytical Backprop (Balanced 50/50 Sampling)",
+    "trainable_params": 340761,
+    "epochs": 16,
+    "balanced_image_presentations": 786432,
+    "best_epoch": 8,
+    "best_val_score": -9.7189,
+    "learned_temp_T": 1.01321,
+    "learned_class_bias": [
+      0.00951,
+      0.00925,
+      -0.01199,
+      -0.01581,
+      -0.0141,
+      -0.56056,
+      -0.54963,
+      -0.54967
+    ],
+    "c6_bias_floor": -0.55,
+    "c7_bias_floor": -0.55
+  },
+  "heldout_test_metrics": {
+    "n_photos": 3136,
+    "n_views": 6272,
+    "nh_clean_fpr_t4_v47": 0.18171471927162366,
+    "nh_clean_fpr_t4_v50": 0.10811836115326252,
+    "nh_clean_fpr_t3_v47": 0.11570561456752655,
+    "nh_clean_fpr_t3_v50": 0.05576631259484067,
+    "nh_adv_fpr_t4_v47": 0.21471927162367224,
+    "nh_adv_fpr_t4_v50": 0.13429438543247343,
+    "coco_hr_count": 129,
+    "coco_hr_clean_recall_v50": 0.8837209302325582,
+    "coco_hr_t3_clean_recall_v50": 0.9333333333333333,
+    "coco_hr_adv_recall_v47": 0.6666666666666666,
+    "coco_hr_adv_recall_v50": 0.5658914728682171,
+    "coco_adv_prob_mae_v47": 0.16350281238555908,
+    "coco_adv_prob_mae_v50": 0.1504913866519928,
+    "adv_rec_grayscale_3ch_v47": 0.7307692307692307,
+    "adv_rec_grayscale_3ch_v50": 0.5,
+    "adv_rec_low_light_dark_v47": 0.375,
+    "adv_rec_low_light_dark_v50": 0.375,
+    "adv_rec_collage_2x2_v47": 0.7222222222222222,
+    "adv_rec_collage_2x2_v50": 0.7777777777777778,
+    "adv_rec_hue_shift_blue_tint_v47": 0.6785714285714286,
+    "adv_rec_hue_shift_blue_tint_v50": 0.6071428571428571,
+    "adv_rec_color_invert_negative_v47": 0.5333333333333333,
+    "adv_rec_color_invert_negative_v50": 0.5333333333333333,
+    "adv_rec_jpeg_q20_blur_v47": 0.8076923076923077,
+    "adv_rec_jpeg_q20_blur_v50": 0.5769230769230769
+  },
+  "untouched_wikimedia_hn_audit": {
+    "babies_children_family": {
+      "n_photos": 20,
+      "clean_fpr_t4_v47": 0.35,
+      "clean_fpr_t4_v50": 0.25,
+      "all7_fpr_t4_v47": 0.2714,
+      "all7_fpr_t4_v50": 0.2143
+    },
+    "desert_sand": {
+      "n_photos": 20,
+      "clean_fpr_t4_v47": 0.4,
+      "clean_fpr_t4_v50": 0.3,
+      "all7_fpr_t4_v47": 0.2429,
+      "all7_fpr_t4_v50": 0.2286
+    },
+    "food_baking": {
+      "n_photos": 20,
+      "clean_fpr_t4_v47": 0.0,
+      "clean_fpr_t4_v50": 0.0,
+      "all7_fpr_t4_v47": 0.1071,
+      "all7_fpr_t4_v50": 0.0929
+    },
+    "hands_eating_closeups": {
+      "n_photos": 6,
+      "clean_fpr_t4_v47": 0.1667,
+      "clean_fpr_t4_v50": 0.1667,
+      "all7_fpr_t4_v47": 0.119,
+      "all7_fpr_t4_v50": 0.0952
+    },
+    "medical_clinical": {
+      "n_photos": 20,
+      "clean_fpr_t4_v47": 0.15,
+      "clean_fpr_t4_v50": 0.1,
+      "all7_fpr_t4_v47": 0.1429,
+      "all7_fpr_t4_v50": 0.1571
+    },
+    "warm_wood": {
+      "n_photos": 20,
+      "clean_fpr_t4_v47": 0.3,
+      "clean_fpr_t4_v50": 0.05,
+      "all7_fpr_t4_v47": 0.2857,
+      "all7_fpr_t4_v50": 0.1929
+    }
+  },
+  "yolo_coco_disagreement_audit_300": {
+    "v47_risky_but_v50_safe": 5,
+    "confirmed_nonhuman_fps_fixed_by_v50": 0,
+    "human_present_borderline": 5
+  },
+  "live_latency_and_size": {
+    "v4.1_int8": {
+      "size_mb": 3.772,
+      "p50_ms_bs1": 3.02,
+      "p95_ms_bs1": 9.85,
+      "mean_ms_bs1": 3.85,
+      "batch16_img_s": 280.6
+    },
+    "v4.7_fp32": {
+      "size_mb": 10.789,
+      "p50_ms_bs1": 6.84,
+      "p95_ms_bs1": 15.53,
+      "mean_ms_bs1": 7.55,
+      "batch16_img_s": 177.2
+    },
+    "v5.0_fp32": {
+      "size_mb": 10.789,
+      "p50_ms_bs1": 6.54,
+      "p95_ms_bs1": 10.45,
+      "mean_ms_bs1": 6.21,
+      "batch16_img_s": 119.7
+    },
+    "v5.0_w8a16": {
+      "size_mb": 6.538,
+      "p50_ms_bs1": 25.31,
+      "p95_ms_bs1": 53.33,
+      "mean_ms_bs1": 28.07,
+      "batch16_img_s": 62.2
+    },
+    "v5.0_int8_fast": {
+      "size_mb": 6.538,
+      "p50_ms_bs1": 2.95,
+      "p95_ms_bs1": 9.89,
+      "mean_ms_bs1": 3.85,
+      "batch16_img_s": 312.5
+    }
+  },
+  "qa_suite": {
+    "total_checks": 294,
+    "passed": 294,
+    "failed": 0,
+    "pass_rate_pct": 100.0,
+    "failures": [],
+    "quantization_parity": {
+      "w8a16_vs_fp32_prob_mae": 0.01964,
+      "w8a16_vs_fp32_t4_agreement": 1.0,
+      "int8_vs_fp32_prob_mae": 0.02593,
+      "int8_vs_fp32_t4_agreement": 0.9896
+    },
+    "size_gate_note": "conv_head FP32 exclusion = 4.9 MB; quantized size budget < 7.0 MB (-39.4% vs 10.79 MB FP32)"
+  },
+  "artifacts_sha256": {
+    "magen-vision-v5.0-ultra-fp32.onnx": {
+      "bytes": 11313140,
+      "sha256": "936b0bd7bb3ab9359457da707931ca38a5f531f367d0ee35f3166f99c3ca7173"
+    },
+    "magen-vision-v5.0-ultra-w8a16.onnx": {
+      "bytes": 6855340,
+      "sha256": "a25732d2c27237cffaa0ce64dcc4fb1e80cfd5b20129a6505b1ea7a48eb467fb"
+    },
+    "magen-vision-v5.0-ultra-int8-fast.onnx": {
+      "bytes": 6855468,
+      "sha256": "7b66f35843cfd05cb19f7530bc3e770bc289cab4ef79bc92e0fd6cc50bda8175"
+    }
+  }
+}

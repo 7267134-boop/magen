@@ -53,6 +53,7 @@ internal sealed class SiteReputationStore : ISiteReputationStore
         public SiteReputationState State = SiteReputationState.Graylist;
         public uint TotalVisits;
         public uint LastUpdatedUnixSeconds;
+        public uint LastDecayUnixSeconds;
         public byte MinEvaluatedTier;
         public bool HasTierObservation;
         public readonly HashSet<ulong> SeenSafePathWindowKeys = new();
@@ -61,6 +62,7 @@ internal sealed class SiteReputationStore : ISiteReputationStore
         public readonly HashSet<int> DistinctUnsafePathHashes = new();
     }
 
+    private static readonly int MaxSeenSafePathWindowKeys = 256;
     private readonly ConcurrentDictionary<string, MutableSiteState> _sites = new(StringComparer.Ordinal);
     private readonly Func<uint> _nowUnixSeconds;
 
@@ -238,7 +240,11 @@ internal sealed class SiteReputationStore : ISiteReputationStore
             {
                 // Magen 3.3 P0 Anti-Poisoning: Deduplicate identical path observations within the same
                 // 5-minute window so rapid-fire clean hits on one URL cannot poison AlphaSafe into FastAllow.
-                bool isFreshSafeSample = state.SeenSafePathWindowKeys.Count < 256 &&
+                if (state.SeenSafePathWindowKeys.Count >= MaxSeenSafePathWindowKeys)
+                {
+                    EvictOldestSafePathWindowKeysLocked(state, timeBucket);
+                }
+                bool isFreshSafeSample = state.SeenSafePathWindowKeys.Count < MaxSeenSafePathWindowKeys &&
                                          state.SeenSafePathWindowKeys.Add(dedupKey);
                 if (state.DistinctSafePathHashes.Count < 64)
                     state.DistinctSafePathHashes.Add(pathHash);
@@ -264,7 +270,32 @@ internal sealed class SiteReputationStore : ISiteReputationStore
             state.TotalVisits++;
             Volatile.Write(ref state.LastUpdatedUnixSeconds, now);
             state.State = EvaluateHysteresisState(state, isSafe, costTier, isMultiTenant);
-            return ToSnapshotLocked(key, state);
+            var snap = ToSnapshotLocked(key, state);
+            string hostKey = BuildSiteKey(host, "/");
+            if (!isMultiTenant && hostKey.Length > 0 && hostKey != key)
+            {
+                // Propagate path-scoped observation to root host/ key read by EvaluateDomainFastCore.
+                string prefixKey = key;
+                if (hostKey != prefixKey)
+                {
+                    var hostState = _sites.GetOrAdd(hostKey, static k => new MutableSiteState { CanonicalKey = k, IsMultiTenant = false });
+                    if (!ReferenceEquals(hostState, state))
+                    {
+                        lock (hostState.Sync)
+                        {
+                            ApplyTimeDecayLocked(hostState, now);
+                            if (isSafe)
+                                hostState.AlphaSafe += evidenceWeight * 0.5;
+                            else
+                                hostState.BetaUnsafe += evidenceWeight;
+                            hostState.TotalVisits++;
+                            Volatile.Write(ref hostState.LastUpdatedUnixSeconds, now);
+                            hostState.State = EvaluateHysteresisState(hostState, isSafe, costTier, isMultiTenant: false);
+                        }
+                    }
+                }
+            }
+            return snap;
         }
     }
 
@@ -306,19 +337,30 @@ internal sealed class SiteReputationStore : ISiteReputationStore
         return result;
     }
 
+    private static void EvictOldestSafePathWindowKeysLocked(MutableSiteState state, uint currentTimeBucket)
+    {
+        uint cutoffBucket = currentTimeBucket > 6U ? currentTimeBucket - 6U : 0U;
+        state.SeenSafePathWindowKeys.RemoveWhere(k => (uint)(k & 0xFFFFFFFFUL) < cutoffBucket);
+        if (state.SeenSafePathWindowKeys.Count >= MaxSeenSafePathWindowKeys)
+        {
+            state.SeenSafePathWindowKeys.Clear();
+        }
+    }
+
     private static void ApplyTimeDecayLocked(MutableSiteState state, uint nowUnixSeconds)
     {
-        if (state.LastUpdatedUnixSeconds == 0 || nowUnixSeconds <= state.LastUpdatedUnixSeconds)
+        uint anchor = state.LastDecayUnixSeconds != 0 ? state.LastDecayUnixSeconds : state.LastUpdatedUnixSeconds;
+        if (anchor == 0 || nowUnixSeconds <= anchor)
             return;
 
-        double elapsedDays = (nowUnixSeconds - state.LastUpdatedUnixSeconds) / 86400.0;
+        double elapsedDays = (nowUnixSeconds - anchor) / 86400.0;
         if (elapsedDays < 0.04)
             return;
 
         double decay = Math.Pow(Constants.ReputationDailyDecayFactor, elapsedDays);
         state.AlphaSafe = Math.Max(Constants.ReputationPriorAlpha, state.AlphaSafe * decay);
         state.BetaUnsafe = Math.Max(Constants.ReputationPriorBeta, state.BetaUnsafe * decay);
-        state.LastUpdatedUnixSeconds = nowUnixSeconds;
+        state.LastDecayUnixSeconds = nowUnixSeconds;
 
         ComputeBounds(state.AlphaSafe, state.BetaUnsafe, out _, out double l95, out double u95, out double nEff);
         if (state.State == SiteReputationState.FastAllow &&

@@ -96,9 +96,20 @@ internal static class WorkerMain
 
     internal static readonly string[] DefaultVisionModelCandidates =
     {
+        "magen-vision-v7.0-ultra-int8-fast.onnx",
+        "magen-vision-v7.0-ultra-fp32.onnx",
+        "magen-vision-v6.0-ultra-int8-fast.onnx",
+        "magen-vision-v6.0-ultra-fp32.onnx",
+        "magen-vision-v5.5-ultra-int8-fast.onnx",
+        "magen-vision-v5.5-ultra-w8a16.onnx",
         "magen-vision-v4.7-ultra-fp32.onnx",
         "vision_mobilenetv3_v4_2_int8.onnx",
         "vision_mobilenetv3_v4_1_qa_int8.onnx"
+    };
+
+    internal static readonly string[] DefaultYoloModelCandidates =
+    {
+        "yolo11n_person1c_roi_320_int8.onnx"
     };
 
     public static Task<int> RunAsync(string[] args) =>
@@ -415,7 +426,12 @@ internal static class WorkerMain
         try
         {
             var policyTable = LoadSignedCalibrationTable(modelPath);
-            var scorer = new OnnxVisionScorer(modelBytes, policyTable);
+            var yoloEngine = TryCreateVerifiedYoloEngine(modelPath);
+            var scorer = new OnnxVisionScorer(
+                modelBytes,
+                policyTable,
+                yoloEngine,
+                ownsYoloEngine: yoloEngine is not null);
             modelBytes = Array.Empty<byte>(); // PERF-03
             return scorer;
         }
@@ -428,6 +444,61 @@ internal static class WorkerMain
 #else
         return new FailClosedVisionScorer();
 #endif
+    }
+
+    /// <summary>
+    /// [SCR-20261214-14] Resolves and cryptographically verifies the companion YOLO-1C person detector
+    /// for the lazy non-human false-positive gate. Strictly Fail-Closed: returns null on missing/unsigned/error,
+    /// leaving the primary vision scorer fully active with zero relaxation.
+    /// </summary>
+    internal static MagenV34YoloAndMediaEngine? TryCreateVerifiedYoloEngine(string visionModelPath)
+    {
+        try
+        {
+            var envPath = Environment.GetEnvironmentVariable("MAGEN_YOLO_MODEL");
+            string? candidatePath = null;
+            if (!string.IsNullOrWhiteSpace(envPath))
+            {
+                if (!TryResolveModelPath(envPath, DefaultYoloModelCandidates[0], out var safeYoloPath, out var pathError))
+                {
+                    Console.Error.WriteLine($"[magen-ai] YOLO-1C PATH REJECTED (Fail-Closed): {pathError}");
+                    return null;
+                }
+                candidatePath = safeYoloPath;
+            }
+            else if (!string.IsNullOrWhiteSpace(visionModelPath))
+            {
+                var dir = Path.GetDirectoryName(visionModelPath);
+                if (!string.IsNullOrEmpty(dir))
+                {
+                    foreach (var name in DefaultYoloModelCandidates)
+                    {
+                        var p = Path.Combine(dir, name);
+                        if (File.Exists(p))
+                        {
+                            candidatePath = p;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (string.IsNullOrWhiteSpace(candidatePath) || !File.Exists(candidatePath))
+                return null;
+
+            if (!ModelIntegrity.TryLoadVerifiedModel(candidatePath, out var verifiedYoloBytes, out var error, requireSignature: true))
+            {
+                Console.Error.WriteLine($"[magen-ai] YOLO-1C GATE DISABLED (Fail-Closed): '{candidatePath}' failed integrity check: {error}");
+                return null;
+            }
+
+            return new MagenV34YoloAndMediaEngine(verifiedYoloBytes);
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[magen-ai] YOLO-1C GATE INIT FAILED (Fail-Closed): {ex.Message}");
+            return null;
+        }
     }
 
     private static bool TryLoadVerifiedModel(string modelPath, out byte[] modelBytes)
@@ -575,11 +646,14 @@ internal static class WorkerMain
                 mediaWidthOrCodec, mediaHeightOrExtra, visionScorer, effectiveThreshold, tierIndex, ref statusCode);
         }
 
-        // Preserve explicit FailClosedError and tier-aware DecisiveBlock decisions from VisionScorers;
-        // otherwise apply effectiveThreshold cleanly.
+        // Preserve explicit FailClosedError and tier-aware decisions from VisionScorers (including SevereOnlyOnTiles Allow);
+        // apply scalar effectiveThreshold fallback only for non-vision paths.
+        bool isVisionPath = contentType == RingProtocol.ContentTypeImage
+            || contentType == RingProtocol.ContentTypeRgb384
+            || contentType == RingProtocol.ContentTypeVideoKeyframe;
         if (result.Reason != ReasonCode.FailClosedError && float.IsFinite(result.Probability))
         {
-            if (result.Directive == ActionDirective.BlockConnection || result.Probability >= effectiveThreshold)
+            if (result.Directive == ActionDirective.BlockConnection || (!isVisionPath && result.Probability >= effectiveThreshold))
             {
                 result = new InferenceResult(
                     Math.Clamp(result.Probability, 0.0f, 1.0f),

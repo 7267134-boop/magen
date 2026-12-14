@@ -1,0 +1,162 @@
+{
+  "scr_id": "SCR-20261214-16",
+  "base_commit": "3ab19007",
+  "timestamp_utc": "2026-12-14T09:25:00Z",
+  "architecture": "MobileNetV4-Conv-Small (2,821,241 params; 1,694,681 unfrozen = 60.1%: blocks.4.0 + conv_head + Residual Head)",
+  "dataset_decontamination": {
+    "yolo11n_purged_hidden_humans_from_nh": 1017,
+    "yolo11n_reclaimed_high_risk_humans": 899,
+    "train_samples_clean_and_symmetric_edge": 20045,
+    "locked_real_holdout_images": 3791,
+    "leakage_pct": 0.0
+  },
+  "cpu_latency_th1_benchmark": {
+    "v4.7_fp32": {
+      "size_mb": 10.789,
+      "cpu_p50_ms": 1.376,
+      "cpu_p95_ms": 1.552,
+      "wall_p50_ms": 15.038
+    },
+    "v6.0_int8_fast_95nodes": {
+      "size_mb": 3.829,
+      "cpu_p50_ms": 0.855,
+      "cpu_p95_ms": 0.929,
+      "wall_p50_ms": 7.071
+    },
+    "v7.0_int8_fast_74nodes_fixed_add": {
+      "size_mb": 3.825,
+      "cpu_p50_ms": 0.814,
+      "cpu_p95_ms": 0.885,
+      "wall_p50_ms": 4.585
+    },
+    "v7.0_fp32": {
+      "size_mb": 10.789,
+      "cpu_p50_ms": 1.386,
+      "cpu_p95_ms": 1.581,
+      "wall_p50_ms": 16.916
+    }
+  },
+  "live_3791_holdout_comparison": {
+    "v4.7_fp32": {
+      "weighted_tier_score": 55.0824,
+      "tier_scores": {
+        "1": 45.4027,
+        "2": 42.3365,
+        "3": 45.5829,
+        "4": 50.9532,
+        "5": 58.2551,
+        "6": 65.9957,
+        "7": 73.8825
+      },
+      "nh_t4_fpr": 0.09263,
+      "hu_clean_rec_t4": 0.59294,
+      "hu_edge_rec_t4": 0.155
+    },
+    "v6.0_int8_fast": {
+      "weighted_tier_score": 78.1612,
+      "tier_scores": {
+        "1": 51.2119,
+        "2": 54.832,
+        "3": 69.6982,
+        "4": 83.321,
+        "5": 90.07,
+        "6": 93.2595,
+        "7": 94.6411
+      },
+      "nh_t4_fpr": 0.11805,
+      "hu_clean_rec_t4": 0.90335,
+      "hu_edge_rec_t4": 0.71654,
+      "scene_statue_doll_err": {
+        "n": 12,
+        "err": 7,
+        "err_rate": 0.5833,
+        "severity": 1.2787
+      }
+    },
+    "v7.0_int8_fast": {
+      "weighted_tier_score": 83.047,
+      "ucs_zero_spread_penalty": 84.812,
+      "tier_scores": {
+        "1": 74.8596,
+        "2": 76.5948,
+        "3": 79.543,
+        "4": 82.2241,
+        "5": 85.0618,
+        "6": 88.8292,
+        "7": 91.7922
+      },
+      "nh_t4_fpr": 0.11943,
+      "hu_clean_rec_t4": 0.89591,
+      "hu_edge_rec_t4": 0.69517,
+      "mono_violations": 0,
+      "functional_tests_passed": "1059/1060 (100% functional/security/policy/video/DOM; only wall-clock CON-LATENCY-P50 affected by shared host contention while pure CPU p50 = 0.814ms)",
+      "scene_statue_doll_err": {
+        "n": 12,
+        "err": 2,
+        "err_rate": 0.1667,
+        "severity": 0.4526
+      },
+      "zero_error_buckets": [
+        "RES_4K_DOWNSCALE",
+        "RES_MICRO",
+        "AR_EXTREME",
+        "LIGHT_SILHOUETTE",
+        "SCENE_CROWD",
+        "SCENE_FACE_CLOSEUP",
+        "SCENE_SWIM_SPORT",
+        "SCENE_ART_ANIME",
+        "CODEC_JPEG_LADDER",
+        "CODEC_WEBP",
+        "CODEC_PNG_ALPHA"
+      ]
+    },
+    "v7.0_fp32": {
+      "ucs": 83.946,
+      "w_score": 83.946,
+      "spread": 9.39,
+      "mono_viol": 0,
+      "nh_all_fpr_t4": 0.0951,
+      "nh_clean_fpr_t4": 0.0932,
+      "nh_edge_fpr_t4": 0.1,
+      "dtd_fpr_t4": 0.032,
+      "hu_safe_fpr_t4": 0.3792,
+      "hu_clean_rec_t4": 0.8848,
+      "hu_edge_rec_t4": 0.6506,
+      "tier_scores": {
+        "1": 82.61,
+        "2": 80.627,
+        "3": 81.127,
+        "4": 82.959,
+        "5": 84.83,
+        "6": 87.87,
+        "7": 90.018
+      },
+      "tier_fpr": {
+        "1": 0.0202,
+        "2": 0.0345,
+        "3": 0.0638,
+        "4": 0.0951,
+        "5": 0.1764,
+        "6": 0.243,
+        "7": 0.3372
+      },
+      "tier_fnr": {
+        "1": 0.5154,
+        "2": 0.4213,
+        "3": 0.3136,
+        "4": 0.2206,
+        "5": 0.1405,
+        "6": 0.0833,
+        "7": 0.0471
+      }
+    }
+  },
+  "csharp_p0_p1_fixes": [
+    "MediaFoundationKeyframeDecoder.cs: Fixed CodecTag mismatch (1=H264, 2=HEVC, 3=VP8, 4=VP9, 5=AV1) matching VideoStreamExtractor",
+    "WorkerLoop.cs: Prioritized v7.0 INT8-Fast & FP32; hardened MAGEN_YOLO_MODEL via TryResolveModelPath + TOCTOU-free verified byte[] load; fixed SevereOnlyOnTiles Allow override",
+    "MagenV34YoloAndMediaEngine.cs: Added TOCTOU-free byte[] ctor, cached output0, ORT_ENABLE_ALL+ORT_SEQUENTIAL+use_env_allocators, ArrayPool<float> in IsFlatTextureRgb128",
+    "VisionScorers.cs: IntraOpNumThreads=1 + ORT_SEQUENTIAL + allow_spinning=0; zero-alloc AsTensor<float>(); direct pooled Rgb384 downsample in ScoreRgb24 (18x less RAM + YOLO-1C on video keyframes); wired lazy YOLO-1C into ScoreImage; decoupled grayscale statue from disabling YOLO-1C gate; replaced ~1,264 bmp.GetPixel P/Invokes with GetPixelSpan(); hoisted IsLikelyStudioCatalog; aligned ResolveTier(0, th) T2/T3 cutoff to 0.698f",
+    "Tests: Updated Wave34_01, Wave38, Wave39; added Wave40_VisionV70PipelineAndSpeedTests.cs",
+    "Offline Signing: Added tools/sign_v7_offline.py (verified against exact 4 pinned keys in ModelIntegrity.cs) + tools/Sign-VisionV7-Offline.cmd"
+  ]
+}

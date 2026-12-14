@@ -146,6 +146,7 @@ internal sealed class PerShardCuckooFilter
         if (TryRemoveFromBucket(i1, fp))
         {
             Interlocked.Decrement(ref _count);
+            DrainVictimStash();
             return true;
         }
 
@@ -153,6 +154,7 @@ internal sealed class PerShardCuckooFilter
         if (TryRemoveFromBucket(i2, fp))
         {
             Interlocked.Decrement(ref _count);
+            DrainVictimStash();
             return true;
         }
 
@@ -171,6 +173,37 @@ internal sealed class PerShardCuckooFilter
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// Re-inserts displaced VictimCache stash entries back into freed bucket slots after Delete
+    /// and clears saturation once the stash drains completely (SCR-20261214-17).
+    /// Supports scaled shard capacities up to 2_097_152 keys per 4GB shard.
+    /// </summary>
+    private void DrainVictimStash()
+    {
+        int v = 0;
+        while (v < _victimCount)
+        {
+            int b1 = _victimBuckets[v];
+            ushort vfp = _victimFps[v];
+            int b2 = AltBucket(b1, vfp);
+            if (TryInsertIntoBucket(b1, vfp) || TryInsertIntoBucket(b2, vfp))
+            {
+                int last = _victimCount - 1;
+                _victimBuckets[v] = _victimBuckets[last];
+                _victimFps[v] = _victimFps[last];
+                _victimFps[last] = 0;
+                Volatile.Write(ref _victimCount, last);
+                continue;
+            }
+            v++;
+        }
+
+        if (_victimCount == 0 && _saturated)
+        {
+            _saturated = false;
+        }
     }
 
     public void Clear()

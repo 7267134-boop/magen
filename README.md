@@ -21,7 +21,7 @@
 - **Hebrew Engineering Book (Chapters `00`–`15`):** [`docs/hebrew-book/00-Master-Architecture-Overview-HE.md`](docs/hebrew-book/00-Master-Architecture-Overview-HE.md)
 - **Historical File Catalogs (v2.6.2 baseline):**
   - Part 1 (Core, FastPath, Shared): [`docs/MAGEN-2.6.2-COMPLETE-FILE-CATALOG-PART1-CORE-FASTPATH-SHARED-HE.md`](docs/MAGEN-2.6.2-COMPLETE-FILE-CATALOG-PART1-CORE-FASTPATH-SHARED-HE.md)
-  - Part 2 (Inspect, AI, Interception, Watchdog): [`docs/MAGEN-2.6.2-COMPLETE-FILE-CATALOG-PART2-INSPECT-AI-INTERCEPTION-WATCHDOG-HE.md`](docs/MAGEN-2.6.2-COMPLETE-FILE-CATALOG-PART2-INSPECT-AI-INTERCEPTION-WATCHDOG-HE.md)
+  - Part 2 (Inspect, AI, Interception, Watchdog): [`docs/MAGEN-2.6.2-COMPLETE-FILE-CATALOG-PART2-INSPECT-AI-INTERCEPTION-HE.md`](docs/MAGEN-2.6.2-COMPLETE-FILE-CATALOG-PART2-INSPECT-AI-INTERCEPTION-HE.md)
   - Part 3 (UI, Recovery, Installer, Tests): [`docs/MAGEN-2.6.2-COMPLETE-FILE-CATALOG-PART3-UI-RECOVERY-INFRA-TESTS-HE.md`](docs/MAGEN-2.6.2-COMPLETE-FILE-CATALOG-PART3-UI-RECOVERY-INFRA-TESTS-HE.md)
 - **Architecture Decision Records (ADRs):** [`docs/adr/SCR-20261213-01-V373-Comprehensive-QA-Hardening-And-CI-Green-Gate.md`](docs/adr/SCR-20261213-01-V373-Comprehensive-QA-Hardening-And-CI-Green-Gate.md) · [`docs/adr/SCR-20261129-01-Governance-Iron-Rules-And-Unified-Trunk.md`](docs/adr/SCR-20261129-01-Governance-Iron-Rules-And-Unified-Trunk.md) · [`docs/MAGEN-2.6-MULTISPECTRUM-PIPELINE-ADR-HE.md`](docs/MAGEN-2.6-MULTISPECTRUM-PIPELINE-ADR-HE.md) · [`recovery-portal/README.md`](recovery-portal/README.md)
 
@@ -37,3 +37,14 @@ dotnet test tests/Magen.Tests/Magen.Tests.csproj -c Release -p:Platform=x64
 - **Repository:** `447+` tracked files (`9` projects in `src/Magen.sln`, `91` active test files in `tests/Magen.Tests/`)
 - **Build Gate:** `0 Warnings, 0 Errors` (`TreatWarningsAsErrors=true`, `Version=3.7.3`)
 - **CI Pipeline:** [`.github/workflows/magen-windows-ci.yml`](.github/workflows/magen-windows-ci.yml) (`windows-latest`, `.NET 10`, DictaBERT chunk reassembly, full xUnit v3 + `ArchitectureTests` `Rule0`–`Rule12` + `Wave24AvComplianceTests` + `build.ps1 publish`)
+
+
+## Live Release Status — Magen v3.7.3 (`3ab1900` + `SCR-20261214-17`)
+- **Tracked Files:** 469+ | **CI Green Gate:** 8,379/8,379 xUnit tests PASS (Windows CI Run #11) + 1,050 Algorithmic Convergence Tests (`Wave41`)
+- **GitHub Actions Workflows:** 7 active workflows (Windows CI, Windows OS Matrix 2022/2025, Hardware Limits 1/2/4 Cores, Vision/Text/Media Gate, Security Gate, Nightly Soak, Vision v5 Calibration)
+- **DNS Sources:** 10 verified feeds (793K+ domains, Ed25519 signed) | **Compression:** Zstd (`ZstdSharp.Port`), Brotli, Gzip, Deflate
+- **Canonical v3.7.3 Specs:**
+  - [Algorithmic Pre-AI Layer Spec (HE)](docs/ALGORITHMIC-LAYER-SPEC-HE.md)
+  - [Databases, Caches & Eviction Architecture (HE)](docs/DB-CACHE-EVICTION-SPEC-HE.md)
+  - [Stage-by-Stage Pipeline I/O Contracts (HE)](docs/STAGE-IO-CONTRACTS-HE.md)
+  - [Drive <-> GitHub Sync & CI Runbook (HE)](docs/DRIVE-GITHUB-SYNC-AND-CI-RUNBOOK-HE.md)

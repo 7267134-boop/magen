@@ -251,6 +251,7 @@ internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
     private long _pagesPerShard;
     private ShardState[] _shards = Array.Empty<ShardState>();
 
+    private readonly object _epochLock = new();
     private uint _policyEpoch;
     private long _ramHitCount;
     private long _diskHitCount;
@@ -356,36 +357,43 @@ internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
         if (Volatile.Read(ref _disposed) != 0)
             return;
 
-        uint next = Interlocked.Increment(ref _policyEpoch);
-        _ramOnlyMap.Clear();
-        while (_ramOnlyOrder.TryDequeue(out _)) { }
-
-        _topologyLock.EnterReadLock();
-        try
+        uint next;
+        lock (_epochLock)
         {
-            for (int i = 0; i < _shards.Length; i++)
+            _topologyLock.EnterWriteLock();
+            try
             {
-                _shards[i].HotLru.Clear();
-                while (_shards[i].HotOrder.TryDequeue(out _)) { }
-                _shards[i].Lock.EnterWriteLock();
-                try
+                if (Volatile.Read(ref _disposed) != 0)
+                    return;
+
+                next = Interlocked.Increment(ref _policyEpoch);
+                _ramOnlyMap.Clear();
+                while (_ramOnlyOrder.TryDequeue(out _)) { }
+
+                for (int i = 0; i < _shards.Length; i++)
                 {
-                    _shards[i].Cuckoo.Clear();
-                    _shards[i].DisposeRetiredCiphersUnderWriteLock();
-                }
-                finally
-                {
-                    _shards[i].Lock.ExitWriteLock();
+                    _shards[i].HotLru.Clear();
+                    while (_shards[i].HotOrder.TryDequeue(out _)) { }
+                    _shards[i].Lock.EnterWriteLock();
+                    try
+                    {
+                        _shards[i].Cuckoo.Clear();
+                        _shards[i].DisposeRetiredCiphersUnderWriteLock();
+                    }
+                    finally
+                    {
+                        _shards[i].Lock.ExitWriteLock();
+                    }
                 }
             }
-        }
-        finally
-        {
-            _topologyLock.ExitReadLock();
-        }
+            finally
+            {
+                _topologyLock.ExitWriteLock();
+            }
 
-        if (IsDiskEnabled)
-            SaveMetadataEpoch(next);
+            if (IsDiskEnabled)
+                SaveMetadataEpoch(next);
+        }
     }
 
     /// <summary>
@@ -801,7 +809,8 @@ internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
         _pagesPerShard = Math.Max(1L, totalPages / _shardCount);
 
         int perShardHot = Math.Max(16, _hotLruCapacity / _shardCount);
-        int perShardCuckooCap = (int)Math.Clamp(_pagesPerShard * Constants.EncryptedPageSlotsPerPage / 2, 256L, 262_144L);
+        long entriesPerShard = _pagesPerShard * Constants.EncryptedPageSlotsPerPage;
+        int perShardCuckooCap = (int)Math.Clamp(entriesPerShard, 256L, 2_097_152L);
         _shards = new ShardState[_shardCount];
 
         for (int i = 0; i < _shardCount; i++)

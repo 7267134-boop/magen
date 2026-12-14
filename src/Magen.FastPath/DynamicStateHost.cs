@@ -28,6 +28,7 @@ internal sealed class DynamicStateHost : IHostedService, IDisposable
     private readonly DynamicListStore _store;
     private readonly DynamicStatePersistence _persistence;
     private readonly ILogger<DynamicStateHost> _logger;
+    private readonly IShardedVerdictStore? _verdictStore;
     private readonly object _saveLock = new();
     private Timer? _saveTimer;
     private long _saveFaults;
@@ -36,11 +37,13 @@ internal sealed class DynamicStateHost : IHostedService, IDisposable
 
     public DynamicStateHost(DynamicListStore store,
                             DynamicStatePersistence persistence,
-                            ILogger<DynamicStateHost> logger)
+                            ILogger<DynamicStateHost> logger,
+                            IShardedVerdictStore? verdictStore = null)
     {
         _store = store ?? throw new ArgumentNullException(nameof(store));
         _persistence = persistence ?? throw new ArgumentNullException(nameof(persistence));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+        _verdictStore = verdictStore;
     }
 
     /// <summary>
@@ -133,7 +136,9 @@ internal sealed class DynamicStateHost : IHostedService, IDisposable
 
         try
         {
+            _store.EvictExpired(DateTime.UtcNow.Ticks);
             var bytes = _persistence.Save(_store);
+            _verdictStore?.Flush();
             _logger.LogDebug("Dynamic-state snapshot saved ({Bytes} bytes).", bytes);
         }
         catch (Exception ex)

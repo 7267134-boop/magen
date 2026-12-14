@@ -607,6 +607,18 @@ internal sealed class VideoStreamExtractor
         using VideoExtractionResult extraction = await ExtractFromStreamAsync(networkStream, cancellationToken)
             .ConfigureAwait(false);
 
+        if (extraction.IsEncryptedOrDrmProtected)
+        {
+            // DenyBias / Fail-Closed on Encrypted/DRM video streams that cannot be inspected.
+            return new VideoBridgeScanReport(
+                VideoScanDecision.Block,
+                extraction.Status,
+                extraction.Metadata,
+                0,
+                extraction.Elapsed,
+                extraction.DiagnosticReason ?? "Encrypted/DRM stream blocked under DenyBias policy.");
+        }
+
         if (extraction.Frames.Count == 0)
         {
             // INSP-05: Fail-closed on explicit DoS container violations instead of silently returning Skipped.
@@ -628,6 +640,8 @@ internal sealed class VideoStreamExtractor
         {
             cancellationToken.ThrowIfCancellationRequested();
             PooledVideoFrame frame = extraction.Frames[i];
+            if (frame.RequiresSandboxKeyframeDecode)
+                continue; // SkipFastRgbScan: compressed bitstream routed to Magen.AI.Worker sandbox
             scanned++;
 
             VideoScanDecision decision = await scannerSink.ScanRgb64FrameAsync(
@@ -1608,6 +1622,11 @@ internal sealed class VideoStreamExtractor
             rawPayload.Slice(0, metaLen).CopyTo(metaBuf);
             bool decodedRealPixels = TryDecodeRgb64FromImagePayload(
                 rawPayload, rgb64.AsSpan(0, PooledVideoFrame.Rgb64ByteLength));
+            if (!decodedRealPixels)
+            {
+                // RequiresSandboxKeyframeDecode: clear rented ArrayPool bytes so stale memory never enters scanner.
+                Array.Clear(rgb64, 0, PooledVideoFrame.Rgb64ByteLength);
+            }
 
             var descriptor = new VideoFrameDescriptor(
                 FrameIndex: frames.Count,
@@ -1901,8 +1920,8 @@ internal sealed class VideoStreamExtractor
             "avc1" or "avc3" or "V_MPEG4/ISO/AVC" or "h264" or "H264" => (ushort)1,
             "hvc1" or "hev1" or "V_MPEGH/ISO/HEVC" or "hevc" or "HEVC" => (ushort)2,
             "vp08" or "V_VP8" or "vp8" or "VP8" => (ushort)3,
-            "vp09" or "V_VP9" or "vp9" or "VP9" => (ushort)4,
-            "av01" or "V_AV1" or "av1" or "AV1" => (ushort)5,
+            "vp09" or "V_VP9" or "VP9" or "vp9" => (ushort)4,
+            "av01" or "V_AV1" or "AV1" or "av1" => (ushort)5,
             _ => fallback
         };
     }
@@ -1910,7 +1929,7 @@ internal sealed class VideoStreamExtractor
     /// <summary>
     /// [R2-P0-06] Extracts ISO BMFF codec extradata (<c>avcC</c>, <c>hvcC</c>, or <c>vpcC</c> box payload)
     /// directly from a buffered MP4/fMP4 probe span for Media Foundation keyframe decoding.
-    /// Codec tags match <c>MediaFoundationKeyframeDecoder</c>: 1 = H.264, 2 = HEVC, 3 = VP9.
+    /// Codec tags match <c>MediaFoundationKeyframeDecoder</c>: 1 = H.264, 2 = HEVC, 3 = VP8, 4 = VP9, 5 = AV1.
     /// </summary>
     internal static bool TryExtractMp4CodecExtradata(
         ReadOnlySpan<byte> data,
@@ -1928,8 +1947,8 @@ internal sealed class VideoStreamExtractor
             {
                 0x61766343u => (ushort)1, // "avcC" -> H.264
                 0x68766343u => (ushort)2, // "hvcC" -> HEVC
-                0x76706343u => (ushort)4, // "vpcC" -> VP9
-                0x61763143u => (ushort)5, // "av1C" -> AV1
+                0x76706343u => (ushort)4, // "vpcC" -> VP9 (matches MediaFoundationKeyframeDecoder ABI: 1=H264,2=HEVC,3=VP8,4=VP9,5=AV1)
+                0x61763143u => (ushort)5, // "av1C" -> AV1 (matches MediaFoundationKeyframeDecoder ABI: 1=H264,2=HEVC,3=VP8,4=VP9,5=AV1)
                 _ => (ushort)0
             };
             if (matchedCodec == 0) continue;

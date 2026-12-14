@@ -170,6 +170,14 @@ internal sealed class VisitHistoryCache : IDisposable
 
             var payloadBytes = record.EstimateBytes;
 
+            // SCR-20261214-17: Mirror STOR-25 guard on new-insert path so a single oversized record
+            // never evicts 100% of existing history before failing the budget check.
+            if ((long)payloadBytes + ResourceGovernor.EntryOverheadBytes > _governor.Budget(CacheNamespace.VisitHistory))
+            {
+                _governor.CountOverflow(CacheNamespace.VisitHistory);
+                return false;
+            }
+
             // Evict while at capacity OR while byte budget is exhausted.
             while (_map.Count >= _capacity ||
                    !_governor.TryReserveAndCommit(CacheNamespace.VisitHistory, payloadBytes))
@@ -384,6 +392,15 @@ internal sealed class VisitHistoryCache : IDisposable
             if (excludeKey.HasValue && CacheKeyComparer.Instance.Equals(entry.Key, excludeKey.Value))
             {
                 deferredExcluded = (entry.Key, entry.Version, prio);
+                continue;
+            }
+
+            // SCR-20261214-17: Respect VisitCount for frequently visited domains (second-chance promotion).
+            if (slot.Record.VisitCount > 2 && slot.ExpiresTicks > _utcNow().UtcTicks && _map.Count > 4)
+            {
+                slot.Record = slot.Record with { VisitCount = slot.Record.VisitCount >> 1 };
+                slot.Version++;
+                _expiryHeap.Enqueue((entry.Key, slot.Version), prio + TimeSpan.FromMinutes(30).Ticks);
                 continue;
             }
 

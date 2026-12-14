@@ -21,6 +21,34 @@ internal static class SniExtractor
     private const int TlsRecordHeaderLength = 5;
     private const int MaxTlsRecordPayload = 16 * 1024;
     private const byte TlsHandshakeContentType = 0x16;
+    public const ushort TlsExtensionEch = 0xFE0D;
+
+    /// <summary>Detects TLS 1.3 Encrypted Client Hello (ECH, extension 0xFE0D) for policy enforcement.</summary>
+    public static bool HasEchExtension(ReadOnlySpan<byte> clientHello)
+    {
+        if (clientHello.Length < 43 || clientHello[0] != TlsHandshakeContentType)
+            return false;
+        int pos = 43;
+        if (pos + 1 > clientHello.Length) return false;
+        pos += 1 + clientHello[pos]; // session id
+        if (pos + 2 > clientHello.Length) return false;
+        pos += 2 + BinaryPrimitives.ReadUInt16BigEndian(clientHello.Slice(pos, 2)); // cipher suites
+        if (pos + 1 > clientHello.Length) return false;
+        pos += 1 + clientHello[pos]; // compression methods
+        if (pos + 2 > clientHello.Length) return false;
+        int extTotalLen = BinaryPrimitives.ReadUInt16BigEndian(clientHello.Slice(pos, 2));
+        pos += 2;
+        int extEnd = Math.Min(clientHello.Length, pos + extTotalLen);
+        while (pos + 4 <= extEnd)
+        {
+            ushort extType = BinaryPrimitives.ReadUInt16BigEndian(clientHello.Slice(pos, 2));
+            ushort extLen = BinaryPrimitives.ReadUInt16BigEndian(clientHello.Slice(pos + 2, 2));
+            if (extType == TlsExtensionEch)
+                return true;
+            pos += 4 + extLen;
+        }
+        return false;
+    }
 
     /// <summary>Maximum ClientHello peek buffer (5-byte TLS record header + 16 KB max TLS record payload).</summary>
     public const int MaxPeekBytes = TlsRecordHeaderLength + MaxTlsRecordPayload;

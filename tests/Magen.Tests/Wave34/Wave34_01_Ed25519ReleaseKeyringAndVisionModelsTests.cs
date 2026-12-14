@@ -61,8 +61,16 @@ public sealed class Wave34_01_Ed25519ReleaseKeyringAndVisionModelsTests : IDispo
     [Fact]
     public void WorkerMain_DefaultVisionModelCandidates_PrioritizesVisionV47()
     {
-        Assert.NotEmpty(WorkerMain.DefaultVisionModelCandidates);
-        Assert.Equal("magen-vision-v4.7-ultra-fp32.onnx", WorkerMain.DefaultVisionModelCandidates[0]);
+        var ladder = WorkerMain.DefaultVisionModelCandidates;
+        Assert.NotEmpty(ladder);
+        int idx70 = Array.IndexOf(ladder, "magen-vision-v7.0-ultra-int8-fast.onnx");
+        int idx60 = Array.IndexOf(ladder, "magen-vision-v6.0-ultra-int8-fast.onnx");
+        int idx47 = Array.IndexOf(ladder, "magen-vision-v4.7-ultra-fp32.onnx");
+        int idx41 = Array.IndexOf(ladder, "vision_mobilenetv3_v4_1_qa_int8.onnx");
+        Assert.Equal(0, idx70);
+        Assert.True(idx60 > idx70, "v6.0 must remain in the fallback ladder below v7.0");
+        Assert.True(idx47 > idx60, "v4.7 must remain in the fallback ladder below v6.0");
+        Assert.True(idx41 > idx47, "v4.7 must remain prioritized ahead of legacy v4.1");
     }
 
     [Theory]

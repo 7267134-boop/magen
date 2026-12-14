@@ -39,6 +39,7 @@ internal sealed class DomBlockFingerprintCache : IDomBlockFingerprintCache
     private readonly IShardedVerdictStore? _verdictStore;
     private readonly ConcurrentDictionary<TierKey, MemEntry> _ramFallback = new();
     private readonly int _ramFallbackCap;
+    private int _trimming;
 
     public DomBlockFingerprintCache(
         IShardedVerdictStore? verdictStore = null,
@@ -88,6 +89,9 @@ internal sealed class DomBlockFingerprintCache : IDomBlockFingerprintCache
             for (int i = 0; i < blockText.Length; i++)
             {
                 char c = blockText[i];
+                // SCR-20261214-17: Strip Zero-Width & soft-hyphen evasion characters before fingerprinting.
+                if (c is '\u200B' or '\u200C' or '\u200D' or '\uFEFF' or '\u00AD')
+                    continue;
                 if (char.IsWhiteSpace(c))
                 {
                     if (!prevSpace)
@@ -128,10 +132,12 @@ internal sealed class DomBlockFingerprintCache : IDomBlockFingerprintCache
 
     public bool TryGetVerdict(ulong blockFingerprint, byte activeIntensity, out ActionDirective directive)
     {
+        activeIntensity = (byte)Math.Clamp(activeIntensity, (byte)0, (byte)100);
         directive = ActionDirective.Allow;
         if (blockFingerprint == 0UL)
             return false;
 
+        activeIntensity = (byte)Math.Clamp((int)activeIntensity, 0, 100);
         byte tierIndex = ComputeTierIndex(activeIntensity);
         ulong tierScopedKey = MixTierIntoKey(blockFingerprint, tierIndex);
 
@@ -167,7 +173,7 @@ internal sealed class DomBlockFingerprintCache : IDomBlockFingerprintCache
             }
             else
             {
-                _ramFallback.TryRemove(key, out _);
+                _ramFallback.TryRemove(new KeyValuePair<TierKey, MemEntry>(key, mem));
             }
         }
 
@@ -209,6 +215,21 @@ internal sealed class DomBlockFingerprintCache : IDomBlockFingerprintCache
 
     /// <summary>Bounded eviction: removes expired entries first, then at most 25% of cap (never full Clear).</summary>
     private void EvictExpiredOrQuarter()
+    {
+        // SCR-20261214-17: Single-flight guard prevents concurrent Eviction Stampede wiping 100% of cache.
+        if (System.Threading.Interlocked.CompareExchange(ref _trimming, 1, 0) != 0)
+            return;
+        try
+        {
+            EvictExpiredOrQuarterCore();
+        }
+        finally
+        {
+            System.Threading.Volatile.Write(ref _trimming, 0);
+        }
+    }
+
+    private void EvictExpiredOrQuarterCore()
     {
         long nowTicks = DateTime.UtcNow.Ticks;
         int removed = 0;

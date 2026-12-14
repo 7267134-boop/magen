@@ -1,3 +1,5 @@
+> **[HISTORICAL / SUPERSEDED BY Magen v3.7.3]** מסמך זה נשמר לארכיון היסטורי (כלל Zero-Deletion). לתיעוד העדכני של `v3.7.3` עיין ב-`docs/system_design.md`, `docs/ALGORITHMIC-LAYER-SPEC-HE.md`, `docs/DB-CACHE-EVICTION-SPEC-HE.md` ו-`docs/STAGE-IO-CONTRACTS-HE.md`.
+
 > **⚠️ SUPERSEDED BY v2.6.1 / v2.6.2 (0–4 GB Scientific Disk Cap):**
 > מסמך זה הינו תיעוד היסטורי של **Magen 2.5.0**. החל מ-**Magen 2.6.1 / 2.6.2 Hardened**, תקרת הדיסק של `0–20 GB` (וברירת מחדל `4 GB`) **הוחלפה** בגג הרוויה המדעי **`0 MB – 4 GB`** עם ברירת מחדל מומלצת של **`1 GB`** (`Constants.VerdictStoreDefaultMaxDiskBytes = 1 GiB`, `Constants.VerdictStoreMaxDiskBytesCap = 4 GiB`, `VerdictStoreMaxVirtualShards = 64`).
 > לתיעוד העדכני ראו: [`MAGEN-2.6-MULTISPECTRUM-PIPELINE-ADR-HE.md`](MAGEN-2.6-MULTISPECTRUM-PIPELINE-ADR-HE.md) ו-[`MAGEN-2.6.2-QA-DEVILS-ADVOCATE-AND-HARDENING-REPORT-HE.md`](MAGEN-2.6.2-QA-DEVILS-ADVOCATE-AND-HARDENING-REPORT-HE.md).

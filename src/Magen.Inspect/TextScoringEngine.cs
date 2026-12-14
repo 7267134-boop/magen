@@ -138,8 +138,8 @@ internal sealed partial class TextScoringEngine
             byte f = 0;
             if ((i >= 'a' && i <= 'z') || (i >= 'A' && i <= 'Z')) f |= FlagLetter;
             if (i >= '0' && i <= '9') f |= FlagDigit;
-            if (i is '0' or '1' or '3' or '4' or '5' or '7' or '@' or '$' or '!') f |= FlagLeet;
-            if (i is '.' or '-' or '_' or '*' or '/' or ' ' or '|' or '"' or '\'') f |= FlagSplitDelim;
+            if (i is '0' or '1' or '3' or '4' or '5' or '7' or '8' or '@' or '$' or '!') f |= FlagLeet;
+            if (i is '.' or '-' or '_' or '*' or '/' or ' ' or '|' or '"' or '\'' or ',' or '~') f |= FlagSplitDelim;
             t[i] = f;
         }
         return t;
@@ -159,6 +159,8 @@ internal sealed partial class TextScoringEngine
     public int CountFlaggedWords(string text)
     {
         if (_matcher.PatternCount == 0 || string.IsNullOrWhiteSpace(text)) return 0;
+        if (text.IndexOf('%') >= 0) text = DecodeUrlPercent(text);
+        if (text.Contains("\\u", StringComparison.Ordinal)) text = DecodeJsonUnicode(text);
 
         int patCount = _matcher.PatternCount;
         int wordCount = (patCount + 63) >> 6;
@@ -678,17 +680,32 @@ internal sealed partial class TextScoringEngine
         int i = 0;
         while (i < src.Length && w < dst.Length)
         {
-            if (src[i] == '\u202E')
+            // Handle RLO (\u202E), RLI (\u2067), and RLE (\u202B) while preserving UTF-16 Surrogate pairs.
+            if (src[i] is '\u202E' or '\u2067' or '\u202B')
             {
-                i++; // skip RLO control char
+                i++; // skip BiDi override/isolate control char
                 int segStart = i;
-                while (i < src.Length && src[i] != '\u202C' && src[i] != '\n' && src[i] != '\r')
+                while (i < src.Length && src[i] != '\u202C' && src[i] != '\u2069' && src[i] != '\n' && src[i] != '\r')
                     i++;
                 int segEnd = i;
                 for (int k = segEnd - 1; k >= segStart && w < dst.Length; k--)
-                    dst[w++] = src[k];
-                if (i < src.Length && src[i] == '\u202C')
-                    i++; // skip PDF control char
+                {
+                    if (k > segStart && char.IsLowSurrogate(src[k]) && char.IsHighSurrogate(src[k - 1]))
+                    {
+                        if (w + 1 < dst.Length)
+                        {
+                            dst[w++] = src[k - 1];
+                            dst[w++] = src[k];
+                        }
+                        k--;
+                    }
+                    else
+                    {
+                        dst[w++] = src[k];
+                    }
+                }
+                if (i < src.Length && src[i] is '\u202C' or '\u2069')
+                    i++; // skip PDF/PDI control char
                 continue;
             }
             dst[w++] = src[i++];
@@ -727,12 +744,15 @@ internal sealed partial class TextScoringEngine
                         newHits += ScanNormalizedSpan(buf.Slice(0, w2c), seenBits, carryLen: 0, seenSet);
                 }
 
-                // Variant 1c: Secondary leetspeak mapping '1' -> 'l' only if '1' was inside a word
+                // Variant 1c & 1d: Secondary leetspeak mapping '1' -> 'l' with repeat collapse 1 & 2 (@$$ho1e, bu11shit)
                 if (hadDigitOne)
                 {
                     int w2 = BuildCollapsedLeetSpan(normSpan, buf, mapOneToL: true, maxRepeatKeep: 1, out _);
                     if (w2 > 0)
                         newHits += ScanNormalizedSpan(buf.Slice(0, w2), seenBits, carryLen: 0, seenSet);
+                    int w2b = BuildCollapsedLeetSpan(normSpan, buf, mapOneToL: true, maxRepeatKeep: 2, out _);
+                    if (w2b > 0)
+                        newHits += ScanNormalizedSpan(buf.Slice(0, w2b), seenBits, carryLen: 0, seenSet);
                 }
             }
 
@@ -1817,9 +1837,11 @@ internal sealed partial class TextScoringEngine
                     {
                         if (IsLeetChar(src[k])) { hasEarlierLeetInToken = true; break; }
                     }
-                    bool isShortTagPrefix = !(runStart >= 3 && IsLetterFast(src[runStart - 2]) && IsLetterFast(src[runStart - 3]));
+                    int alphaRun = 0;
+                    for (int k = runStart - 1; k >= 0 && IsLetterFast(src[k]); k--) alphaRun++;
+                    bool isShortVersionToken = alphaRun <= 2;
                     isTrailingVersionDigit = !hasEarlierLeetInToken && runAtTokenEnd && hasLetterBeforeRun &&
-                        (digitRunLen >= 2 || isShortTagPrefix || c is '4' or '8' or '0');
+                        (digitRunLen >= 2 || isShortVersionToken);
                 }
                 bool adjLetter = !isTrailingVersionDigit &&
                                  ((i > 0 && (IsLetterFast(src[i - 1]) || IsLeetChar(src[i - 1]))) ||
@@ -1835,6 +1857,7 @@ internal sealed partial class TextScoringEngine
                         '4' => 'a',
                         '5' => 's',
                         '7' => 't',
+                        '8' => 'b',
                         '@' => 'a',
                         '$' => 's',
                         '!' => 'i',
@@ -1878,16 +1901,15 @@ internal sealed partial class TextScoringEngine
             if (IsSplitTokenChar(src[i]) &&
                 (i == 0 || !IsSplitTokenChar(src[i - 1])) &&
                 i + 4 < src.Length &&
-                IsSplitDelim(src[i + 1]) && IsSplitTokenChar(src[i + 2]) &&
-                src[i + 3] == src[i + 1] && IsSplitTokenChar(src[i + 4]) &&
+                IsMixedSplitDelimiter(src[i + 1]) && IsSplitTokenChar(src[i + 2]) &&
+                IsMixedSplitDelimiter(src[i + 3]) && IsSplitTokenChar(src[i + 4]) &&
                 (i + 5 >= src.Length || !IsSplitTokenChar(src[i + 5])))
             {
-                char delim = src[i + 1];
                 int j = i;
                 while (j < src.Length && IsSplitTokenChar(src[j]) && w < dst.Length)
                 {
                     dst[w++] = src[j];
-                    if (j + 2 < src.Length && src[j + 1] == delim && IsSplitTokenChar(src[j + 2]) &&
+                    if (j + 2 < src.Length && IsMixedSplitDelimiter(src[j + 1]) && IsSplitTokenChar(src[j + 2]) &&
                         (j + 3 >= src.Length || !IsSplitTokenChar(src[j + 3])))
                     {
                         j += 2;
@@ -2069,4 +2091,61 @@ internal readonly record struct TextScanAnalysis(
     bool RequiresNonDictaBertFallback = false)
 {
     public static TextScanAnalysis Clean => new(TextVerdictZone.WhiteClean, 0, 0, 0, 0, false, 0.02, ScriptTag.Unknown, false);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsMixedSplitDelimiter(char c) => IsSplitDelim(c);
+
+    internal static string DecodeUrlPercent(string input)
+    {
+        if (string.IsNullOrEmpty(input) || input.IndexOf('%') < 0)
+            return input;
+        var sb = new System.Text.StringBuilder(input.Length);
+        for (int i = 0; i < input.Length; i++)
+        {
+            if (input[i] == '%' && i + 2 < input.Length &&
+                TryHexNibble(input[i + 1], out int hi) && TryHexNibble(input[i + 2], out int lo))
+            {
+                int val = (hi << 4) | lo;
+                if (val >= 0x20 && val <= 0x7E)
+                {
+                    sb.Append((char)val);
+                    i += 2;
+                    continue;
+                }
+            }
+            sb.Append(input[i]);
+        }
+        return sb.ToString();
+    }
+
+    internal static string DecodeJsonUnicode(string input)
+    {
+        if (string.IsNullOrEmpty(input) || !input.Contains("\\u", StringComparison.Ordinal))
+            return input;
+        var sb = new System.Text.StringBuilder(input.Length);
+        for (int i = 0; i < input.Length; i++)
+        {
+            if (input[i] == '\\' && i + 5 < input.Length && input[i + 1] == 'u' &&
+                TryHexNibble(input[i + 2], out int h1) && TryHexNibble(input[i + 3], out int h2) &&
+                TryHexNibble(input[i + 4], out int h3) && TryHexNibble(input[i + 5], out int h4))
+            {
+                int cp = (h1 << 12) | (h2 << 8) | (h3 << 4) | h4;
+                sb.Append((char)cp);
+                i += 5;
+                continue;
+            }
+            sb.Append(input[i]);
+        }
+        return sb.ToString();
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool TryHexNibble(char c, out int val)
+    {
+        if (c is >= '0' and <= '9') { val = c - '0'; return true; }
+        if (c is >= 'a' and <= 'f') { val = c - 'a' + 10; return true; }
+        if (c is >= 'A' and <= 'F') { val = c - 'A' + 10; return true; }
+        val = 0;
+        return false;
+    }
 }

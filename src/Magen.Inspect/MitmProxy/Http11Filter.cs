@@ -568,7 +568,8 @@ internal static class Http11
             if (!EqualsIgnoreCase(line[..colon], "content-length"u8)) continue;
 
             var remaining = TrimOws(line[(colon + 1)..]);
-            if (remaining.IsEmpty) { invalid = true; break; }
+            bool trailingComma = !remaining.IsEmpty && remaining[^1] == (byte)',';
+            if (remaining.IsEmpty || trailingComma) { invalid = true; break; }
 
             while (!remaining.IsEmpty)
             {
@@ -851,7 +852,7 @@ internal static class Http11
         {
             if (EqualsIgnoreCase(e.Name, "upgrade"u8))
             {
-                if (!e.Value.IsEmpty)
+                if (ContainsTokenIgnoreCase(e.Value, "websocket"u8))
                     hasWebSocketUpgrade = true;
             }
             else if (EqualsIgnoreCase(e.Name, "connection"u8))
@@ -1000,7 +1001,13 @@ internal static class Http11
         {
             try
             {
-                return DecompressWithStream(data, static s => new ZstdSharp.DecompressionStream(s), maxOutputBytes);
+                const int MaxZstdWindowLog = 22;
+                return DecompressWithStream(data, static s =>
+                {
+                    var ds = new ZstdSharp.DecompressionStream(s);
+                    ds.SetParameter(ZstdSharp.Unsafe.ZSTD_dParameter.ZSTD_d_windowLogMax, MaxZstdWindowLog);
+                    return ds;
+                }, maxOutputBytes);
             }
             catch (Exception ex) when (ex is ZstdSharp.ZstdException or EndOfStreamException)
             {

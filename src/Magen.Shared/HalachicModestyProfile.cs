@@ -268,15 +268,17 @@ public readonly record struct HalachicModestyProfile
     public static double ComputeCanonicalVisionThreshold0To1(double intensity)
     {
         double i = ClampIntensity(intensity, out _);
-        double val = i switch
+        // SCR-20261214-17: Switch on ResolveTier(i) with clamped [0,1] interpolation so fractional
+        // boundaries (14.4, 29.4, 74.4, 89.4) remain strictly monotonic and aligned with ResolveTier!
+        double val = ResolveTier(i) switch
         {
-            <= 14.0 => 0.880 - (i / 14.0) * (0.880 - 0.800),
-            <= 29.0 => 0.760 - ((i - 15.0) / 14.0) * (0.760 - 0.700),
-            <= 44.0 => 0.695 - ((i - 30.0) / 14.0) * (0.695 - 0.660),
-            <= 59.0 => 0.580 - ((i - 45.0) / 14.0) * (0.580 - 0.450),
-            <= 74.0 => 0.380 - ((i - 60.0) / 14.0) * (0.380 - 0.240),
-            <= 89.0 => 0.145 - ((i - 75.0) / 14.0) * (0.145 - 0.125),
-            _ => 0.120 - ((i - 90.0) / 10.0) * (0.120 - 0.105),
+            HalachicTier.BasicSafe => 0.880 - Math.Clamp(i / 14.0, 0.0, 1.0) * (0.880 - 0.800),
+            HalachicTier.FamilyProtected => 0.760 - Math.Clamp((i - 15.0) / 14.0, 0.0, 1.0) * (0.760 - 0.700),
+            HalachicTier.TraditionalAdvanced => 0.695 - Math.Clamp((i - 30.0) / 14.0, 0.0, 1.0) * (0.695 - 0.660),
+            HalachicTier.ReligiousNational => 0.580 - Math.Clamp((i - 45.0) / 14.0, 0.0, 1.0) * (0.580 - 0.450),
+            HalachicTier.ToraniStrict => 0.380 - Math.Clamp((i - 60.0) / 14.0, 0.0, 1.0) * (0.380 - 0.240),
+            HalachicTier.HarediMehadrin => 0.145 - Math.Clamp((i - 75.0) / 14.0, 0.0, 1.0) * (0.145 - 0.125),
+            _ => 0.120 - Math.Clamp((i - 90.0) / 10.0, 0.0, 1.0) * (0.120 - 0.105),
         };
         return Math.Round(Math.Clamp(val, 0.105, 0.880), 4);
     }

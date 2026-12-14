@@ -64,6 +64,9 @@ internal sealed class DualScoringEngine
         "financial", "portfolio", "dividend", "accounting", "economics", "inflation", "tax",
         // Medical, Health & Clinical (HE + EN)
         "קופת חולים", "בדיקת דם", "מרפאה", "חיסון", "רופא", "בית חולים", "תרופה", "כירורגי",
+        // News, Legal & Journalism (HE + EN)
+        "משטרת ישראל", "בית המשפט", "כתב אישום", "פרקליטות", "פסק דין", "עיתונות",
+        "journalism", "indictment", "court ruling", "supreme court", "prosecution", "verdict",
         "אונקולוגיה", "אונקולוגי", "אונקולוגית", "ממוגרפיה", "גינקולוגיה", "רפואת נשים",
         "clinic", "hospital", "doctor", "medical", "diagnosis", "pharmacy", "vaccine", "health",
         "oncology", "mammogram", "gynecology", "clinical", "chemotherapy", "pediatric",
@@ -245,6 +248,7 @@ internal sealed class DualScoringEngine
 
             // 4) NEGATIVE SCAN across FULL text (including hidden/commented text), respecting ModeArabic & ModeUnspaced.
             int negative = 0;
+            int severeNonSuppressible = 0;
             bool hardExplicitVeto = false;
 
             if (_negative.PatternCount > 0)
@@ -266,11 +270,12 @@ internal sealed class DualScoringEngine
                     byte sev = _negSeverity[m.PatternIndex];
                     if (sev >= SeverityExplicitVeto)
                     {
-                        if (verifiedKosherContext)
+                        severeNonSuppressible++;
+                        // EarlyHaltGuard: Multiple distinct explicit Sev3 hits cannot be suppressed by Torah/Medical stuffing.
+                        if (verifiedKosherContext && severeNonSuppressible == 1 && negative < NegativeBlockThreshold)
                         {
-                            // Verified visible Torah/Gemara/Niddah/Medical/Oncology Multi-Word Context Allowlist
-                            // overrides Hard Explicit Veto without allowing hidden keyword stuffing.
-                            return new DualVerdict(Verdict.Allow, Math.Max(positive, PositiveAllowThreshold), Negative: 0, EarlyHalt: true, HardExplicitVeto: false);
+                            negative += NegativeStep;
+                            continue;
                         }
 
                         hardExplicitVeto = true;

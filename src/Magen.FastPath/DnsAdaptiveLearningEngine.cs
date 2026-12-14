@@ -34,6 +34,54 @@ internal sealed class DnsAdaptiveLearningEngine
     public static readonly int MaxTrackedDomains = 16_384;
     public static readonly int MaxTrackedParents = 4_096;
 
+    // ProtectedAllowMask infrastructure suffixes that adaptive learning may NEVER auto-blacklist.
+    private static readonly string[] ProtectedInfrastructureSuffixes =
+    [
+        "gov.il", "muni.il", "edu.il", "ac.il", "clalit.co.il", "maccabi4u.co.il",
+        "leumi.co.il", "bankhapoalim.co.il", "discountbank.co.il", "btl.gov.il",
+        "microsoft.com", "windowsupdate.com", "apple.com", "google.com"
+    ];
+
+    private static bool IsProtectedInfrastructure(string canonical)
+    {
+        for (int i = 0; i < ProtectedInfrastructureSuffixes.Length; i++)
+        {
+            string s = ProtectedInfrastructureSuffixes[i];
+            if (canonical.Equals(s, StringComparison.Ordinal) ||
+                (canonical.Length > s.Length && canonical.EndsWith(s, StringComparison.Ordinal) && canonical[canonical.Length - s.Length - 1] == '.'))
+                return true;
+        }
+        return false;
+    }
+
+    private static string StripTrackingQuery(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+            return string.Empty;
+        string trimmed = path.Trim();
+        int hashIdx = trimmed.IndexOf('#');
+        if (hashIdx >= 0) trimmed = trimmed[..hashIdx];
+        int qIdx = trimmed.IndexOf('?');
+        if (qIdx < 0) return trimmed.ToLowerInvariant();
+        string basePath = trimmed[..qIdx];
+        string query = trimmed[(qIdx + 1)..];
+        var kept = new System.Collections.Generic.List<string>();
+        foreach (string part in query.Split('&', StringSplitOptions.RemoveEmptyEntries))
+        {
+            string lower = part.ToLowerInvariant();
+            if (lower.StartsWith("utm_", StringComparison.Ordinal) ||
+                lower.StartsWith("fbclid=", StringComparison.Ordinal) ||
+                lower.StartsWith("gclid=", StringComparison.Ordinal) ||
+                lower.StartsWith("mc_cid=", StringComparison.Ordinal) ||
+                lower.StartsWith("mc_eid=", StringComparison.Ordinal))
+                continue;
+            kept.Add(lower);
+        }
+        return kept.Count == 0
+            ? basePath.ToLowerInvariant()
+            : basePath.ToLowerInvariant() + "?" + string.Join('&', kept);
+    }
+
     // Multi-tenant cloud/hosting suffixes: neither the suffix nor any subdomain under it
     // should be domain-wide blocked or parent-escalated by adaptive learning.
     private static readonly string[] MultiTenantSharedHostSuffixes =
@@ -211,8 +259,9 @@ internal sealed class DnsAdaptiveLearningEngine
         {
             bool isSharedHost = IsSharedHostingOrPublicSuffix(canonical);
             long blockWindow = nowTicks / CleanTimeWindowTicks;
-            string blockKeyPath = !string.IsNullOrWhiteSpace(observedPath)
-                ? observedPath.Trim().ToLowerInvariant()
+            string normObservedPath = StripTrackingQuery(observedPath);
+            string blockKeyPath = normObservedPath.Length > 0
+                ? normObservedPath
                 : $"__root__:{blockWindow}";
             int blockPathHash = StringComparer.Ordinal.GetHashCode(blockKeyPath);
 
@@ -253,7 +302,7 @@ internal sealed class DnsAdaptiveLearningEngine
             //    NEVER block an entire domain for 30 days (or write domain-wide Block) from a single hit
             //    or on a multi-tenant shared host (r2.dev, docs.google.com, cdn.discordapp.com, etc.)!
             //    Require >= BlockPromotionQuorum distinct blocked paths on a dedicated domain.
-            if (!isSharedHost && distinctBlocks >= BlockPromotionQuorum)
+            if (!isSharedHost && !IsProtectedInfrastructure(canonical) && distinctBlocks >= BlockPromotionQuorum)
             {
                 _feedbackCache.Report(canonical, VerdictKind.Block, nowTicks);
                 PersistBlindDomainVerdict(canonical, ActionDirective.BlockConnection, intensityBucket, Constants.DiskCacheTtlDomainBlock);
@@ -289,10 +338,11 @@ internal sealed class DnsAdaptiveLearningEngine
                     return;
 
                 state.CleanHits++;
-                if (!string.IsNullOrEmpty(observedPath))
+                string cleanNormPath = StripTrackingQuery(observedPath);
+                if (cleanNormPath.Length > 0)
                 {
                     if (state.UniqueContentUrlHashes.Count < 128)
-                        state.UniqueContentUrlHashes.Add(StringComparer.OrdinalIgnoreCase.GetHashCode(observedPath));
+                        state.UniqueContentUrlHashes.Add(StringComparer.Ordinal.GetHashCode(cleanNormPath));
                 }
                 else
                 {

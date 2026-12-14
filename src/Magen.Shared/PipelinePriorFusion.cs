@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 namespace Magen.Shared;
 
 /// <summary>
@@ -360,6 +361,7 @@ public static class PipelinePriorFusion
             if (antiLaunderingTriggered && fusedProb <= effectiveAllow)
             {
                 fusedProb = Math.Min(effectiveBlock - 0.01, Math.Max(effectiveAllow + 0.02, worstModalRisk * 0.50));
+                fusedLogOdds = ProbToLogOdds(fusedProb);
             }
         }
 
@@ -371,6 +373,10 @@ public static class PipelinePriorFusion
             EffectiveAllowThreshold: effectiveAllow,
             BaseThreshold: clampedBaseBlock);
     }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static double ProbToLogOdds(double prob) =>
+        Math.Clamp(Logit(Math.Clamp(prob, 0.001, 0.999)), -Constants.FusionMaxTotalLogOdds, Constants.FusionMaxTotalLogOdds);
 
     private static double ComputeSensitivityOnlyThreshold(double baseThreshold, double policySensitivity)
     {

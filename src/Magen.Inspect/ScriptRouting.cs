@@ -53,9 +53,19 @@ internal static class ScriptDetector
         var sampled = 0;
         var step = Math.Max(1, text.Length / 512);
 
-        for (var i = 0; i < text.Length; i += step)
+        bool inHtmlTag = false;
+        bool hasMarkup = text.IndexOf('<') >= 0 && text.IndexOf('>') >= 0;
+        int scanStep = hasMarkup ? 1 : step;
+        int maxScan = hasMarkup ? Math.Min(text.Length, 4096) : text.Length;
+        for (var i = 0; i < maxScan; i += scanStep)
         {
             var c = text[i];
+            if (hasMarkup)
+            {
+                if (c == '<') { inHtmlTag = true; continue; }
+                if (c == '>') { inHtmlTag = false; continue; }
+                if (inHtmlTag) continue;
+            }
             sampled++;
             counts[(int)BlockOf(c)]++;
         }

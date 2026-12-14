@@ -23,7 +23,24 @@ internal sealed class DnsFeedbackCache : IDnsFeedbackReporter
     private readonly TimeSpan _blockTtl = Constants.CacheTtlBlock;
     private readonly TimeSpan _allowTtl = Constants.CacheTtlAllow;
     private int _trimming;
+    private uint _policyEpoch;
     public long Evictions;
+
+    public uint PolicyEpoch => System.Threading.Volatile.Read(ref _policyEpoch);
+
+    /// <summary>Clears all cached DNS feedback entries (e.g., on PolicyEpoch / tier change).</summary>
+    public void Clear() => _map.Clear();
+
+    /// <summary>Advances PolicyEpoch and clears stale Allow entries so stricter tiers never inherit lax Allows.</summary>
+    public void AdvancePolicyEpoch(uint newEpoch)
+    {
+        uint prev = System.Threading.Volatile.Read(ref _policyEpoch);
+        if (newEpoch != prev)
+        {
+            System.Threading.Volatile.Write(ref _policyEpoch, newEpoch);
+            _map.Clear();
+        }
+    }
 
     public DnsFeedbackCache(int capacity = 50_000) => _capacity = Math.Max(1, capacity);
 

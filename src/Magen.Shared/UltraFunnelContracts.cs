@@ -601,6 +601,19 @@ public interface IPerceptualHashIndex
         int maxHammingDistance,
         out ActionDirective verdict,
         out int matchedDistance);
+
+    /// <summary>Indexes a 64-bit DCT pHash into the isolated PHash MIH namespace (SCR-20261214-17).</summary>
+    void IndexPHash(ulong pHash64, ActionDirective verdict, byte intensityBucket, TimeSpan ttl)
+        => Index(pHash64, verdict, intensityBucket, ttl);
+
+    /// <summary>Queries the isolated PHash MIH namespace so pHash and dHash never collide.</summary>
+    bool TryFindNearMatchPHash(
+        ulong pHash64,
+        byte activeIntensity,
+        int maxHammingDistance,
+        out ActionDirective verdict,
+        out int matchedDistance)
+        => TryFindNearMatch(pHash64, activeIntensity, maxHammingDistance, out verdict, out matchedDistance);
 }
 
 /// <summary>

@@ -668,17 +668,25 @@ internal sealed class PixelHeuristicsEngine
             // Pass 4 (Magen 3.3 P0): Production-wired overlapping 16x16 Peak-Cell border-dilution & C6 crowd guard
             var peakCellSkinRatio = ComputePeak4x4CellSkinRatio(rgba64x64, in cal);
 
-            // Guard 1: Flat-shaded warm cartoon zero-Laplacian guard
+            // Guard 0a/0b (SCR-20261214-17): Early-Allow pure solid color tiles & bimodal B&W documents (0 AI leakage).
+            bool isPureSolidTile = lumEntropy < 0.25 && skinRatio < 0.02;
+            bool isBimodalDocument = lumEntropy < 1.65 && skinRatio < 0.015 && anomalyRatio < 0.02;
+
+            // Guard 1: Flat-shaded warm cartoon zero-Laplacian guard (Zero-FN: require small blob < 0.08 to block anime bypass).
             var flatCartoonRejected = interiorSkinCount >= 16
                 && meanInteriorLap < 0.15
                 && interiorZeroLapRatio > 0.92
-                && skinRatio < 0.92;
+                && skinRatio < 0.92
+                && largestBlobRatio < 0.08;
 
             // Guard 3: Ultra-smooth full-frame gray-zone routing (macro crop / solid warm background -> AI)
             var ultraSmoothFullFrameGray = skinRatio > 0.92 && skinSmoothness > 0.75;
 
+            // Guard 3b: Evaluate localized peak-cell skin escalation BEFORE rough-texture rejection.
+            bool peakCellEscalate = largestBlobRatio >= cal.LargestBlobBlock && skinRatio >= cal.SkinRatioGray;
+
             // Hard-negative texture gate (wood, sand, brick, bark, sepia, flat-shaded warm cartoons)
-            var roughTextureRejected = skinSmoothness < cal.SkinSmoothnessMin;
+            var roughTextureRejected = !peakCellEscalate && (skinSmoothness < cal.SkinSmoothnessMin);
             var textureRejected = roughTextureRejected || sepiaRejected || flatCartoonRejected;
 
             // Compute continuous 0..100 exposure score combining skin coverage, blob cohesion,
@@ -698,7 +706,11 @@ internal sealed class PixelHeuristicsEngine
 
             // Verdict decision against calibrated cutoffs + Magen 3.3 P0 guards
             PixelVerdictAction action;
-            if (sepiaRejected && !ultraSmoothFullFrameGray && !roughTextureRejected)
+            if (isPureSolidTile || isBimodalDocument)
+            {
+                action = PixelVerdictAction.Allow;
+            }
+            else if (sepiaRejected && !ultraSmoothFullFrameGray && !roughTextureRejected)
             {
                 // Magen 3.3 P0: Cancel Early-Allow on sepia at Intensity >= 30 or photographic high entropy -> GrayEscalateToAi.
                 action = (cal.Intensity >= 30.0 || lumEntropy >= 3.2)
@@ -909,12 +921,13 @@ internal sealed class PixelHeuristicsEngine
         {
             return true;
         }
-        // RIFF....WEBP
-        if (bytes.Length >= 12 &&
+        // RIFF....WEBP: check VP8X chunk animation flag bit (0x02) to avoid 3x decode on static WebP!
+        if (bytes.Length >= 21 &&
             bytes[0] == (byte)'R' && bytes[1] == (byte)'I' && bytes[2] == (byte)'F' && bytes[3] == (byte)'F' &&
             bytes[8] == (byte)'W' && bytes[9] == (byte)'E' && bytes[10] == (byte)'B' && bytes[11] == (byte)'P')
         {
-            return true;
+            bool isVp8x = bytes[12] == (byte)'V' && bytes[13] == (byte)'P' && bytes[14] == (byte)'8' && bytes[15] == (byte)'X';
+            return isVp8x && (bytes[20] & 0x02) != 0;
         }
         // APNG: PNG signature + "acTL" chunk within first 128 bytes
         if (bytes.Length >= 36 &&

@@ -1,3 +1,5 @@
+> **[HISTORICAL / SUPERSEDED BY Magen v3.7.3]** מסמך זה נשמר לארכיון היסטורי (כלל Zero-Deletion). לתיעוד העדכני של `v3.7.3` עיין ב-`docs/system_design.md`, `docs/ALGORITHMIC-LAYER-SPEC-HE.md`, `docs/DB-CACHE-EVICTION-SPEC-HE.md` ו-`docs/STAGE-IO-CONTRACTS-HE.md`.
+
 # קטלוג תיעוד מלא — Magen 2.6.2 (חלק 1: Core, Watchdog, FastPath, Shared)
 
 - **גרסה:** Magen 2.6.2 (לאחר הקשחת אבטחה ואיכות — QA שלב 1 + שלב 2)

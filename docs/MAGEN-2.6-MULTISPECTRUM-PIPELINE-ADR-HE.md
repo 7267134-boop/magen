@@ -1,3 +1,5 @@
+> **[HISTORICAL / SUPERSEDED BY Magen v3.7.3]** מסמך זה נשמר לארכיון היסטורי (כלל Zero-Deletion). לתיעוד העדכני של `v3.7.3` עיין ב-`docs/system_design.md`, `docs/ALGORITHMIC-LAYER-SPEC-HE.md`, `docs/DB-CACHE-EVICTION-SPEC-HE.md` ו-`docs/STAGE-IO-CONTRACTS-HE.md`.
+
 # מגן 2.6.1 — מסמך החלטות ארכיטקטורה (ADR): Pipeline רב-צבעי (5 רצועות), גג רוויה מדעי 0–4 GB ומנוע UI משודרג
 
 > **המשך בגרסה 2.6.2 Hardened:** לחידושי אבטחה, שחזור RSA-2048 (`MAGEN-R1`), הצפנת `MGD2`/`MGC2`, `RuntimeUpdatePolicyGate`, דוח ביקורת ה-QA/איפכא מסתברא וקטלוג הקבצים המלא (חלקים 1–3) ראו [`MAGEN-2.6.2-QA-DEVILS-ADVOCATE-AND-HARDENING-REPORT-HE.md`](MAGEN-2.6.2-QA-DEVILS-ADVOCATE-AND-HARDENING-REPORT-HE.md) ו-[`README.md`](../README.md).

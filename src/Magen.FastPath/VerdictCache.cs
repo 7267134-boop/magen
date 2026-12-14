@@ -19,6 +19,7 @@ internal sealed class VerdictCache : IDisposable
         public UnifiedVerdict Verdict = null!;
         public DateTimeOffset ExpiresAt;
         public long Version;
+        public int HitCount;
     }
 
     private readonly ReaderWriterLockSlim _rwLock = new(LockRecursionPolicy.NoRecursion);
@@ -87,6 +88,7 @@ internal sealed class VerdictCache : IDisposable
         {
             if (_map.TryGetValue(key, out var e) && e.ExpiresAt > now)
             {
+                System.Threading.Interlocked.Increment(ref e.HitCount);
                 directive = e.Verdict.Directive;
                 return true;
             }
@@ -203,14 +205,37 @@ internal sealed class VerdictCache : IDisposable
 
     private void EvictOldestLocked()
     {
-        // O(log N) oldest-expiry eviction via min-heap.
-        while (_expiryHeap.TryDequeue(out var item, out _))
+        // SCR-20261214-17: Expired-first + CLOCK-LFU scan-resistant eviction.
+        var now = _utcNow();
+        int maxSecondChanceProbes = 16;
+        int probes = 0;
+
+        while (_expiryHeap.TryDequeue(out var item, out var prio))
         {
-            if (_map.TryGetValue(item.Key, out var entry) && entry.Version == item.Version)
+            if (!_map.TryGetValue(item.Key, out var entry) || entry.Version != item.Version)
+                continue;
+
+            // Always evict genuinely expired entries first.
+            if (entry.ExpiresAt <= now)
             {
                 _map.Remove(item.Key);
                 return;
             }
+
+            int hits = System.Threading.Volatile.Read(ref entry.HitCount);
+            if (hits > 0 && probes < maxSecondChanceProbes)
+            {
+                // Decay frequency (halve) and grant a second chance above 1-hit scan noise.
+                System.Threading.Volatile.Write(ref entry.HitCount, hits >> 1);
+                entry.Version++;
+                long boostedPrio = Math.Max(prio, now.UtcTicks) + Constants.CacheTtlBlock.Ticks;
+                EnqueueExpiryLocked(item.Key, entry.Version, boostedPrio);
+                probes++;
+                continue;
+            }
+
+            _map.Remove(item.Key);
+            return;
         }
 
         // Defensive fallback if heap was somehow empty/out-of-sync.

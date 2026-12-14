@@ -33,8 +33,9 @@ internal static unsafe class MediaFoundationKeyframeDecoder
     // Uses static readonly to comply with ArchitectureTests.Rule5_ConstNumericLiterals_OnlyIn_ConstantsCs.
     public static readonly ushort CodecTagH264 = 1;
     public static readonly ushort CodecTagHevc = 2;
-    public static readonly ushort CodecTagVp9 = 3;
-    public static readonly ushort CodecTagAv1 = 4;
+    public static readonly ushort CodecTagVp8 = 3;
+    public static readonly ushort CodecTagVp9 = 4;
+    public static readonly ushort CodecTagAv1 = 5;
 
     private static readonly int MaxDecodedWidth = 4096;
     private static readonly int MaxDecodedHeight = 4096;
@@ -62,7 +63,9 @@ internal static unsafe class MediaFoundationKeyframeDecoder
     private static readonly Guid MfMediaTypeVideo = new("73646976-0000-0010-8000-00AA00389B71");
     private static readonly Guid MfVideoFormatH264 = new("34363248-0000-0010-8000-00AA00389B71");
     private static readonly Guid MfVideoFormatHevc = new("43564548-0000-0010-8000-00AA00389B71");
+    private static readonly Guid MfVideoFormatVp80 = new("30385056-0000-0010-8000-00AA00389B71");
     private static readonly Guid MfVideoFormatVp90 = new("30395056-0000-0010-8000-00AA00389B71");
+    private static readonly Guid MfVideoFormatAv01 = new("31305641-0000-0010-8000-00AA00389B71");
     private static readonly Guid MfVideoFormatNv12 = new("3231564E-0000-0010-8000-00AA00389B71");
     private static readonly Guid MfVideoFormatIyuv = new("56555949-0000-0010-8000-00AA00389B71");
     private static readonly Guid MfVideoFormatRgb24 = new("00000014-0000-0010-8000-00AA00389B71");
@@ -397,7 +400,7 @@ internal static unsafe class MediaFoundationKeyframeDecoder
         ReadOnlySpan<byte> naluStream,
         ushort codecTag)
     {
-        if (codecTag == CodecTagVp9 || codecTag == CodecTagAv1)
+        if (codecTag == CodecTagVp8 || codecTag == CodecTagVp9 || codecTag == CodecTagAv1)
             return naluStream.ToArray();
 
         var output = new List<byte>(extradata.Length + naluStream.Length + 64);
@@ -614,17 +617,21 @@ internal static unsafe class MediaFoundationKeyframeDecoder
         }
     }
 
-    private static Guid ResolveDecoderClsid(ushort codecTag) => codecTag switch
+    internal static Guid ResolveDecoderClsid(ushort codecTag) => codecTag switch
     {
         2 => ClsidCmsHevcDecoderMft,
         3 => ClsidMsVp9DecoderMft,
+        4 => ClsidMsVp9DecoderMft,
+        5 => ClsidMsVp9DecoderMft,
         _ => ClsidCmsH264DecoderMft
     };
 
-    private static Guid ResolveInputSubtype(ushort codecTag) => codecTag switch
+    internal static Guid ResolveInputSubtype(ushort codecTag) => codecTag switch
     {
         2 => MfVideoFormatHevc,
-        3 => MfVideoFormatVp90,
+        3 => MfVideoFormatVp80,
+        4 => MfVideoFormatVp90,
+        5 => MfVideoFormatAv01,
         _ => MfVideoFormatH264
     };
 

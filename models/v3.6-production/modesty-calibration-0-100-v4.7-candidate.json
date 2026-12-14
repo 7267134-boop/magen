@@ -1,0 +1,30 @@
+{
+  "model": "magen-vision-v4.7-ultra-fp32.onnx",
+  "version": "4.7.1-candidate",
+  "status": "UNSIGNED_CANDIDATE_FOR_OFFLINE_ED25519_SIGNING",
+  "temp_T": 1.258161,
+  "class_bias": [
+    0.541762,
+    0.037305,
+    0.170744,
+    0.083194,
+    0.047027,
+    -0.108269,
+    0.0,
+    0.0
+  ],
+  "zero_severe_relaxation_verified": true,
+  "yolo1c_nonhuman_fp_gate": {
+    "enabled": true,
+    "min_person_conf_for_nonhuman_override": 0.25
+  },
+  "tiers": {
+    "Tier1_Basic": 0.9,
+    "Tier2_Moderate": 0.78,
+    "Tier3_Standard": 0.62,
+    "Tier4_Strict": 0.48,
+    "Tier5_VeryStrict": 0.34,
+    "Tier6_UltraStrict": 0.22,
+    "Tier7_Hermetic": 0.12
+  }
+}

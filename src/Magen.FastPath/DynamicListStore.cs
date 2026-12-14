@@ -184,9 +184,26 @@ internal sealed class DynamicListStore : IDisposable
     private static DynamicEntry? FindLive(Dictionary<string, DynamicEntry> map,
                                           string domain, long nowTicks)
     {
-        if (!map.TryGetValue(domain, out var e)) return null;
-        if (e.ExpiresUtc.UtcTicks <= nowTicks) return null; // expired ⇒ absent
-        return e;
+        if (map.TryGetValue(domain, out var exact) && exact.ExpiresUtc.UtcTicks > nowTicks)
+            return exact;
+
+        return WalkParentDomains(map, domain, nowTicks);
+    }
+
+    private static DynamicEntry? WalkParentDomains(Dictionary<string, DynamicEntry> map,
+                                                   string domain, long nowTicks)
+    {
+        int dot = domain.IndexOf('.');
+        while (dot > 0 && dot + 1 < domain.Length)
+        {
+            string parentDomain = domain[(dot + 1)..];
+            if (!parentDomain.Contains('.'))
+                break; // never match bare TLD
+            if (map.TryGetValue(parentDomain, out var parentEntry) && parentEntry.ExpiresUtc.UtcTicks > nowTicks)
+                return parentEntry;
+            dot = domain.IndexOf('.', dot + 1);
+        }
+        return null;
     }
 
     /// <summary>Sweep expired entries across both lists (timer/test entry point).</summary>

@@ -302,19 +302,21 @@ public sealed class UnifiedPolicyCoordinator : IUnifiedPolicyProvider
                 binder: _binder);
             Volatile.Write(ref _current, next);
             handlers = PolicyChanged;
-        }
-
-        if (handlers is not null)
-        {
-            foreach (Delegate d in handlers.GetInvocationList())
+            if (handlers is not null)
             {
-                try
+                var list = handlers.GetInvocationList();
+                if (list.Length == 1)
                 {
-                    ((Action<UnifiedPolicySnapshot>)d)(next);
+                    try { PolicyChanged?.Invoke(next); }
+                    catch { /* Isolate faulty subscriber */ }
                 }
-                catch
+                else
                 {
-                    // Isolate faulty subscriber so remaining policy listeners still receive the update.
+                    foreach (Delegate d in list)
+                    {
+                        try { ((Action<UnifiedPolicySnapshot>)d)(next); }
+                        catch { /* Isolate faulty subscriber */ }
+                    }
                 }
             }
         }

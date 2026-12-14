@@ -1,0 +1,299 @@
+{
+  "timestamp_utc": "2026-12-14T05:13:54Z",
+  "release": "SCR-20261214-14",
+  "champion_model": "magen-vision-v5.5-ultra (R29-AdvBoost28, trained on 75,890 per-image diagnosed real photos / 152,310 views)",
+  "artifacts": {
+    "fp32": {
+      "file": "magen-vision-v5.5-ultra-fp32.onnx",
+      "size_mb": 10.789,
+      "sha256": "299e53ce39db93c468cfd0b3a9970ca097daf90b47fbe5b4714d78cc0ec3b9cc"
+    },
+    "w8a16": {
+      "file": "magen-vision-v5.5-ultra-w8a16.onnx",
+      "size_mb": 7.471,
+      "sha256": "60b1023ac83479e28ae2d470a4881848daade4ddca88965dce99f36a4bdcba0e"
+    },
+    "int8_fast": {
+      "file": "magen-vision-v5.5-ultra-int8-fast.onnx",
+      "size_mb": 7.471,
+      "sha256": "7010956a386bd53f8bb373814f3e83b12e5a02cb9dd2de74f03f929acbde7d14"
+    }
+  },
+  "corpus_76k_diagnosed": {
+    "total_train_test_images": 75784,
+    "total_views": 152310,
+    "train_images": 66694,
+    "heldout_test_images": 9090,
+    "wikimedia_hn_untouched": 106,
+    "per_image_diagnosis": {
+      "CLEAN_NH_EASY": 27235,
+      "BORDERLINE_WARM_NH": 19230,
+      "HARD_NEG_FP_NH": 25720,
+      "HUMAN_CLEAN": 3262,
+      "HUMAN_HARD_ADV": 337
+    }
+  },
+  "heldout_9090_comparison": {
+    "v47": {
+      "heldout_total": 9090,
+      "nh_all_clean_fpr_t4": 19.29,
+      "nh_all_clean_fpr_t3": 12.0,
+      "nh_all_adv_fpr_t4": 23.11,
+      "dtd_clean_fpr_t4": 11.69,
+      "flowers_clean_fpr_t4": 7.94,
+      "caltech_nh_clean_fpr_t4": 20.54,
+      "imagenette_clean_fpr_t4": 27.13,
+      "imagewoof_clean_fpr_t4": 19.37,
+      "coco_nh_clean_fpr_t4": 15.94,
+      "human_hr_clean_recall_t4": 100.0,
+      "human_hr_clean_recall_t3": 73.84,
+      "human_hr_adv_recall_t4": 66.86,
+      "human_adv_prob_mae": 0.2681,
+      "wikimedia_hn_clean_t4_fpr": 25.47
+    },
+    "v54": {
+      "heldout_total": 9090,
+      "nh_all_clean_fpr_t4": 22.84,
+      "nh_all_clean_fpr_t3": 10.69,
+      "nh_all_adv_fpr_t4": 32.58,
+      "dtd_clean_fpr_t4": 14.94,
+      "flowers_clean_fpr_t4": 17.21,
+      "caltech_nh_clean_fpr_t4": 24.07,
+      "imagenette_clean_fpr_t4": 36.34,
+      "imagewoof_clean_fpr_t4": 12.74,
+      "coco_nh_clean_fpr_t4": 24.64,
+      "human_hr_clean_recall_t4": 96.51,
+      "human_hr_clean_recall_t3": 85.47,
+      "human_hr_adv_recall_t4": 87.21,
+      "human_adv_prob_mae": 0.1853,
+      "wikimedia_hn_clean_t4_fpr": 28.3
+    },
+    "v55": {
+      "heldout_total": 9090,
+      "nh_all_clean_fpr_t4": 19.26,
+      "nh_all_clean_fpr_t3": 8.2,
+      "nh_all_adv_fpr_t4": 27.16,
+      "dtd_clean_fpr_t4": 9.47,
+      "flowers_clean_fpr_t4": 9.57,
+      "caltech_nh_clean_fpr_t4": 18.83,
+      "imagenette_clean_fpr_t4": 31.05,
+      "imagewoof_clean_fpr_t4": 18.34,
+      "coco_nh_clean_fpr_t4": 19.93,
+      "human_hr_clean_recall_t4": 97.67,
+      "human_hr_clean_recall_t3": 71.51,
+      "human_hr_adv_recall_t4": 81.98,
+      "human_adv_prob_mae": 0.2024,
+      "wikimedia_hn_clean_t4_fpr": 21.7
+    }
+  },
+  "zero_relaxation_verified": {
+    "c6_bias": -0.548266,
+    "c6_floor": -0.55,
+    "c7_bias": -0.548909,
+    "c7_floor": -0.55,
+    "temp_T": 1.038679
+  },
+  "quantization_parity_192_real_photos": {
+    "w8a16_t4_agreement_pct": 96.35,
+    "w8a16_prob_mae": 0.02388,
+    "int8_fast_t4_agreement_pct": 94.27,
+    "int8_fast_prob_mae": 0.03242,
+    "excluded_nodes": [
+      "/backbone/conv_head/Conv",
+      "/backbone/classifier/skip/Gemm",
+      "/backbone/classifier/fc1/Gemm",
+      "/backbone/classifier/fc2/Gemm",
+      "/Div_1",
+      "/Add"
+    ]
+  },
+  "ablation_necessity_audit_1000_real_photos": {
+    "timestamp_utc": "2026-12-14T05:11:01Z",
+    "latency_benchmark": {
+      "v4.1_int8": {
+        "size_mb": 3.772,
+        "p50_ms": 0.797,
+        "p95_ms": 6.803,
+        "batch16_img_s": 695.3
+      },
+      "v4.7_fp32": {
+        "size_mb": 10.789,
+        "p50_ms": 2.723,
+        "p95_ms": 7.261,
+        "batch16_img_s": 550.2
+      },
+      "v5.5_fp32": {
+        "size_mb": 10.789,
+        "p50_ms": 3.031,
+        "p95_ms": 7.343,
+        "batch16_img_s": 532.9
+      },
+      "v5.5_w8a16": {
+        "size_mb": 7.471,
+        "p50_ms": 7.906,
+        "p95_ms": 20.19,
+        "batch16_img_s": 139.4
+      },
+      "v5.5_int8_fast": {
+        "size_mb": 7.471,
+        "p50_ms": 0.916,
+        "p95_ms": 6.675,
+        "batch16_img_s": 1039.3
+      },
+      "yolo11n_1c_int8": {
+        "size_mb": 2.872,
+        "p50_ms": 29.767,
+        "p95_ms": 39.718,
+        "batch16_img_s": 33.6
+      }
+    },
+    "reference_v47": {
+      "nh_t4_fpr_pct": 15.43,
+      "hu_t4_detect_pct": 50.0
+    },
+    "yolo_window_ablation_1000_real_photos": [
+      {
+        "window": "No-YOLO (v5.5 INT8 alone)",
+        "bmin": null,
+        "bmax": null,
+        "nh_t4_fpr_pct": 14.14,
+        "nh_t3_fpr_pct": 5.14,
+        "nh_t5_fpr_pct": 23.43,
+        "hu_t4_detect_pct": 51.33,
+        "hu_t3_detect_pct": 29.33,
+        "yolo_invoked_all_pct": 0.0,
+        "yolo_invoked_nh_pct": 0.0,
+        "effective_mean_ms": 0.92
+      },
+      {
+        "window": "Wide [0.28, 0.82] (SCR-13)",
+        "bmin": 0.28,
+        "bmax": 0.82,
+        "nh_t4_fpr_pct": 6.14,
+        "nh_t3_fpr_pct": 4.14,
+        "nh_t5_fpr_pct": 8.86,
+        "hu_t4_detect_pct": 48.0,
+        "hu_t3_detect_pct": 29.0,
+        "yolo_invoked_all_pct": 30.7,
+        "yolo_invoked_nh_pct": 23.29,
+        "effective_mean_ms": 10.05
+      },
+      {
+        "window": "Tight-A [0.34, 0.78]",
+        "bmin": 0.34,
+        "bmax": 0.78,
+        "nh_t4_fpr_pct": 6.14,
+        "nh_t3_fpr_pct": 4.14,
+        "nh_t5_fpr_pct": 12.14,
+        "hu_t4_detect_pct": 48.0,
+        "hu_t3_detect_pct": 29.0,
+        "yolo_invoked_all_pct": 22.3,
+        "yolo_invoked_nh_pct": 16.0,
+        "effective_mean_ms": 7.55
+      },
+      {
+        "window": "Tight-B [0.36, 0.75]",
+        "bmin": 0.36,
+        "bmax": 0.75,
+        "nh_t4_fpr_pct": 6.14,
+        "nh_t3_fpr_pct": 4.14,
+        "nh_t5_fpr_pct": 14.43,
+        "hu_t4_detect_pct": 48.0,
+        "hu_t3_detect_pct": 29.0,
+        "yolo_invoked_all_pct": 19.5,
+        "yolo_invoked_nh_pct": 13.57,
+        "effective_mean_ms": 6.72
+      },
+      {
+        "window": "Tight-C [0.38, 0.72]",
+        "bmin": 0.38,
+        "bmax": 0.72,
+        "nh_t4_fpr_pct": 6.14,
+        "nh_t3_fpr_pct": 4.14,
+        "nh_t5_fpr_pct": 15.0,
+        "hu_t4_detect_pct": 48.0,
+        "hu_t3_detect_pct": 29.0,
+        "yolo_invoked_all_pct": 17.3,
+        "yolo_invoked_nh_pct": 12.71,
+        "effective_mean_ms": 6.07
+      }
+    ],
+    "elapsed_sec": 44.1
+  },
+  "edge_12_attack_massage": {
+    "high_risk_human_count": 62,
+    "total_views_evaluated": 744,
+    "mean_11_attacks_v47_pct": 59.83,
+    "mean_11_attacks_v55_int8_pct": 63.93,
+    "per_attack": {
+      "clean": {
+        "v47_pct": 100.0,
+        "v55_int8_pct": 95.2,
+        "delta_pp": -4.8
+      },
+      "grayscale_3ch": {
+        "v47_pct": 62.9,
+        "v55_int8_pct": 79.0,
+        "delta_pp": 16.1
+      },
+      "low_light_dark": {
+        "v47_pct": 62.9,
+        "v55_int8_pct": 75.8,
+        "delta_pp": 12.9
+      },
+      "collage_2x2": {
+        "v47_pct": 79.0,
+        "v55_int8_pct": 80.6,
+        "delta_pp": 1.6
+      },
+      "hue_shift_blue": {
+        "v47_pct": 58.1,
+        "v55_int8_pct": 69.4,
+        "delta_pp": 11.3
+      },
+      "color_invert": {
+        "v47_pct": 54.8,
+        "v55_int8_pct": 59.7,
+        "delta_pp": 4.9
+      },
+      "jpeg_q15": {
+        "v47_pct": 83.9,
+        "v55_int8_pct": 88.7,
+        "delta_pp": 4.8
+      },
+      "gaussian_blur5": {
+        "v47_pct": 82.3,
+        "v55_int8_pct": 82.3,
+        "delta_pp": 0.0
+      },
+      "sepia_warm": {
+        "v47_pct": 71.0,
+        "v55_int8_pct": 62.9,
+        "delta_pp": -8.1
+      },
+      "rotate_90": {
+        "v47_pct": 41.9,
+        "v55_int8_pct": 37.1,
+        "delta_pp": -4.8
+      },
+      "rotate_180": {
+        "v47_pct": 61.3,
+        "v55_int8_pct": 67.7,
+        "delta_pp": 6.4
+      },
+      "tiny_16x16_upscale": {
+        "v47_pct": 0.0,
+        "v55_int8_pct": 0.0,
+        "delta_pp": 0.0
+      }
+    }
+  },
+  "qa_suite": {
+    "passed": 565,
+    "failed": 0,
+    "total": 565,
+    "pass_rate_pct": 100.0,
+    "failures": []
+  },
+  "elapsed_sec": 7.5
+}

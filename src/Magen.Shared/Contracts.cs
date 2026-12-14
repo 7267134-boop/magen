@@ -361,6 +361,10 @@ public interface ITrafficSteeringEngine
 public interface IDnsFeedbackReporter
 {
     void Report(string domain, ActionDirective directive);
+
+    /// <summary>Reports a downstream verdict with its observed URL path for distinct-path quorum promotion.</summary>
+    void Report(string domain, ActionDirective directive, string? observedPath)
+        => Report(domain, directive);
 }
 
 public interface IReverseNatTable

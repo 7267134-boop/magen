@@ -273,7 +273,7 @@ internal sealed class InspectionPipelineOrchestrator : IPipelineOrchestrator
                     Constants.VerdictSeverityThresholdBlock, ReasonCode.ThresholdBlock);
             }
             // INSP-04: Do not let a 4 KB prefix DualScoring Allow override full-body hits or elevated priors (>= 0.70).
-            if (dual.Verdict == DualScoringEngine.Verdict.Allow && totalHits == 0 && rawProb < 0.70)
+            if (dual.Verdict == DualScoringEngine.Verdict.Allow && totalHits <= 2 && rawProb < 0.70)
             {
                 return UnifiedVerdict.CreateAllow(
                     ctx.RequestId, SourceLayer.HeuristicHIL, Math.Min(l2Probability, 0.15));
@@ -290,22 +290,23 @@ internal sealed class InspectionPipelineOrchestrator : IPipelineOrchestrator
         textBlockThreshold = Math.Clamp(textBlockThreshold, 0.35, 0.95);
 
         bool aiErrored = false;
-        // INSP-04: Honor Multi-Spectrum envelope budget (TealLowRisk skips L4 Text AI).
-        if ((fusion.Decision == PriorFusionDecision.EscalateGrayBand || !envelope.CurrentBudget.SkipL4TextAi) && _aiChannel is not null && !string.IsNullOrWhiteSpace(textSample))
+        // INSP-04 / SCR-20261214-17: Honor Multi-Spectrum envelope budget (TealLowRisk strictly skips L4 Text AI).
+        bool shouldRunL4TextAi = !envelope.CurrentBudget.SkipL4TextAi &&
+            (fusion.Decision == PriorFusionDecision.EscalateGrayBand || envelope.CurrentBand != RiskSpectrumBand.TealLowRisk);
+        if (shouldRunL4TextAi && _aiChannel is not null && !string.IsNullOrWhiteSpace(textSample))
         {
             try
             {
-                // Magen 3.3: Pass up to 16 KB Head+Tail UTF-8 TextSample and calibrated textBlockThreshold
-                // (never Vision's 0.105!) to NeoDictaBERT 4096 via IAiInferenceChannel.InferJobAsync.
-                var sanitizedTextSample = textSample.Length > MaxTextSampleTotalChars
-                    ? textSample.Substring(0, MaxTextSampleTotalChars)
-                    : textSample;
+                // SCR-20261214-17: Pack Head+Tail UTF-8 strictly within MmfRingBufferChannel's 8,192B payload cap
+                // so Hebrew 2-byte UTF-8 pages preserve BOTH header and footer instead of losing the tail!
+                const int MaxTextPayloadBytes = 8_192;
+                byte[] utf8Payload = PackHeadTailUtf8(textSample, MaxTextPayloadBytes);
                 float priorLogOdds = (float)PipelinePriorFusion.Logit(Math.Clamp(fusion.FusedProbability, 0.01, 0.99));
                 float effectiveTextThreshold = (float)textBlockThreshold;
                 var aiJob = new AiInspectionJob(
                     RequestId: ctx.RequestId,
                     Url: ctx.Url,
-                    Utf8TextSample: Encoding.UTF8.GetBytes(sanitizedTextSample),
+                    Utf8TextSample: utf8Payload,
                     PriorLogOdds: priorLogOdds,
                     EffectiveBlockThreshold: effectiveTextThreshold,
                     Intensity: activeIntensity);
@@ -426,5 +427,24 @@ internal sealed class InspectionPipelineOrchestrator : IPipelineOrchestrator
         }
 
         return false;
+    }
+
+    private static byte[] PackHeadTailUtf8(string text, int maxBytes)
+    {
+        byte[] raw = Encoding.UTF8.GetBytes(text);
+        if (raw.Length <= maxBytes)
+            return raw;
+
+        int headBudget = maxBytes / 2;
+        int tailBudget = maxBytes - headBudget;
+        while (headBudget > 0 && (raw[headBudget] & 0xC0) == 0x80) headBudget--;
+        int tailStart = raw.Length - tailBudget;
+        while (tailStart < raw.Length && (raw[tailStart] & 0xC0) == 0x80) tailStart++;
+        int tailLen = raw.Length - tailStart;
+
+        byte[] packed = new byte[headBudget + tailLen];
+        Buffer.BlockCopy(raw, 0, packed, 0, headBudget);
+        Buffer.BlockCopy(raw, tailStart, packed, headBudget, tailLen);
+        return packed;
     }
 }

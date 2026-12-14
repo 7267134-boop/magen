@@ -29,5 +29,7 @@ jobs:
         run: |
           $dll = 'tests\Magen.Tests\bin\x64\Release\net10.0-windows\Magen.Tests.dll'
           dotnet exec $dll -namespace Magen.Tests.Wave33 -nologo
+          dotnet exec $dll -namespace Magen.Tests.Wave34 -namespace Magen.Tests.Wave37 -namespace Magen.Tests.Wave38 -namespace Magen.Tests.Wave39 -namespace Magen.Tests.Wave40 -nologo
+          dotnet exec $dll -namespace Magen.Tests.Wave41_AlgoOptimization -nologo
           dotnet exec $dll -class Magen.Tests.VisionScorerContractTests -class Magen.Tests.ModestyCalibrationAndVideoTests -class Magen.Tests.Wave2ARegressionTests -nologo
           "## Vision, Text, Media & Calibration 0-100 Gate: PASS" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8

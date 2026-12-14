@@ -27,14 +27,15 @@ internal static class VisionRulesEngine
     public static Verdict Combine(in PixelHeuristicsEngine.PixelHeuristicResult h,
         VisionLabel? label)
     {
+        // Zero-FN (SCR-20261214-17): Evaluate explicit Vision AI Torso/OtherSkin labels BEFORE SkinPercent < 1.5 short-circuit.
+        if (label is VisionLabel.Torso or VisionLabel.OtherSkin)
+            return h.SkinPercent >= BlockThresholdPct
+                ? Verdict.Block : Verdict.AllowWithFlag;
+
         if (h.SkinPercent < ShortCircuitPct) return Verdict.Allow;
 
         if (label is VisionLabel.Face or VisionLabel.Hand)
             return Verdict.Allow; // legitimate skin ⟲ prompt
-
-        if (label is VisionLabel.Torso or VisionLabel.OtherSkin)
-            return h.SkinPercent >= BlockThresholdPct
-                ? Verdict.Block : Verdict.AllowWithFlag;
 
         // No AI verdict — degrade gracefully but always decide ⟲ fail-safe:
         return h.SkinPercent switch

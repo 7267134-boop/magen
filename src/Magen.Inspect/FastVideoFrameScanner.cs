@@ -274,6 +274,14 @@ internal sealed class FastVideoFrameScanner
     private bool _hasLastHeuristics;
     private int _totalFramesProcessed;
     private PixelVerdictAction _lastFinalAction = PixelVerdictAction.Allow;
+    private bool _terminalBlocked;
+    private readonly ulong[] _recentScenePhashes = new ulong[16];
+    private readonly PixelHeuristicVerdict[] _recentSceneVerdicts = new PixelHeuristicVerdict[16];
+    private int _recentSceneCount;
+    private int _recentSceneCursor;
+    private double _prevChromaRatio;
+
+    public bool IsTerminated => _terminalBlocked;
 
     public FastVideoFrameScanner(
         PixelHeuristicsEngine? pixelEngine = null,
@@ -298,6 +306,12 @@ internal sealed class FastVideoFrameScanner
         _hasLastHeuristics = false;
         _totalFramesProcessed = 0;
         _lastFinalAction = PixelVerdictAction.Allow;
+        _terminalBlocked = false;
+        Array.Clear(_recentScenePhashes);
+        Array.Clear(_recentSceneVerdicts);
+        _recentSceneCount = 0;
+        _recentSceneCursor = 0;
+        _prevChromaRatio = 0.0;
         _accumulator.Reset();
     }
 
@@ -394,6 +408,24 @@ internal sealed class FastVideoFrameScanner
             throw new ArgumentException($"Expected at least {PixelHeuristicsEngine.TotalPixels * 4} bytes for a 64x64 RGBA frame.", nameof(rgba64x64));
 
         var startTs = Stopwatch.GetTimestamp();
+        if (_terminalBlocked)
+        {
+            return new VideoFrameVerdict(
+                Action: PixelVerdictAction.Block,
+                InstantExposure0To100: _hasLastHeuristics ? _lastHeuristics.ExposureScore0To100 : 100.0,
+                EmaExposure0To100: Math.Round(_accumulator.CurrentEmaScore, 2),
+                IsSceneCut: false,
+                UsedStaticFastPath: true,
+                SkippedBySampler: false,
+                L1HistogramDiff: 0.0,
+                PhashHammingDistance: 0,
+                FramePhash64: _prevPhash64,
+                ConsecutiveBurstCount: _accumulator.ConsecutiveBurstCount,
+                WindowHighRiskCount: _options.SlidingWindowSize,
+                TotalFramesProcessed: ++_totalFramesProcessed,
+                ElapsedMilliseconds: 0.0,
+                FrameHeuristics: _hasLastHeuristics ? _lastHeuristics : null);
+        }
         var cal = _pixelEngine.Calibration.Lookup(profile);
 
         if (!ShouldSampleFrame(timestampMs, isKeyFrame, profile))
@@ -461,9 +493,19 @@ internal sealed class FastVideoFrameScanner
         PixelHeuristicVerdict frameHeuristics;
         bool usedStaticFastPath;
 
-        if (isStaticFrame && _hasLastHeuristics)
+        bool hasFlashSpike = HasFlashChromaSpike(rgba64x64, l1Diff);
+        bool staticDuplicate = isStaticFrame && !hasFlashSpike && _hasLastHeuristics;
+        if (staticDuplicate)
         {
+            // StaticFrameDedup: reuse cached heuristic and never leak duplicate frames to Vision AI.
             frameHeuristics = _lastHeuristics;
+            usedStaticFastPath = true;
+        }
+        else if (!hasFlashSpike && TryFindRecentScenePhash(currentPhash, out var cachedSceneVerdict))
+        {
+            frameHeuristics = cachedSceneVerdict;
+            _lastHeuristics = cachedSceneVerdict;
+            _hasLastHeuristics = true;
             usedStaticFastPath = true;
         }
         else
@@ -472,6 +514,7 @@ internal sealed class FastVideoFrameScanner
             _lastHeuristics = frameHeuristics;
             _hasLastHeuristics = true;
             usedStaticFastPath = false;
+            RecordRecentScenePhash(currentPhash, frameHeuristics);
         }
 
         if (isSceneCut && _options.DecayHistoryOnSceneCut)
@@ -486,6 +529,14 @@ internal sealed class FastVideoFrameScanner
             out var emaScore,
             out var burstCount,
             out var windowHighRiskCount);
+        if (staticDuplicate && finalAction == PixelVerdictAction.GrayEscalateToAi && _lastFinalAction == PixelVerdictAction.Allow)
+        {
+            finalAction = PixelVerdictAction.Allow;
+        }
+        if (finalAction == PixelVerdictAction.Block)
+        {
+            _terminalBlocked = true;
+        }
         _lastFinalAction = finalAction;
 
         _totalFramesProcessed++;
@@ -749,5 +800,47 @@ internal sealed class FastVideoFrameScanner
         }
 
         return table;
+    }
+
+    private bool TryFindRecentScenePhash(ulong phash, out PixelHeuristicVerdict verdict)
+    {
+        for (int i = 0; i < _recentSceneCount; i++)
+        {
+            if (ComputeHammingDistance(_recentScenePhashes[i], phash) <= _options.PhashStaticThreshold)
+            {
+                verdict = _recentSceneVerdicts[i];
+                return true;
+            }
+        }
+        verdict = default;
+        return false;
+    }
+
+    private void RecordRecentScenePhash(ulong phash, PixelHeuristicVerdict verdict)
+    {
+        _recentScenePhashes[_recentSceneCursor] = phash;
+        _recentSceneVerdicts[_recentSceneCursor] = verdict;
+        _recentSceneCursor = (_recentSceneCursor + 1) & 15;
+        if (_recentSceneCount < 16) _recentSceneCount++;
+    }
+
+    /// <summary>FlashPreGate: detects 1-frame flash &amp; chroma-swap anomalies bypassing static-frame dedup.</summary>
+    private bool HasFlashChromaSpike(ReadOnlySpan<byte> rgba64x64, double l1Diff)
+    {
+        int warmPixels = 0;
+        int sampled = 0;
+        for (int p = 0; p < rgba64x64.Length; p += 16) // stride 4 pixels
+        {
+            byte r = rgba64x64[p];
+            byte g = rgba64x64[p + 1];
+            byte b = rgba64x64[p + 2];
+            if (r > 95 && g > 40 && b > 20 && r > g && r > b && (r - b) > 25)
+                warmPixels++;
+            sampled++;
+        }
+        double chromaRatio = sampled > 0 ? (double)warmPixels / sampled : 0.0;
+        double delta = Math.Abs(chromaRatio - _prevChromaRatio);
+        _prevChromaRatio = chromaRatio;
+        return delta >= 0.14 || (l1Diff >= 0.12 && chromaRatio >= 0.20);
     }
 }

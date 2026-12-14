@@ -345,6 +345,7 @@ internal sealed class DomainVerdictEngine : IFastPathEngine, IDisposable
         }
 
         // 8. Magen 3.2 Scunthorpe-safe Zero-Day Heuristic Analyzer (unknown domains only).
+        DnsDecision? heuristicSoftPrior = null;
         if (_enableHeuristics)
         {
             var heuristic = DnsHeuristicAnalyzer.Analyze(canonical, activeIntensity);
@@ -352,6 +353,11 @@ internal sealed class DomainVerdictEngine : IFastPathEngine, IDisposable
             {
                 CacheVerdict(canonical, cacheKey, epoch, VerdictKind.Block);
                 return heuristic;
+            }
+            if (heuristic.Confidence > 0.0)
+            {
+                // Propagate L1 HeuristicPrior (SoftPrior) downstream to L2/L3/PriorFusion.
+                heuristicSoftPrior = heuristic;
             }
         }
 
@@ -377,7 +383,7 @@ internal sealed class DomainVerdictEngine : IFastPathEngine, IDisposable
             }
         }
 
-        return DnsDecision.Unclear;
+        return heuristicSoftPrior ?? DnsDecision.Unclear;
     }
 
     private static bool ContainsConfirmed(IMembershipFilter filter, string canonical) =>

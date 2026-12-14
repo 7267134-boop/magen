@@ -1,6 +1,7 @@
 namespace Magen.FastPath;
 
 using System.Globalization;
+using System.Net;
 using Magen.Shared;
 
 /// <summary>
@@ -84,6 +85,13 @@ internal static class DnsHeuristicAnalyzer
         "webproxy", "freevpn", "doh-resolver", "dns-over-https", "torproxy"
     ];
 
+    private static readonly HashSet<string> KnownDohEndpoints = new(StringComparer.Ordinal)
+    {
+        "1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4", "9.9.9.9", "149.112.112.112",
+        "dns.google", "dns.google.com", "cloudflare-dns.com", "mozilla.cloudflare-dns.com",
+        "dns.quad9.net", "doh.opendns.com", "doh.cleanbrowsing.org", "dns.adguard.com", "dns.nextdns.io"
+    };
+
     private static readonly string[] SensitiveBrands =
     [
         "google", "paypal", "microsoft", "apple", "leumi", "hapoalim",
@@ -94,6 +102,27 @@ internal static class DnsHeuristicAnalyzer
     {
         if (string.IsNullOrEmpty(canonical) || canonical.Length < 4)
             return DnsDecision.Unclear;
+
+        // 0. IP-literal & Known Public DoH bypass endpoints (SCR-20261214-17).
+        if (KnownDohEndpoints.Contains(canonical))
+        {
+            return new DnsDecision(
+                VerdictKind.Block,
+                DnsCategory.DohVpnBypass,
+                $"doh-endpoint:{canonical}",
+                DnsDecisionSource.HeuristicAnalyzer,
+                0.98);
+        }
+
+        if (IsIpLiteral(canonical) && intensity >= 45.0)
+        {
+            return new DnsDecision(
+                VerdictKind.Block,
+                DnsCategory.DohVpnBypass,
+                "ip-literal-bypass",
+                DnsDecisionSource.HeuristicAnalyzer,
+                0.91);
+        }
 
         // 1. Explicit Adult TLDs — ALWAYS BLOCK (0..100).
         for (var i = 0; i < ExplicitAdultTlds.Length; i++)
@@ -198,6 +227,17 @@ internal static class DnsHeuristicAnalyzer
             var homograph = CheckIdnHomograph(canonical);
             if (homograph.Verdict == VerdictKind.Block)
                 return homograph;
+        }
+
+        // 4b. Subdomain DGA & Hex/Base32 DNS tunneling check (intensity >= 45).
+        if (intensity >= 45.0 && IsHighEntropySubdomain(span, out var tunnelReason))
+        {
+            return new DnsDecision(
+                VerdictKind.Block,
+                DnsCategory.MalwarePhishing,
+                tunnelReason,
+                DnsDecisionSource.HeuristicAnalyzer,
+                0.90);
         }
 
         // 5. DGA Shannon-entropy + structural anomaly check (intensity >= 45).
@@ -346,7 +386,9 @@ internal static class DnsHeuristicAnalyzer
                     else if (c is >= '\u0590' and <= '\u05FF') lHeb = true;
                 }
 
-                if (lLatin && (lCyr || lGrk))
+                bool hasHebrew = lHeb;
+                bool hasCyrillic = lCyr;
+                if ((lLatin && (lCyr || lGrk)) || (hasHebrew && hasCyrillic) || (hasHebrew && lGrk))
                 {
                     return new DnsDecision(
                         VerdictKind.Block,
@@ -455,6 +497,59 @@ internal static class DnsHeuristicAnalyzer
         {
             if (canonical.EndsWith(suffixes[i], StringComparison.Ordinal))
                 return true;
+        }
+        return false;
+    }
+
+    private static bool IsIpLiteral(string host)
+    {
+        if (host.Length < 7)
+            return false;
+        string trimmed = host.Length >= 2 && host[0] == '[' && host[^1] == ']' ? host[1..^1] : host;
+        if (!IPAddress.TryParse(trimmed, out var ip))
+            return false;
+        // Allow local loopback and RFC1918 private LAN addresses.
+        if (IPAddress.IsLoopback(ip))
+            return false;
+        byte[] bytes = ip.GetAddressBytes();
+        if (bytes.Length == 4 &&
+            (bytes[0] == 10 ||
+             (bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31) ||
+             (bytes[0] == 192 && bytes[1] == 168)))
+            return false;
+        return true;
+    }
+
+    private static bool IsHighEntropySubdomain(ReadOnlySpan<char> canonical, out string reason)
+    {
+        reason = string.Empty;
+        int firstDot = canonical.IndexOf('.');
+        if (firstDot < 24)
+            return false;
+        int secondDot = canonical[(firstDot + 1)..].IndexOf('.');
+        if (secondDot < 0)
+            return false; // Not a subdomain (only 2 labels)
+
+        ReadOnlySpan<char> sub = canonical[..firstDot];
+        bool allHex = true;
+        for (int i = 0; i < sub.Length; i++)
+        {
+            char c = sub[i];
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+            {
+                allHex = false;
+                break;
+            }
+        }
+        if (allHex && sub.Length >= 24)
+        {
+            reason = "HexTunnel:subdomain";
+            return true;
+        }
+        if (sub.Length >= 28 && ComputeShannonEntropy(sub) >= 4.15)
+        {
+            reason = "SubdomainDga:high-entropy";
+            return true;
         }
         return false;
     }

@@ -29,4 +29,5 @@ jobs:
         run: |
           $dll = 'tests\Magen.Tests\bin\x64\Release\net10.0-windows\Magen.Tests.dll'
           dotnet exec $dll -class Magen.Tests.ArchitectureTests -class Magen.Tests.FinalSecurityRegressionTests -class Magen.Tests.Wave28ComprehensiveQaHardeningTests -class Magen.Tests.Wave29Division7SecurityAndPackagingTests -class Magen.Tests.Wave33.Wave33_01_VisionAndFastPathCriticalDefectsTests -class Magen.Tests.Wave33.Wave33_03_AccessControlSecurityAndProtocolFuzzTests -nologo
+          dotnet exec $dll -namespace Magen.Tests.Wave41_AlgoOptimization -nologo
           "## Security, Access Control & Architecture Gate: PASS" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8

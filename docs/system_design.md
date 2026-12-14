@@ -120,9 +120,9 @@ sequenceDiagram
     Evt-->>Worker: Wake from WaitAny(JobReady, Shutdown)
     Worker->>MMF: Lock-free CAS: Filled (1) -> Processing (2)
     Worker->>Worker: Execute ONNX Text / Vision / MediaFoundation Keyframe Decode
-    Worker->>MMF: Phase 1 (TryCommitVerdictV2): Verify JobId + CAS Processing (2) -> Committing (3)
+    Worker->>MMF: Phase 1 (TryCommitVerdictV2): Verify JobId + CAS Processing (2) -> Complete (3)
     Worker->>MMF: Write Cache Line 1 (Score, LogOddsDelta, Bitmask, Directive, StatusCode, ResultJobTag) + Barrier
-    Worker->>MMF: Phase 2: CAS Committing (3) -> Complete (4)
+    Worker->>MMF: Phase 2: CAS Complete (3) -> Committing (4)
     Worker->>Evt: Set(Result.i) + Set(ResultReady)
 
     Evt-->>Core: ThreadPool.RegisterWaitForSingleObject wakes

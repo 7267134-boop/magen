@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using Microsoft.ML.OnnxRuntime;
 using Microsoft.ML.OnnxRuntime.Tensors;
@@ -16,13 +17,28 @@ public sealed class MagenV34YoloAndMediaEngine : IDisposable
     public static readonly int MaxSafeImagePixels = 36_000_000; // 36 MP Anti-Decompression-Bomb cap
     public static readonly double MaxSafeCompressionRatio = 100.0;
 
+    private static readonly string[] YoloPrimaryOutputNames = { "output0" };
     private readonly string _yoloModelPath;
+    private byte[]? _verifiedModelBytes;
     private readonly object _yoloLock = new();
     private InferenceSession? _lazyYoloSession;
+    private string? _cachedInputName;
+    private string[]? _cachedOutputNames;
 
     public MagenV34YoloAndMediaEngine(string yoloModelPath)
     {
         _yoloModelPath = yoloModelPath;
+    }
+
+    /// <summary>
+    /// [SCR-20261214-16] TOCTOU-free constructor taking already-verified Ed25519 ONNX bytes directly in memory.
+    /// </summary>
+    public MagenV34YoloAndMediaEngine(byte[] verifiedModelBytes)
+    {
+        if (verifiedModelBytes is null || verifiedModelBytes.Length == 0)
+            throw new ArgumentException("Verified YOLO ONNX bytes are required.", nameof(verifiedModelBytes));
+        _yoloModelPath = string.Empty;
+        _verifiedModelBytes = verifiedModelBytes;
     }
 
     public bool IsYoloLoaded => _lazyYoloSession != null;
@@ -68,7 +84,9 @@ public sealed class MagenV34YoloAndMediaEngine : IDisposable
     public static bool IsFlatTextureRgb128(ReadOnlySpan<byte> rgb128)
     {
         if (rgb128.Length < 128 * 128 * 3) return false;
-        var gray = new float[128 * 128];
+        var gray = ArrayPool<float>.Shared.Rent(128 * 128);
+        try
+        {
         for (int i = 0; i < 128 * 128; i++)
             gray[i] = 0.299f * rgb128[i * 3] + 0.587f * rgb128[i * 3 + 1] + 0.114f * rgb128[i * 3 + 2];
 
@@ -93,6 +111,11 @@ public sealed class MagenV34YoloAndMediaEngine : IDisposable
         double lapVar = (sumSq / n) - (mean * mean);
         double edgeDens = (double)edgeCount / n;
         return lapVar < 35.0 && edgeDens < 0.035;
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(gray);
+        }
     }
 
     /// <summary>Lazily loads 1-Class YOLOv11n only on borderline Vision cases (saves 708ms Cold Start + RAM!).</summary>
@@ -106,19 +129,36 @@ public sealed class MagenV34YoloAndMediaEngine : IDisposable
                 {
                     using var opts = new SessionOptions
                     {
+                        GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL,
+                        ExecutionMode = ExecutionMode.ORT_SEQUENTIAL,
                         IntraOpNumThreads = 1,
                         InterOpNumThreads = 1,
                         EnableCpuMemArena = false, // Prevents arena bloat for infrequent borderline calls
                     };
-                    _lazyYoloSession = new InferenceSession(_yoloModelPath, opts);
+                    opts.AddSessionConfigEntry("session.use_env_allocators", "1");
+                    opts.AddSessionConfigEntry("session.intra_op.allow_spinning", "0");
+                    if (_verifiedModelBytes is not null)
+                    {
+                        _lazyYoloSession = new InferenceSession(_verifiedModelBytes, opts);
+                        _verifiedModelBytes = null; // Free raw buffer once ORT session owns weights
+                    }
+                    else
+                    {
+                        _lazyYoloSession = new InferenceSession(_yoloModelPath, opts);
+                    }
+                    using var e = _lazyYoloSession.InputMetadata.Keys.GetEnumerator();
+                    _cachedInputName = e.MoveNext() ? e.Current : "images";
+                    _cachedOutputNames = _lazyYoloSession.OutputMetadata.ContainsKey("output0")
+                        ? YoloPrimaryOutputNames
+                        : null;
                 }
             }
         }
 
-        var inputName = _lazyYoloSession.InputMetadata.Keys.GetEnumerator();
-        inputName.MoveNext();
-        var inputs = new List<NamedOnnxValue> { NamedOnnxValue.CreateFromTensor(inputName.Current, input320) };
-        using var results = _lazyYoloSession.Run(inputs);
+        var inputs = new[] { NamedOnnxValue.CreateFromTensor(_cachedInputName ?? "images", input320) };
+        using var results = _cachedOutputNames is not null
+            ? _lazyYoloSession.Run(inputs, _cachedOutputNames)
+            : _lazyYoloSession.Run(inputs);
         var outTensor = results[0].AsTensor<float>();
         var dims = outTensor.Dimensions;
         // 1-Class Pruned YOLOv11n contract: [1, 5, 2100] -> rows 0..3 = cx,cy,w,h, row 4 = person_conf!

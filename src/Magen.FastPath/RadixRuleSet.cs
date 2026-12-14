@@ -124,8 +124,9 @@ internal sealed class RadixRuleSet : IDisposable
 
         var deepestVerdict = VerdictKind.Unclear;
         var node = Volatile.Read(ref _root);
-        if (node.AllowsHere) deepestVerdict = VerdictKind.Allow;
-        else if (node.BlocksHere) deepestVerdict = VerdictKind.Block;
+        // Deny-Bias: Block beats Allow on equal specificity.
+        if (node.BlocksHere) deepestVerdict = VerdictKind.Block;
+        else if (node.AllowsHere) deepestVerdict = VerdictKind.Allow;
 
         var end = span.Length;
         while (end > 0)
@@ -143,11 +144,12 @@ internal sealed class RadixRuleSet : IDisposable
 
             node = child;
             // Longest-match precedence: deeper explicit rule overrides shallower rule;
-            // same-depth tie preserves Allow precedence.
-            if (node.AllowsHere)
-                deepestVerdict = VerdictKind.Allow;
-            else if (node.BlocksHere)
+            // same-depth tie enforces Deny-Bias (Block beats Allow).
+            bool matchedBlock = node.BlocksHere;
+            if (matchedBlock)
                 deepestVerdict = VerdictKind.Block;
+            else if (node.AllowsHere)
+                deepestVerdict = VerdictKind.Allow;
         }
 
         return deepestVerdict;
