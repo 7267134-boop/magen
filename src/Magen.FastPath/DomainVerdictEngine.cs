@@ -102,7 +102,7 @@ internal sealed class DomainVerdictEngine : IFastPathEngine, IDisposable
 
         // Zero-allocation fast path: already lowercase ASCII without leading/trailing whitespace, trailing dot, or "www." prefix.
         int dLen = domain.Length;
-        if (dLen <= 253 && domain[0] > ' ' && domain[dLen - 1] > ' ' && domain[dLen - 1] != '.' &&
+        if (dLen <= 255 && domain[0] > ' ' && domain[dLen - 1] > ' ' && domain[dLen - 1] != '.' &&
             !(dLen > 4 && domain[0] == 'w' && domain[1] == 'w' && domain[2] == 'w' && domain[3] == '.'))
         {
             bool fastClean = true;
@@ -143,7 +143,7 @@ internal sealed class DomainVerdictEngine : IFastPathEngine, IDisposable
         d = d.ToLowerInvariant();
         if (d.Length > 4 && d.StartsWith("www.", StringComparison.Ordinal))
             d = d[4..];
-        if (d.Length > 253)
+        if (d.Length > 255)
             return string.Empty;
         return d;
     }

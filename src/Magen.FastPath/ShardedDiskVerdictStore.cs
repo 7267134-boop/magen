@@ -107,6 +107,35 @@ internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
         private uint _writeCounter;
         private CipherHolder? _cipherHolder;
         private List<AesGcm>? _retiredCiphers;
+        private ulong[]? _epochWrittenBitmap;
+
+        public void ResetEpochPageBitmap(long pagesPerShard)
+        {
+            int words = (int)((Math.Max(0L, pagesPerShard) + 63L) >> 6);
+            if (_epochWrittenBitmap is null || _epochWrittenBitmap.Length != words)
+                _epochWrittenBitmap = words > 0 ? new ulong[words] : Array.Empty<ulong>();
+            else
+                Array.Clear(_epochWrittenBitmap);
+        }
+
+        public bool IsPageWrittenInCurrentEpoch(long pageIdx)
+        {
+            var bmp = _epochWrittenBitmap;
+            if (bmp is null) return true;
+            ulong idx = (ulong)pageIdx;
+            ulong wordIdx = idx >> 6;
+            return wordIdx < (ulong)bmp.Length && (bmp[wordIdx] & (1UL << (int)(idx & 63))) != 0;
+        }
+
+        public void MarkPageWrittenInCurrentEpoch(long pageIdx)
+        {
+            var bmp = _epochWrittenBitmap;
+            if (bmp is null) return;
+            ulong idx = (ulong)pageIdx;
+            ulong wordIdx = idx >> 6;
+            if (wordIdx < (ulong)bmp.Length)
+                bmp[wordIdx] |= 1UL << (int)(idx & 63);
+        }
 
         public ShardState(
             ushort shardId,
@@ -402,6 +431,7 @@ internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
                     try
                     {
                         _shards[i].Cuckoo.Clear();
+                        _shards[i].ResetEpochPageBitmap(_pagesPerShard);
                         _shards[i].DisposeRetiredCiphersUnderWriteLock();
                     }
                     finally
@@ -578,7 +608,7 @@ internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
                         return false;
                     }
 
-                    if (pageIdx >= shard.AllocatedPages)
+                    if (pageIdx >= shard.AllocatedPages || !shard.IsPageWrittenInCurrentEpoch(pageIdx))
                         return false;
 
                     pageBuf = ArrayPool<byte>.Shared.Rent(Constants.VerdictPageSizeBytes);
@@ -928,7 +958,7 @@ internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
                 int headerBytes = _enableEncryption ? Constants.EncryptedPageHeaderBytes : Constants.VerdictPageHeaderBytes;
 
                 bool hasExistingPage = false;
-                if (pageIdx < shard.AllocatedPages)
+                if (pageIdx < shard.AllocatedPages && shard.IsPageWrittenInCurrentEpoch(pageIdx))
                 {
                     int read = RandomAccess.Read(shard.Handle, diskSpan, pageOffset);
                     if (read == Constants.VerdictPageSizeBytes)
@@ -1015,6 +1045,7 @@ internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
                 }
 
                 RandomAccess.Write(shard.Handle, diskSpan, pageOffset);
+                shard.MarkPageWrittenInCurrentEpoch(pageIdx);
                 if (pageIdx + 1 > shard.AllocatedPages)
                     shard.AllocatedPages = pageIdx + 1;
 
@@ -1221,6 +1252,7 @@ internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
                 long pages = Math.Min(shard.AllocatedPages, _pagesPerShard);
                 for (long p = 0; p < pages; p++)
                 {
+                    if (!shard.IsPageWrittenInCurrentEpoch(p)) continue;
                     int read = RandomAccess.Read(shard.Handle, pageBuf.AsSpan(0, Constants.VerdictPageSizeBytes), p * Constants.VerdictPageSizeBytes);
                     if (read < Constants.VerdictPageSizeBytes) continue;
 
@@ -1275,6 +1307,7 @@ internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
                 long pages = Math.Min(shard.AllocatedPages, _pagesPerShard);
                 for (long p = 0; p < pages; p++)
                 {
+                    if (!shard.IsPageWrittenInCurrentEpoch(p)) continue;
                     int read = RandomAccess.Read(shard.Handle, pageBuf.AsSpan(0, Constants.VerdictPageSizeBytes), p * Constants.VerdictPageSizeBytes);
                     if (read < Constants.VerdictPageSizeBytes) continue;
 

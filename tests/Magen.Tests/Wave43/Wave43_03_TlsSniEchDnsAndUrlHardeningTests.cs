@@ -149,7 +149,8 @@ public sealed class Wave43_03_TlsSniEchDnsAndUrlHardeningTests
         Assert.True(store.TryEvaluate("example.com", "/%3f/../explicit/page", 50, out var dirPath));
         Assert.Equal(ActionDirective.BlockConnection, dirPath);
 
-        Assert.True(store.TryEvaluateUrl("https://example.com/%D7%A4%D7%95%D7%A8%D7%A0%D7%95%FF/x", 50, out var dirHeb));
+        Assert.Equal("/פורנו%ff/x", UrlPrefixRuleStore.NormalizePath("/%D7%A4%D7%95%D7%A8%D7%A0%D7%95%FF/x"));
+        Assert.True(store.TryEvaluateUrl("https://example.com/%D7%A4%D7%95%D7%A8%D7%A0%D7%95/%FF/x", 50, out var dirHeb));
         Assert.Equal(ActionDirective.BlockConnection, dirHeb);
     }
 

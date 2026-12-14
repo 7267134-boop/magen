@@ -128,10 +128,12 @@ public sealed class Wave43_02_DomCssAndHttpSmugglingTests
 
         Assert.Equal(1, res.ElementsBlurred);
         Assert.Contains("data-magen-filtered=\"1\"", res.Html, StringComparison.Ordinal);
-        int commentClose = res.Html.IndexOf("*/", StringComparison.Ordinal);
-        int blurIdx = res.Html.IndexOf("filter:blur(", StringComparison.Ordinal);
+        int imgIdx = res.Html.IndexOf("<img", StringComparison.Ordinal);
+        Assert.True(imgIdx >= 0, $"Expected <img> in filtered HTML={res.Html}");
+        int commentClose = res.Html.IndexOf("*/", imgIdx, StringComparison.Ordinal);
+        int blurIdx = res.Html.IndexOf("filter:blur(", imgIdx, StringComparison.Ordinal);
         Assert.True(commentClose >= 0 && blurIdx > commentClose,
-            $"Expected unclosed CSS comment '/*' to be closed before filter:blur(...), HTML={res.Html}");
+            $"Expected unclosed CSS comment '/*' inside <img> style to be closed before filter:blur(...), HTML={res.Html}");
     }
 
     [Fact]

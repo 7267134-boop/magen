@@ -38,6 +38,7 @@ internal sealed class TamperEvidentAuditChain
     private string _lastHash = GenesisHash;
     private string? _loadFailureReason;
     private string? _headMismatchReason;
+    private bool _diskCorrupted;
 
     public TamperEvidentAuditChain(byte[]? hmacKey32 = null, string? persistPath = null)
     {
@@ -63,8 +64,8 @@ internal sealed class TamperEvidentAuditChain
                 _entries.RemoveAt(0);
             _lastHash = mac;
 
-            // Never clobber on-disk tamper evidence when reloading detected corruption/truncation.
-            if (_loadFailureReason is null && _headMismatchReason is null)
+            // Never clobber genuinely corrupted/deleted on-disk tamper evidence when reloading detected disk corruption.
+            if (!_diskCorrupted)
                 TryPersistToDisk();
             return entry;
         }
@@ -92,7 +93,7 @@ internal sealed class TamperEvidentAuditChain
                 return (true, 0, null);
 
             if (_entries[0].Seq > 1 && _entries.Count < MaxEntries)
-                return (false, _entries.Count, $"Head truncation at seq={_entries[0].Seq}");
+                return (false, _entries.Count, $"Chain break: head truncation at seq={_entries[0].Seq}");
 
             string? expectedPrev = null;
             for (var i = 0; i < _entries.Count; i++)
@@ -102,7 +103,7 @@ internal sealed class TamperEvidentAuditChain
                     return (false, _entries.Count, $"Chain break at seq={e.Seq}");
 
                 if (i > 0 && e.Seq != _entries[i - 1].Seq + 1)
-                    return (false, _entries.Count, $"Sequence gap at seq={e.Seq}");
+                    return (false, _entries.Count, $"Chain break: sequence gap at seq={e.Seq}");
 
                 if (expectedPrev is not null && !string.Equals(e.PrevHash, expectedPrev, StringComparison.Ordinal))
                     return (false, _entries.Count, $"Chain break at seq={e.Seq}");
@@ -165,6 +166,7 @@ internal sealed class TamperEvidentAuditChain
                     var entry = JsonSerializer.Deserialize<AuditEntry>(line, JsonOpts);
                     if (entry is null)
                     {
+                        _diskCorrupted = true;
                         _loadFailureReason = "Corrupt null audit entry on disk";
                         return;
                     }
@@ -179,6 +181,7 @@ internal sealed class TamperEvidentAuditChain
             catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
             {
                 // Wave43 G2: Record tamper/corruption instead of silently clearing to valid empty state.
+                _diskCorrupted = true;
                 _loadFailureReason = $"Corrupt audit log on disk: {ex.GetType().Name}";
                 return;
             }
@@ -192,6 +195,7 @@ internal sealed class TamperEvidentAuditChain
                 var parts = headText.Split('|');
                 if (parts.Length != 3 || !long.TryParse(parts[0], out var headSeq))
                 {
+                    _diskCorrupted = true;
                     _loadFailureReason = "Corrupt audit head anchor";
                     return;
                 }
@@ -207,6 +211,7 @@ internal sealed class TamperEvidentAuditChain
 
                 if (_entries.Count == 0)
                 {
+                    _diskCorrupted = true;
                     _loadFailureReason = $"Audit log truncated or deleted (expected head seq={headSeq})";
                     return;
                 }
@@ -219,6 +224,7 @@ internal sealed class TamperEvidentAuditChain
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
+                _diskCorrupted = true;
                 _loadFailureReason = $"Unreadable audit head anchor: {ex.GetType().Name}";
             }
         }
