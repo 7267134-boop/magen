@@ -23,6 +23,7 @@ public sealed class ProtocolFuzzingPropertyTests
     [Fact]
     public void Fuzz01_SniExtractor_2000AdversarialPayloads_NeverThrowsOrHangs()
     {
+        Gen.Byte.Array[0, 16].Sample(_ => { }, iter: 1, seed: "MAGEN32WARM");
         var sw = Stopwatch.StartNew();
         Gen.Byte.Array[0, 512].Sample(bytes =>
         {
@@ -36,6 +37,7 @@ public sealed class ProtocolFuzzingPropertyTests
     [Fact]
     public void Fuzz02_Http11_2000AdversarialHeadersAndFraming_NeverThrowsOrHangs()
     {
+        Gen.Byte.Array[0, 16].Sample(_ => { }, iter: 1, seed: "MAGEN32WARM");
         var sw = Stopwatch.StartNew();
         Gen.Byte.Array[0, 512].Sample(bytes =>
         {
@@ -96,6 +98,7 @@ public sealed class ProtocolFuzzingPropertyTests
         circularPacket[13] = 0x0C; // self-loop pointer
         Assert.Null(DnsSinkholeResponder.ParseQueryDomain(circularPacket));
 
+        Gen.Byte.Array[0, 16].Sample(_ => { }, iter: 1, seed: "MAGEN32WARM");
         var sw = Stopwatch.StartNew();
         Gen.Byte.Array[0, 512].Sample(bytes =>
         {
