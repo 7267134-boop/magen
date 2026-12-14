@@ -238,117 +238,126 @@ jobs:
             $PSNativeCommandUseErrorActionPreference = $false
           }
           function Fail-Smoke([string]$Name, [string]$Detail) {
-            Write-Host "::error title=LiveSmoke($Name)::$Detail"
-            throw "$Name failed: $Detail"
+            $clean = ($Detail -replace '[\r\n]+', ' ')
+            Write-Host "::error title=LiveSmoke_$Name::$clean"
+            throw "$Name failed: $clean"
           }
 
-          $resultsDir = Join-Path $env:GITHUB_WORKSPACE 'TestResults'
-          New-Item -ItemType Directory -Force -Path $resultsDir | Out-Null
-          $smokeLog = Join-Path $resultsDir 'live-binary-smoke.log'
-          $staging = Join-Path $env:GITHUB_WORKSPACE 'artifacts\publish-staging'
-          $coreExe = Join-Path $staging 'Magen.Core.exe'
-          $workerExe = Join-Path $staging 'Magen.AI.Worker.exe'
+          try {
+            $resultsDir = Join-Path $env:GITHUB_WORKSPACE 'TestResults'
+            New-Item -ItemType Directory -Force -Path $resultsDir | Out-Null
+            $smokeLog = Join-Path $resultsDir 'live-binary-smoke.log'
+            $staging = Join-Path $env:GITHUB_WORKSPACE 'artifacts\publish-staging'
+            $coreExe = Join-Path $staging 'Magen.Core.exe'
+            $workerExe = Join-Path $staging 'Magen.AI.Worker.exe'
 
-          # 1. Installer PE header & minimum size verification (stream 2 bytes only)
-          if ($env:GITHUB_EVENT_NAME -eq 'push' -or '${{ inputs.build_installers }}' -eq 'true') {
-            $setupExe = Join-Path $env:GITHUB_WORKSPACE 'installer-output\MagenSetup-3.7.3-x64.exe'
-            if (-not (Test-Path -LiteralPath $setupExe)) { Fail-Smoke 'InstallerMissing' "Missing compiled installer: $setupExe" }
-            $setupInfo = Get-Item -LiteralPath $setupExe
-            if ($setupInfo.Length -lt 100MB) { Fail-Smoke 'InstallerSize' "Installer too small ($($setupInfo.Length) B): $setupExe" }
-            $peHdr = New-Object byte[] 2
-            $fs = [System.IO.File]::OpenRead($setupExe)
-            try { $null = $fs.Read($peHdr, 0, 2) } finally { $fs.Dispose() }
-            if ($peHdr[0] -ne 0x4D -or $peHdr[1] -ne 0x5A) { Fail-Smoke 'InstallerPE' 'Installer does not have PE MZ signature!' }
-          }
-
-          # 2. Signed Vision v7.0 asset verification inside publish-staging
-          $v7Path = Join-Path $staging 'models\magen-vision-v7.0-ultra-int8-fast.onnx'
-          $v7Actual = (Get-FileHash -LiteralPath $v7Path -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($v7Actual -ne 'f545c93981fd1d45f38dc63f7828a5efc1a62623dcf734384e9766f4b87bd4b3') {
-            Fail-Smoke 'VisionV7Sha256' "Staged Vision v7.0 SHA-256 mismatch: $v7Actual"
-          }
-          if ((Get-Item -LiteralPath "$v7Path.sig").Length -ne 64) {
-            Fail-Smoke 'VisionV7Sig' 'Staged Vision v7.0 .sig length != 64 bytes'
-          }
-
-          # 3. Live Magen.Core.exe credential seeding, MGC2 encryption, uninstall gating (no double-strike!), AppContainer ACL & Root CA lifecycle
-          $ErrorActionPreference = 'Continue'
-          $null = & $coreExe --seed-install-credentials --password=bad
-          $ecCliReject = $LASTEXITCODE
-          if ($ecCliReject -ne 4) { Fail-Smoke 'CliPwdReject' "Expected exit 4 on CLI --password rejection, got $ecCliReject" }
-
-          $seedOut = @("MagenCiSmoke!2026`nci-trustee@magen.local`n65`n" | & $coreExe --seed-install-credentials)
-          $ecSeed = $LASTEXITCODE
-          if ($ecSeed -ne 0) { Fail-Smoke 'SeedCredentials' "Seed credentials failed with exit code $ecSeed. Output: $($seedOut -join ' | ')" }
-          $seedLine = ($seedOut | Where-Object { $_ -match '^OFFLINE_RECOVERY_KEY=' } | Select-Object -First 1)
-          if (-not $seedLine) { Fail-Smoke 'OfflineKeyMissing' "Missing OFFLINE_RECOVERY_KEY output. Output: $($seedOut -join ' | ')" }
-          $offlineKey = ($seedLine -replace '^OFFLINE_RECOVERY_KEY=', '').Trim()
-
-          $cfgFile = 'C:\ProgramData\Magen\config\dynamic-filtering.json'
-          if (-not (Test-Path -LiteralPath $cfgFile)) { Fail-Smoke 'Mgc2Missing' "Missing seeded MGC2 config at $cfgFile" }
-          $cfgHdrBytes = New-Object byte[] 4
-          $cfs = [System.IO.File]::OpenRead($cfgFile)
-          try { $null = $cfs.Read($cfgHdrBytes, 0, 4) } finally { $cfs.Dispose() }
-          $cfgHdr = [System.Text.Encoding]::ASCII.GetString($cfgHdrBytes)
-          if ($cfgHdr -ne 'MGC2') { Fail-Smoke 'Mgc2Header' "Expected MGC2 header, got '$cfgHdr'" }
-
-          "WrongPass!123`n" | & $coreExe --verify-uninstall
-          if ($LASTEXITCODE -ne 1) { Fail-Smoke 'VerifyWrongPwd' "Expected exit 1 on wrong uninstall password, got $LASTEXITCODE" }
-
-          "MagenCiSmoke!2026`n" | & $coreExe --verify-uninstall
-          if ($LASTEXITCODE -ne 0) { Fail-Smoke 'VerifyValidPwd' "Expected exit 0 on valid uninstall password, got $LASTEXITCODE" }
-
-          # Test 2 consecutive wrong credentials via --prepare-uninstall (must NOT double-strike into lockout!)
-          "WrongRecovery1`n" | & $coreExe --prepare-uninstall
-          if ($LASTEXITCODE -ne 1) { Fail-Smoke 'PrepareWrong1' "Expected exit 1 on 1st invalid recovery key, got $LASTEXITCODE" }
-
-          "WrongRecovery2`n" | & $coreExe --prepare-uninstall
-          if ($LASTEXITCODE -ne 1) { Fail-Smoke 'PrepareWrong2' "Expected exit 1 on 2nd invalid recovery key, got $LASTEXITCODE" }
-
-          # Valid offline recovery key MUST succeed on 3rd attempt and consume single-use key
-          "$offlineKey`n" | & $coreExe --prepare-uninstall
-          if ($LASTEXITCODE -ne 0) { Fail-Smoke 'PrepareValidOfflineKey' "Expected exit 0 on valid offline recovery key after 2 misses, got $LASTEXITCODE" }
-
-          # Single-use reuse of consumed offline recovery key MUST fail
-          "$offlineKey`n" | & $coreExe --prepare-uninstall
-          if ($LASTEXITCODE -eq 0) { Fail-Smoke 'PrepareReplayKey' 'Consumed offline recovery key succeeded twice (CORE-11 violation)!' }
-
-          & $coreExe --grant-sandbox-acls
-          if ($LASTEXITCODE -ne 0) { Fail-Smoke 'GrantSandboxAcls' "AppContainer ACL grant failed with exit code $LASTEXITCODE" }
-
-          & $coreExe --install-ca
-          if ($LASTEXITCODE -ne 0) { Fail-Smoke 'InstallCa' "Root CA install failed with exit code $LASTEXITCODE" }
-          $caFound = Get-ChildItem Cert:\LocalMachine\Root | Where-Object { $_.Subject -like '*Magen Local Filtering CA*' }
-          if (-not $caFound) { Fail-Smoke 'RootCaMissing' 'Magen Local Filtering CA not found in Cert:\LocalMachine\Root' }
-
-          & $coreExe --uninstall-ca
-          if ($LASTEXITCODE -ne 0) { Fail-Smoke 'UninstallCa' "Root CA uninstall failed with exit code $LASTEXITCODE" }
-          $caLeft = Get-ChildItem Cert:\LocalMachine\Root | Where-Object { $_.Subject -like '*Magen Local Filtering CA*' }
-          if ($caLeft) { Fail-Smoke 'RootCaLeftover' 'Magen Local Filtering CA still present after --uninstall-ca' }
-
-          foreach ($sb in @('MagenCore', 'MagenWatchdog', 'WinDivert')) {
-            if (Test-Path "HKLM:\SYSTEM\CurrentControlSet\Control\SafeBoot\Network\$sb") {
-              Fail-Smoke 'SafeBootKey' "Forbidden SafeBoot key detected: $sb"
+            # 1. Installer PE header & minimum size verification (stream 2 bytes only)
+            if ($env:GITHUB_EVENT_NAME -eq 'push' -or '${{ inputs.build_installers }}' -eq 'true') {
+              $setupExe = Join-Path $env:GITHUB_WORKSPACE 'installer-output\MagenSetup-3.7.3-x64.exe'
+              if (-not (Test-Path -LiteralPath $setupExe)) { Fail-Smoke 'InstallerMissing' "Missing compiled installer: $setupExe" }
+              $setupInfo = Get-Item -LiteralPath $setupExe
+              if ($setupInfo.Length -lt 100MB) { Fail-Smoke 'InstallerSize' "Installer too small ($($setupInfo.Length) B): $setupExe" }
+              $peHdr = New-Object byte[] 2
+              $fs = [System.IO.File]::OpenRead($setupExe)
+              try { $null = $fs.Read($peHdr, 0, 2) } finally { $fs.Dispose() }
+              if ($peHdr[0] -ne 0x4D -or $peHdr[1] -ne 0x5A) { Fail-Smoke 'InstallerPE' 'Installer does not have PE MZ signature!' }
             }
+
+            # 2. Signed Vision v7.0 asset verification inside publish-staging
+            $v7Path = Join-Path $staging 'models\magen-vision-v7.0-ultra-int8-fast.onnx'
+            $v7Actual = (Get-FileHash -LiteralPath $v7Path -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($v7Actual -ne 'f545c93981fd1d45f38dc63f7828a5efc1a62623dcf734384e9766f4b87bd4b3') {
+              Fail-Smoke 'VisionV7Sha256' "Staged Vision v7.0 SHA-256 mismatch: $v7Actual"
+            }
+            if ((Get-Item -LiteralPath "$v7Path.sig").Length -ne 64) {
+              Fail-Smoke 'VisionV7Sig' 'Staged Vision v7.0 .sig length != 64 bytes'
+            }
+
+            # 3. Live Magen.Core.exe credential seeding, MGC2 encryption, uninstall gating (no double-strike!), AppContainer ACL & Root CA lifecycle
+            $ErrorActionPreference = 'Continue'
+            $null = & $coreExe --seed-install-credentials --password=bad
+            $ecCliReject = $LASTEXITCODE
+            if ($ecCliReject -ne 4) { Fail-Smoke 'CliPwdReject' "Expected exit 4 on CLI --password rejection, got $ecCliReject" }
+
+            $seedOut = @("MagenCiSmoke!2026`nci-trustee@magen.local`n65`n" | & $coreExe --seed-install-credentials)
+            $ecSeed = $LASTEXITCODE
+            if ($ecSeed -ne 0) { Fail-Smoke 'SeedCredentials' "Seed credentials failed with exit code $ecSeed. Output: $($seedOut -join ' | ')" }
+            $seedLine = ($seedOut | Where-Object { $_ -match '^OFFLINE_RECOVERY_KEY=' } | Select-Object -First 1)
+            if (-not $seedLine) { Fail-Smoke 'OfflineKeyMissing' "Missing OFFLINE_RECOVERY_KEY output. Output: $($seedOut -join ' | ')" }
+            $offlineKey = ($seedLine -replace '^OFFLINE_RECOVERY_KEY=', '').Trim()
+
+            $cfgFile = 'C:\ProgramData\Magen\config\dynamic-filtering.json'
+            if (-not (Test-Path -LiteralPath $cfgFile)) { Fail-Smoke 'Mgc2Missing' "Missing seeded MGC2 config at $cfgFile" }
+            $cfgHdrBytes = New-Object byte[] 4
+            $cfs = [System.IO.File]::OpenRead($cfgFile)
+            try { $null = $cfs.Read($cfgHdrBytes, 0, 4) } finally { $cfs.Dispose() }
+            $cfgHdr = [System.Text.Encoding]::ASCII.GetString($cfgHdrBytes)
+            if ($cfgHdr -ne 'MGC2') { Fail-Smoke 'Mgc2Header' "Expected MGC2 header, got '$cfgHdr'" }
+
+            "WrongPass!123`n" | & $coreExe --verify-uninstall
+            if ($LASTEXITCODE -ne 1) { Fail-Smoke 'VerifyWrongPwd' "Expected exit 1 on wrong uninstall password, got $LASTEXITCODE" }
+
+            "MagenCiSmoke!2026`n" | & $coreExe --verify-uninstall
+            if ($LASTEXITCODE -ne 0) { Fail-Smoke 'VerifyValidPwd' "Expected exit 0 on valid uninstall password, got $LASTEXITCODE" }
+
+            # Test 2 consecutive wrong credentials via --prepare-uninstall (must NOT double-strike into lockout!)
+            "WrongRecovery1`n" | & $coreExe --prepare-uninstall
+            if ($LASTEXITCODE -ne 1) { Fail-Smoke 'PrepareWrong1' "Expected exit 1 on 1st invalid recovery key, got $LASTEXITCODE" }
+
+            "WrongRecovery2`n" | & $coreExe --prepare-uninstall
+            if ($LASTEXITCODE -ne 1) { Fail-Smoke 'PrepareWrong2' "Expected exit 1 on 2nd invalid recovery key, got $LASTEXITCODE" }
+
+            # Valid offline recovery key MUST succeed on 3rd attempt and consume single-use key
+            "$offlineKey`n" | & $coreExe --prepare-uninstall
+            if ($LASTEXITCODE -ne 0) { Fail-Smoke 'PrepareValidOfflineKey' "Expected exit 0 on valid offline recovery key after 2 misses, got $LASTEXITCODE" }
+
+            # Single-use reuse of consumed offline recovery key MUST fail
+            "$offlineKey`n" | & $coreExe --prepare-uninstall
+            if ($LASTEXITCODE -eq 0) { Fail-Smoke 'PrepareReplayKey' 'Consumed offline recovery key succeeded twice (CORE-11 violation)!' }
+
+            & $coreExe --grant-sandbox-acls
+            if ($LASTEXITCODE -ne 0) { Fail-Smoke 'GrantSandboxAcls' "AppContainer ACL grant failed with exit code $LASTEXITCODE" }
+
+            & $coreExe --install-ca
+            if ($LASTEXITCODE -ne 0) { Fail-Smoke 'InstallCa' "Root CA install failed with exit code $LASTEXITCODE" }
+            $caFound = Get-ChildItem Cert:\LocalMachine\Root | Where-Object { $_.Subject -like '*Magen Local Filtering CA*' }
+            if (-not $caFound) { Fail-Smoke 'RootCaMissing' 'Magen Local Filtering CA not found in Cert:\LocalMachine\Root' }
+
+            & $coreExe --uninstall-ca
+            if ($LASTEXITCODE -ne 0) { Fail-Smoke 'UninstallCa' "Root CA uninstall failed with exit code $LASTEXITCODE" }
+            $caLeft = Get-ChildItem Cert:\LocalMachine\Root | Where-Object { $_.Subject -like '*Magen Local Filtering CA*' }
+            if ($caLeft) { Fail-Smoke 'RootCaLeftover' 'Magen Local Filtering CA still present after --uninstall-ca' }
+
+            foreach ($sb in @('MagenCore', 'MagenWatchdog', 'WinDivert')) {
+              if (Test-Path "HKLM:\SYSTEM\CurrentControlSet\Control\SafeBoot\Network\$sb") {
+                Fail-Smoke 'SafeBootKey' "Forbidden SafeBoot key detected: $sb"
+              }
+            }
+
+            # 4. Native Magen.AI.Worker.exe boot check (clean exit code 2 on missing MMF ring)
+            & $workerExe --ring MagenCiSmokeNoRing
+            $ecWorker = $LASTEXITCODE
+            if ($ecWorker -ne 2) { Fail-Smoke 'WorkerBoot' "Expected exit 2 from Magen.AI.Worker.exe missing-ring probe, got $ecWorker" }
+            $ErrorActionPreference = 'Stop'
+
+            $summaryLines = @(
+              "### Live Compiled Binary & Installer Smoke Test: PASS",
+              "- Installer PE MZ & size (>100MB) verified",
+              "- Staged Vision v7.0 Ed25519 .sig (64B) & SHA-256 verified",
+              "- CLI --password= rejection (exit=4), STDIN DPAPI+MGC2 seed (MGC2 verified), wrong/valid uninstall password (1/0)",
+              "- Offline recovery key succeeds after 2 wrong credentials (no double-strike) & rejects replay (CORE-11)",
+              "- AppContainer ACL grant (exit=0), LocalMachine\\Root CA install + clean uninstall verified, SafeBoot=0",
+              "- Magen.AI.Worker.exe native boot probe clean exit=2"
+            )
+            $summaryLines | Set-Content -Path $smokeLog -Encoding utf8
+            $summaryLines -join "`n" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            $global:LASTEXITCODE = 0
+            exit 0
+          } catch {
+            $msg = ($_.Exception.Message -replace '[\r\n]+', ' ')
+            Write-Host "::error title=LiveSmokeUnhandled::$msg (Line $($_.InvocationInfo.ScriptLineNumber))"
+            exit 1
           }
-
-          # 4. Native Magen.AI.Worker.exe boot check (clean exit code 2 on missing MMF ring)
-          & $workerExe --ring MagenCiSmokeNoRing
-          $ecWorker = $LASTEXITCODE
-          if ($ecWorker -ne 2) { Fail-Smoke 'WorkerBoot' "Expected exit 2 from Magen.AI.Worker.exe missing-ring probe, got $ecWorker" }
-          $ErrorActionPreference = 'Stop'
-
-          $summaryLines = @(
-            "### Live Compiled Binary & Installer Smoke Test: PASS",
-            "- Installer PE MZ & size (>100MB) verified",
-            "- Staged Vision v7.0 Ed25519 .sig (64B) & SHA-256 verified",
-            "- CLI --password= rejection (exit=4), STDIN DPAPI+MGC2 seed (MGC2 verified), wrong/valid uninstall password (1/0)",
-            "- Offline recovery key succeeds after 2 wrong credentials (no double-strike) & rejects replay (CORE-11)",
-            "- AppContainer ACL grant (exit=0), LocalMachine\\Root CA install + clean uninstall verified, SafeBoot=0",
-            "- Magen.AI.Worker.exe native boot probe clean exit=2"
-          )
-          $summaryLines | Set-Content -Path $smokeLog -Encoding utf8
-          $summaryLines -join "`n" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
       - name: Upload TestResults & Artifacts
         if: always()
