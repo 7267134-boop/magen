@@ -791,8 +791,8 @@ public sealed class L1DnsRoutingSniAndProtocolsTests
         rules.Block("tie.org");
         rules.Allow("tie.org");
 
-        // Expected: L1 RadixRuleSet same-depth tie gives Allow precedence and tracks both rule counts.
-        Assert.Equal(VerdictKind.Allow, rules.Evaluate("WWW.TIE.ORG."));
+        // Expected: L1 RadixRuleSet same-depth tie enforces Deny-Bias (Block beats Allow, SCR-20261214-17-v2) and tracks both rule counts.
+        Assert.Equal(VerdictKind.Block, rules.Evaluate("WWW.TIE.ORG."));
         Assert.Equal(1, rules.BlockRules);
         Assert.Equal(1, rules.AllowRules);
     }

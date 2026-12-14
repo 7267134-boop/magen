@@ -30,7 +30,7 @@ public sealed class Suite_R4_03_Http11ChunkedDecoderAndSniFuzzTests
             ("HTTP/1.1 200 OK\r\nContent-Type: image/webp\r\n\r\n", false, true, false, false, false, false),
             ("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n", false, false, true, false, false, false),
             ("GET /ws HTTP/1.1\r\nConnection: keep-alive, Upgrade\r\nUpgrade: websocket\r\n\r\n", false, false, false, true, false, false),
-            ("GET /h2c HTTP/1.1\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\n\r\n", false, false, false, true, false, false),
+            ("GET /h2c HTTP/1.1\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\n\r\n", false, false, false, false, false, false),
             ("GET / HTTP/1.1\r\nConnection: keep-alive\r\nUpgrade: websocket\r\n\r\n", false, false, false, false, false, false),
             ("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: gzip, chunked\r\nConnection: keep-alive, close\r\n\r\n", false, false, false, false, true, true),
             ("HTTP/1.1 200 OK\r\nContent-Type: image/svg+xml\r\n\r\n", false, true, false, false, false, false),

@@ -643,7 +643,7 @@ public sealed class L3VisionImagesAndAnimationsTests
     }
 
     [Theory]
-    [InlineData(0.8, "Torso", "Allow")]           // <1.5% short-circuit -> Allow
+    [InlineData(0.8, "Torso", "AllowWithFlag")]   // SCR-17-v2 Zero-FN: AI Torso never blindly Allow
     [InlineData(35.0, "Face", "Allow")]           // Face -> Allow
     [InlineData(20.0, "Hand", "Allow")]           // Hand -> Allow
     [InlineData(12.0, "Torso", "Block")]          // Torso >=10% -> Block

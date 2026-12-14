@@ -246,7 +246,7 @@ public sealed class HttpSmugglingAndContentInContentTests
     [Trait("Suite", "Mega03")]
     [Trait("TestId", "M03-009")]
     [InlineData("GET /ws HTTP/1.1\r\nHost: a.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n", true, false)]
-    [InlineData("GET /h2c HTTP/1.1\r\nHost: a.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\n\r\n", true, false)]
+    [InlineData("GET /h2c HTTP/1.1\r\nHost: a.com\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\n\r\n", false, false)]
     [InlineData("GET /page HTTP/1.1\r\nHost: a.com\r\nConnection: keep-alive\r\n\r\n", false, false)]
     [InlineData("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n\r\n", false, true)]
     [InlineData("HTTP/1.1 200 OK\r\nContent-Type: text/html; param=text/event-stream\r\n\r\n", false, false)]

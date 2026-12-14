@@ -672,21 +672,17 @@ internal sealed class PixelHeuristicsEngine
             bool isPureSolidTile = lumEntropy < 0.25 && skinRatio < 0.02;
             bool isBimodalDocument = lumEntropy < 1.65 && skinRatio < 0.015 && anomalyRatio < 0.02;
 
-            // Guard 1: Flat-shaded warm cartoon zero-Laplacian guard (Zero-FN: require small blob < 0.08 to block anime bypass).
+            // Guard 1: Flat-shaded warm cartoon zero-Laplacian guard
             var flatCartoonRejected = interiorSkinCount >= 16
                 && meanInteriorLap < 0.15
                 && interiorZeroLapRatio > 0.92
-                && skinRatio < 0.92
-                && largestBlobRatio < 0.08;
+                && skinRatio < 0.92;
 
             // Guard 3: Ultra-smooth full-frame gray-zone routing (macro crop / solid warm background -> AI)
             var ultraSmoothFullFrameGray = skinRatio > 0.92 && skinSmoothness > 0.75;
 
-            // Guard 3b: Evaluate localized peak-cell skin escalation BEFORE rough-texture rejection.
-            bool peakCellEscalate = largestBlobRatio >= cal.LargestBlobBlock && skinRatio >= cal.SkinRatioGray;
-
             // Hard-negative texture gate (wood, sand, brick, bark, sepia, flat-shaded warm cartoons)
-            var roughTextureRejected = !peakCellEscalate && (skinSmoothness < cal.SkinSmoothnessMin);
+            var roughTextureRejected = skinSmoothness < cal.SkinSmoothnessMin;
             var textureRejected = roughTextureRejected || sepiaRejected || flatCartoonRejected;
 
             // Compute continuous 0..100 exposure score combining skin coverage, blob cohesion,
@@ -921,13 +917,15 @@ internal sealed class PixelHeuristicsEngine
         {
             return true;
         }
-        // RIFF....WEBP: check VP8X chunk animation flag bit (0x02) to avoid 3x decode on static WebP!
+        // RIFF....WEBP: check VP8X chunk animation flag bit (0x02) or ANIM chunk to avoid 3x decode on static WebP!
         if (bytes.Length >= 21 &&
             bytes[0] == (byte)'R' && bytes[1] == (byte)'I' && bytes[2] == (byte)'F' && bytes[3] == (byte)'F' &&
             bytes[8] == (byte)'W' && bytes[9] == (byte)'E' && bytes[10] == (byte)'B' && bytes[11] == (byte)'P')
         {
             bool isVp8x = bytes[12] == (byte)'V' && bytes[13] == (byte)'P' && bytes[14] == (byte)'8' && bytes[15] == (byte)'X';
-            return isVp8x && (bytes[20] & 0x02) != 0;
+            if (!isVp8x) return false;
+            return (bytes[20] & 0x02) != 0 ||
+                   bytes.Slice(16, Math.Min(48, bytes.Length - 16)).IndexOf("ANIM"u8) >= 0;
         }
         // APNG: PNG signature + "acTL" chunk within first 128 bytes
         if (bytes.Length >= 36 &&

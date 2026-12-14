@@ -32,7 +32,7 @@ internal sealed class SiteReputationStore : ISiteReputationStore
         "appspot.com", "herokuapp.com", "blogspot.com", "wordpress.com", "wixsite.com",
         "squarespace.com", "shopify.com", "tumblr.com", "medium.com", "substack.com",
         "dropbox.com", "dropboxusercontent.com", "notion.so", "notion.site", "drive.google.com",
-        "docs.google.com", "storage.googleapis.com", "r2.dev", "blob.core.windows.net",
+        "docs.google.com", "sites.google.com", "storage.googleapis.com", "r2.dev", "blob.core.windows.net",
         "cdn.discordapp.com", "discordapp.com", "discord.com", "telegra.ph", "t.me", "telegram.org",
         "fly.dev", "onrender.com", "railway.app", "replit.app", "glitch.me",
         "digitaloceanspaces.com", "backblazeb2.com", "b-cdn.net", "akamaized.net", "fastly.net",

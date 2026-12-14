@@ -84,7 +84,7 @@ public sealed class Suite_R2_02_DnsWireTlsSniAndHttpHeaderHelpersPerfTests
 
     [Theory]
     [InlineData("GET /ws HTTP/1.1\r\nHost: a.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n", true)]
-    [InlineData("GET /ws HTTP/1.1\r\nHost: a.com\r\nUpgrade: h2c\r\nConnection: Upgrade\r\n\r\n", true)]
+    [InlineData("GET /ws HTTP/1.1\r\nHost: a.com\r\nUpgrade: h2c\r\nConnection: Upgrade\r\n\r\n", false)]
     [InlineData("GET /api HTTP/1.1\r\nHost: a.com\r\n\r\n", false)]
     public void R2_02_Http11_IsWebSocketUpgrade_Accuracy(string raw, bool expected)
         => Assert.Equal(expected, Http11.IsWebSocketUpgradeRequest(Ascii(raw)));

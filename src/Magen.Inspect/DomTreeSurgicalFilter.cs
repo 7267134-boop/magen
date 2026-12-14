@@ -1805,15 +1805,13 @@ internal sealed class DomTreeSurgicalFilter
         {
             ReadOnlySpan<char> slice = styleBlock.Slice(i);
             int relData = IndexOfAsciiIgnoreCase(slice, "data:image/");
-            int relUrl = IndexOfAsciiIgnoreCase(slice, "url(");
             int relImport = IndexOfAsciiIgnoreCase(slice, "@import");
             int relImgSet = IndexOfAsciiIgnoreCase(slice, "image-set(");
             int relB64 = IndexOfAsciiIgnoreCase(slice, ";base64");
 
             int best = int.MaxValue;
-            int tokenKind = 0; // 1=data/b64, 2=url/image-set, 3=@import
+            int tokenKind = 0; // 1=data/b64, 2=image-set, 3=@import
             if (relData >= 0 && relData < best) { best = relData; tokenKind = 1; }
-            if (relUrl >= 0 && relUrl < best) { best = relUrl; tokenKind = 2; }
             if (relImport >= 0 && relImport < best) { best = relImport; tokenKind = 3; }
             if (relImgSet >= 0 && relImgSet < best) { best = relImgSet; tokenKind = 2; }
             if (relB64 >= 0 && relB64 < best) { best = relB64; tokenKind = 1; }
