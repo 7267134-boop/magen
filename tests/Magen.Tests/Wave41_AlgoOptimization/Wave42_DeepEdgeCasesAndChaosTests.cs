@@ -95,7 +95,7 @@ public sealed class Wave42_DeepEdgeCasesAndChaosTests : IDisposable
                 var s1 = store.RecordObservation("sites.google.com", $"/view/tenant{tenant}/page{i}", safe, ComputeCostTier.L2DomText, safe ? 0.05 : 0.92);
                 Assert.Equal($"sites.google.com/view/tenant{tenant}/", s1.CanonicalSiteKey);
 
-                var s2 = store.RecordObservation("docs.google.com", $"/document/doc{tenant}/edit", safe: true, ComputeCostTier.PinnedRule, 0.02);
+                var s2 = store.RecordObservation("docs.google.com", $"/document/doc{tenant}/edit", isSafe: true, ComputeCostTier.PinnedRule, 0.02);
                 Assert.Equal($"docs.google.com/document/doc{tenant}/", s2.CanonicalSiteKey);
 
                 var single = store.RecordObservation("news.example.com", $"/view/article-{i}", isSafe: true, ComputeCostTier.L2DomText, 0.05);
