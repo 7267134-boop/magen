@@ -354,7 +354,7 @@ internal sealed class DomainVerdictEngine : IFastPathEngine, IDisposable
                 CacheVerdict(canonical, cacheKey, epoch, VerdictKind.Block);
                 return heuristic;
             }
-            if (heuristic.Confidence > 0.0)
+            if (heuristic.RiskScore > 0.0)
             {
                 // Propagate L1 HeuristicPrior (SoftPrior) downstream to L2/L3/PriorFusion.
                 heuristicSoftPrior = heuristic;

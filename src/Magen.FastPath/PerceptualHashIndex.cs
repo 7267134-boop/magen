@@ -542,6 +542,17 @@ internal sealed class PerceptualHashIndex : IPerceptualHashIndex, IDisposable
     public bool TryFindNearMatch(
         ulong dHash64,
         byte activeIntensity,
+        out ActionDirective verdict)
+        => TryFindNearMatch(
+            dHash64,
+            activeIntensity,
+            Constants.MihDefaultMaxHamming,
+            out verdict,
+            out _);
+
+    public bool TryFindNearMatch(
+        ulong dHash64,
+        byte activeIntensity,
         int maxHammingDistance,
         out ActionDirective verdict,
         out int matchedDistance)

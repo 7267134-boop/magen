@@ -157,7 +157,7 @@ internal sealed class VisitHistoryCache : IDisposable
                             _governor.CountOverflow(CacheNamespace.VisitHistory);
                             return false;
                         }
-                        EvictOldestLocked(excludeKey: key);
+                        EvictOldestLocked(nowTicks, excludeKey: key);
                     }
                 }
 
@@ -188,7 +188,7 @@ internal sealed class VisitHistoryCache : IDisposable
                     return false; // single record exceeds total budget ⇒ never crash ⟲
                 }
 
-                EvictOldestLocked();
+                EvictOldestLocked(nowTicks);
             }
 
             var newSlot = new Slot { Record = record, ExpiresTicks = expires, Version = 1 };
@@ -380,7 +380,7 @@ internal sealed class VisitHistoryCache : IDisposable
         _governor.Release(CacheNamespace.VisitHistory, slot.Record.EstimateBytes);
     }
 
-    private void EvictOldestLocked(CacheKey? excludeKey = null)
+    private void EvictOldestLocked(long nowTicks, CacheKey? excludeKey = null)
     {
         (CacheKey Key, long Version, long Priority)? deferredExcluded = null;
 
@@ -396,7 +396,7 @@ internal sealed class VisitHistoryCache : IDisposable
             }
 
             // SCR-20261214-17: Respect VisitCount for frequently visited domains (second-chance promotion).
-            if (slot.Record.VisitCount > 2 && slot.ExpiresTicks > _utcNow().UtcTicks && _map.Count > 4)
+            if (slot.Record.VisitCount > 2 && slot.ExpiresTicks > nowTicks && _map.Count > 4)
             {
                 slot.Record = slot.Record with { VisitCount = slot.Record.VisitCount >> 1 };
                 slot.Version++;

@@ -1595,8 +1595,9 @@ internal sealed class OnnxVisionScorer : IVisionScorer
         if (yoloEngine is not null &&
             VisionNonHumanPersonGate.IsBorderlineGateCandidate(probs, isAdversarial, isTile, tierRule.TierIndex))
         {
+            float personConf = 0.0f;
             bool gotYolo = rgb384ForYolo.Length == Rgb384ByteCount
-                ? TryComputeYoloPersonConfRgb384(yoloEngine, rgb384ForYolo, out float personConf)
+                ? TryComputeYoloPersonConfRgb384(yoloEngine, rgb384ForYolo, out personConf)
                 : (bitmapForYolo is not null && TryComputeYoloPersonConfBitmap(yoloEngine, bitmapForYolo, out personConf));
             if (gotYolo)
             {

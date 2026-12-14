@@ -2067,30 +2067,6 @@ internal sealed partial class TextScoringEngine
 
         return new FunnelDecision(null, ReasonCode.GrayEscalation, p, GrayBand.Yes);
     }
-}
-
-internal enum GrayBand { No, Yes }
-
-internal readonly record struct FunnelDecision(
-    ActionDirective? Directive,
-    ReasonCode Reason,
-    double Probability,
-    GrayBand Gray);
-
-internal enum TextVerdictZone : byte { WhiteClean = 0, GrayDoubt = 1, BlackCertain = 2 }
-
-internal readonly record struct TextScanAnalysis(
-    TextVerdictZone Zone,
-    int TotalHits,
-    int SevereHits,
-    int GrayHits,
-    int MildHits,
-    bool ObfuscationDetected,
-    double RiskScore,
-    ScriptTag DetectedScript = ScriptTag.Unknown,
-    bool RequiresNonDictaBertFallback = false)
-{
-    public static TextScanAnalysis Clean => new(TextVerdictZone.WhiteClean, 0, 0, 0, 0, false, 0.02, ScriptTag.Unknown, false);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool IsMixedSplitDelimiter(char c) => IsSplitDelim(c);
@@ -2148,4 +2124,28 @@ internal readonly record struct TextScanAnalysis(
         val = 0;
         return false;
     }
+}
+
+internal enum GrayBand { No, Yes }
+
+internal readonly record struct FunnelDecision(
+    ActionDirective? Directive,
+    ReasonCode Reason,
+    double Probability,
+    GrayBand Gray);
+
+internal enum TextVerdictZone : byte { WhiteClean = 0, GrayDoubt = 1, BlackCertain = 2 }
+
+internal readonly record struct TextScanAnalysis(
+    TextVerdictZone Zone,
+    int TotalHits,
+    int SevereHits,
+    int GrayHits,
+    int MildHits,
+    bool ObfuscationDetected,
+    double RiskScore,
+    ScriptTag DetectedScript = ScriptTag.Unknown,
+    bool RequiresNonDictaBertFallback = false)
+{
+    public static TextScanAnalysis Clean => new(TextVerdictZone.WhiteClean, 0, 0, 0, 0, false, 0.02, ScriptTag.Unknown, false);
 }

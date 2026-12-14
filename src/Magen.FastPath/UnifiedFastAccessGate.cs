@@ -85,8 +85,8 @@ internal sealed class UnifiedFastAccessGate : IUnifiedFastAccessGate
                     ConfidenceScore: 0.5,
                     SourceStage: "L1_DualUseRequireDeepInspect",
                     NeedsBackgroundRevalidation: false,
-                    ContinuousRiskPrior: Math.Max(0.45, detailed.Confidence),
-                    SpectrumBand: RiskSpectrumBand.AmberUncertain);
+                    ContinuousRiskPrior: Math.Max(0.45, detailed.RiskScore),
+                    SpectrumBand: RiskSpectrumBand.AmberSuspicious);
             }
             dnsVerdict = detailed.Verdict;
         }

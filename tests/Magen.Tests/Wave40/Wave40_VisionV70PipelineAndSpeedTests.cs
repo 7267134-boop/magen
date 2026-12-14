@@ -1,9 +1,14 @@
+extern alias aiworker;
+
 using System;
 using System.IO;
-using Magen.AI.Worker;
-using Magen.AI.Worker.Native;
 using Magen.Inspect;
 using Xunit;
+using MagenV34YoloAndMediaEngine = aiworker::Magen.AI.Worker.MagenV34YoloAndMediaEngine;
+using MediaFoundationKeyframeDecoder = aiworker::Magen.AI.Worker.Native.MediaFoundationKeyframeDecoder;
+using VisionAdversarialHeuristics = aiworker::Magen.AI.Worker.VisionAdversarialHeuristics;
+using VisionTierPolicyTable = aiworker::Magen.AI.Worker.VisionTierPolicyTable;
+using WorkerMain = aiworker::Magen.AI.Worker.WorkerMain;
 
 namespace Magen.Tests.Wave40;
 
