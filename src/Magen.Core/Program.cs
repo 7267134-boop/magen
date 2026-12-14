@@ -264,9 +264,9 @@ internal static class Program
     /// Magen 3.2 safe uninstall verifier (--prepare-uninstall): accepts Magen password OR offline recovery key
     /// via StandardInput (or interactive prompt) so legitimate users are never bricked offline [R21-P0-02].
     /// </summary>
-    internal static Task<int> PrepareUninstallAsync()
+    internal static Task<int> PrepareUninstallAsync(TextReader? reader = null, string? secretsDir = null)
     {
-        var store = new DpapiMachineSecretStore();
+        var store = new DpapiMachineSecretStore(dir: secretsDir);
         if (!store.HasPassword())
         {
             Console.WriteLine("OK: No uninstall password was seeded; allowing clean uninstall.");
@@ -278,27 +278,28 @@ internal static class Program
             return Task.FromResult(3);
         }
 
-        if (!Console.IsInputRedirected)
+        if (reader is null && !Console.IsInputRedirected)
             Console.Write("Enter Magen password or Offline Recovery Key: ");
 
-        var secret = ReadMaskedPassword();
+        var secret = reader is not null
+            ? (reader.ReadLine() ?? string.Empty)
+            : ReadMaskedPassword();
         if (string.IsNullOrWhiteSpace(secret))
         {
             Console.Error.WriteLine("ABORTED: empty credential.");
             return Task.FromResult(2);
         }
 
-        if (store.VerifyPassword(secret))
+        if (store.TryAuthorizeUninstallCredential(secret, out var via))
         {
-            Console.WriteLine("OK: uninstall authorized via password.");
+            Console.WriteLine($"OK: uninstall authorized via {via}.");
             return Task.FromResult(0);
         }
 
-        var (offlineOk, _) = store.VerifyOfflineRecoveryKeyAndResetPassword(secret, Guid.NewGuid().ToString("N"));
-        if (offlineOk)
+        if (store.IsLockedOut(out var newRemaining))
         {
-            Console.WriteLine("OK: uninstall authorized via offline recovery key.");
-            return Task.FromResult(0);
+            Console.Error.WriteLine($"LOCKED_OUT: invalid credential. Retry in {(int)Math.Ceiling(newRemaining.TotalSeconds)}s.");
+            return Task.FromResult(3);
         }
 
         Console.Error.WriteLine("DENIED: invalid uninstall credential.");

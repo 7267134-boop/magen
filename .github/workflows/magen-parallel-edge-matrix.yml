@@ -1,0 +1,138 @@
+name: Magen 3.7.3 — 10-Shard Parallel Deep Edge-Case & Full Regression Matrix
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - '.github/workflows/magen-parallel-edge-matrix.yml'
+
+permissions:
+  contents: read
+
+env:
+  MAGEN_VM_VERIFIED: '1'
+  MAGEN_STRICT_GATE: '1'
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: '1'
+  DOTNET_NOLOGO: '1'
+
+jobs:
+  parallel-edge-shards:
+    name: Shard ${{ matrix.shard }} (${{ matrix.label }})
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: '01'
+            label: 'dom-csp-http-smuggling'
+            repeat: 1
+            args: '-namespace Magen.Tests.MegaSuites.Suite_Algo04_TextDom -namespace Magen.Tests.MegaSuites.Suite_Algo08_ProtocolsAndNetworkEvasion -namespace Magen.Tests.MegaSuites.Suite_Mega03_HttpSmugglingStreamingAndContentInContent -namespace Magen.Tests.OptRounds.Round1.Suite_R1_02_L1L2ProtocolHttpAndStreamingPerf -namespace Magen.Tests.OptRounds.Round2.Suite_R2_03_TextAdversarialEdgeAndDomCspAudit -namespace Magen.Tests.OptRounds.Round4.Suite_R4_03_Http11ChunkedDecoderAndSniFuzz -namespace Magen.Tests.OptRounds.Round4.Suite_R4_05_DomSurgicalFilterAndEndToEndFunnelConvergence'
+          - shard: '02'
+            label: 'text-multilingual-evasion'
+            repeat: 1
+            args: '-namespace Magen.Tests.MegaSuites.Suite_Algo06_MultilingualAndObfuscation -namespace Magen.Tests.MegaSuites.Suite_Algo07_OverBlockVsUnderBlock -namespace Magen.Tests.MegaSuites.Suite_Mega04_L2MultilingualEvasionAndDeception -namespace Magen.Tests.OptRounds.Round1.Suite_R1_03_L2TextAndDomPrecisionThroughput -namespace Magen.Tests.OptRounds.Round3.Suite_R3_03_AhoCorasickAndMultilingualFastPathParity -namespace Magen.Tests.Wave35'
+          - shard: '03'
+            label: 'vision-yolo-phash-video'
+            repeat: 1
+            args: '-namespace Magen.Tests.MegaSuites.Suite_Algo01_VisionColor -namespace Magen.Tests.MegaSuites.Suite_Algo02_VisionGeo -namespace Magen.Tests.MegaSuites.Suite_Algo03_VideoStream -namespace Magen.Tests.MegaSuites.Suite_Mega05_L3VisionImagesAnimationsAndBombs -namespace Magen.Tests.MegaSuites.Suite_Mega06_L3VideoStreamsFlashAndTemporal -namespace Magen.Tests.OptRounds.Round1.Suite_R1_04_L3VisionPhashVideoAndMediaPerf -namespace Magen.Tests.OptRounds.Round2.Suite_R2_04_VisionDctSimdPixelConstancyAndVideoPerf -namespace Magen.Tests.OptRounds.Round3.Suite_R3_02_VideoFrameScannerTemporalAndDctPerf -namespace Magen.Tests.OptRounds.Round4.Suite_R4_04_PixelHeuristicsColorConstancyAndSkinFuzz'
+          - shard: '04'
+            label: 'dns-fastpath-multitenant-db'
+            repeat: 1
+            args: '-namespace Magen.Tests.MegaSuites.Suite_Mega01_L0CachesMemoryAndPersistence -namespace Magen.Tests.MegaSuites.Suite_Mega02_L1DnsRoutingSniAndProtocols -namespace Magen.Tests.OptRounds.Round1.Suite_R1_01_L0L05AllocLatencyAndConcurrency -namespace Magen.Tests.OptRounds.Round2.Suite_R2_01_FastPathBinaryFuseUrlAndDiskPerf -namespace Magen.Tests.OptRounds.Round2.Suite_R2_02_DnsWireTlsSniAndHttpHeaderHelpersPerf -namespace Magen.Tests.OptRounds.Round3.Suite_R3_01_ShardedDiskStoreBlindKeyAndEpoch -namespace Magen.Tests.OptRounds.Round4.Suite_R4_02_DomainEngineRadixAndBinaryFuseAdversarial'
+          - shard: '05'
+            label: 'chaos-fuzz-concurrency-stress'
+            repeat: 1
+            args: '-namespace Magen.Tests.MegaSuites.Suite_Algo10_StressConcurrencyAndFuzz -namespace Magen.Tests.MegaSuites.Suite_Mega10_ChaosFuzzConcurrencyAndRealWorldChallenges -namespace Magen.Tests.OptRounds.Round2.Suite_R2_05_AdmissionControlDegradationAndStress -namespace Magen.Tests.OptRounds.Round3.Suite_R3_05_PerceptualHashIndexPacketOpsAndE2EL1L2Perf -namespace Magen.Tests.OptRounds.Round4.Suite_R4_01_PacketOpsIpv6FragAndEdgeSecurity -class Magen.Tests.ProtocolFuzzingPropertyTests'
+          - shard: '06'
+            label: 'security-tamper-architecture'
+            repeat: 1
+            args: '-namespace Magen.Tests.MegaSuites.Suite_Mega07_SecurityTamperShutdownAndSelfDefense -class Magen.Tests.ArchitectureTests -class Magen.Tests.FinalSecurityRegressionTests -class Magen.Tests.Wave28ComprehensiveQaHardeningTests -class Magen.Tests.Wave29Division7SecurityAndPackagingTests -class Magen.Tests.SeamE2EIntegrationTests'
+          - shard: '07'
+            label: 'e2e-funnel-tiers-0-100'
+            repeat: 1
+            args: '-namespace Magen.Tests.MegaSuites.Suite_Algo05_FastPathFusion -namespace Magen.Tests.MegaSuites.Suite_Algo09_EndToEndPipelineAndTiers -namespace Magen.Tests.MegaSuites.Suite_Mega08_FunnelSpeedAndEarlyExitBenchmarks -namespace Magen.Tests.MegaSuites.Suite_Mega09_FullSystemEndToEndAnd7HalachicTiers -namespace Magen.Tests.MegaSuites.Suite_Opt01_MeasurableBenchmarksAndOptimizationAudit -namespace Magen.Tests.OptRounds.Round1.Suite_R1_05_SecurityTiersFunnelAndEndToEndMatrix -namespace Magen.Tests.OptRounds.Round3.Suite_R3_04_PriorFusionResourceGovernorAndPolicyMatrix'
+          - shard: '08'
+            label: 'waves-33-to-40-vision-ai'
+            repeat: 1
+            args: '-namespace Magen.Tests.Wave33 -namespace Magen.Tests.Wave34 -namespace Magen.Tests.Wave36 -namespace Magen.Tests.Wave37 -namespace Magen.Tests.Wave38 -namespace Magen.Tests.Wave39 -namespace Magen.Tests.Wave40'
+          - shard: '09'
+            label: 'wave41-42-deep-edge-3x-soak'
+            repeat: 3
+            args: '-namespace Magen.Tests.Wave41_AlgoOptimization'
+          - shard: '10'
+            label: 'root-legacy-and-core-seams'
+            repeat: 1
+            args: '-class Magen.Tests.AdmissionControlTests -class Magen.Tests.EngineStateTests -class Magen.Tests.AlgoBenchmarkSuiteTests -class Magen.Tests.ModelIntegrityTests -class Magen.Tests.StreamingBoundaryTests -class Magen.Tests.MutualSupervisionTests -class Magen.Tests.SandboxRestartPolicyTests -class Magen.Tests.RingChannelImprovementTests -class Magen.Tests.BranchUnificationAndTierMatrixTests -class Magen.Tests.CompositionRootDiTests -class Magen.Tests.HeartbeatCodecTests -class Magen.Tests.UninstallVerifierTests -class Magen.Tests.IpcFramingTests -class Magen.Tests.Http11MitmRegressionTests -class Magen.Tests.InterceptionWireTests -class Magen.Tests.Magen22UnifiedAndDomTests -class Magen.Tests.ModestyCalibrationAndVideoTests -class Magen.Tests.SecurityRegressionTests -class Magen.Tests.VisionScorerContractTests -class Magen.Tests.Wave24AvComplianceTests -class Magen.Tests.Wave24UltraFunnelTests -class Magen.Tests.Wave25AlgoEngineTests -class Magen.Tests.Wave25DnsUltraGateTests -class Magen.Tests.Wave25EncryptedAiCacheTests -class Magen.Tests.Wave26MultiSpectrumPipelineTests -class Magen.Tests.Wave27SecurityRecoveryAndUpdatesTests -class Magen.Tests.Wave2ARegressionTests -class Magen.Tests.Wave2BRegressionTests -class Magen.Tests.Wave32Division5MediaAndIpcSeamTests -class Magen.Tests.Wave32NetworkAndMitmSeamTests -class Magen.Tests.Wave3HotfixRegressionTests'
+
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Reassemble DictaBERT v2 INT8 ONNX
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $parts = Get-ChildItem -LiteralPath 'models-chunks\dictabert' -Filter 'text_dictabert_v2_int8.onnx.part*' | Sort-Object Name
+          $out = [System.IO.File]::Create('src\Magen.AI.Worker\models\text_dictabert_int8.onnx')
+          try { foreach ($p in $parts) { $b = [System.IO.File]::ReadAllBytes($p.FullName); $out.Write($b, 0, $b.Length) } } finally { $out.Close() }
+
+      - name: Strict Build (Release | x64 | TreatWarningsAsErrors=true)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          dotnet build src/Magen.sln -c Release -p:Platform=x64 -p:TreatWarningsAsErrors=true
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Execute Parallel Shard ${{ matrix.shard }} (${{ matrix.label }})
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $dll = 'tests\Magen.Tests\bin\x64\Release\net10.0-windows\Magen.Tests.dll'
+          $outDir = Join-Path $env:GITHUB_WORKSPACE 'ShardResults'
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          $repeat = [int]'${{ matrix.repeat }}'
+          $argList = '${{ matrix.args }}' -split '\s+' | Where-Object { $_ -ne '' }
+          $overallExit = 0
+          $summaryRows = @("### Shard ${{ matrix.shard }} (${{ matrix.label }}) x$repeat", "| Round | Total | Passed | Failed | Skipped | Time (s) |", "|---|---:|---:|---:|---:|---:|")
+
+          for ($r = 1; $r -le $repeat; $r++) {
+            $xmlOut = Join-Path $outDir "xunit-${{ matrix.shard }}-r$r.xml"
+            $junitOut = Join-Path $outDir "junit-${{ matrix.shard }}-r$r.xml"
+            & dotnet exec $dll @argList -result-xml $xmlOut -result-junit $junitOut -nologo
+            $ec = $LASTEXITCODE
+            if ($ec -ne 0) { $overallExit = $ec }
+
+            if (Test-Path -LiteralPath $xmlOut) {
+              [xml]$doc = [System.IO.File]::ReadAllText($xmlOut, [System.Text.Encoding]::UTF8)
+              $asm = $doc.assemblies.assembly
+              $summaryRows += "| $r | $($asm.total) | $($asm.passed) | $($asm.failed) | $($asm.skipped) | $($asm.time) |"
+              $failedNodes = $doc.SelectNodes("//test[@result='Fail']")
+              $annot = 0
+              foreach ($fn in $failedNodes) {
+                if ($annot -lt 50) {
+                  $msg = if ($fn.failure -and $fn.failure.message) { ($fn.failure.message -replace "\s+", " ") } else { "No message" }
+                  Write-Host "::error title=Shard${{ matrix.shard }}::$($fn.name) => $msg"
+                  $annot++
+                }
+              }
+            }
+          }
+
+          $summaryRows -join "`n" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          if ($overallExit -ne 0) { exit $overallExit }
+
+      - name: Upload Shard Test Results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: shard-${{ matrix.shard }}-${{ matrix.label }}
+          path: ShardResults/
+          retention-days: 14

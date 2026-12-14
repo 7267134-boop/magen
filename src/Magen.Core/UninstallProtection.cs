@@ -508,6 +508,99 @@ internal sealed class DpapiMachineSecretStore
     }
 
     /// <summary>
+    /// Atomically verifies an uninstall credential (admin password OR single-use offline recovery key)
+    /// under a single shared lockout counter so trying an offline recovery key never triggers a
+    /// double-strike lockout penalty across separate password + recovery-key checks.
+    /// </summary>
+    public bool TryAuthorizeUninstallCredential(string secret, out string authorizedVia)
+    {
+        authorizedVia = string.Empty;
+        if (string.IsNullOrWhiteSpace(secret))
+            return false;
+
+        lock (_lockoutGate)
+        {
+            var now = _clock();
+            var state = LoadLockoutState();
+            if (state.LockoutUntilUtc > now)
+            {
+                MagenTelemetry.Tamper("uninstall-lockout-active");
+                return false;
+            }
+
+            // 1. Check primary uninstall password without penalizing lockout yet.
+            bool passwordMatched = false;
+            try
+            {
+                var hashPath = Path.Combine(_dir, HashFileName);
+                var saltPath = Path.Combine(_dir, SaltFileName);
+                if (File.Exists(hashPath) && File.Exists(saltPath))
+                {
+                    var hash = _unprotect(File.ReadAllBytes(hashPath), DataProtectionScope.LocalMachine);
+                    var salt = _unprotect(File.ReadAllBytes(saltPath), DataProtectionScope.LocalMachine);
+                    passwordMatched = UninstallVerifier.Verify(secret, hash, salt, (d, _) => d);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or CryptographicException or UnauthorizedAccessException)
+            {
+                MagenTelemetry.Tamper("uninstall-secret read failed");
+                passwordMatched = false;
+            }
+
+            if (passwordMatched)
+            {
+                if (state.FailedAttempts > 0 || state.LockoutUntilUtc > DateTimeOffset.MinValue)
+                    SaveLockoutState(new LockoutState(0, DateTimeOffset.MinValue));
+                authorizedVia = "password";
+                return true;
+            }
+
+            // 2. Check single-use offline recovery key under the exact same attempt slot.
+            bool recoveryMatched = false;
+            var recHashPath = Path.Combine(_dir, RecoveryKeyHashFileName);
+            var recSaltPath = Path.Combine(_dir, RecoveryKeySaltFileName);
+            try
+            {
+                if (File.Exists(recHashPath) && File.Exists(recSaltPath))
+                {
+                    var recHash = _unprotect(File.ReadAllBytes(recHashPath), DataProtectionScope.LocalMachine);
+                    var recSalt = _unprotect(File.ReadAllBytes(recSaltPath), DataProtectionScope.LocalMachine);
+                    var normalizedKey = secret.Trim().ToUpperInvariant();
+                    recoveryMatched = UninstallVerifier.Verify(normalizedKey, recHash, recSalt, (d, _) => d);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or CryptographicException or UnauthorizedAccessException)
+            {
+                recoveryMatched = false;
+            }
+
+            if (recoveryMatched)
+            {
+                SavePassword(Guid.NewGuid().ToString("N"));
+                try { if (File.Exists(recHashPath)) File.Delete(recHashPath); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+                try { if (File.Exists(recSaltPath)) File.Delete(recSaltPath); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+                if (state.FailedAttempts > 0 || state.LockoutUntilUtc > DateTimeOffset.MinValue)
+                    SaveLockoutState(new LockoutState(0, DateTimeOffset.MinValue));
+                authorizedVia = "offline recovery key";
+                return true;
+            }
+
+            // 3. Record at most ONE failure for the combined credential check.
+            var nextFailures = state.FailedAttempts + 1;
+            var lockoutUntil = DateTimeOffset.MinValue;
+            if (nextFailures >= FreeAttemptsBeforeBackoff)
+            {
+                var exponent = Math.Min(nextFailures - FreeAttemptsBeforeBackoff, 10);
+                var delaySeconds = Math.Min(MaxBackoffSeconds, BaseBackoffSeconds * (1 << exponent));
+                lockoutUntil = now.AddSeconds(delaySeconds);
+            }
+
+            SaveLockoutState(new LockoutState(nextFailures, lockoutUntil));
+            return false;
+        }
+    }
+
+    /// <summary>
     /// SCR-20261213-01 (F-087): Records a failed external credential verification attempt
     /// (e.g., invalid /api/auth/recovery/verify token) into the persisted exponential-backoff lockout state.
     /// </summary>
