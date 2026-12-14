@@ -5,6 +5,8 @@ on:
   push:
     branches: [ main ]
     paths:
+      - 'src/**'
+      - 'tests/**'
       - 'build.ps1'
       - 'installer/**'
       - '.github/workflows/magen-nightly-soak-and-packaging.yml'

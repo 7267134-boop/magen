@@ -487,6 +487,21 @@ internal sealed class SiteReputationStore : ISiteReputationStore
             _sites.TryRemove(oldestKey, out _);
     }
 
+    private static bool IsMultiTenantContainerSegment(ReadOnlySpan<char> seg) =>
+        seg.Equals("view", StringComparison.OrdinalIgnoreCase) ||
+        seg.Equals("site", StringComparison.OrdinalIgnoreCase) ||
+        seg.Equals("a", StringComparison.OrdinalIgnoreCase) ||
+        seg.Equals("u", StringComparison.OrdinalIgnoreCase) ||
+        seg.Equals("user", StringComparison.OrdinalIgnoreCase) ||
+        seg.Equals("users", StringComparison.OrdinalIgnoreCase) ||
+        seg.Equals("r", StringComparison.OrdinalIgnoreCase) ||
+        seg.Equals("c", StringComparison.OrdinalIgnoreCase) ||
+        seg.Equals("channel", StringComparison.OrdinalIgnoreCase) ||
+        seg.Equals("document", StringComparison.OrdinalIgnoreCase) ||
+        seg.Equals("spreadsheets", StringComparison.OrdinalIgnoreCase) ||
+        seg.Equals("presentation", StringComparison.OrdinalIgnoreCase) ||
+        seg.Equals("forms", StringComparison.OrdinalIgnoreCase);
+
     private static bool TryBuildSiteKeySpan(string host, string pathPrefix, Span<char> dst, out int written)
     {
         written = 0;
@@ -531,14 +546,37 @@ internal sealed class SiteReputationStore : ISiteReputationStore
             return true;
         }
 
-        int totalLen = normHost.Length + 1 + firstSeg.Length + 1;
+        ReadOnlySpan<char> secondSeg = ReadOnlySpan<char>.Empty;
+        if (nextSlash > 0 && IsMultiTenantContainerSegment(firstSeg) && IsMultiTenantSharedHost(normHost))
+        {
+            int s2Start = nextSlash + 1;
+            while (s2Start < rest.Length && rest[s2Start] == '/') s2Start++;
+            if (s2Start < rest.Length)
+            {
+                ReadOnlySpan<char> tail = rest.Slice(s2Start);
+                int slash2 = tail.IndexOf('/');
+                secondSeg = slash2 > 0 ? tail.Slice(0, slash2)
+                    : (slash2 == 0 ? ReadOnlySpan<char>.Empty : tail);
+            }
+        }
+
+        int totalLen = normHost.Length + 1 + firstSeg.Length + 1 +
+            (secondSeg.IsEmpty ? 0 : secondSeg.Length + 1);
         if (totalLen > dst.Length) return false;
         normHost.AsSpan().CopyTo(dst);
         dst[normHost.Length] = '/';
         int pos = normHost.Length + 1;
         for (int i = 0; i < firstSeg.Length; i++)
             dst[pos + i] = char.ToLowerInvariant(firstSeg[i]);
-        dst[pos + firstSeg.Length] = '/';
+        pos += firstSeg.Length;
+        dst[pos++] = '/';
+        if (!secondSeg.IsEmpty)
+        {
+            for (int i = 0; i < secondSeg.Length; i++)
+                dst[pos + i] = char.ToLowerInvariant(secondSeg[i]);
+            pos += secondSeg.Length;
+            dst[pos++] = '/';
+        }
         written = totalLen;
         return true;
     }
@@ -563,8 +601,23 @@ internal sealed class SiteReputationStore : ISiteReputationStore
         if (start >= trimmed.Length) return normHost + "/";
         int nextSlash = trimmed.IndexOf('/', start);
         string firstSeg = nextSlash > start ? trimmed[start..nextSlash] : trimmed[start..];
-        return firstSeg.Length == 0
-            ? normHost + "/"
+        if (firstSeg.Length == 0)
+            return normHost + "/";
+
+        string secondSeg = string.Empty;
+        if (nextSlash > start && IsMultiTenantContainerSegment(firstSeg.AsSpan()) && IsMultiTenantSharedHost(normHost))
+        {
+            int s2Start = nextSlash + 1;
+            while (s2Start < trimmed.Length && trimmed[s2Start] == '/') s2Start++;
+            if (s2Start < trimmed.Length)
+            {
+                int slash2 = trimmed.IndexOf('/', s2Start);
+                secondSeg = slash2 > s2Start ? trimmed[s2Start..slash2] : trimmed[s2Start..];
+            }
+        }
+
+        return secondSeg.Length > 0
+            ? $"{normHost}/{firstSeg.ToLowerInvariant()}/{secondSeg.ToLowerInvariant()}/"
             : $"{normHost}/{firstSeg.ToLowerInvariant()}/";
     }
 }

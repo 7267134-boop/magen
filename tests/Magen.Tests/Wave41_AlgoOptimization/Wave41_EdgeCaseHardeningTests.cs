@@ -119,7 +119,8 @@ public sealed class Wave41_EdgeCaseHardeningTests : IDisposable
 
         var store = new SiteReputationStore(() => 1_765_000_000U);
         store.RecordObservation("news.example.com", "/article/1", isSafe: true, ComputeCostTier.L2DomText, 0.08);
-        store.RecordObservation("sites.google.com", "/view/siteA/home", isSafe: true, ComputeCostTier.PinnedRule, 0.02);
+        var repA = store.RecordObservation("sites.google.com", "/view/siteA/home", isSafe: true, ComputeCostTier.PinnedRule, 0.02);
+        Assert.Equal("sites.google.com/view/sitea/", repA.CanonicalSiteKey);
 
         var repB = store.GetReputation("sites.google.com", "/view/siteB/home");
         Assert.Equal(SiteReputationState.Graylist, repB.State);
