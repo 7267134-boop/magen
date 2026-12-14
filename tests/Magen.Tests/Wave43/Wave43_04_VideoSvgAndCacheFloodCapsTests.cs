@@ -146,8 +146,9 @@ public sealed class Wave43_04_VideoSvgAndCacheFloodCapsTests
     }
 
     [Fact]
-    public void Wave43_04_04_ShardedDiskVerdictStore_RamOnlyBlockProtection_DiskRehydration_AndConcurrentEpochAdvance()
+    public async Task Wave43_04_04_ShardedDiskVerdictStore_RamOnlyBlockProtection_DiskRehydration_AndConcurrentEpochAdvance()
     {
+        var ct = TestContext.Current.CancellationToken;
         string dir = Path.Combine(Path.GetTempPath(), $"magen_w43_shard_{Guid.NewGuid():N}");
         Directory.CreateDirectory(dir);
         try
@@ -212,15 +213,15 @@ public sealed class Wave43_04_VideoSvgAndCacheFloodCapsTests
                     }
                 }
                 catch (Exception ex) { exceptions.Enqueue(ex); }
-            })).ToArray();
+            }, ct)).ToArray();
 
             for (int e = 0; e < 15; e++)
             {
                 diskStore.AdvancePolicyEpoch();
-                Thread.Sleep(2);
+                await Task.Delay(2, ct);
             }
 
-            Task.WaitAll(writerReaders);
+            await Task.WhenAll(writerReaders);
             Assert.Empty(exceptions);
             Assert.Equal(0L, diskStore.TamperDetectedCount);
         }
@@ -327,7 +328,7 @@ public sealed class Wave43_04_VideoSvgAndCacheFloodCapsTests
     {
         byte[] drmMp4 = BuildDrmEncryptedMp4Bytes();
         var extractor = new VideoStreamExtractor();
-        using var extraction = extractor.ExtractFromSpan(drmMp4);
+        using var extraction = extractor.ExtractFromSpan(drmMp4, TestContext.Current.CancellationToken);
 
         Assert.True(extraction.IsEncryptedOrDrmProtected,
             "DRM-encrypted MP4 with encv/sinf must be flagged as encrypted/DRM-protected.");
@@ -338,7 +339,7 @@ public sealed class Wave43_04_VideoSvgAndCacheFloodCapsTests
             HalachicModestyPolicyBinder.Default,
             50.0);
 
-        var report = bridge.ScanBufferedSpan(drmMp4);
+        var report = bridge.ScanBufferedSpan(drmMp4, cancellationToken: TestContext.Current.CancellationToken);
         Assert.Equal(VideoScanDecision.Block, report.Decision);
     }
 
@@ -348,7 +349,7 @@ public sealed class Wave43_04_VideoSvgAndCacheFloodCapsTests
         byte[] mp4WithCovrAndMdat = BuildMp4WithCovrAndMdatIdr();
         var extractor = new VideoStreamExtractor(new VideoExtractorOptions { MaxFramesPerStream = 1 });
 
-        using var result = extractor.ExtractFromSpan(mp4WithCovrAndMdat);
+        using var result = extractor.ExtractFromSpan(mp4WithCovrAndMdat, TestContext.Current.CancellationToken);
 
         Assert.Contains(result.Frames, f => f.Descriptor.SourceTag.Contains("covr", StringComparison.OrdinalIgnoreCase));
         Assert.Contains(result.Frames, f => f.Descriptor.SourceTag.Contains("mdat", StringComparison.OrdinalIgnoreCase));
