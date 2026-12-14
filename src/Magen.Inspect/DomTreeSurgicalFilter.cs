@@ -243,7 +243,10 @@ internal sealed class DomTreeSurgicalFilter
                 {
                     ReadOnlySpan<char> styleBlock = span.Slice(i, rawEnd - i);
                     if (policy.CssBackgroundImageAction != DomElementAction.Allow &&
-                        ContainsAsciiIgnoreCase(styleBlock, "data:image/"))
+                        (ContainsAsciiIgnoreCase(styleBlock, "data:image/") ||
+                         ContainsAsciiIgnoreCase(styleBlock, "@import") ||
+                         ContainsAsciiIgnoreCase(styleBlock, "image-set(") ||
+                         ContainsAsciiIgnoreCase(styleBlock, ";base64")))
                     {
                         inspected++;
                         cssBgFiltered++;
