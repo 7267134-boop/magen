@@ -4,9 +4,11 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using Magen.Core;
 using Magen.FastPath;
@@ -316,6 +318,49 @@ public sealed class Wave42_DeepEdgeCasesAndChaosTests : IDisposable
         File.WriteAllText(cfgPath, """{"intensity":0,"failsafe":"open","resources":{"historyMb":32,"scoreCacheMb":64,"whitelistKb":256,"blacklistKb":1024,"diskCacheMb":1024}}""");
         using (var doc = JsonDocument.Parse(api.LoadConfigJson()))
             Assert.Equal(100, doc.RootElement.GetProperty("intensity").GetInt32());
+    }
+
+    [Fact]
+    public async Task Wave42_11_RsaRecoveryChallengeVerifier_32Threads20RoundsConcurrentReplay_AlwaysExactlyOneWinnerAndAttemptCapEnforced()
+    {
+        using var rsa = RSA.Create(2048);
+        var verifier = new RsaRecoveryChallengeVerifier(rsa.ExportSubjectPublicKeyInfoPem());
+        var emailHash = DpapiMachineSecretStore.HashEmailHex("chaos-race@magen.org");
+
+        // 1. 20 rounds x 32 concurrent threads hitting the exact same valid signed challenge:
+        //    must NEVER suffer premature MaxAttemptsPerChallenge eviction while RSA.VerifyData is in flight.
+        for (int round = 0; round < 20; round++)
+        {
+            var challenge = verifier.IssueChallenge(emailHash, TimeSpan.FromMinutes(15));
+            var sig = Convert.ToBase64String(rsa.SignData(Encoding.UTF8.GetBytes(challenge), HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1));
+
+            using var gate = new ManualResetEventSlim(false);
+            var tasks = Enumerable.Range(0, 32).Select(_ => Task.Run(() =>
+            {
+                gate.Wait();
+                return verifier.VerifySignedResetToken(challenge, sig, emailHash);
+            })).ToArray();
+
+            gate.Set();
+            var results = await Task.WhenAll(tasks);
+            Assert.Equal(1, results.Count(static r => r));
+            Assert.False(verifier.VerifySignedResetToken(challenge, sig, emailHash));
+        }
+
+        // 2. 4 bad attempts survive and succeed on 5th valid attempt, then replay fails
+        var chSurvive = verifier.IssueChallenge(emailHash, TimeSpan.FromMinutes(15));
+        var sigSurvive = Convert.ToBase64String(rsa.SignData(Encoding.UTF8.GetBytes(chSurvive), HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1));
+        for (int i = 0; i < 4; i++)
+            Assert.False(verifier.VerifySignedResetToken(chSurvive, $"bad-sig-{i}", emailHash));
+        Assert.True(verifier.VerifySignedResetToken(chSurvive, sigSurvive, emailHash));
+        Assert.False(verifier.VerifySignedResetToken(chSurvive, sigSurvive, emailHash));
+
+        // 3. 5 bad attempts destroy the challenge so a 6th valid attempt fails
+        var chBurned = verifier.IssueChallenge(emailHash, TimeSpan.FromMinutes(15));
+        var sigBurned = Convert.ToBase64String(rsa.SignData(Encoding.UTF8.GetBytes(chBurned), HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1));
+        for (int i = 0; i < 5; i++)
+            Assert.False(verifier.VerifySignedResetToken(chBurned, $"wrong-{i}", emailHash));
+        Assert.False(verifier.VerifySignedResetToken(chBurned, sigBurned, emailHash));
     }
 
     private static string LocateRepoRoot()

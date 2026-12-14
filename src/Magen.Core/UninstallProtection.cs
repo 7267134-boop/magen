@@ -952,8 +952,7 @@ internal sealed class RsaRecoveryChallengeVerifier
             return false;
         }
 
-        var attempt = _challengeAttempts.AddOrUpdate(cleanChallenge, 1, (_, prev) => prev + 1);
-        if (attempt > MaxAttemptsPerChallenge)
+        if (_challengeAttempts.TryGetValue(cleanChallenge, out var priorFailures) && priorFailures >= MaxAttemptsPerChallenge)
         {
             RemoveChallengeState(cleanChallenge);
             return false;
@@ -964,13 +963,17 @@ internal sealed class RsaRecoveryChallengeVerifier
             if (!string.IsNullOrWhiteSpace(expectedEmailHashHex))
             {
                 if (expectedEmailHashHex.Length < 16)
+                {
+                    RecordFailedAttempt(cleanChallenge);
                     return false;
+                }
 
                 if (cleanChallenge.StartsWith(ProtocolPrefixV2, StringComparison.Ordinal))
                 {
                     if (!_challengeEmailHashes.TryGetValue(cleanChallenge, out var boundHash) ||
                         !string.Equals(boundHash[..16], expectedEmailHashHex[..16], StringComparison.OrdinalIgnoreCase))
                     {
+                        RecordFailedAttempt(cleanChallenge);
                         return false;
                     }
                 }
@@ -981,11 +984,13 @@ internal sealed class RsaRecoveryChallengeVerifier
                     if (parts.Length != 4 || parts[0] != "MAGEN-R1" ||
                         !string.Equals(parts[2], expectedEmailHashHex[..16], StringComparison.OrdinalIgnoreCase))
                     {
+                        RecordFailedAttempt(cleanChallenge);
                         return false;
                     }
                 }
                 else
                 {
+                    RecordFailedAttempt(cleanChallenge);
                     return false;
                 }
             }
@@ -1003,22 +1008,32 @@ internal sealed class RsaRecoveryChallengeVerifier
             {
                 // Atomic single-use consumption ONLY after cryptographic verification succeeds.
                 var consumed = _pendingChallenges.TryRemove(cleanChallenge, out _);
-                _challengeAttempts.TryRemove(cleanChallenge, out _);
-                _challengeEmailHashes.TryRemove(cleanChallenge, out _);
+                if (consumed)
+                {
+                    _challengeAttempts.TryRemove(cleanChallenge, out _);
+                    _challengeEmailHashes.TryRemove(cleanChallenge, out _);
+                }
                 return consumed;
             }
 
-            if (attempt >= MaxAttemptsPerChallenge)
-                RemoveChallengeState(cleanChallenge);
-
+            RecordFailedAttempt(cleanChallenge);
             return false;
         }
         catch (Exception)
         {
-            if (attempt >= MaxAttemptsPerChallenge)
-                RemoveChallengeState(cleanChallenge);
+            RecordFailedAttempt(cleanChallenge);
             return false;
         }
+    }
+
+    private void RecordFailedAttempt(string cleanChallenge)
+    {
+        if (!_pendingChallenges.ContainsKey(cleanChallenge))
+            return;
+
+        var failures = _challengeAttempts.AddOrUpdate(cleanChallenge, 1, (_, prev) => prev + 1);
+        if (failures >= MaxAttemptsPerChallenge || !_pendingChallenges.ContainsKey(cleanChallenge))
+            RemoveChallengeState(cleanChallenge);
     }
 
     private void RemoveChallengeState(string cleanChallenge)
