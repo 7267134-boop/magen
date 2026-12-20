@@ -2,13 +2,15 @@
 .SYNOPSIS
     Magen 3.7.3 - Admin QA Control Studio Local Server (127.0.0.1:8199, 100% Offline, Zero Dependencies).
 .DESCRIPTION
-    Separate QA/Admin testing console for Windows VMs.
-    - Never weakens Production MagenCore security: authenticates legitimately via CSRF + /api/auth/unlock
-      using the VM Lab password stored in C:\ProgramData\Magen-QA-Lab\lab-session.json so testers get
-      1-click control (intensity tiers, whitelist/blacklist, services, uninstall) with zero repeated prompts.
-    - Provides live 793K DNS database search with exact 16-bit DnsCategory decoding,
-      live DNS (:53) & Proxy (:8080) traffic probes, Dry-Run scenario runner, signed audit explorer,
-      system/model data inspector, and 1-click JSON QA report export.
+    Separate QA/Admin testing & analysis console for Windows VMs (strictly separate from Production).
+    Capabilities:
+    - Auto-Unlock control over LoopbackConfigApi (127.0.0.1:8099) without weakening Production security.
+    - Full Log Access: Windows Event Log (MagenCore/MagenWatchdog/.NET Runtime) + Disk logs + HMAC Audit Chain.
+    - Speed & Latency Benchmark Lab: min/p50/p95/max ms across DNS (:53), Proxy (:8080), API (:8099), 793K scan + RAM/CPU.
+    - Stage-by-Stage Filtering Decision Explainer (L0 SNI Bypass -> L0.5 Lists -> L1 793K DNS -> L2-L4 Calibration Curve).
+    - Full Network & Traffic Visibility/Control: System Proxy, WinHTTP, Listening Sockets, WFP status, DNS Servers,
+      Flush DNS, Proxy rescue toggle, Interception mode switcher, Clear Verdict Cache.
+    - Built-in 12-Check Automated Live VM Test Suite + Controlled Minimal/Focused vs Deep Analysis export.
 #>
 [CmdletBinding()]
 param(
@@ -25,12 +27,9 @@ $labDataDir = 'C:\ProgramData\Magen-QA-Lab'
 $labConfigPath = Join-Path $labDataDir 'lab-session.json'
 New-Item -ItemType Directory -Force -Path $labDataDir | Out-Null
 
-# In-memory session state
 $script:CachedCsrf = ''
 $script:CachedUnlockToken = ''
 $script:CachedUnlockExpiresUtc = [DateTime]::MinValue
-$script:DnsIndexLines = $null
-$script:DnsIndexPath = ''
 
 function Get-LabSession {
     $sess = [ordered]@{
@@ -70,6 +69,23 @@ function Refresh-MagenCsrf {
     return $script:CachedCsrf
 }
 
+function Ensure-MagenAutoUnlock([string]$Password) {
+    if ([string]::IsNullOrWhiteSpace($Password)) {
+        return [ordered]@{ ok = $false; error = 'No lab password configured' }
+    }
+    $null = Refresh-MagenCsrf
+    $body = (@{ password = $Password } | ConvertTo-Json -Compress)
+    $res = Invoke-MagenApi -Method 'POST' -Path '/api/auth/unlock' -BodyJson $body
+    if ($res.ok -and $res.data -and $res.data.unlockToken) {
+        $script:CachedUnlockToken = [string]$res.data.unlockToken
+        $ttl = if ($res.data.expiresInSeconds) { [int]$res.data.expiresInSeconds } else { 270 }
+        $script:CachedUnlockExpiresUtc = [DateTime]::UtcNow.AddSeconds([Math]::Max(30, $ttl - 20))
+        return [ordered]@{ ok = $true; expiresInSeconds = $ttl }
+    }
+    $errMsg = if ($res.data -and $res.data.error) { [string]$res.data.error } else { [string]$res.error }
+    return [ordered]@{ ok = $false; error = $errMsg }
+}
+
 function Invoke-MagenApi {
     param(
         [string]$Method = 'GET',
@@ -83,7 +99,7 @@ function Invoke-MagenApi {
     if ($NeedUnlock -and ([string]::IsNullOrWhiteSpace($script:CachedUnlockToken) -or [DateTime]::UtcNow -ge $script:CachedUnlockExpiresUtc)) {
         $unlockRes = Ensure-MagenAutoUnlock -Password $sess.labPassword
         if (-not $unlockRes.ok) {
-            return [ordered]@{ ok = $false; status = 403; error = "Auto-unlock failed: $($unlockRes.error)"; data = $null }
+            return [ordered]@{ ok = $false; status = 403; error = "Auto-unlock failed: $($unlockRes.error)"; data = $null; elapsedMs = 0 }
         }
     }
 
@@ -97,6 +113,7 @@ function Invoke-MagenApi {
         }
 
         $uri = "$($sess.magenApiUrl)$Path"
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
         try {
             $req = [System.Net.HttpWebRequest]::Create($uri)
             $req.Method = $Method
@@ -117,10 +134,12 @@ function Invoke-MagenApi {
             $sr.Close()
             $code = [int]$resp.StatusCode
             $resp.Close()
+            $sw.Stop()
             $parsed = $null
             try { $parsed = $text | ConvertFrom-Json } catch { $parsed = $text }
-            return [ordered]@{ ok = ($code -ge 200 -and $code -lt 300); status = $code; data = $parsed; raw = $text }
+            return [ordered]@{ ok = ($code -ge 200 -and $code -lt 300); status = $code; data = $parsed; raw = $text; elapsedMs = [math]::Round($sw.Elapsed.TotalMilliseconds, 2) }
         } catch [System.Net.WebException] {
+            $sw.Stop()
             $wex = $_.Exception
             $code = 0
             $errText = $wex.Message
@@ -145,53 +164,44 @@ function Invoke-MagenApi {
             }
             $parsedErr = $null
             try { $parsedErr = $errText | ConvertFrom-Json } catch { $parsedErr = $errText }
-            return [ordered]@{ ok = $false; status = $code; error = $errText; data = $parsedErr }
+            return [ordered]@{ ok = $false; status = $code; error = $errText; data = $parsedErr; elapsedMs = [math]::Round($sw.Elapsed.TotalMilliseconds, 2) }
         } catch {
-            return [ordered]@{ ok = $false; status = 0; error = $_.Exception.Message; data = $null }
+            $sw.Stop()
+            return [ordered]@{ ok = $false; status = 0; error = $_.Exception.Message; data = $null; elapsedMs = [math]::Round($sw.Elapsed.TotalMilliseconds, 2) }
         }
     }
 }
 
-function Ensure-MagenAutoUnlock([string]$Password) {
-    if ([string]::IsNullOrWhiteSpace($Password)) {
-        return [ordered]@{ ok = $false; error = 'No lab password configured' }
-    }
-    $null = Refresh-MagenCsrf
-    $body = (@{ password = $Password } | ConvertTo-Json -Compress)
-    $res = Invoke-MagenApi -Method 'POST' -Path '/api/auth/unlock' -BodyJson $body
-    if ($res.ok -and $res.data -and $res.data.unlockToken) {
-        $script:CachedUnlockToken = [string]$res.data.unlockToken
-        $ttl = if ($res.data.expiresInSeconds) { [int]$res.data.expiresInSeconds } else { 270 }
-        $script:CachedUnlockExpiresUtc = [DateTime]::UtcNow.AddSeconds([Math]::Max(30, $ttl - 20))
-        return [ordered]@{ ok = $true; expiresInSeconds = $ttl }
-    }
-    $errMsg = if ($res.data -and $res.data.error) { [string]$res.data.error } else { [string]$res.error }
-    return [ordered]@{ ok = $false; error = $errMsg }
-}
-
-function Decode-DnsCategoryMask([int]$Mask) {
+function Decode-DnsCategoryMask([int]$Mask, [int]$Intensity = 50) {
     $map = @(
-        @{ bit = 0x0001; name = 'IlEssential'; he = 'חיוני ישראל (ממשלה/בריאות/בנקים)'; policy = '0..100 ALLOW' },
-        @{ bit = 0x0002; name = 'TorahEdu'; he = 'תורה וחינוך'; policy = '0..100 ALLOW' },
-        @{ bit = 0x0004; name = 'IlCommerceServices'; he = 'שירותים ומסחר ישראל'; policy = '0..85 ALLOW, 86..100 INSPECT' },
-        @{ bit = 0x0008; name = 'GlobalClean'; he = 'נקי עולמי / תשתיות'; policy = '0..85 ALLOW, 86..100 INSPECT' },
-        @{ bit = 0x0010; name = 'Adult'; he = 'תוכן מבוגרים / NSFW'; policy = '0..100 BLOCK' },
-        @{ bit = 0x0020; name = 'MalwarePhishing'; he = 'נוזקות ופישינג'; policy = '0..100 BLOCK' },
-        @{ bit = 0x0040; name = 'DohVpnBypass'; he = 'עקיפת VPN / DoH / Proxy'; policy = '0..100 BLOCK' },
-        @{ bit = 0x0080; name = 'Gambling'; he = 'הימורים'; policy = '15..100 BLOCK' },
-        @{ bit = 0x0100; name = 'PiracyWarez'; he = 'פיראטיות וטורנטים'; policy = '35..100 BLOCK' },
-        @{ bit = 0x0200; name = 'AdsTrackers'; he = 'פרסומות ועוקבים'; policy = '20..100 BLOCK' },
-        @{ bit = 0x0400; name = 'SocialMedia'; he = 'רשתות חברתיות'; policy = '0..75 INSPECT, 76..100 BLOCK' },
-        @{ bit = 0x0800; name = 'ShortFormVideo'; he = 'וידאו קצר'; policy = '40..100 BLOCK/INSPECT' },
-        @{ bit = 0x1000; name = 'DatingChat'; he = 'היכרויות וצאט אקראי'; policy = '30..100 BLOCK' },
-        @{ bit = 0x2000; name = 'DrugsViolence'; he = 'סמים ואלימות'; policy = '25..100 BLOCK' },
-        @{ bit = 0x4000; name = 'DynDnsShortener'; he = 'קיצור קישורים / DynDNS'; policy = '70..100 BLOCK' },
-        @{ bit = 0x8000; name = 'DualUseRequireDeepInspect'; he = 'דו-שימושי (בדיקה עמוקה L2-L4)'; policy = '0..85 INSPECT, 86..100 BLOCK' }
+        @{ bit = 0x0001; name = 'IlEssential'; he = 'חיוני ישראל (ממשלה/בריאות/בנקים)'; policy = '0..100 ALLOW'; blockAt = 999; inspectAt = 999 },
+        @{ bit = 0x0002; name = 'TorahEdu'; he = 'תורה וחינוך'; policy = '0..100 ALLOW'; blockAt = 999; inspectAt = 999 },
+        @{ bit = 0x0004; name = 'IlCommerceServices'; he = 'שירותים ומסחר ישראל'; policy = '0..85 ALLOW, 86..100 INSPECT'; blockAt = 999; inspectAt = 86 },
+        @{ bit = 0x0008; name = 'GlobalClean'; he = 'נקי עולמי / תשתיות'; policy = '0..85 ALLOW, 86..100 INSPECT'; blockAt = 999; inspectAt = 86 },
+        @{ bit = 0x0010; name = 'Adult'; he = 'תוכן מבוגרים / NSFW'; policy = '0..100 BLOCK'; blockAt = 0; inspectAt = 0 },
+        @{ bit = 0x0020; name = 'MalwarePhishing'; he = 'נוזקות ופישינג'; policy = '0..100 BLOCK'; blockAt = 0; inspectAt = 0 },
+        @{ bit = 0x0040; name = 'DohVpnBypass'; he = 'עקיפת VPN / DoH / Proxy'; policy = '0..100 BLOCK'; blockAt = 0; inspectAt = 0 },
+        @{ bit = 0x0080; name = 'Gambling'; he = 'הימורים'; policy = '15..100 BLOCK'; blockAt = 15; inspectAt = 0 },
+        @{ bit = 0x0100; name = 'PiracyWarez'; he = 'פיראטיות וטורנטים'; policy = '35..100 BLOCK'; blockAt = 35; inspectAt = 0 },
+        @{ bit = 0x0200; name = 'AdsTrackers'; he = 'פרסומות ועוקבים'; policy = '20..100 BLOCK'; blockAt = 20; inspectAt = 0 },
+        @{ bit = 0x0400; name = 'SocialMedia'; he = 'רשתות חברתיות'; policy = '0..75 INSPECT, 76..100 BLOCK'; blockAt = 76; inspectAt = 0 },
+        @{ bit = 0x0800; name = 'ShortFormVideo'; he = 'וידאו קצר'; policy = '40..100 BLOCK/INSPECT'; blockAt = 40; inspectAt = 0 },
+        @{ bit = 0x1000; name = 'DatingChat'; he = 'היכרויות וצאט אקראי'; policy = '30..100 BLOCK'; blockAt = 30; inspectAt = 0 },
+        @{ bit = 0x2000; name = 'DrugsViolence'; he = 'סמים ואלימות'; policy = '25..100 BLOCK'; blockAt = 25; inspectAt = 0 },
+        @{ bit = 0x4000; name = 'DynDnsShortener'; he = 'קיצור קישורים / DynDNS'; policy = '70..100 BLOCK'; blockAt = 70; inspectAt = 0 },
+        @{ bit = 0x8000; name = 'DualUseRequireDeepInspect'; he = 'דו-שימושי (בדיקה עמוקה L2-L4)'; policy = '0..85 INSPECT, 86..100 BLOCK'; blockAt = 86; inspectAt = 0 }
     )
     $tags = @()
     foreach ($entry in $map) {
         if (($Mask -band $entry.bit) -ne 0) {
-            $tags += [ordered]@{ code = $entry.name; labelHe = $entry.he; rule = $entry.policy; hex = ('0x{0:X4}' -f $entry.bit) }
+            $eff = if ($Intensity -ge $entry.blockAt) { 'BLOCK' } elseif ($Intensity -ge $entry.inspectAt) { 'INSPECT' } else { 'ALLOW' }
+            $tags += [ordered]@{
+                code            = $entry.name
+                labelHe         = $entry.he
+                rule            = $entry.policy
+                hex             = ('0x{0:X4}' -f $entry.bit)
+                effectiveAction = $eff
+            }
         }
     }
     return $tags
@@ -214,21 +224,30 @@ function Find-DnsDatasetFile {
     return ''
 }
 
-function Search-DnsDatabase([string]$Query, [int]$Limit = 50) {
+function Search-DnsDatabase([string]$Query, [int]$Limit = 50, [int]$Intensity = 50) {
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $path = Find-DnsDatasetFile
     if ([string]::IsNullOrWhiteSpace($path)) {
-        return [ordered]@{ ok = $false; error = 'DNS dataset file (magen-dns-v*-categorized.tsv.gz) not found'; results = @(); totalScanned = 0 }
+        return [ordered]@{ ok = $false; error = 'DNS dataset file (magen-dns-v*-categorized.tsv.gz) not found'; results = @(); totalDomains = 0; elapsedMs = 0 }
     }
     if ($Limit -lt 1) { $Limit = 1 }
     if ($Limit -gt 200) { $Limit = 200 }
-    $needle = $Query.Trim().ToLowerInvariant()
-    $needle = $needle -replace '^https?://', ''
-    $needle = ($needle -split '/')[0]
+    $needle = ($Query.Trim().ToLowerInvariant() -replace '^https?://', '' -split '/')[0].TrimEnd('.')
+    if ($needle.StartsWith('www.')) { $needleNoWww = $needle.Substring(4) } else { $needleNoWww = $needle }
 
     $matches = New-Object System.Collections.Generic.List[object]
     $exactMatch = $null
+    $parentMatch = $null
     $totalLines = 0
+
+    # Build parent domain candidates for exact hierarchy matching (e.g. sub.example.co.il -> example.co.il)
+    $parentSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    if ($needleNoWww.Contains('.')) {
+        $parts = $needleNoWww -split '\.'
+        for ($i = 1; $i -lt $parts.Length - 1; $i++) {
+            [void]$parentSet.Add(($parts[$i..($parts.Length - 1)] -join '.'))
+        }
+    }
 
     $fs = [System.IO.File]::OpenRead($path)
     try {
@@ -238,32 +257,30 @@ function Search-DnsDatabase([string]$Query, [int]$Limit = 50) {
             while ($null -ne ($line = $sr.ReadLine())) {
                 if ($line.Length -eq 0 -or $line[0] -eq '#') { continue }
                 $totalLines++
-                if ([string]::IsNullOrEmpty($needle)) {
+                if ([string]::IsNullOrEmpty($needleNoWww)) {
                     if ($matches.Count -lt $Limit) {
                         $tab = $line.IndexOf("`t")
                         if ($tab -gt 0) {
                             $dom = $line.Substring(0, $tab)
-                            $mask = 0
-                            [void][int]::TryParse($line.Substring($tab + 1), [ref]$mask)
-                            $matches.Add([ordered]@{ domain = $dom; mask = $mask; maskHex = ('0x{0:X4}' -f $mask); categories = @(Decode-DnsCategoryMask $mask); exact = $false })
+                            $mask = 0; [void][int]::TryParse($line.Substring($tab + 1), [ref]$mask)
+                            $matches.Add([ordered]@{ domain = $dom; mask = $mask; maskHex = ('0x{0:X4}' -f $mask); categories = @(Decode-DnsCategoryMask $mask $Intensity); exact = $false; parent = $false })
                         }
                     }
                     continue
                 }
-                if ($line.IndexOf($needle, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                $hitSub = ($line.IndexOf($needleNoWww, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)
+                if ($hitSub -or $parentSet.Count -gt 0) {
                     $tab = $line.IndexOf("`t")
-                    if ($tab -gt 0) {
-                        $dom = $line.Substring(0, $tab)
-                        $mask = 0
-                        [void][int]::TryParse($line.Substring($tab + 1), [ref]$mask)
-                        $isExact = $dom.Equals($needle, [System.StringComparison]::OrdinalIgnoreCase)
-                        $item = [ordered]@{ domain = $dom; mask = $mask; maskHex = ('0x{0:X4}' -f $mask); categories = @(Decode-DnsCategoryMask $mask); exact = $isExact }
-                        if ($isExact) {
-                            $exactMatch = $item
-                        } elseif ($matches.Count -lt $Limit) {
-                            $matches.Add($item)
-                        }
-                    }
+                    if ($tab -le 0) { continue }
+                    $dom = $line.Substring(0, $tab)
+                    $isExact = $dom.Equals($needleNoWww, [System.StringComparison]::OrdinalIgnoreCase)
+                    $isParent = (-not $isExact) -and $parentSet.Contains($dom)
+                    if (-not $hitSub -and -not $isParent) { continue }
+                    $mask = 0; [void][int]::TryParse($line.Substring($tab + 1), [ref]$mask)
+                    $item = [ordered]@{ domain = $dom; mask = $mask; maskHex = ('0x{0:X4}' -f $mask); categories = @(Decode-DnsCategoryMask $mask $Intensity); exact = $isExact; parent = $isParent }
+                    if ($isExact) { $exactMatch = $item }
+                    elseif ($isParent -and $null -eq $parentMatch) { $parentMatch = $item }
+                    elseif ($hitSub -and $matches.Count -lt $Limit) { $matches.Add($item) }
                 }
             }
         } finally {
@@ -277,6 +294,7 @@ function Search-DnsDatabase([string]$Query, [int]$Limit = 50) {
 
     $finalList = New-Object System.Collections.Generic.List[object]
     if ($null -ne $exactMatch) { $finalList.Add($exactMatch) }
+    if ($null -ne $parentMatch) { $finalList.Add($parentMatch) }
     foreach ($m in $matches) {
         if ($finalList.Count -ge $Limit) { break }
         $finalList.Add($m)
@@ -285,7 +303,7 @@ function Search-DnsDatabase([string]$Query, [int]$Limit = 50) {
     return [ordered]@{
         ok           = $true
         datasetPath  = $path
-        query        = $needle
+        query        = $needleNoWww
         totalDomains = $totalLines
         matchCount   = $finalList.Count
         elapsedMs    = [math]::Round($sw.Elapsed.TotalMilliseconds, 1)
@@ -297,27 +315,26 @@ function Invoke-LiveDnsProbe([string]$Domain) {
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $hostClean = ($Domain.Trim().ToLowerInvariant() -replace '^https?://', '' -split '/')[0].TrimEnd('.')
     if ([string]::IsNullOrWhiteSpace($hostClean)) {
-        return [ordered]@{ ok = $false; error = 'Empty domain' }
+        return [ordered]@{ ok = $false; error = 'Empty domain'; elapsedMs = 0 }
     }
     try {
-        # Construct minimal RFC 1035 DNS A query packet
         $ms = New-Object System.IO.MemoryStream
         $bw = New-Object System.IO.BinaryWriter($ms)
         $txId = [uint16](Get-Random -Minimum 1000 -Maximum 65000)
         $bw.Write([byte](($txId -shr 8) -band 0xFF)); $bw.Write([byte]($txId -band 0xFF))
-        $bw.Write([byte]0x01); $bw.Write([byte]0x00) # RD=1
-        $bw.Write([byte]0x00); $bw.Write([byte]0x01) # QDCOUNT=1
-        $bw.Write([byte]0x00); $bw.Write([byte]0x00) # ANCOUNT=0
-        $bw.Write([byte]0x00); $bw.Write([byte]0x00) # NSCOUNT=0
-        $bw.Write([byte]0x00); $bw.Write([byte]0x00) # ARCOUNT=0
+        $bw.Write([byte]0x01); $bw.Write([byte]0x00)
+        $bw.Write([byte]0x00); $bw.Write([byte]0x01)
+        $bw.Write([byte]0x00); $bw.Write([byte]0x00)
+        $bw.Write([byte]0x00); $bw.Write([byte]0x00)
+        $bw.Write([byte]0x00); $bw.Write([byte]0x00)
         foreach ($lbl in ($hostClean -split '\.')) {
             $lb = [System.Text.Encoding]::ASCII.GetBytes($lbl)
             $bw.Write([byte]$lb.Length)
             $bw.Write($lb)
         }
-        $bw.Write([byte]0x00) # root label
-        $bw.Write([byte]0x00); $bw.Write([byte]0x01) # QTYPE=A
-        $bw.Write([byte]0x00); $bw.Write([byte]0x01) # QCLASS=IN
+        $bw.Write([byte]0x00)
+        $bw.Write([byte]0x00); $bw.Write([byte]0x01)
+        $bw.Write([byte]0x00); $bw.Write([byte]0x01)
         $queryBytes = $ms.ToArray()
 
         $udp = New-Object System.Net.Sockets.UdpClient
@@ -331,7 +348,6 @@ function Invoke-LiveDnsProbe([string]$Domain) {
             $ancount = ($resp[6] -shl 8) -bor $resp[7]
             $rcodeName = switch ($rcode) { 0 { 'NOERROR' } 2 { 'SERVFAIL' } 3 { 'NXDOMAIN' } 5 { 'REFUSED' } default { "RCODE_$rcode" } }
 
-            # Parse A record IPv4 addresses if present
             $ips = @()
             $offset = $queryBytes.Length
             for ($a = 0; $a -lt $ancount -and $offset + 12 -le $resp.Length; $a++) {
@@ -356,8 +372,9 @@ function Invoke-LiveDnsProbe([string]$Domain) {
                 domain    = $hostClean
                 rcode     = $rcodeName
                 answers   = $ips
+                blocked   = $isBlocked
                 verdict   = if ($isBlocked) { 'BLOCKED (Sinkhole / NXDOMAIN)' } else { 'ALLOWED / RESOLVED' }
-                elapsedMs = [math]::Round($sw.Elapsed.TotalMilliseconds, 1)
+                elapsedMs = [math]::Round($sw.Elapsed.TotalMilliseconds, 2)
             }
         } finally {
             $udp.Close()
@@ -368,8 +385,9 @@ function Invoke-LiveDnsProbe([string]$Domain) {
             ok        = $false
             target    = '127.0.0.1:53'
             domain    = $hostClean
+            blocked   = $false
             error     = $_.Exception.Message
-            elapsedMs = [math]::Round($sw.Elapsed.TotalMilliseconds, 1)
+            elapsedMs = [math]::Round($sw.Elapsed.TotalMilliseconds, 2)
         }
     }
 }
@@ -388,6 +406,8 @@ function Invoke-LiveProxyProbe([string]$Url) {
             $resp = [System.Net.HttpWebResponse]$req.GetResponse()
             $code = [int]$resp.StatusCode
             $ctype = [string]$resp.ContentType
+            $hdrMap = [ordered]@{}
+            foreach ($hk in $resp.Headers.AllKeys) { $hdrMap[$hk] = $resp.Headers[$hk] }
             $sr = New-Object System.IO.StreamReader($resp.GetResponseStream(), [System.Text.Encoding]::UTF8)
             $buf = New-Object char[] 600
             $n = $sr.Read($buf, 0, $buf.Length)
@@ -395,15 +415,18 @@ function Invoke-LiveProxyProbe([string]$Url) {
             $sr.Close()
             $resp.Close()
             $sw.Stop()
+            $isBlocked = ($code -eq 403 -or $code -eq 451 -or $preview -match 'Magen|מגן|נחסם')
             return [ordered]@{
                 ok          = $true
                 proxy       = '127.0.0.1:8080'
                 url         = $targetUrl
                 statusCode  = $code
                 contentType = $ctype
-                verdict     = if ($code -eq 403 -or $code -eq 451 -or $preview -match 'Magen|מגן|נחסם') { 'BLOCKED / FILTERED' } else { "HTTP $code (PASSED)" }
+                blocked     = $isBlocked
+                verdict     = if ($isBlocked) { 'BLOCKED / FILTERED' } else { "HTTP $code (PASSED)" }
+                headers     = $hdrMap
                 preview     = $preview
-                elapsedMs   = [math]::Round($sw.Elapsed.TotalMilliseconds, 1)
+                elapsedMs   = [math]::Round($sw.Elapsed.TotalMilliseconds, 2)
             }
         } catch [System.Net.WebException] {
             $sw.Stop()
@@ -425,14 +448,484 @@ function Invoke-LiveProxyProbe([string]$Url) {
                 proxy      = '127.0.0.1:8080'
                 url        = $targetUrl
                 statusCode = $code
+                blocked    = ($code -in @(403, 451) -or $code -eq 0)
                 verdict    = if ($code -in @(403, 451) -or $code -eq 0) { "BLOCKED / CLOSED ($code)" } else { "HTTP $code" }
                 preview    = $preview
-                elapsedMs  = [math]::Round($sw.Elapsed.TotalMilliseconds, 1)
+                elapsedMs  = [math]::Round($sw.Elapsed.TotalMilliseconds, 2)
             }
         }
     } catch {
         $sw.Stop()
-        return [ordered]@{ ok = $false; proxy = '127.0.0.1:8080'; url = $targetUrl; error = $_.Exception.Message; elapsedMs = [math]::Round($sw.Elapsed.TotalMilliseconds, 1) }
+        return [ordered]@{ ok = $false; proxy = '127.0.0.1:8080'; url = $targetUrl; error = $_.Exception.Message; elapsedMs = [math]::Round($sw.Elapsed.TotalMilliseconds, 2) }
+    }
+}
+
+function Get-FilterExplanation([string]$Url, [string]$SampleText) {
+    $sess = Get-LabSession
+    $cfgResp = Invoke-MagenApi -Method 'GET' -Path '/api/config'
+    $calResp = Invoke-MagenApi -Method 'GET' -Path '/api/calibration-profile'
+    $dryBody = (@{ url = $Url; sample = $SampleText } | ConvertTo-Json -Compress)
+    $dryResp = Invoke-MagenApi -Method 'POST' -Path '/api/diagnostics/dry-run' -BodyJson $dryBody
+
+    $intensity = if ($cfgResp.ok -and $null -ne $cfgResp.data.intensity) { [int]$cfgResp.data.intensity } else { 50 }
+    $hostClean = ($Url.Trim().ToLowerInvariant() -replace '^https?://', '' -split '/')[0].TrimEnd('.')
+    if ($hostClean.StartsWith('www.')) { $hostBare = $hostClean.Substring(4) } else { $hostBare = $hostClean }
+
+    # L0: Check sni-bypass-il.json & interception mode
+    $sniBypassMatched = $false
+    $sniPath = Join-Path $sess.installDir 'artifacts\sni-bypass-il.json'
+    if (Test-Path -LiteralPath $sniPath) {
+        try {
+            $sniRaw = Get-Content -LiteralPath $sniPath -Raw -Encoding UTF8
+            if (-not [string]::IsNullOrWhiteSpace($hostBare) -and $sniRaw.IndexOf($hostBare, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                $sniBypassMatched = $true
+            }
+        } catch {}
+    }
+
+    # L0.5: Personal lists
+    $wl = @(); if ($cfgResp.ok -and $cfgResp.data.whitelist) { $wl = @($cfgResp.data.whitelist) }
+    $bl = @(); if ($cfgResp.ok -and $cfgResp.data.blacklist) { $bl = @($cfgResp.data.blacklist) }
+    $inWl = ($wl | Where-Object { $hostClean -eq $_ -or $hostClean.EndsWith(".$_") }).Count -gt 0
+    $inBl = ($bl | Where-Object { $hostClean -eq $_ -or $hostClean.EndsWith(".$_") }).Count -gt 0
+
+    # L1: 793K Categorized DNS
+    $dnsSearch = Search-DnsDatabase -Query $hostBare -Limit 5 -Intensity $intensity
+    $dnsHit = $null
+    if ($dnsSearch.ok -and $dnsSearch.results.Count -gt 0) {
+        $dnsHit = $dnsSearch.results | Where-Object { $_.exact -or $_.parent } | Select-Object -First 1
+    }
+
+    # L2-L4 Calibration point at current intensity
+    $tierObj = $null
+    $curvePoint = $null
+    if ($calResp.ok -and $calResp.data) {
+        if ($calResp.data.tiers) {
+            foreach ($t in $calResp.data.tiers) {
+                if ($t.range -and $t.range.Count -ge 2 -and $intensity -ge [int]$t.range[0] -and $intensity -le [int]$t.range[1]) {
+                    $tierObj = $t; break
+                }
+            }
+        }
+        if ($calResp.data.curve0To100 -and $calResp.data.curve0To100.Count -gt $intensity) {
+            $curvePoint = $calResp.data.curve0To100[$intensity]
+        }
+    }
+
+    # Compute final summary decision
+    $finalAction = 'INSPECT (L2-L4)'
+    $finalReason = "יעבור סינון עומק L2-L4 לפי עוצמה $intensity"
+    if ($inBl) { $finalAction = 'BLOCK'; $finalReason = 'נמצא ברשימה השחורה האישית (L0.5)' }
+    elseif ($inWl) { $finalAction = 'ALLOW'; $finalReason = 'נמצא ברשימה הלבנה האישית (L0.5)' }
+    elseif ($sniBypassMatched) { $finalAction = 'BYPASS / ALLOW'; $finalReason = 'מופיע ברשימת SNI Bypass החיונית (בנקים/ממשלה — L0)' }
+    elseif ($null -ne $dnsHit) {
+        $acts = @($dnsHit.categories | ForEach-Object { $_.effectiveAction })
+        if ($acts -contains 'BLOCK') {
+            $finalAction = 'BLOCK (L1 DNS)'
+            $finalReason = "חסום במאגר 793K DNS ($($dnsHit.domain), $($dnsHit.maskHex)) בעוצמה $intensity"
+        } elseif ($acts -contains 'INSPECT') {
+            $finalAction = 'DEEP INSPECT (L2-L4)'
+            $finalReason = "מוגדר לבדיקה עמוקה במאגר 793K ($($dnsHit.domain)) בעוצמה $intensity"
+        } else {
+            $finalAction = 'ALLOW (L1 DNS)'
+            $finalReason = "מותר במאגר 793K DNS ($($dnsHit.domain)) בעוצמה $intensity"
+        }
+    }
+
+    return [ordered]@{
+        ok             = $true
+        url            = $Url
+        host           = $hostClean
+        intensity      = $intensity
+        finalAction    = $finalAction
+        finalReason    = $finalReason
+        stages         = [ordered]@{
+            l0_interception = [ordered]@{ sniBypass = $sniBypassMatched; mode = 'WfpAndSystemProxy' }
+            l05_personal    = [ordered]@{ inWhitelist = $inWl; inBlacklist = $inBl }
+            l1_dns793k      = if ($dnsHit) { $dnsHit } else { [ordered]@{ matched = $false; note = 'Not in 793K list -> escalates to L2-L4' } }
+            l2_l4_policy    = [ordered]@{ tier = $tierObj; curveAtIntensity = $curvePoint }
+        }
+        dryRunApi      = $dryResp.data
+        dryRunMs       = $dryResp.elapsedMs
+    }
+}
+
+function Get-UnifiedLogs([string]$Source = 'all', [string]$Level = 'all', [int]$Limit = 80, [string]$Query = '') {
+    if ($Limit -lt 10) { $Limit = 10 }
+    if ($Limit -gt 400) { $Limit = 400 }
+    $entries = New-Object System.Collections.Generic.List[object]
+
+    # 1. Windows Application Event Log (MagenCore / MagenWatchdog / .NET Runtime)
+    if ($Source -in @('all', 'eventlog')) {
+        try {
+            $evts = Get-WinEvent -FilterHashtable @{ LogName = 'Application'; StartTime = (Get-Date).AddDays(-2) } -MaxEvents 400 -ErrorAction SilentlyContinue |
+                    Where-Object { $_.ProviderName -match 'Magen|Runtime' -or $_.Message -match 'Magen' } |
+                    Select-Object -First $Limit
+            foreach ($e in $evts) {
+                $lvl = switch ($e.Level) { 1 { 'ERROR' } 2 { 'ERROR' } 3 { 'WARN' } default { 'INFO' } }
+                $entries.Add([ordered]@{
+                    timeUtc  = $e.TimeCreated.ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss')
+                    source   = "EventLog:$($e.ProviderName)"
+                    level    = $lvl
+                    eventId  = $e.Id
+                    message  = ($e.Message -replace '\r?\n', ' ').Trim()
+                })
+            }
+        } catch {}
+    }
+
+    # 2. Disk log files (C:\ProgramData\Magen\logs\ + %TEMP%\magen_*.jsonl)
+    if ($Source -in @('all', 'files')) {
+        $fileList = @()
+        if (Test-Path -LiteralPath 'C:\ProgramData\Magen\logs') {
+            $fileList += Get-ChildItem -LiteralPath 'C:\ProgramData\Magen\logs' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 6
+        }
+        $fileList += Get-ChildItem -Path $env:TEMP -Filter 'magen_*.jsonl' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 3
+
+        foreach ($f in $fileList) {
+            try {
+                $lines = Get-Content -LiteralPath $f.FullName -Tail 40 -Encoding UTF8 -ErrorAction SilentlyContinue
+                foreach ($ln in $lines) {
+                    if ([string]::IsNullOrWhiteSpace($ln)) { continue }
+                    $lvl = if ($ln -match 'CRIT|FAIL|ERR|EXCEPTION') { 'ERROR' } elseif ($ln -match 'WARN') { 'WARN' } else { 'INFO' }
+                    $entries.Add([ordered]@{
+                        timeUtc = $f.LastWriteTime.ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss')
+                        source  = "File:$($f.Name)"
+                        level   = $lvl
+                        eventId = 0
+                        message = $ln.Trim()
+                    })
+                }
+            } catch {}
+        }
+    }
+
+    # 3. Signed HMAC Audit Chain entries
+    if ($Source -in @('all', 'audit')) {
+        $ch = Invoke-MagenApi -Method 'GET' -Path "/api/audit/chain?limit=$Limit"
+        if ($ch.ok -and $ch.data -and $ch.data.entries) {
+            foreach ($a in $ch.data.entries) {
+                $lvl = if ($a.action -match 'denied|fail|tamper|lockout') { 'WARN' } else { 'INFO' }
+                $entries.Add([ordered]@{
+                    timeUtc = [string]$a.timestampUtc
+                    source  = "Audit:$($a.category)"
+                    level   = $lvl
+                    eventId = [int]$a.seq
+                    message = "[$($a.action)] $($a.detail)"
+                })
+            }
+        }
+    }
+
+    $filtered = $entries | Where-Object {
+        ($Level -eq 'all' -or $_.level.Equals($Level, [System.StringComparison]::OrdinalIgnoreCase)) -and
+        ([string]::IsNullOrWhiteSpace($Query) -or $_.message.IndexOf($Query, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or $_.source.IndexOf($Query, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)
+    } | Sort-Object timeUtc -Descending | Select-Object -First $Limit
+
+    return [ordered]@{
+        ok      = $true
+        count   = @($filtered).Count
+        entries = @($filtered)
+    }
+}
+
+function Get-NetworkAndTrafficSnapshot {
+    $sess = Get-LabSession
+    # 1. Windows System Proxy (WinINET)
+    $inetKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
+    $proxyEnable = 0; $proxyServer = ''; $proxyOverride = ''
+    try {
+        $props = Get-ItemProperty -Path $inetKey -ErrorAction SilentlyContinue
+        if ($null -ne $props.ProxyEnable) { $proxyEnable = [int]$props.ProxyEnable }
+        if ($props.ProxyServer) { $proxyServer = [string]$props.ProxyServer }
+        if ($props.ProxyOverride) { $proxyOverride = [string]$props.ProxyOverride }
+    } catch {}
+
+    # 2. WinHTTP Proxy
+    $winHttp = ''
+    try { $winHttp = (& netsh.exe winhttp show proxy 2>&1) -join "`n" } catch {}
+
+    # 3. Listening sockets on Magen ports (53, 8080, 8099, 8199) & Magen PIDs
+    $magenPids = @(Get-Process -Name 'Magen.Core', 'Magen.Watchdog', 'Magen.AI.Worker' -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+    $tcpListeners = @()
+    $estabCount = 0
+    try {
+        $conns = Get-NetTCPConnection -ErrorAction SilentlyContinue
+        foreach ($c in ($conns | Where-Object { $_.State -eq 'Listen' -and ($_.LocalPort -in @(53, 8080, 8099, 8199) -or $_.OwningProcess -in $magenPids) })) {
+            $pname = ''
+            try { $pname = (Get-Process -Id $c.OwningProcess -ErrorAction SilentlyContinue).ProcessName } catch {}
+            $tcpListeners += [ordered]@{ proto = 'TCP'; local = "$($c.LocalAddress):$($c.LocalPort)"; state = [string]$c.State; pid = $c.OwningProcess; process = $pname }
+        }
+        $estabCount = @($conns | Where-Object { $_.State -eq 'Established' -and ($_.LocalPort -eq 8080 -or $_.OwningProcess -in $magenPids) }).Count
+    } catch {}
+
+    $udpListeners = @()
+    try {
+        foreach ($u in (Get-NetUDPEndpoint -ErrorAction SilentlyContinue | Where-Object { $_.LocalPort -eq 53 -or $_.OwningProcess -in $magenPids })) {
+            $pname = ''
+            try { $pname = (Get-Process -Id $u.OwningProcess -ErrorAction SilentlyContinue).ProcessName } catch {}
+            $udpListeners += [ordered]@{ proto = 'UDP'; local = "$($u.LocalAddress):$($u.LocalPort)"; state = 'Bound'; pid = $u.OwningProcess; process = $pname }
+        }
+    } catch {}
+
+    # 4. Active DNS Client Server Addresses
+    $dnsServers = @()
+    try {
+        Get-DnsClientServerAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.ServerAddresses.Count -gt 0 } | ForEach-Object {
+            $dnsServers += [ordered]@{ iface = $_.InterfaceAlias; servers = @($_.ServerAddresses) }
+        }
+    } catch {}
+
+    # 5. Interception mode from appsettings.json
+    $interceptionMode = 'WfpAndSystemProxy'
+    $appSettingsPath = Join-Path $sess.installDir 'appsettings.json'
+    if (Test-Path -LiteralPath $appSettingsPath) {
+        try {
+            $as = Get-Content -LiteralPath $appSettingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($as.Interception -and $as.Interception.Mode) { $interceptionMode = [string]$as.Interception.Mode }
+        } catch {}
+    }
+
+    return [ordered]@{
+        ok                  = $true
+        interceptionMode    = $interceptionMode
+        winInetProxy        = [ordered]@{ enabled = ($proxyEnable -eq 1); server = $proxyServer; override = $proxyOverride }
+        winHttpProxy        = $winHttp.Trim()
+        listeners           = @($tcpListeners + $udpListeners)
+        activeProxySessions = $estabCount
+        dnsServers          = $dnsServers
+    }
+}
+
+function Handle-NetworkAction([string]$Action, [string]$Value = '') {
+    $sess = Get-LabSession
+    $inetKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
+    switch ($Action) {
+        'flush-dns' {
+            $out = (& ipconfig.exe /flushdns 2>&1) -join ' '
+            return [ordered]@{ ok = $true; message = "DNS cache flushed: $out" }
+        }
+        'reset-proxy' {
+            Set-ItemProperty -Path $inetKey -Name ProxyEnable -Value 0 -ErrorAction SilentlyContinue
+            return [ordered]@{ ok = $true; message = 'WinINET System Proxy disabled (ProxyEnable=0) for VM rescue/testing.' }
+        }
+        'set-proxy-magen' {
+            Set-ItemProperty -Path $inetKey -Name ProxyEnable -Value 1 -ErrorAction SilentlyContinue
+            Set-ItemProperty -Path $inetKey -Name ProxyServer -Value '127.0.0.1:8080' -ErrorAction SilentlyContinue
+            return [ordered]@{ ok = $true; message = 'WinINET System Proxy routed to 127.0.0.1:8080.' }
+        }
+        'clear-verdict-cache' {
+            $cacheDir = 'C:\ProgramData\Magen\verdict-store'
+            $null = Handle-ServiceAction 'stop'
+            if (Test-Path -LiteralPath $cacheDir) {
+                Remove-Item -Path (Join-Path $cacheDir '*') -Recurse -Force -ErrorAction SilentlyContinue
+            }
+            $null = Handle-ServiceAction 'start'
+            return [ordered]@{ ok = $true; message = 'Cleared encrypted verdict cache and restarted Magen services.' }
+        }
+        'set-interception-mode' {
+            $mode = if ($Value -in @('WfpAndSystemProxy', 'Auto', 'WinDivert')) { $Value } else { 'WfpAndSystemProxy' }
+            $appSettingsPath = Join-Path $sess.installDir 'appsettings.json'
+            if (-not (Test-Path -LiteralPath $appSettingsPath)) {
+                return [ordered]@{ ok = $false; message = "appsettings.json not found at $appSettingsPath" }
+            }
+            $json = Get-Content -LiteralPath $appSettingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            $json.Interception.Mode = $mode
+            $json | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $appSettingsPath -Encoding UTF8
+            $null = Handle-ServiceAction 'restart'
+            return [ordered]@{ ok = $true; message = "Interception.Mode set to $mode and services restarted." }
+        }
+        default {
+            return [ordered]@{ ok = $false; message = "Unknown network action: $Action" }
+        }
+    }
+}
+
+function Compute-LatencyStats([double[]]$Samples) {
+    if ($null -eq $Samples -or $Samples.Count -eq 0) {
+        return [ordered]@{ count = 0; minMs = 0; p50Ms = 0; p95Ms = 0; maxMs = 0; avgMs = 0 }
+    }
+    $sorted = @($Samples | Sort-Object)
+    $n = $sorted.Count
+    $p50 = $sorted[[int][Math]::Floor(($n - 1) * 0.50)]
+    $p95 = $sorted[[int][Math]::Floor(($n - 1) * 0.95)]
+    $sum = 0.0; foreach ($v in $sorted) { $sum += $v }
+    return [ordered]@{
+        count = $n
+        minMs = [math]::Round($sorted[0], 2)
+        p50Ms = [math]::Round($p50, 2)
+        p95Ms = [math]::Round($p95, 2)
+        maxMs = [math]::Round($sorted[$n - 1], 2)
+        avgMs = [math]::Round($sum / $n, 2)
+    }
+}
+
+function Invoke-SpeedBenchmark([int]$Iterations = 5) {
+    if ($Iterations -lt 1) { $Iterations = 1 }
+    if ($Iterations -gt 25) { $Iterations = 25 }
+
+    $apiSamples = @()
+    $dnsBlockSamples = @()
+    $dnsAllowSamples = @()
+    $proxySamples = @()
+
+    for ($i = 0; $i -lt $Iterations; $i++) {
+        $rApi = Invoke-MagenApi -Method 'GET' -Path '/api/status'
+        if ($rApi.ok) { $apiSamples += [double]$rApi.elapsedMs }
+
+        $rBlk = Invoke-LiveDnsProbe 'pornhub.com'
+        if ($rBlk.ok) { $dnsBlockSamples += [double]$rBlk.elapsedMs }
+
+        $rAlw = Invoke-LiveDnsProbe 'gov.il'
+        if ($rAlw.ok) { $dnsAllowSamples += [double]$rAlw.elapsedMs }
+    }
+
+    $proxyIters = [Math]::Min($Iterations, 3)
+    for ($i = 0; $i -lt $proxyIters; $i++) {
+        $rPrx = Invoke-LiveProxyProbe 'http://127.0.0.1:8099/api/status'
+        $proxySamples += [double]$rPrx.elapsedMs
+    }
+
+    $dnsScan = Search-DnsDatabase -Query 'gov.il' -Limit 5
+    $procs = @()
+    foreach ($pname in @('Magen.Core', 'Magen.Watchdog', 'Magen.AI.Worker')) {
+        foreach ($p in (Get-Process -Name $pname -ErrorAction SilentlyContinue)) {
+            $procs += [ordered]@{
+                name      = $p.ProcessName
+                pid       = $p.Id
+                ramMb     = [math]::Round($p.WorkingSet64 / 1MB, 1)
+                privateMb = [math]::Round($p.PrivateMemorySize64 / 1MB, 1)
+                cpuSec    = [math]::Round($p.CPU, 2)
+                handles   = $p.HandleCount
+                threads   = $p.Threads.Count
+            }
+        }
+    }
+
+    return [ordered]@{
+        ok              = $true
+        iterations      = $Iterations
+        apiStatus8099   = Compute-LatencyStats $apiSamples
+        dnsBlocked53    = Compute-LatencyStats $dnsBlockSamples
+        dnsAllowed53    = Compute-LatencyStats $dnsAllowSamples
+        proxyLoop8080   = Compute-LatencyStats $proxySamples
+        dns793kScanMs   = $dnsScan.elapsedMs
+        dns793kDomains  = $dnsScan.totalDomains
+        processes       = $procs
+    }
+}
+
+function Invoke-LiveVmTestSuite {
+    $sess = Get-LabSession
+    $checks = New-Object System.Collections.Generic.List[object]
+
+    function Run-Check([string]$Id, [string]$NameHe, [scriptblock]$TestBlock) {
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        try {
+            $res = & $TestBlock
+            $sw.Stop()
+            $checks.Add([ordered]@{
+                id        = $Id
+                name      = $NameHe
+                status    = $res.status
+                detail    = $res.detail
+                elapsedMs = [math]::Round($sw.Elapsed.TotalMilliseconds, 1)
+            })
+        } catch {
+            $sw.Stop()
+            $checks.Add([ordered]@{
+                id        = $Id
+                name      = $NameHe
+                status    = 'FAIL'
+                detail    = $_.Exception.Message
+                elapsedMs = [math]::Round($sw.Elapsed.TotalMilliseconds, 1)
+            })
+        }
+    }
+
+    Run-Check 'T01' 'שירות MagenCore פועל' {
+        $s = Get-Service -Name 'MagenCore' -ErrorAction SilentlyContinue
+        if ($s -and $s.Status -eq 'Running') { @{ status = 'PASS'; detail = "Running (StartType=$($s.StartType))" } }
+        else { @{ status = 'FAIL'; detail = "מצב: $(if ($s) { $s.Status } else { 'לא מותקן' })" } }
+    }
+    Run-Check 'T02' 'שירות MagenWatchdog פועל' {
+        $s = Get-Service -Name 'MagenWatchdog' -ErrorAction SilentlyContinue
+        if ($s -and $s.Status -eq 'Running') { @{ status = 'PASS'; detail = "Running (StartType=$($s.StartType))" } }
+        else { @{ status = 'FAIL'; detail = "מצב: $(if ($s) { $s.Status } else { 'לא מותקן' })" } }
+    }
+    Run-Check 'T03' 'תהליך AI Worker מבודד (AppContainer)' {
+        $p = Get-Process -Name 'Magen.AI.Worker' -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($p) { @{ status = 'PASS'; detail = "PID=$($p.Id), RAM=$([math]::Round($p.WorkingSet64/1MB,1)) MB" } }
+        else { @{ status = 'WARN'; detail = 'לא פעיל כרגע (מתעורר בעת צורך או בהפעלת שירות)' } }
+    }
+    Run-Check 'T04' 'רכיבי Visual C++ x64 זמינים ל-ONNX' {
+        $sys32 = [Environment]::GetFolderPath('System')
+        $miss = @('vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll' | Where-Object { -not (Test-Path (Join-Path $sys32 $_)) })
+        if ($miss.Count -eq 0) { @{ status = 'PASS'; detail = 'כל 3 קובצי VC++ CRT קיימים ב-System32' } }
+        else { @{ status = 'FAIL'; detail = "חסרים: $($miss -join ', ')" } }
+    }
+    Run-Check 'T05' 'תעודת שורש (Magen Local Filtering CA)' {
+        $ca = Get-ChildItem Cert:\LocalMachine\Root -ErrorAction SilentlyContinue | Where-Object { $_.Subject -like '*Magen Local Filtering CA*' } | Select-Object -First 1
+        if ($ca) { @{ status = 'PASS'; detail = "מותקנת (Thumbprint=$($ca.Thumbprint.Substring(0,12))...)" } }
+        else { @{ status = 'WARN'; detail = 'לא נמצאה ב-LocalMachine\Root' } }
+    }
+    Run-Check 'T06' 'היגיינת אבטחה — 0 מפתחות SafeBoot' {
+        $hits = @('MagenCore', 'MagenWatchdog', 'WinDivert' | Where-Object { Test-Path "HKLM:\SYSTEM\CurrentControlSet\Control\SafeBoot\Network\$_" })
+        if ($hits.Count -eq 0) { @{ status = 'PASS'; detail = 'אין מפתחות SafeBoot אסורים (Wave24 תקין)' } }
+        else { @{ status = 'FAIL'; detail = "נמצאו: $($hits -join ', ')" } }
+    }
+    Run-Check 'T07' 'ממשק API (:8099) זמין + כותרת CSP קשיחה' {
+        $r = Invoke-WebRequest -Uri "$($sess.magenApiUrl)/" -UseBasicParsing -TimeoutSec 4
+        $csp = [string]$r.Headers['Content-Security-Policy']
+        if ($r.StatusCode -eq 200 -and $csp -match "default-src 'self'") { @{ status = 'PASS'; detail = 'HTTP 200 + Strict CSP פעיל' } }
+        else { @{ status = 'FAIL'; detail = "HTTP $($r.StatusCode), CSP=$csp" } }
+    }
+    Run-Check 'T08' 'שער אבטחה — דחיית PUT /api/config ללא סיסמה' {
+        try {
+            Invoke-RestMethod -Method Put -Uri "$($sess.magenApiUrl)/api/config" -Body '{"intensity":0,"failsafe":"closed"}' -ContentType 'application/json' -TimeoutSec 4 | Out-Null
+            @{ status = 'FAIL'; detail = 'חמור: PUT ללא אימות הצליח!' }
+        } catch {
+            @{ status = 'PASS'; detail = 'נדחה כנדרש (401/403)' }
+        }
+    }
+    Run-Check 'T09' 'שלמות שרשרת ביקורת חתומה (HMAC-SHA256)' {
+        $st = Invoke-MagenApi -Method 'GET' -Path '/api/status'
+        if ($st.ok -and $st.data.auditChainValid) { @{ status = 'PASS'; detail = "תקינה ($($st.data.auditChainCount) רשומות)" } }
+        else { @{ status = 'FAIL'; detail = "לא זמין או שבור: $($st.error)" } }
+    }
+    Run-Check 'T10' 'בדיקת DNS Sinkhole חי (:53) — חסימת אתר מבוגרים' {
+        $p = Invoke-LiveDnsProbe 'pornhub.com'
+        if ($p.ok -and $p.blocked) { @{ status = 'PASS'; detail = "$($p.verdict) ב-$($p.elapsedMs)ms (RCODE=$($p.rcode))" } }
+        elseif ($p.ok) { @{ status = 'FAIL'; detail = "לא נחסם! תשובה: $($p.answers -join ',')" } }
+        else { @{ status = 'WARN'; detail = "מאזין :53 לא הגיב: $($p.error)" } }
+    }
+    Run-Check 'T11' 'בדיקת DNS חי (:53) — התרת אתר חיוני (gov.il)' {
+        $p = Invoke-LiveDnsProbe 'gov.il'
+        if ($p.ok -and -not $p.blocked) { @{ status = 'PASS'; detail = "מותר ב-$($p.elapsedMs)ms ($($p.answers -join ', '))" } }
+        elseif ($p.ok) { @{ status = 'FAIL'; detail = "נחסם בטעות! $($p.verdict)" } }
+        else { @{ status = 'WARN'; detail = "מאזין :53 לא הגיב: $($p.error)" } }
+    }
+    Run-Check 'T12' 'קובצי ייצור ומודלים חתומים קיימים בדיסק' {
+        $req = @('Magen.Core.exe', 'Magen.Watchdog.exe', 'Magen.AI.Worker.exe', 'appsettings.json',
+                 'models\dictionary_v2.mdic', 'models\text_dictabert_int8.onnx',
+                 'models\magen-vision-v7.0-ultra-int8-fast.onnx', 'artifacts\dns\magen-dns-v3.2-categorized.tsv.gz',
+                 'artifacts\modesty-calibration-0-100.json', 'artifacts\trust-policy.json')
+        $miss = @($req | Where-Object { -not (Test-Path -LiteralPath (Join-Path $sess.installDir $_)) })
+        if ($miss.Count -eq 0) { @{ status = 'PASS'; detail = "$($req.Count)/$($req.Count) נכסים חיוניים מאומתים" } }
+        else { @{ status = 'FAIL'; detail = "חסרים: $($miss -join ', ')" } }
+    }
+
+    $passed = @($checks | Where-Object { $_.status -eq 'PASS' }).Count
+    $failed = @($checks | Where-Object { $_.status -eq 'FAIL' }).Count
+    $warned = @($checks | Where-Object { $_.status -eq 'WARN' }).Count
+
+    return [ordered]@{
+        ok     = ($failed -eq 0)
+        total  = $checks.Count
+        passed = $passed
+        failed = $failed
+        warned = $warned
+        checks = $checks.ToArray()
     }
 }
 
@@ -450,12 +943,13 @@ function Get-SystemHealthSnapshot {
     }
     $procs = @()
     foreach ($pname in @('Magen.Core', 'Magen.Watchdog', 'Magen.AI.Worker')) {
-        $ps = Get-Process -Name $pname -ErrorAction SilentlyContinue
-        foreach ($p in $ps) {
+        foreach ($p in (Get-Process -Name $pname -ErrorAction SilentlyContinue)) {
             $procs += [ordered]@{
                 name     = $p.ProcessName
                 pid      = $p.Id
                 memoryMb = [math]::Round($p.WorkingSet64 / 1MB, 1)
+                cpuSec   = [math]::Round($p.CPU, 2)
+                handles  = $p.HandleCount
                 threads  = $p.Threads.Count
             }
         }
@@ -491,12 +985,7 @@ function Get-DataInspectorSnapshot {
             $rel = $_.FullName.Substring($modelsDir.Length).TrimStart('\')
             $hasSig = (Test-Path -LiteralPath ($_.FullName + '.sig')) -or (Test-Path -LiteralPath ($_.FullName + '.ed25519.sig'))
             $hasSha = Test-Path -LiteralPath ($_.FullName + '.sha256')
-            $models += [ordered]@{
-                file   = $rel
-                sizeMb = [math]::Round($_.Length / 1MB, 2)
-                hasSig = $hasSig
-                hasSha = $hasSha
-            }
+            $models += [ordered]@{ file = $rel; sizeMb = [math]::Round($_.Length / 1MB, 2); hasSig = $hasSig; hasSha = $hasSha }
         }
     }
     $configFiles = [ordered]@{}
@@ -510,22 +999,7 @@ function Get-DataInspectorSnapshot {
             try { $configFiles[$pair[0]] = Get-Content -LiteralPath $pair[1] -Raw -Encoding UTF8 } catch { $configFiles[$pair[0]] = "Error: $($_.Exception.Message)" }
         }
     }
-    $logs = @()
-    $logDir = 'C:\ProgramData\Magen\logs'
-    if (Test-Path -LiteralPath $logDir) {
-        Get-ChildItem -LiteralPath $logDir -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 5 | ForEach-Object {
-            $tail = ''
-            try { $tail = (Get-Content -LiteralPath $_.FullName -Tail 40 -Encoding UTF8) -join "`n" } catch {}
-            $logs += [ordered]@{ name = $_.Name; modified = $_.LastWriteTime.ToString('s'); sizeKb = [math]::Round($_.Length / 1KB, 1); tail = $tail }
-        }
-    }
-    return [ordered]@{
-        installDir  = $dir
-        dnsDataset  = Find-DnsDatasetFile
-        models      = $models
-        configFiles = $configFiles
-        logs        = $logs
-    }
+    return [ordered]@{ installDir = $dir; dnsDataset = Find-DnsDatasetFile; models = $models; configFiles = $configFiles }
 }
 
 function Handle-ServiceAction([string]$Action) {
@@ -539,20 +1013,16 @@ function Handle-ServiceAction([string]$Action) {
             Start-Sleep -Seconds 2
             & sc.exe start MagenWatchdog | Out-Null
             $script:CachedCsrf = ''
-            $msg = 'Started MagenCore & MagenWatchdog.'
+            $msg = 'הופעלו שירותי MagenCore ו-MagenWatchdog.'
         }
         'stop' {
-            if (Test-Path -LiteralPath $coreExe) {
-                "$($sess.labPassword)`n" | & $coreExe --prepare-uninstall | Out-Null
-            }
+            if (Test-Path -LiteralPath $coreExe) { "$($sess.labPassword)`n" | & $coreExe --prepare-uninstall | Out-Null }
             & sc.exe stop MagenWatchdog | Out-Null
             & sc.exe stop MagenCore | Out-Null
-            $msg = 'Authorized & stopped MagenWatchdog and MagenCore.'
+            $msg = 'נעצרו שירותי MagenWatchdog ו-MagenCore (אומת אוטומטית).'
         }
         'restart' {
-            if (Test-Path -LiteralPath $coreExe) {
-                "$($sess.labPassword)`n" | & $coreExe --prepare-uninstall | Out-Null
-            }
+            if (Test-Path -LiteralPath $coreExe) { "$($sess.labPassword)`n" | & $coreExe --prepare-uninstall | Out-Null }
             & sc.exe stop MagenWatchdog | Out-Null
             & sc.exe stop MagenCore | Out-Null
             Start-Sleep -Seconds 2
@@ -561,36 +1031,33 @@ function Handle-ServiceAction([string]$Action) {
             & sc.exe start MagenWatchdog | Out-Null
             $script:CachedCsrf = ''
             $script:CachedUnlockToken = ''
-            $msg = 'Restarted MagenCore & MagenWatchdog.'
+            $msg = 'בוצע אתחול מחדש ל-MagenCore ו-MagenWatchdog.'
         }
         'install-ca' {
-            if (Test-Path -LiteralPath $coreExe) { & $coreExe --install-ca | Out-Null; $msg = "Installed Root CA (exit=$LASTEXITCODE)." }
+            if (Test-Path -LiteralPath $coreExe) { & $coreExe --install-ca | Out-Null; $msg = "תעודת Root CA הותקנה (exit=$LASTEXITCODE)." }
             else { $ok = $false; $msg = 'Magen.Core.exe not found.' }
         }
         'uninstall-ca' {
-            if (Test-Path -LiteralPath $coreExe) { & $coreExe --uninstall-ca | Out-Null; $msg = "Removed Root CA (exit=$LASTEXITCODE)." }
+            if (Test-Path -LiteralPath $coreExe) { & $coreExe --uninstall-ca | Out-Null; $msg = "תעודת Root CA הוסרה (exit=$LASTEXITCODE)." }
             else { $ok = $false; $msg = 'Magen.Core.exe not found.' }
         }
         'grant-acls' {
-            if (Test-Path -LiteralPath $coreExe) { & $coreExe --grant-sandbox-acls | Out-Null; $msg = "Granted AppContainer ACLs (exit=$LASTEXITCODE)." }
+            if (Test-Path -LiteralPath $coreExe) { & $coreExe --grant-sandbox-acls | Out-Null; $msg = "הרשאות AppContainer הוענקו (exit=$LASTEXITCODE)." }
             else { $ok = $false; $msg = 'Magen.Core.exe not found.' }
         }
         'uninstall-all' {
             & (Join-Path $PSScriptRoot 'Quick-Uninstall-Magen-QA.ps1') -InstallDir $sess.installDir -PasswordOverride $sess.labPassword | Out-Null
             $script:CachedCsrf = ''
             $script:CachedUnlockToken = ''
-            $msg = 'Cleanly uninstalled Magen from VM.'
+            $msg = 'מגן הוסר בצורה נקייה מה-VM.'
         }
         'quick-redeploy' {
             & (Join-Path $PSScriptRoot 'Quick-Start-Magen-QA.ps1') -InstallDir $sess.installDir -LabPassword $sess.labPassword -SkipStudioLaunch | Out-Null
             $script:CachedCsrf = ''
             $script:CachedUnlockToken = ''
-            $msg = 'Redeployed & started Magen QA Lab.'
+            $msg = 'בוצעה פריסה והפעלה מחדש של מגן.'
         }
-        default {
-            $ok = $false
-            $msg = "Unknown action: $Action"
-        }
+        default { $ok = $false; $msg = "Unknown action: $Action" }
     }
     return [ordered]@{ ok = $ok; action = $Action; message = $msg }
 }
@@ -618,7 +1085,7 @@ try {
 Write-Host "=================================================================" -ForegroundColor Green
 Write-Host "  Magen 3.7.3 Admin QA Control Studio is LIVE!" -ForegroundColor Green
 Write-Host "  URL : $prefix" -ForegroundColor Cyan
-Write-Host "  Mode: Loopback-Only VM QA Lab (Auto-Unlock Enabled)" -ForegroundColor Yellow
+Write-Host "  Mode: Loopback-Only VM QA Lab (Auto-Unlock + Full Diagnostics)" -ForegroundColor Yellow
 Write-Host "  Press Ctrl+C in this window to stop the Admin QA Studio." -ForegroundColor Gray
 Write-Host "=================================================================" -ForegroundColor Green
 
@@ -651,6 +1118,7 @@ try {
                 $payload = [ordered]@{
                     system       = $sys
                     magenApiUp   = $st.ok
+                    apiLatencyMs = $st.elapsedMs
                     status       = $st.data
                     auth         = $auth.data
                     config       = $cfg.data
@@ -698,6 +1166,57 @@ try {
                 continue
             }
 
+            if ($method -eq 'GET' -and $path -eq '/qa/logs') {
+                $src = if ($req.QueryString['source']) { [string]$req.QueryString['source'] } else { 'all' }
+                $lvl = if ($req.QueryString['level']) { [string]$req.QueryString['level'] } else { 'all' }
+                $q = [string]$req.QueryString['q']
+                $lim = 80; if ($req.QueryString['limit']) { [void][int]::TryParse($req.QueryString['limit'], [ref]$lim) }
+                $out = Get-UnifiedLogs -Source $src -Level $lvl -Limit $lim -Query $q
+                Send-HttpResponse $res 200 ($out | ConvertTo-Json -Depth 8 -Compress)
+                continue
+            }
+
+            if ($method -eq 'GET' -and $path -eq '/qa/network') {
+                $net = Get-NetworkAndTrafficSnapshot
+                Send-HttpResponse $res 200 ($net | ConvertTo-Json -Depth 10 -Compress)
+                continue
+            }
+
+            if ($method -eq 'POST' -and $path -eq '/qa/network/action') {
+                $sr = New-Object System.IO.StreamReader($req.InputStream, [System.Text.Encoding]::UTF8)
+                $body = $sr.ReadToEnd() | ConvertFrom-Json
+                $sr.Close()
+                $out = Handle-NetworkAction -Action ([string]$body.action) -Value ([string]$body.value)
+                Send-HttpResponse $res $(if ($out.ok) { 200 } else { 400 }) ($out | ConvertTo-Json -Depth 6 -Compress)
+                continue
+            }
+
+            if ($method -eq 'POST' -and $path -eq '/qa/explain-filter') {
+                $sr = New-Object System.IO.StreamReader($req.InputStream, [System.Text.Encoding]::UTF8)
+                $body = $sr.ReadToEnd() | ConvertFrom-Json
+                $sr.Close()
+                $out = Get-FilterExplanation -Url ([string]$body.url) -SampleText ([string]$body.sample)
+                Send-HttpResponse $res 200 ($out | ConvertTo-Json -Depth 12 -Compress)
+                continue
+            }
+
+            if ($method -eq 'POST' -and $path -eq '/qa/benchmark/speed') {
+                $sr = New-Object System.IO.StreamReader($req.InputStream, [System.Text.Encoding]::UTF8)
+                $raw = $sr.ReadToEnd()
+                $sr.Close()
+                $iters = 5
+                try { $b = $raw | ConvertFrom-Json; if ($b.iterations) { $iters = [int]$b.iterations } } catch {}
+                $out = Invoke-SpeedBenchmark -Iterations $iters
+                Send-HttpResponse $res 200 ($out | ConvertTo-Json -Depth 10 -Compress)
+                continue
+            }
+
+            if ($method -eq 'POST' -and $path -eq '/qa/tests/run-suite') {
+                $out = Invoke-LiveVmTestSuite
+                Send-HttpResponse $res 200 ($out | ConvertTo-Json -Depth 10 -Compress)
+                continue
+            }
+
             if ($method -eq 'GET' -and $path -eq '/qa/audit') {
                 $limit = 150
                 if ($req.QueryString['limit']) { [void][int]::TryParse($req.QueryString['limit'], [ref]$limit) }
@@ -713,13 +1232,8 @@ try {
                 $rawBody = $sr.ReadToEnd()
                 $sr.Close()
                 $parsed = $rawBody | ConvertFrom-Json
-                $dry = Invoke-MagenApi -Method 'POST' -Path '/api/diagnostics/dry-run' -BodyJson $rawBody
-                $dnsInfo = $null
-                if ($parsed.url) {
-                    $dnsInfo = Search-DnsDatabase -Query ([string]$parsed.url) -Limit 5
-                }
-                $payload = [ordered]@{ ok = $dry.ok; dryRun = $dry.data; dnsLookup = $dnsInfo }
-                Send-HttpResponse $res 200 ($payload | ConvertTo-Json -Depth 10 -Compress)
+                $out = Get-FilterExplanation -Url ([string]$parsed.url) -SampleText ([string]$parsed.sample)
+                Send-HttpResponse $res 200 ($out | ConvertTo-Json -Depth 12 -Compress)
                 continue
             }
 
@@ -727,7 +1241,9 @@ try {
                 $q = [string]$req.QueryString['q']
                 $lim = 50
                 if ($req.QueryString['limit']) { [void][int]::TryParse($req.QueryString['limit'], [ref]$lim) }
-                $result = Search-DnsDatabase -Query $q -Limit $lim
+                $cfg = Invoke-MagenApi -Method 'GET' -Path '/api/config'
+                $intensity = if ($cfg.ok -and $null -ne $cfg.data.intensity) { [int]$cfg.data.intensity } else { 50 }
+                $result = Search-DnsDatabase -Query $q -Limit $lim -Intensity $intensity
                 Send-HttpResponse $res 200 ($result | ConvertTo-Json -Depth 10 -Compress)
                 continue
             }
@@ -739,9 +1255,9 @@ try {
                 $target = [string]$body.target
                 $dnsProbe = Invoke-LiveDnsProbe $target
                 $proxyProbe = Invoke-LiveProxyProbe $target
-                $dnsDb = Search-DnsDatabase -Query $target -Limit 3
-                $payload = [ordered]@{ target = $target; dnsProbe = $dnsProbe; proxyProbe = $proxyProbe; dnsDb = $dnsDb }
-                Send-HttpResponse $res 200 ($payload | ConvertTo-Json -Depth 10 -Compress)
+                $explain = Get-FilterExplanation -Url $target -SampleText ''
+                $payload = [ordered]@{ target = $target; dnsProbe = $dnsProbe; proxyProbe = $proxyProbe; filterExplain = $explain }
+                Send-HttpResponse $res 200 ($payload | ConvertTo-Json -Depth 12 -Compress)
                 continue
             }
 
@@ -756,10 +1272,11 @@ try {
                     exportedUtc   = (Get-Date).ToUniversalTime().ToString('o')
                     product       = 'Magen 3.7.3 VM QA Admin Lab'
                     system        = Get-SystemHealthSnapshot
+                    network       = Get-NetworkAndTrafficSnapshot
                     apiStatus     = (Invoke-MagenApi -Method 'GET' -Path '/api/status').data
                     config        = (Invoke-MagenApi -Method 'GET' -Path '/api/config').data
-                    auditChain    = (Invoke-MagenApi -Method 'GET' -Path '/api/audit/chain?limit=100').data
-                    auditRecent   = (Invoke-MagenApi -Method 'GET' -Path '/api/audit/recent?limit=100').data
+                    testSuite     = Invoke-LiveVmTestSuite
+                    recentLogs    = Get-UnifiedLogs -Source 'all' -Level 'all' -Limit 100
                     dataInspector = Get-DataInspectorSnapshot
                 }
                 $res.Headers.Add('Content-Disposition', "attachment; filename=magen-qa-report-$(Get-Date -Format 'yyyyMMdd-HHmmss').json")

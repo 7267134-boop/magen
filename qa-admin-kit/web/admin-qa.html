@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>מגן 3.7.3 — תוכנת מנהל ומעבדת בדיקות מהירה (VM QA Lab)</title>
+  <title>מגן 3.7.3 — תוכנת מנהל, ניתוח תקשורת, לוגים וטסטים (VM QA Lab)</title>
   <style>
     :root {
       --bg: #0b1220;
@@ -19,10 +19,8 @@
       --danger: #ef4444;
     }
     * { box-sizing: border-box; }
-    body {
-      margin: 0; font-family: "Segoe UI", system-ui, Arial, sans-serif;
-      background: var(--bg); color: var(--text); line-height: 1.5;
-    }
+    body { margin: 0; font-family: "Segoe UI", system-ui, Arial, sans-serif; background: var(--bg); color: var(--text); line-height: 1.5; }
+    body.minimal-mode .deep-only { display: none !important; }
     .lab-banner {
       background: linear-gradient(90deg, #0f766e, #0369a1);
       color: #fff; padding: 8px 18px; font-size: 13px;
@@ -32,38 +30,27 @@
       background: var(--panel); border-bottom: 1px solid var(--border);
       padding: 14px 20px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px;
     }
-    .topbar h1 { margin: 0; font-size: 20px; display: flex; align-items: center; gap: 10px; }
+    .topbar h1 { margin: 0; font-size: 19px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
     .badge { font-size: 11px; padding: 3px 8px; border-radius: 999px; background: rgba(20,184,166,.18); color: #5eead4; border: 1px solid rgba(20,184,166,.4); }
     .badge-warn { background: rgba(245,158,11,.18); color: #fcd34d; border-color: rgba(245,158,11,.45); }
     .badge-ok { background: rgba(34,197,94,.18); color: #86efac; border-color: rgba(34,197,94,.45); }
     .badge-err { background: rgba(239,68,68,.2); color: #fca5a5; border-color: rgba(239,68,68,.45); }
     .status-strip { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-    .tabs {
-      display: flex; gap: 6px; padding: 10px 20px; background: #0e1627;
-      border-bottom: 1px solid var(--border); overflow-x: auto;
-    }
-    .tab {
-      background: transparent; color: var(--muted); border: 1px solid transparent;
-      padding: 8px 14px; border-radius: 8px; cursor: pointer; font-size: 14px; font-weight: 600; white-space: nowrap;
-    }
+    .tabs { display: flex; gap: 6px; padding: 10px 20px; background: #0e1627; border-bottom: 1px solid var(--border); overflow-x: auto; }
+    .tab { background: transparent; color: var(--muted); border: 1px solid transparent; padding: 8px 14px; border-radius: 8px; cursor: pointer; font-size: 13.5px; font-weight: 600; white-space: nowrap; }
     .tab:hover { color: var(--text); background: rgba(255,255,255,.04); }
     .tab.active { background: var(--panel2); color: #5eead4; border-color: var(--accent); }
-    .container { max-width: 1320px; margin: 18px auto; padding: 0 16px 40px; }
+    .container { max-width: 1340px; margin: 18px auto; padding: 0 16px 40px; }
     .panel { display: none; }
     .panel.active { display: block; }
     .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 16px; }
-    .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; }
-    .card {
-      background: var(--panel); border: 1px solid var(--border);
-      border-radius: 12px; padding: 16px; margin-bottom: 16px;
-    }
+    .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+    .grid-4 { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; }
+    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 16px; margin-bottom: 16px; }
     .card h2 { margin: 0 0 10px; font-size: 17px; color: #f1f5f9; }
-    .card h3 { margin: 10px 0 8px; font-size: 15px; color: #cbd5e1; }
+    .card h3 { margin: 10px 0 8px; font-size: 14.5px; color: #cbd5e1; }
     .muted { color: var(--muted); font-size: 13px; margin: 4px 0; }
-    .btn {
-      background: var(--panel2); color: var(--text); border: 1px solid var(--border);
-      padding: 8px 14px; border-radius: 8px; cursor: pointer; font-size: 13px; font-weight: 600;
-    }
+    .btn { background: var(--panel2); color: var(--text); border: 1px solid var(--border); padding: 8px 13px; border-radius: 8px; cursor: pointer; font-size: 13px; font-weight: 600; }
     .btn:hover { border-color: var(--accent2); }
     .btn-primary { background: var(--accent); color: #042f2e; border-color: var(--accent); }
     .btn-primary:hover { background: #2dd4bf; }
@@ -73,122 +60,123 @@
     .btn-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
     input[type="text"], input[type="password"], textarea, select {
       width: 100%; background: #0a1020; color: var(--text);
-      border: 1px solid var(--border); border-radius: 8px; padding: 9px 11px; font-size: 14px;
-      font-family: inherit;
+      border: 1px solid var(--border); border-radius: 8px; padding: 8px 11px; font-size: 13.5px; font-family: inherit;
     }
     input[type="range"] { width: 100%; accent-color: var(--accent); }
-    .tier-btns { display: grid; grid-template-columns: repeat(auto-fit, minmax(125px, 1fr)); gap: 8px; margin: 10px 0; }
-    .tier-btn {
-      background: #0d1629; border: 1px solid var(--border); color: var(--text);
-      border-radius: 9px; padding: 9px 8px; cursor: pointer; text-align: center; font-size: 12px;
-    }
+    .tier-btns { display: grid; grid-template-columns: repeat(auto-fit, minmax(118px, 1fr)); gap: 8px; margin: 10px 0; }
+    .tier-btn { background: #0d1629; border: 1px solid var(--border); color: var(--text); border-radius: 9px; padding: 8px; cursor: pointer; text-align: center; font-size: 12px; }
     .tier-btn:hover { border-color: var(--accent); }
-    .tier-btn.active { background: rgba(20,184,166,.2); border-color: var(--accent); color: #5eead4; }
     .big-num { font-size: 32px; font-weight: 800; color: #5eead4; }
     table { width: 100%; border-collapse: collapse; font-size: 13px; }
     th, td { border-bottom: 1px solid var(--border); padding: 8px 10px; text-align: right; vertical-align: top; }
     th { color: #94a3b8; background: #0d1526; position: sticky; top: 0; }
-    .table-wrap { max-height: 400px; overflow: auto; border: 1px solid var(--border); border-radius: 8px; }
+    .table-wrap { max-height: 390px; overflow: auto; border: 1px solid var(--border); border-radius: 8px; }
     pre.code {
       background: #070c17; border: 1px solid var(--border); border-radius: 8px;
-      padding: 12px; overflow: auto; max-height: 360px; font-size: 12px; direction: ltr; text-align: left;
+      padding: 11px; overflow: auto; max-height: 320px; font-size: 12px; direction: ltr; text-align: left;
       color: #a5f3fc; margin: 8px 0 0;
     }
-    .tag { display: inline-block; font-size: 11px; padding: 2px 7px; border-radius: 6px; margin: 2px; background: #1e293b; border: 1px solid #334155; }
-    .tag-block { background: rgba(239,68,68,.18); border-color: rgba(239,68,68,.5); color: #fca5a5; }
-    .tag-allow { background: rgba(34,197,94,.16); border-color: rgba(34,197,94,.5); color: #86efac; }
-    .tag-inspect { background: rgba(245,158,11,.18); border-color: rgba(245,158,11,.5); color: #fcd34d; }
+    .tag { display: inline-block; font-size: 11.5px; padding: 2px 8px; border-radius: 6px; margin: 2px; background: #1e293b; border: 1px solid #334155; font-weight: 600; }
+    .tag-block, .tag-fail { background: rgba(239,68,68,.18); border-color: rgba(239,68,68,.5); color: #fca5a5; }
+    .tag-allow, .tag-pass { background: rgba(34,197,94,.16); border-color: rgba(34,197,94,.5); color: #86efac; }
+    .tag-inspect, .tag-warn { background: rgba(245,158,11,.18); border-color: rgba(245,158,11,.5); color: #fcd34d; }
+    .kpi { background: #0d1629; border: 1px solid var(--border); border-radius: 10px; padding: 12px; }
+    .kpi .k-label { font-size: 12px; color: var(--muted); }
+    .kpi .k-val { font-size: 19px; font-weight: 700; margin-top: 3px; }
+    .stage-box { background: #0d1629; border: 1px solid var(--border); border-radius: 9px; padding: 10px 12px; margin-bottom: 8px; }
+    .stage-box strong { color: #5eead4; }
     .toast {
       position: fixed; bottom: 18px; left: 18px; background: #0f172a; border: 1px solid var(--accent);
       color: #e2e8f0; padding: 11px 16px; border-radius: 10px; box-shadow: 0 8px 30px rgba(0,0,0,.5);
-      display: none; z-index: 999; max-width: 440px; font-size: 13px;
+      display: none; z-index: 999; max-width: 460px; font-size: 13px;
     }
-    .kpi { background: #0d1629; border: 1px solid var(--border); border-radius: 10px; padding: 12px; }
-    .kpi .k-label { font-size: 12px; color: var(--muted); }
-    .kpi .k-val { font-size: 20px; font-weight: 700; margin-top: 4px; }
+    .mode-pill { background: rgba(0,0,0,.25); border: 1px solid rgba(255,255,255,.35); border-radius: 8px; padding: 3px 10px; cursor: pointer; color: #fff; font-size: 12.5px; font-weight: 600; }
   </style>
 </head>
-<body>
+<body class="minimal-mode">
   <div class="lab-banner">
-    <div><strong>מעבדת מנהל ובדיקות VM — Magen 3.7.3 Admin QA Studio</strong> · תיקייה נפרדת מהפרודקשן · שליטה מהירה עם Auto-Unlock ללא הקלדת סיסמה חוזרת</div>
+    <div><strong>Magen 3.7.3 Admin QA Studio</strong> · מעבדת מנהל נפרדת מהפרודקשן · שליטה מלאה, לוגים, מהירויות, תקשורת וטסטים</div>
     <div class="btn-row">
+      <button id="viewModeBtn" class="mode-pill" onclick="toggleViewMode()">🎯 תצוגה: ממוקדת ומבוקרת (לחץ לניתוח עומק)</button>
       <a href="http://127.0.0.1:8099/" target="_blank" class="btn" style="text-decoration:none;padding:4px 10px">לוח משתמש (:8099)</a>
-      <a href="/qa/export-report" class="btn btn-primary" style="text-decoration:none;padding:4px 10px">הורד דוח QA (JSON)</a>
+      <a href="/qa/export-report" class="btn btn-primary" style="text-decoration:none;padding:4px 10px">ייצוא דוח QA (JSON)</a>
     </div>
   </div>
 
   <header class="topbar">
     <div>
-      <h1>תוכנת המנהל לבדיקות מגן <span class="badge">v3.7.3 QA Lab</span> <span id="autoUnlockBadge" class="badge badge-ok">Auto-Unlock פעיל</span></h1>
-      <div class="muted" id="topMeta">טוען נתונים חיים מהשירות...</div>
+      <h1>תוכנת המנהל לבדיקות וניתוח <span class="badge">v3.7.3 QA Lab</span> <span class="badge badge-ok">Auto-Unlock פעיל</span></h1>
+      <div class="muted" id="topMeta">טוען נתונים חיים מהמערכת...</div>
     </div>
     <div class="status-strip">
       <span id="svcCoreBadge" class="badge">MagenCore: ...</span>
       <span id="svcWdBadge" class="badge">Watchdog: ...</span>
       <span id="apiBadge" class="badge">API :8099: ...</span>
+      <span id="apiLatBadge" class="badge">Latency: -</span>
       <button class="btn" onclick="refreshAll()">רענן הכול</button>
     </div>
   </header>
 
   <nav class="tabs">
-    <button class="tab active" onclick="showTab('control', this)">⚡ שליטה מהירה (ללא סיסמה)</button>
-    <button class="tab" onclick="showTab('lab', this)">🧪 מעבדת ניסיונות ובדיקות חיות</button>
-    <button class="tab" onclick="showTab('dns', this)">🔍 חיפוש במאגר 793K דומיינים</button>
-    <button class="tab" onclick="showTab('audit', this)">📜 יומן חסימות וביקורת חתומה</button>
-    <button class="tab" onclick="showTab('data', this)">📂 בדיקת נתונים, מודלים ולוגים</button>
-    <button class="tab" onclick="showTab('system', this)">🖥️ בריאות VM ושחזור</button>
+    <button class="tab active" onclick="showTab('control', this)">⚡ שליטה מהירה</button>
+    <button class="tab" onclick="showTab('tests', this)">🧪 טסטים ופירוט סינון</button>
+    <button class="tab" onclick="showTab('speed', this)">🚀 מהירויות וביצועים</button>
+    <button class="tab" onclick="showTab('network', this)">🌐 מעבר ותקשורת רשת</button>
+    <button class="tab" onclick="showTab('logs', this)">📜 לוגים וביקורת חתומה</button>
+    <button class="tab" onclick="showTab('dns', this)">🔍 מאגר 793K ונתוני מערכת</button>
   </nav>
 
   <main class="container">
     <!-- TAB 1: QUICK CONTROL -->
     <section id="tab-control" class="panel active">
+      <div class="grid-4" id="quickKpis" style="margin-bottom:14px"></div>
+
       <div class="card">
-        <h2>שליטה מיידית ברמת הסינון (Auto-Unlock אוטומטי — בלי חלונות סיסמה)</h2>
+        <h2>שליטה מיידית ברמת הסינון (ללא חלונות סיסמה — Auto-Unlock)</h2>
         <div style="display:flex;align-items:center;gap:16px;flex-wrap:wrap">
           <span class="big-num" id="intVal">50</span>
           <div style="flex:1;min-width:240px">
             <input id="intSlider" type="range" min="0" max="100" value="50" oninput="onSliderMove(this.value)">
             <div class="muted" id="tierInfo">דרגה 4/7</div>
           </div>
-          <button class="btn btn-primary" onclick="applyPolicyNow()">החל שינוי מיד (ללא סיסמה)</button>
+          <button class="btn btn-primary" onclick="applyPolicyNow()">החל שינוי מיד</button>
         </div>
         <div class="tier-btns">
-          <button class="tier-btn" onclick="quickTier(0)"><strong>0</strong><br>בסיסי מינימלי</button>
-          <button class="tier-btn" onclick="quickTier(10)"><strong>10</strong><br>דרגה 1 · בסיסי</button>
-          <button class="tier-btn" onclick="quickTier(22)"><strong>22</strong><br>דרגה 2 · מסורתי</button>
-          <button class="tier-btn" onclick="quickTier(38)"><strong>38</strong><br>דרגה 3 · מסורתי+</button>
-          <button class="tier-btn" onclick="quickTier(52)"><strong>52</strong><br>דרגה 4 · דתי-לאומי</button>
-          <button class="tier-btn" onclick="quickTier(68)"><strong>68</strong><br>דרגה 5 · תורני</button>
-          <button class="tier-btn" onclick="quickTier(82)"><strong>82</strong><br>דרגה 6 · חרדי</button>
-          <button class="tier-btn" onclick="quickTier(95)"><strong>95</strong><br>דרגה 7 · מהדרין</button>
+          <button class="tier-btn" onclick="quickTier(0)"><strong>0</strong><br>מינימום</button>
+          <button class="tier-btn" onclick="quickTier(10)"><strong>10</strong><br>1 · בסיסי</button>
+          <button class="tier-btn" onclick="quickTier(22)"><strong>22</strong><br>2 · מסורתי</button>
+          <button class="tier-btn" onclick="quickTier(38)"><strong>38</strong><br>3 · מסורתי+</button>
+          <button class="tier-btn" onclick="quickTier(52)"><strong>52</strong><br>4 · דתי-לאומי</button>
+          <button class="tier-btn" onclick="quickTier(68)"><strong>68</strong><br>5 · תורני</button>
+          <button class="tier-btn" onclick="quickTier(82)"><strong>82</strong><br>6 · חרדי</button>
+          <button class="tier-btn" onclick="quickTier(95)"><strong>95</strong><br>7 · מהדרין</button>
           <button class="tier-btn" onclick="quickTier(100)"><strong>100</strong><br>מקסימום</button>
         </div>
       </div>
 
       <div class="grid-2">
         <div class="card">
-          <h3>רשימות אישיות (החלה מהירה בלי סיסמה)</h3>
+          <h3>רשימות אישיות ומטמון (עדכון מיידי)</h3>
           <div class="grid-2" style="gap:10px">
             <div>
               <label class="muted">רשימה לבנה (דומיין בשורה)</label>
-              <textarea id="wlBox" rows="5" placeholder="example.co.il"></textarea>
+              <textarea id="wlBox" rows="4" placeholder="example.co.il"></textarea>
             </div>
             <div>
               <label class="muted">רשימה שחורה (דומיין בשורה)</label>
-              <textarea id="blBox" rows="5" placeholder="test-block.example"></textarea>
+              <textarea id="blBox" rows="4" placeholder="test-block.example"></textarea>
             </div>
           </div>
           <div style="margin-top:10px;display:flex;gap:12px;align-items:center;flex-wrap:wrap">
-            <label class="muted">מטמון דיסק מוצפן (MB): <strong id="diskMbLbl">1024</strong></label>
-            <input id="diskMb" type="range" min="0" max="4096" step="128" value="1024" style="max-width:220px" oninput="document.getElementById('diskMbLbl').textContent=this.value">
+            <label class="muted">מטמון דיסק (MB): <strong id="diskMbLbl">1024</strong></label>
+            <input id="diskMb" type="range" min="0" max="4096" step="128" value="1024" style="max-width:200px" oninput="document.getElementById('diskMbLbl').textContent=this.value">
             <button class="btn btn-primary" onclick="applyPolicyNow()">שמור רשימות ומדיניות</button>
           </div>
         </div>
 
         <div class="card">
-          <h3>שליטה מהירה בשירותים ובמחזור חיי ה-VM</h3>
-          <p class="muted">כל פעולות העצירה, האתחול וההסרה מבצעות אימות <code>--prepare-uninstall</code> אוטומטית דרך STDIN בלי להקליד סיסמה.</p>
-          <div class="btn-row" style="margin-top:10px">
+          <h3>שליטה מהירה בשירותים וב-VM (אימות STDIN אוטומטי)</h3>
+          <div class="btn-row" style="margin-top:6px">
             <button class="btn btn-primary" onclick="svcAction('start')">▶ הפעל שירותים</button>
             <button class="btn btn-warn" onclick="svcAction('restart')">🔄 אתחל שירותים</button>
             <button class="btn" onclick="svcAction('stop')">⏹ עצור זמנית</button>
@@ -196,82 +184,221 @@
             <button class="btn" onclick="svcAction('uninstall-ca')">הסר Root CA</button>
             <button class="btn" onclick="svcAction('grant-acls')">הרשאות Sandbox</button>
           </div>
-          <hr style="border:0;border-top:1px solid var(--border);margin:14px 0">
+          <hr style="border:0;border-top:1px solid var(--border);margin:12px 0">
           <div class="btn-row">
-            <button class="btn btn-blue" onclick="svcAction('quick-redeploy')">⚡ פרוס והפעל מחדש מה-Kit</button>
-            <button class="btn btn-danger" onclick="confirmUninstall()">🗑 הסרה מלאה ונקייה מה-VM בלחיצה</button>
+            <button class="btn btn-blue" onclick="svcAction('quick-redeploy')">⚡ פריסה והפעלה מחדש</button>
+            <button class="btn btn-danger" onclick="confirmUninstall()">🗑 הסרה מלאה מה-VM בלחיצה</button>
           </div>
-          <div style="margin-top:14px;padding-top:10px;border-top:1px solid var(--border)">
-            <label class="muted">אם התקנת דרך המתקין הרגיל עם סיסמה משלך — הזן אותה כאן <strong>פעם אחת בלבד</strong> כדי להפעיל Auto-Unlock:</label>
+          <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border)">
+            <label class="muted">סיסמת מעבדה ל-Auto-Unlock (אם התקנת עם סיסמה מותאמת — הזן פעם אחת):</label>
             <div style="display:flex;gap:8px;margin-top:6px">
-              <input id="labPwdInput" type="password" placeholder="סיסמת מגן לשמירה במעבדת ה-VM (ברירת מחדל: MagenLab!2026)">
-              <button class="btn btn-blue" style="white-space:nowrap" onclick="saveLabPassword()">שמור ופתיחה אוטומטית</button>
+              <input id="labPwdInput" type="password" placeholder="ברירת מחדל במעבדה: MagenLab!2026">
+              <button class="btn btn-blue" style="white-space:nowrap" onclick="saveLabPassword()">שמור ופתיחה</button>
             </div>
           </div>
         </div>
       </div>
     </section>
 
-    <!-- TAB 2: LIVE EXPERIMENT LAB -->
-    <section id="tab-lab" class="panel">
-      <div class="grid-2">
-        <div class="card">
-          <h2>בדיקת תעבורה חיה (Live DNS :53 + Live Proxy :8080)</h2>
-          <p class="muted">שולח שאילתת DNS אמיתית ל-<code>127.0.0.1:53</code> ובקשת HTTP/HTTPS אמיתית דרך הפרוקסי <code>127.0.0.1:8080</code> + בודק מול מאגר 793K.</p>
-          <div style="display:flex;gap:8px">
-            <input id="probeTarget" type="text" value="https://www.gov.il" placeholder="הזן דומיין או URL לבדיקה חיה...">
-            <button class="btn btn-primary" style="white-space:nowrap" onclick="runLiveProbe()">בדוק בזמן אמת</button>
+    <!-- TAB 2: TESTS & FILTERING EXPLAINER -->
+    <section id="tab-tests" class="panel">
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
+          <div>
+            <h2>🧪 מריץ טסטים מבוקר בתוך ה-VM (12 בדיקות מערכת, אבטחה ותקשורת)</h2>
+            <p class="muted">מריץ אימות חי של השירותים, AI Worker, VC++, Root CA, API, חסימת PUT ללא סיסמה, שרשרת HMAC ו-DNS Sinkhole.</p>
           </div>
-          <div class="btn-row" style="margin-top:8px">
-            <button class="btn" onclick="setProbe('https://www.gov.il')">gov.il (חיוני)</button>
-            <button class="btn" onclick="setProbe('https://www.sefaria.org')">sefaria.org (תורה)</button>
-            <button class="btn" onclick="setProbe('https://www.wikipedia.org')">wikipedia.org</button>
-            <button class="btn" onclick="setProbe('https://pornhub.com')">pornhub.com (חסימה)</button>
-            <button class="btn" onclick="setProbe('https://bet365.com')">bet365.com (הימורים)</button>
-          </div>
-          <pre id="probeOut" class="code">בחר כתובת ולחץ "בדוק בזמן אמת"...</pre>
+          <button class="btn btn-primary" onclick="runVmTestSuite()">▶ הרץ את כל 12 הטסטים עכשיו</button>
         </div>
-
-        <div class="card">
-          <h2>מעבדת אבחון מהירה (Dry-Run + תרחישי QA אוטומטיים)</h2>
-          <label class="muted">כתובת URL לבדיקה</label>
-          <input id="dryUrl" type="text" placeholder="https://example.co.il/article">
-          <label class="muted" style="display:block;margin-top:8px">טקסט לדוגמה (אופציונלי)</label>
-          <textarea id="dryText" rows="3" placeholder="הדבק טקסט לבדיקת מנוע הטקסט..."></textarea>
-          <div class="btn-row" style="margin-top:10px">
-            <button class="btn btn-primary" onclick="runDrySingle()">הרץ Dry-Run</button>
-            <button class="btn btn-blue" onclick="runAllPresets()">🚀 הרץ את כל 6 תרחישי הבדיקה האוטומטיים</button>
-          </div>
-          <pre id="dryOut" class="code">תוצאת הבדיקה תופיע כאן...</pre>
+        <div id="suiteSummary" class="muted" style="margin:8px 0">לחץ להרצה...</div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>מזהה</th><th>בדיקה</th><th>סטטוס</th><th>פירוט</th><th>זמן (ms)</th></tr></thead>
+            <tbody id="suiteBody"><tr><td colspan="5" class="muted">טרם הורץ.</td></tr></tbody>
+          </table>
         </div>
       </div>
 
+      <div class="grid-2">
+        <div class="card">
+          <h2>🔬 פירוט החלטת סינון לפי שכבות (`L0` ← `L0.5` ← `L1` ← `L2-L4`)</h2>
+          <p class="muted">מציג בצורה ברורה ונקייה <strong>מדוע</strong> כתובת/טקסט נחסם, מותר או עובר בדיקה עמוקה בעוצמה הנוכחית.</p>
+          <div style="display:flex;gap:8px">
+            <input id="expUrl" type="text" value="https://www.youtube.com/watch?v=123" placeholder="הזן URL או דומיין...">
+            <button class="btn btn-primary" style="white-space:nowrap" onclick="runExplainFilter()">נתח החלטת סינון</button>
+          </div>
+          <textarea id="expText" rows="2" style="margin-top:8px" placeholder="טקסט לדוגמה (אופציונלי)..."></textarea>
+          <div class="btn-row" style="margin-top:8px">
+            <button class="btn" onclick="quickExplain('https://www.gov.il')">gov.il</button>
+            <button class="btn" onclick="quickExplain('https://www.sefaria.org')">sefaria.org</button>
+            <button class="btn" onclick="quickExplain('https://www.youtube.com')">youtube.com</button>
+            <button class="btn" onclick="quickExplain('https://bet365.com')">bet365.com</button>
+            <button class="btn" onclick="quickExplain('https://pornhub.com')">pornhub.com</button>
+          </div>
+          <div id="explainVisual" style="margin-top:12px"></div>
+          <pre id="explainRaw" class="code deep-only"></pre>
+        </div>
+
+        <div class="card">
+          <h2>📡 בדיקת מעבר חיה (`DNS :53` + `Proxy :8080`)</h2>
+          <p class="muted">שולח בקשה אחת מבוקרת דרך שרת ה-DNS המקומי והפרוקסי ומציג תוצאה + זמן תגובה.</p>
+          <div style="display:flex;gap:8px">
+            <input id="probeTarget" type="text" value="https://www.gov.il">
+            <button class="btn btn-blue" style="white-space:nowrap" onclick="runLiveProbe()">בדוק מעבר חי</button>
+          </div>
+          <div class="btn-row" style="margin-top:8px">
+            <button class="btn" onclick="setProbe('https://www.gov.il')">gov.il</button>
+            <button class="btn" onclick="setProbe('https://pornhub.com')">pornhub.com</button>
+            <button class="btn" onclick="setProbe('https://bet365.com')">bet365.com</button>
+            <button class="btn" onclick="setProbe('https://www.wikipedia.org')">wikipedia.org</button>
+          </div>
+          <div id="probeVisual" style="margin-top:12px"></div>
+          <pre id="probeRaw" class="code deep-only"></pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: SPEED & LATENCY -->
+    <section id="tab-speed" class="panel">
       <div class="card">
-        <h3>תוצאות סוויטת הניסיונות המהירה</h3>
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
+          <div>
+            <h2>🚀 מדידת מהירויות וזמני תגובה (מבוקר — בחר כמות חזרות)</h2>
+            <p class="muted">מודד בפועל זמן תגובה (`Min / p50 / p95 / Max ms`) של DNS חסום, DNS מותר, פרוקסי, API, סריקת 793K וצריכת משאבי תהליכים.</p>
+          </div>
+          <div class="btn-row">
+            <select id="benchIters" style="width:140px">
+              <option value="3">3 חזרות (מהיר)</option>
+              <option value="5" selected>5 חזרות (מאוזן)</option>
+              <option value="10">10 חזרות (מדויק)</option>
+            </select>
+            <button class="btn btn-primary" onclick="runSpeedBenchmark()">⚡ הרץ מדידת מהירויות</button>
+          </div>
+        </div>
+        <div class="grid-4" id="speedKpis" style="margin-top:12px"></div>
+        <div class="table-wrap" style="margin-top:12px">
+          <table>
+            <thead><tr><th>רכיב / שכבה</th><th>דגימות</th><th>Min (ms)</th><th>p50 חציון (ms)</th><th>p95 (ms)</th><th>Max (ms)</th><th>ממוצע (ms)</th></tr></thead>
+            <tbody id="speedTableBody"><tr><td colspan="7" class="muted">לחץ "הרץ מדידת מהירויות" כדי למדוד...</td></tr></tbody>
+          </table>
+        </div>
+        <h3 style="margin-top:14px">משאבי תהליכים חיים (RAM / Private / CPU / Handles)</h3>
         <div class="table-wrap">
           <table>
-            <thead>
-              <tr><th>תרחיש</th><th>URL</th><th>הכרעת Dry-Run</th><th>סיווג במאגר 793K DNS</th></tr>
-            </thead>
-            <tbody id="presetResultsBody"><tr><td colspan="4" class="muted">לחץ "הרץ את כל 6 תרחישי הבדיקה האוטומטיים" למעלה...</td></tr></tbody>
+            <thead><tr><th>תהליך</th><th>PID</th><th>RAM (WorkingSet)</th><th>Private MB</th><th>CPU (שניות)</th><th>Handles</th><th>Threads</th></tr></thead>
+            <tbody id="speedProcBody"></tbody>
           </table>
         </div>
       </div>
     </section>
 
-    <!-- TAB 3: 793K DNS SEARCH -->
+    <!-- TAB 4: NETWORK & TRAFFIC CONTROL -->
+    <section id="tab-network" class="panel">
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
+          <div>
+            <h2>🌐 מעבר, ניתוב ותקשורת רשת (שליטה וניתוח מלא)</h2>
+            <p class="muted">מציג את הגדרות ה-Proxy, פורטים מאזינים (`:53`, `:8080`, `:8099`), סשנים פעילים, שרתי DNS וכלי שליטה מיידיים ב-VM.</p>
+          </div>
+          <button class="btn btn-primary" onclick="loadNetwork()">רענן מצב רשת</button>
+        </div>
+        <div class="grid-4" id="netKpis" style="margin-top:10px"></div>
+
+        <h3 style="margin-top:14px">כפתורי שליטה ישירה בתקשורת (מעבדת VM)</h3>
+        <div class="btn-row">
+          <button class="btn btn-blue" onclick="netAction('flush-dns')">🧹 נקה מטמון DNS (Flush DNS)</button>
+          <button class="btn btn-warn" onclick="netAction('clear-verdict-cache')">🗑 נקה מטמון החלטות (Verdict Store)</button>
+          <button class="btn btn-primary" onclick="netAction('set-proxy-magen')">🔌 נתב System Proxy ל-127.0.0.1:8080</button>
+          <button class="btn btn-danger" onclick="netAction('reset-proxy')">🆘 בטל System Proxy (חילוץ חירום ב-VM)</button>
+          <button class="btn" onclick="netAction('set-interception-mode','WfpAndSystemProxy')">מצב WfpAndSystemProxy</button>
+          <button class="btn" onclick="netAction('set-interception-mode','Auto')">מצב Auto (WinDivert fallback)</button>
+        </div>
+
+        <div class="grid-2" style="margin-top:14px">
+          <div>
+            <h3>פורטים מאזינים של מגן (`TCP/UDP Sockets`)</h3>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>פרוטוקול</th><th>כתובת:פורט</th><th>מצב</th><th>PID</th><th>תהליך</th></tr></thead>
+                <tbody id="socketsBody"></tbody>
+              </table>
+            </div>
+          </div>
+          <div>
+            <h3>שרתי DNS מוגדרים במתאמי הרשת (`IPv4`)</h3>
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>מתאם רשת</th><th>שרתי DNS</th></tr></thead>
+                <tbody id="dnsIfacesBody"></tbody>
+              </table>
+            </div>
+            <div class="deep-only">
+              <h3>WinHTTP Proxy</h3>
+              <pre id="winHttpPre" class="code"></pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 5: UNIFIED LOGS & AUDIT -->
+    <section id="tab-logs" class="panel">
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
+          <h2>📜 מרכז לוגים מאוחד (`Event Log` + `קבצים בדיסק` + `ביקורת חתומה`)</h2>
+          <div class="btn-row">
+            <select id="logSource" style="width:150px" onchange="loadLogs()">
+              <option value="all">כל המקורות</option>
+              <option value="eventlog">Windows Event Log</option>
+              <option value="files">קובצי לוג בדיסק</option>
+              <option value="audit">שרשרת ביקורת HMAC</option>
+            </select>
+            <select id="logLevel" style="width:120px" onchange="loadLogs()">
+              <option value="all">כל הרמות</option>
+              <option value="ERROR">שגיאות (ERROR)</option>
+              <option value="WARN">אזהרות (WARN)</option>
+              <option value="INFO">מידע (INFO)</option>
+            </select>
+            <select id="logLimit" style="width:110px" onchange="loadLogs()">
+              <option value="30" selected>30 אחרונים</option>
+              <option value="80">80 אחרונים</option>
+              <option value="200">200 אחרונים</option>
+            </select>
+            <input id="logSearch" type="text" style="width:200px" placeholder="חיפוש בלוגים..." onkeydown="if(event.key==='Enter')loadLogs()">
+            <label class="muted" style="display:flex;align-items:center;gap:4px"><input id="autoLogChk" type="checkbox" onchange="toggleAutoLogs()"> חי (3 שנ׳)</label>
+            <button class="btn btn-primary" onclick="loadLogs()">רענן</button>
+          </div>
+        </div>
+        <div class="muted" id="logsMeta">מוכן לטעינה...</div>
+        <div class="table-wrap" style="max-height:360px;margin-top:8px">
+          <table>
+            <thead><tr><th>זמן (UTC)</th><th>מקור</th><th>רמה</th><th>הודעה</th></tr></thead>
+            <tbody id="logsBody"></tbody>
+          </table>
+        </div>
+
+        <h3 style="margin-top:16px">דומיינים שנחסמו לאחרונה (`/api/audit/recent`)</h3>
+        <div class="table-wrap" style="max-height:220px">
+          <table>
+            <thead><tr><th>דומיין</th><th>הוראה</th><th>סיבה</th><th>זמן (UTC)</th></tr></thead>
+            <tbody id="auditRecentBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 6: 793K DNS & SYSTEM DATA -->
     <section id="tab-dns" class="panel">
       <div class="card">
-        <h2>מנוע חיפוש מהיר במאגר ה-DNS החתום (793,174 דומיינים)</h2>
-        <p class="muted">חפש כל דומיין או מחרוזת חלקית וראה מיד את פענוח קטגוריות ה-16-bit ואת חוקי הסינון לפי רמת ההגנה.</p>
+        <h2>🔍 חיפוש במאגר ה-793,174 דומיינים (כולל הכרעה בעוצמה הנוכחית)</h2>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
-          <input id="dnsQuery" type="text" style="flex:1;min-width:240px" placeholder="לדוגמה: gov.il / chabad / bet / vpn / reddit / porn" onkeydown="if(event.key==='Enter')searchDns()">
+          <input id="dnsQuery" type="text" style="flex:1;min-width:240px" placeholder="הקלד דומיין או מילת חיפוש (למשל gov.il / vpn / bet / porn)" onkeydown="if(event.key==='Enter')searchDns()">
           <select id="dnsLimit" style="width:110px">
-            <option value="30">30 תוצאות</option>
-            <option value="80" selected>80 תוצאות</option>
+            <option value="25" selected>25 תוצאות</option>
+            <option value="80">80 תוצאות</option>
             <option value="200">200 תוצאות</option>
           </select>
-          <button class="btn btn-primary" onclick="searchDns()">🔍 חפש במאגר</button>
+          <button class="btn btn-primary" onclick="searchDns()">חפש במאגר</button>
         </div>
         <div class="btn-row" style="margin-top:8px">
           <button class="btn" onclick="quickDns('gov.il')">gov.il</button>
@@ -282,98 +409,35 @@
           <button class="btn" onclick="quickDns('porn')">porn</button>
         </div>
         <div class="muted" id="dnsStats" style="margin-top:8px">מוכן לחיפוש.</div>
-        <div class="table-wrap" style="margin-top:8px">
+        <div class="table-wrap" style="margin-top:8px;max-height:300px">
           <table>
-            <thead>
-              <tr><th>דומיין</th><th>מסכת Bitmask</th><th>קטגוריות מפוענחות וחוקי חסימה</th></tr>
-            </thead>
+            <thead><tr><th>דומיין</th><th>מסכה</th><th>קטגוריות והכרעה בעוצמה הנוכחית</th></tr></thead>
             <tbody id="dnsBody"></tbody>
           </table>
         </div>
       </div>
-    </section>
 
-    <!-- TAB 4: AUDIT EXPLORER -->
-    <section id="tab-audit" class="panel">
-      <div class="card">
-        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
-          <h2>יומן חסימות ושרשרת ביקורת חתומה (HMAC-SHA256)</h2>
-          <div class="btn-row">
-            <input id="auditFilter" type="text" style="width:240px" placeholder="סנן לפי דומיין / פעולה / סיבה..." oninput="renderAuditTables()">
-            <label class="muted" style="display:flex;align-items:center;gap:4px"><input id="autoRefreshChk" type="checkbox" onchange="toggleAutoRefresh()"> רענון חי (3 שנ׳)</label>
-            <button class="btn btn-primary" onclick="loadAudit()">רענן יומן</button>
-          </div>
-        </div>
-        <p class="muted" id="auditStatus">טוען...</p>
-        <h3>אירועי מערכת ואבטחה (Tamper-Evident Chain)</h3>
-        <div class="table-wrap" style="max-height:260px">
-          <table>
-            <thead><tr><th>#</th><th>זמן (UTC)</th><th>קטגוריה</th><th>פעולה</th><th>פירוט</th><th>חתימה</th></tr></thead>
-            <tbody id="auditChainBody"></tbody>
-          </table>
-        </div>
-        <h3>דומיינים שנחסמו לאחרונה</h3>
-        <div class="table-wrap" style="max-height:260px">
-          <table>
-            <thead><tr><th>דומיין</th><th>הוראה</th><th>סיבה</th><th>זמן (UTC)</th></tr></thead>
-            <tbody id="auditRecentBody"></tbody>
-          </table>
-        </div>
-      </div>
-    </section>
-
-    <!-- TAB 5: DATA & MODELS INSPECTOR -->
-    <section id="tab-data" class="panel">
-      <div class="card">
-        <div style="display:flex;justify-content:space-between;align-items:center">
-          <h2>בדיקת נתוני המערכת, מודלים חתומים וקובצי הגדרות</h2>
-          <button class="btn btn-primary" onclick="loadDataInspector()">רענן נתונים</button>
-        </div>
-        <h3>מודלי AI ומילונים מותקנים (<code>models/</code>)</h3>
-        <div class="table-wrap" style="max-height:260px">
-          <table>
-            <thead><tr><th>קובץ</th><th>גודל (MB)</th><th>חתימת Ed25519</th><th>SHA-256</th></tr></thead>
-            <tbody id="modelsBody"></tbody>
-          </table>
-        </div>
-        <div class="grid-2" style="margin-top:14px">
-          <div>
-            <h3>הצגת קובץ תצורה מהדיסק</h3>
-            <select id="cfgFileSelect" onchange="showSelectedConfigFile()"></select>
-            <pre id="cfgFilePreview" class="code"></pre>
-          </div>
-          <div>
-            <h3>לוגים אחרונים (<code>C:\ProgramData\Magen\logs\</code>)</h3>
-            <select id="logFileSelect" onchange="showSelectedLogFile()"></select>
-            <pre id="logFilePreview" class="code"></pre>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- TAB 6: SYSTEM & RECOVERY -->
-    <section id="tab-system" class="panel">
-      <div class="grid-3" id="kpiGrid"></div>
-      <div class="grid-2" style="margin-top:14px">
+      <div class="grid-2">
         <div class="card">
-          <h3>תהליכים חיים (`Magen.Core`, `Magen.Watchdog`, `Magen.AI.Worker`)</h3>
-          <div class="table-wrap">
+          <h3>מודלים חתומים בדיסק (`models/`)</h3>
+          <div class="table-wrap" style="max-height:240px">
             <table>
-              <thead><tr><th>תהליך</th><th>PID</th><th>זיכרון (MB)</th><th>Threads</th></tr></thead>
-              <tbody id="procBody"></tbody>
+              <thead><tr><th>קובץ</th><th>גודל</th><th>Ed25519</th><th>SHA-256</th></tr></thead>
+              <tbody id="modelsBody"></tbody>
             </table>
           </div>
+          <div style="margin-top:12px">
+            <label class="muted"><strong>מפתח שחזור לא-מקוון (`OFFLINE_RECOVERY_KEY`):</strong></label>
+            <div style="display:flex;gap:8px;margin-top:4px">
+              <input id="offlineKeyBox" type="text" readonly placeholder="לא נשמר מפתח בסשן זה">
+              <button class="btn" onclick="copyOfflineKey()">העתק</button>
+            </div>
+          </div>
         </div>
         <div class="card">
-          <h3>פרטי סשן מעבדת ה-VM ושחזור לא-מקוון</h3>
-          <p class="muted"><strong>אימייל נאמן:</strong> <span id="labEmailLbl">-</span></p>
-          <p class="muted"><strong>מפתח שחזור לא-מקוון (OFFLINE_RECOVERY_KEY):</strong></p>
-          <input id="offlineKeyBox" type="text" readonly placeholder="לא נשמר מפתח בסשן זה">
-          <div class="btn-row" style="margin-top:10px">
-            <button class="btn" onclick="copyOfflineKey()">העתק מפתח שחזור</button>
-            <a href="/qa/export-report" class="btn btn-primary" style="text-decoration:none">ייצוא דוח QA מלא (JSON)</a>
-          </div>
-          <p class="muted" style="margin-top:10px">קובץ פורטל השחזור מקומי: <code id="recoveryPathLbl">-</code></p>
+          <h3>הצגת קובצי תצורה מהדיסק</h3>
+          <select id="cfgFileSelect" onchange="showSelectedConfigFile()"></select>
+          <pre id="cfgFilePreview" class="code"></pre>
         </div>
       </div>
     </section>
@@ -383,9 +447,8 @@
 
   <script>
     let latestOverview = null;
-    let latestAudit = { chain: null, recent: null };
     let latestInspector = null;
-    let autoRefreshTimer = null;
+    let autoLogTimer = null;
 
     function toast(msg, isErr) {
       const t = document.getElementById('toast');
@@ -400,13 +463,21 @@
       return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
     }
 
+    function toggleViewMode() {
+      const isMinimal = document.body.classList.toggle('minimal-mode');
+      document.getElementById('viewModeBtn').textContent = isMinimal
+        ? '🎯 תצוגה: ממוקדת ומבוקרת (לחץ לניתוח עומק)'
+        : '🔬 תצוגה: ניתוח עומק מלא (לחץ לתצוגה ממוקדת)';
+    }
+
     function showTab(id, btn) {
       document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
       document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
       document.getElementById('tab-' + id).classList.add('active');
       if (btn) btn.classList.add('active');
-      if (id === 'audit') loadAudit();
-      if (id === 'data') loadDataInspector();
+      if (id === 'network') loadNetwork();
+      if (id === 'logs') loadLogs();
+      if (id === 'dns') loadDataInspector();
     }
 
     async function api(url, opts) {
@@ -419,15 +490,19 @@
       document.getElementById('intVal').textContent = v;
       const tiers = latestOverview?.calibration?.tiers || [];
       const found = tiers.find(t => Array.isArray(t.range) && Number(v) >= t.range[0] && Number(v) <= t.range[1]);
-      document.getElementById('tierInfo').textContent = found
-        ? `דרגה ${found.tierIndex}/7 — ${found.hebrewName}`
-        : `עוצמה ${v}/100`;
+      document.getElementById('tierInfo').textContent = found ? `דרגה ${found.tierIndex}/7 — ${found.hebrewName}` : `עוצמה ${v}/100`;
     }
 
     async function quickTier(v) {
       document.getElementById('intSlider').value = v;
       onSliderMove(v);
       await applyPolicyNow();
+    }
+
+    function setBadge(id, text, isOk) {
+      const el = document.getElementById(id);
+      el.textContent = text;
+      el.className = 'badge ' + (isOk ? 'badge-ok' : 'badge-err');
     }
 
     async function refreshAll() {
@@ -442,9 +517,21 @@
       setBadge('svcCoreBadge', 'MagenCore: ' + (coreSvc.status || '?'), coreSvc.status === 'Running');
       setBadge('svcWdBadge', 'Watchdog: ' + (wdSvc.status || '?'), wdSvc.status === 'Running');
       setBadge('apiBadge', 'API :8099: ' + (res.data.magenApiUp ? 'LIVE' : 'DOWN'), !!res.data.magenApiUp);
+      document.getElementById('apiLatBadge').textContent = `API: ${res.data.apiLatencyMs ?? '-'}ms`;
 
       document.getElementById('topMeta').textContent =
-        `תיקיית התקנה: ${sys.installDir || '-'} · VC++ x64: ${sys.vcRedistOk ? 'תקין' : 'חסר'} · Root CA: ${sys.rootCaInstalled ? 'מותקן' : 'חסר'} · מצב: ${res.data.status?.interceptionMode || 'WfpAndSystemProxy'}`;
+        `תיקייה: ${sys.installDir || '-'} · VC++ x64: ${sys.vcRedistOk ? 'תקין' : 'חסר'} · Root CA: ${sys.rootCaInstalled ? 'מותקן' : 'חסר'} · SafeBoot: ${sys.zeroSafeBootOk ? '0 (תקין)' : 'נמצא!'}`;
+
+      const totalRam = (sys.processes || []).reduce((a, p) => a + (p.memoryMb || 0), 0).toFixed(1);
+      const qkpis = [
+        ['רמת סינון פעילה', `${res.data.config?.intensity ?? '-'}/100`],
+        ['שירותים ותהליכים', `${(sys.processes || []).length} תהליכים · ${totalRam} MB RAM`],
+        ['זמן תגובה API', `${res.data.apiLatencyMs ?? '-'} ms`],
+        ['שרשרת ביקורת HMAC', res.data.status?.auditChainValid ? `תקינה (${res.data.status.auditChainCount})` : 'לא זמין']
+      ];
+      document.getElementById('quickKpis').innerHTML = qkpis.map(([k,v]) =>
+        `<div class="kpi"><div class="k-label">${esc(k)}</div><div class="k-val">${esc(v)}</div></div>`
+      ).join('');
 
       const cfg = res.data.config;
       if (cfg && typeof cfg.intensity === 'number') {
@@ -457,34 +544,7 @@
         document.getElementById('diskMbLbl').textContent = dm;
       }
 
-      // System KPIs
-      const kpis = [
-        ['MagenCore Service', coreSvc.status || 'לא מותקן'],
-        ['MagenWatchdog Service', wdSvc.status || 'לא מותקן'],
-        ['Visual C++ x64 Runtime', sys.vcRedistOk ? 'תקין (DLLs קיימים)' : 'חסר'],
-        ['Root CA Certificate', sys.rootCaInstalled ? 'מותקן' : 'לא מותקן'],
-        ['Zero SafeBoot Hygiene', sys.zeroSafeBootOk ? 'תקין (0 מפתחות)' : 'נמצאו מפתחות!'],
-        ['Audit HMAC Chain', res.data.status?.auditChainValid ? `תקין (${res.data.status?.auditChainCount} רשומות)` : 'לא זמין']
-      ];
-      document.getElementById('kpiGrid').innerHTML = kpis.map(([k,v]) =>
-        `<div class="kpi"><div class="k-label">${esc(k)}</div><div class="k-val">${esc(v)}</div></div>`
-      ).join('');
-
-      const procs = sys.processes || [];
-      document.getElementById('procBody').innerHTML = procs.length
-        ? procs.map(p => `<tr><td>${esc(p.name)}</td><td>${p.pid}</td><td>${p.memoryMb} MB</td><td>${p.threads}</td></tr>`).join('')
-        : '<tr><td colspan="4" class="muted">אין תהליכי מגן פעילים כרגע.</td></tr>';
-
-      const ls = res.data.labSession || {};
-      document.getElementById('labEmailLbl').textContent = ls.labEmail || '-';
-      document.getElementById('offlineKeyBox').value = ls.offlineRecoveryKey || '';
-      document.getElementById('recoveryPathLbl').textContent = ls.recoveryPortalFile || '-';
-    }
-
-    function setBadge(id, text, isOk) {
-      const el = document.getElementById(id);
-      el.textContent = text;
-      el.className = 'badge ' + (isOk ? 'badge-ok' : 'badge-err');
+      document.getElementById('offlineKeyBox').value = res.data.labSession?.offlineRecoveryKey || '';
     }
 
     async function applyPolicyNow() {
@@ -501,188 +561,203 @@
         whitelist: wl,
         blacklist: bl
       };
-      const res = await api('/qa/config/apply', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-      });
+      const res = await api('/qa/config/apply', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
       if (res.ok && res.data.ok) {
-        toast(`המדיניות עודכנה בהצלחה! עוצמה: ${payload.intensity} (Auto-Unlock ללא סיסמה)`);
+        toast(`עודכן בהצלחה! עוצמה ${payload.intensity} (Auto-Unlock ללא סיסמה)`);
         refreshAll();
       } else {
-        toast('העדכון נכשל: ' + (res.data.error || res.data.data?.error || res.status), true);
+        toast('שגיאה בעדכון: ' + (res.data.error || res.data.data?.error || res.status), true);
       }
     }
 
     async function saveLabPassword() {
       const pwd = document.getElementById('labPwdInput').value;
-      if (!pwd) { toast('הזן סיסמה', true); return; }
-      const res = await api('/qa/session/password', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: pwd })
-      });
-      if (res.ok && res.data.ok) {
-        document.getElementById('labPwdInput').value = '';
-        toast('הסיסמה נשמרה במעבדת ה-VM ו-Auto-Unlock אומת בהצלחה!');
-        refreshAll();
-      } else {
-        toast('הסיסמה לא התאימה לשירות הפעיל: ' + (res.data.error || ''), true);
-      }
+      if (!pwd) return;
+      const res = await api('/qa/session/password', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password: pwd }) });
+      if (res.ok && res.data.ok) { document.getElementById('labPwdInput').value = ''; toast('סיסמת המעבדה נשמרה ו-Auto-Unlock אומת!'); refreshAll(); }
+      else { toast('סיסמה לא התאימה: ' + (res.data.error || ''), true); }
     }
 
     async function svcAction(action) {
-      toast('מבצע פעולה: ' + action + ' ...');
-      const res = await api('/qa/service', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action })
-      });
+      toast('מבצע: ' + action + '...');
+      const res = await api('/qa/service', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action }) });
       toast(res.data.message || (res.ok ? 'בוצע' : 'שגיאה'), !res.ok);
       setTimeout(refreshAll, 1000);
     }
 
     function confirmUninstall() {
-      if (confirm('להסיר את מגן 3.7.3 מהמכונה הווירטואלית הזו (כולל שירותים ו-Root CA) באמצעות אימות אוטומטי?')) {
-        svcAction('uninstall-all');
-      }
+      if (confirm('להסיר את מגן 3.7.3 מהמכונה הווירטואלית הזו (כולל שירותים ו-Root CA)?')) svcAction('uninstall-all');
     }
 
-    function setProbe(u) {
-      document.getElementById('probeTarget').value = u;
-      runLiveProbe();
+    async function runVmTestSuite() {
+      document.getElementById('suiteSummary').textContent = 'מריץ 12 בדיקות חיות...';
+      document.getElementById('suiteBody').innerHTML = '<tr><td colspan="5" class="muted">מריץ...</td></tr>';
+      const res = await api('/qa/tests/run-suite', { method: 'POST' });
+      const d = res.data || {};
+      document.getElementById('suiteSummary').innerHTML =
+        `תוצאות: <span class="tag tag-pass">עברו: ${d.passed ?? 0}</span> <span class="tag tag-warn">אזהרות: ${d.warned ?? 0}</span> <span class="tag tag-fail">נכשלו: ${d.failed ?? 0}</span> (מתוך ${d.total ?? 0})`;
+      document.getElementById('suiteBody').innerHTML = (d.checks || []).map(c => {
+        const cls = c.status === 'PASS' ? 'tag-pass' : (c.status === 'WARN' ? 'tag-warn' : 'tag-fail');
+        return `<tr><td><code>${esc(c.id)}</code></td><td><strong>${esc(c.name)}</strong></td><td><span class="tag ${cls}">${esc(c.status)}</span></td><td>${esc(c.detail)}</td><td>${c.elapsedMs}</td></tr>`;
+      }).join('');
+      toast(`סוויטת הטסטים הסתיימה: ${d.passed}/${d.total} PASS`, (d.failed || 0) > 0);
     }
+
+    function quickExplain(u) { document.getElementById('expUrl').value = u; runExplainFilter(); }
+
+    async function runExplainFilter() {
+      const url = document.getElementById('expUrl').value.trim();
+      const sample = document.getElementById('expText').value;
+      document.getElementById('explainVisual').innerHTML = '<div class="muted">מנתח החלטת סינון לפי L0–L4...</div>';
+      const res = await api('/qa/explain-filter', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url, sample }) });
+      const d = res.data || {};
+      const st = d.stages || {};
+      const cls = String(d.finalAction || '').includes('BLOCK') ? 'tag-block' : (String(d.finalAction || '').includes('ALLOW') ? 'tag-allow' : 'tag-inspect');
+      const l1Cats = (st.l1_dns793k?.categories || []).map(c => `<span class="tag">${esc(c.labelHe)} (${esc(c.effectiveAction)})</span>`).join(' ') || 'לא ברשימת 793K (יועבר ל-L2–L4)';
+      const curve = st.l2_l4_policy?.curveAtIntensity;
+      const tier = st.l2_l4_policy?.tier;
+
+      document.getElementById('explainVisual').innerHTML = `
+        <div class="stage-box"><strong>הכרעה סופית (עוצמה ${esc(d.intensity)}):</strong> <span class="tag ${cls}">${esc(d.finalAction)}</span><div class="muted">${esc(d.finalReason)}</div></div>
+        <div class="stage-box"><strong>L0 יירוט ו-SNI Bypass:</strong> מצב <code>${esc(st.l0_interception?.mode)}</code> · SNI Bypass: ${st.l0_interception?.sniBypass ? '✅ כן (ממשלה/בנקים)' : 'לא'}</div>
+        <div class="stage-box"><strong>L0.5 רשימות אישיות:</strong> לבנה: ${st.l05_personal?.inWhitelist ? '✅ כן' : 'לא'} · שחורה: ${st.l05_personal?.inBlacklist ? '⛔ כן' : 'לא'}</div>
+        <div class="stage-box"><strong>L1 מאגר 793K DNS:</strong> ${l1Cats}</div>
+        <div class="stage-box"><strong>L2–L4 מדיניות וכיול:</strong> ${tier ? `דרגה ${tier.tierIndex}/7 (${esc(tier.hebrewName)})` : '-'} ${curve ? `· סף ONNX: <code>${curve.onnxBlockProbabilityThreshold ?? curve.calibratedModelThreshold0To100}</code>` : ''}</div>
+      `;
+      document.getElementById('explainRaw').textContent = JSON.stringify(d, null, 2);
+    }
+
+    function setProbe(u) { document.getElementById('probeTarget').value = u; runLiveProbe(); }
 
     async function runLiveProbe() {
       const target = document.getElementById('probeTarget').value.trim();
-      document.getElementById('probeOut').textContent = 'מריץ שאילתת DNS (:53) + פרוקסי (:8080) + בדיקת מאגר 793K...';
-      const res = await api('/qa/probe/live', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ target })
-      });
-      document.getElementById('probeOut').textContent = JSON.stringify(res.data, null, 2);
+      document.getElementById('probeVisual').innerHTML = '<div class="muted">בודק DNS (:53) + Proxy (:8080) בזמן אמת...</div>';
+      const res = await api('/qa/probe/live', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ target }) });
+      const d = res.data || {};
+      const dp = d.dnsProbe || {};
+      const pp = d.proxyProbe || {};
+      document.getElementById('probeVisual').innerHTML = `
+        <div class="stage-box"><strong>DNS Sinkhole (127.0.0.1:53):</strong> <span class="tag ${dp.blocked ? 'tag-block' : 'tag-allow'}">${esc(dp.verdict || dp.error || '-')}</span> · זמן: <strong>${dp.elapsedMs ?? '-'}ms</strong> · RCODE: <code>${esc(dp.rcode || '-')}</code> · IP: <code>${esc((dp.answers || []).join(', ') || '-')}</code></div>
+        <div class="stage-box"><strong>MITM Proxy (127.0.0.1:8080):</strong> <span class="tag ${pp.blocked ? 'tag-block' : 'tag-allow'}">${esc(pp.verdict || pp.error || '-')}</span> · זמן: <strong>${pp.elapsedMs ?? '-'}ms</strong> · HTTP: <code>${esc(pp.statusCode ?? '-')}</code></div>
+        <div class="stage-box"><strong>הסבר סינון:</strong> ${esc(d.filterExplain?.finalAction || '-')} — ${esc(d.filterExplain?.finalReason || '')}</div>
+      `;
+      document.getElementById('probeRaw').textContent = JSON.stringify(d, null, 2);
     }
 
-    async function runDrySingle() {
-      const url = document.getElementById('dryUrl').value.trim();
-      const sample = document.getElementById('dryText').value;
-      document.getElementById('dryOut').textContent = 'מריץ Dry-Run...';
-      const res = await api('/qa/dry-run', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url, sample })
-      });
-      document.getElementById('dryOut').textContent = JSON.stringify(res.data, null, 2);
-    }
-
-    async function runAllPresets() {
-      const scenarios = [
-        { name: 'אתר ממשלתי חיוני', url: 'https://www.gov.il/he', sample: 'שירותי ממשלה ובריאות לציבור' },
-        { name: 'אתר תורני / חינוכי', url: 'https://www.sefaria.org/Berakhot.2a', sample: 'מאימתי קורין את שמע בערבין' },
-        { name: 'טקסט רפואי לגיטימי', url: 'https://www.clalit.co.il/article', sample: 'מאמר רפואי קליני בבית חולים הדסה' },
-        { name: 'דומיין תוכן מבוגרים', url: 'https://pornhub.com/video', sample: 'explicit adult xxx' },
-        { name: 'דומיין הימורים', url: 'https://bet365.com', sample: 'online casino sports betting' },
-        { name: 'אתר דו-שימושי (בדיקה עמוקה)', url: 'https://www.youtube.com/watch?v=123', sample: 'סרטון לימודי במתמטיקה' }
+    async function runSpeedBenchmark() {
+      const iters = Number(document.getElementById('benchIters').value || 5);
+      document.getElementById('speedTableBody').innerHTML = `<tr><td colspan="7" class="muted">מריץ ${iters} חזרות מבוקרות...</td></tr>`;
+      const res = await api('/qa/benchmark/speed', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ iterations: iters }) });
+      const d = res.data || {};
+      const rows = [
+        ['API בקרה (127.0.0.1:8099)', d.apiStatus8099],
+        ['L1 DNS חסום (pornhub.com :53)', d.dnsBlocked53],
+        ['L1 DNS מותר (gov.il :53)', d.dnsAllowed53],
+        ['L2 MITM Proxy (127.0.0.1:8080)', d.proxyLoop8080]
       ];
-      const tbody = document.getElementById('presetResultsBody');
-      tbody.innerHTML = '<tr><td colspan="4" class="muted">מריץ 6 תרחישים...</td></tr>';
-      const rows = [];
-      for (const sc of scenarios) {
-        const r = await api('/qa/dry-run', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ url: sc.url, sample: sc.sample })
-        });
-        const v = r.data?.dryRun?.verdict || 'API לא זמין';
-        const firstDns = r.data?.dnsLookup?.results?.[0];
-        const dnsTxt = firstDns
-          ? `${firstDns.domain} (${firstDns.maskHex}): ${(firstDns.categories || []).map(c => c.labelHe).join(', ')}`
-          : 'לא ברשימת 793K (יעבור בדיקת L2-L4)';
-        rows.push(`<tr><td><strong>${esc(sc.name)}</strong></td><td dir="ltr">${esc(sc.url)}</td><td><span class="tag">${esc(v)}</span></td><td>${esc(dnsTxt)}</td></tr>`);
-      }
-      tbody.innerHTML = rows.join('');
-      toast('הרצת 6 תרחישי הבדיקה הסתיימה!');
+      document.getElementById('speedKpis').innerHTML = [
+        ['DNS חסום (p50)', `${d.dnsBlocked53?.p50Ms ?? '-'} ms`],
+        ['DNS מותר (p50)', `${d.dnsAllowed53?.p50Ms ?? '-'} ms`],
+        ['API בקרה (p50)', `${d.apiStatus8099?.p50Ms ?? '-'} ms`],
+        ['סריקת 793K דומיינים', `${d.dns793kScanMs ?? '-'} ms`]
+      ].map(([k,v]) => `<div class="kpi"><div class="k-label">${esc(k)}</div><div class="k-val">${esc(v)}</div></div>`).join('');
+
+      document.getElementById('speedTableBody').innerHTML = rows.map(([lbl, s]) =>
+        `<tr><td><strong>${esc(lbl)}</strong></td><td>${s?.count ?? 0}</td><td>${s?.minMs ?? '-'}</td><td><strong>${s?.p50Ms ?? '-'}</strong></td><td>${s?.p95Ms ?? '-'}</td><td>${s?.maxMs ?? '-'}</td><td>${s?.avgMs ?? '-'}</td></tr>`
+      ).join('');
+
+      document.getElementById('speedProcBody').innerHTML = (d.processes || []).map(p =>
+        `<tr><td><strong>${esc(p.name)}</strong></td><td>${p.pid}</td><td>${p.ramMb} MB</td><td>${p.privateMb} MB</td><td>${p.cpuSec}s</td><td>${p.handles}</td><td>${p.threads}</td></tr>`
+      ).join('') || '<tr><td colspan="7" class="muted">אין תהליכים פעילים.</td></tr>';
+      toast('מדידת המהירויות הסתיימה!');
     }
 
-    function quickDns(q) {
-      document.getElementById('dnsQuery').value = q;
-      searchDns();
+    async function loadNetwork() {
+      const res = await api('/qa/network');
+      const d = res.data || {};
+      const p = d.winInetProxy || {};
+      document.getElementById('netKpis').innerHTML = [
+        ['מצב יירוט (Interception)', d.interceptionMode || '-'],
+        ['System Proxy (WinINET)', p.enabled ? `פעיל (${p.server || '-'})` : 'כבוי'],
+        ['פורטים מאזינים של מגן', `${(d.listeners || []).length} Sockets`],
+        ['חיבורי פרוקסי פעילים', `${d.activeProxySessions ?? 0} Established`]
+      ].map(([k,v]) => `<div class="kpi"><div class="k-label">${esc(k)}</div><div class="k-val">${esc(v)}</div></div>`).join('');
+
+      document.getElementById('socketsBody').innerHTML = (d.listeners || []).map(s =>
+        `<tr><td><code>${esc(s.proto)}</code></td><td dir="ltr"><code>${esc(s.local)}</code></td><td>${esc(s.state)}</td><td>${s.pid}</td><td>${esc(s.process)}</td></tr>`
+      ).join('') || '<tr><td colspan="5" class="muted">לא זוהו פורטים מאזינים.</td></tr>';
+
+      document.getElementById('dnsIfacesBody').innerHTML = (d.dnsServers || []).map(i =>
+        `<tr><td>${esc(i.iface)}</td><td dir="ltr"><code>${esc((i.servers || []).join(', '))}</code></td></tr>`
+      ).join('') || '<tr><td colspan="2" class="muted">אין נתוני מתאמים.</td></tr>';
+
+      document.getElementById('winHttpPre').textContent = d.winHttpProxy || '';
     }
+
+    async function netAction(action, value) {
+      toast('מבצע פעולת רשת: ' + action + '...');
+      const res = await api('/qa/network/action', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action, value: value || '' }) });
+      toast(res.data.message || (res.ok ? 'בוצע' : 'שגיאה'), !res.ok);
+      setTimeout(() => { loadNetwork(); refreshAll(); }, 800);
+    }
+
+    async function loadLogs() {
+      const src = document.getElementById('logSource').value;
+      const lvl = document.getElementById('logLevel').value;
+      const lim = document.getElementById('logLimit').value;
+      const q = document.getElementById('logSearch').value.trim();
+      const [lRes, aRes] = await Promise.all([
+        api(`/qa/logs?source=${encodeURIComponent(src)}&level=${encodeURIComponent(lvl)}&limit=${encodeURIComponent(lim)}&q=${encodeURIComponent(q)}`),
+        api('/qa/audit?limit=80')
+      ]);
+      const entries = lRes.data?.entries || [];
+      document.getElementById('logsMeta').textContent = `מוצגות ${entries.length} רשומות לוג אחרונות (מקור: ${src}, רמה: ${lvl}).`;
+      document.getElementById('logsBody').innerHTML = entries.map(e => {
+        const cls = e.level === 'ERROR' ? 'tag-fail' : (e.level === 'WARN' ? 'tag-warn' : 'tag-allow');
+        return `<tr><td dir="ltr" style="white-space:nowrap">${esc(e.timeUtc)}</td><td><code>${esc(e.source)}</code></td><td><span class="tag ${cls}">${esc(e.level)}</span></td><td style="word-break:break-word">${esc(e.message)}</td></tr>`;
+      }).join('') || '<tr><td colspan="4" class="muted">אין רשומות לוג תואמות.</td></tr>';
+
+      const rec = Array.isArray(aRes.data?.recent) ? aRes.data.recent : (aRes.data?.recent?.entries || aRes.data?.recent?.items || []);
+      document.getElementById('auditRecentBody').innerHTML = rec.map(r =>
+        `<tr><td dir="ltr">${esc(r.domain || r.host || '')}</td><td>${esc(r.directive || r.action || '')}</td><td>${esc(r.reason || '')}</td><td dir="ltr">${esc(r.timestampUtc || '')}</td></tr>`
+      ).join('') || '<tr><td colspan="4" class="muted">אין חסימות אחרונות עדיין.</td></tr>';
+    }
+
+    function toggleAutoLogs() {
+      clearInterval(autoLogTimer);
+      if (document.getElementById('autoLogChk').checked) autoLogTimer = setInterval(loadLogs, 3000);
+    }
+
+    function quickDns(q) { document.getElementById('dnsQuery').value = q; searchDns(); }
 
     async function searchDns() {
       const q = document.getElementById('dnsQuery').value.trim();
       const lim = document.getElementById('dnsLimit').value;
-      document.getElementById('dnsStats').textContent = 'סורק את מאגר ה-793K דומיינים...';
+      document.getElementById('dnsStats').textContent = 'סורק את מאגר 793K...';
       const res = await api(`/qa/dns-search?q=${encodeURIComponent(q)}&limit=${encodeURIComponent(lim)}`);
-      if (!res.ok || !res.data.ok) {
-        document.getElementById('dnsStats').textContent = 'שגיאה: ' + (res.data.error || res.status);
-        return;
-      }
-      const d = res.data;
-      document.getElementById('dnsStats').textContent =
-        `נסרקו ${d.totalDomains.toLocaleString()} דומיינים תוך ${d.elapsedMs}ms · מוצגות ${d.matchCount} תוצאות (${d.datasetPath})`;
-      const tbody = document.getElementById('dnsBody');
-      if (!d.results || !d.results.length) {
-        tbody.innerHTML = '<tr><td colspan="3" class="muted">לא נמצאו התאמות במאגר.</td></tr>';
-        return;
-      }
-      tbody.innerHTML = d.results.map(item => {
+      const d = res.data || {};
+      if (!d.ok) { document.getElementById('dnsStats').textContent = 'שגיאה: ' + (d.error || ''); return; }
+      document.getElementById('dnsStats').textContent = `נסרקו ${d.totalDomains.toLocaleString()} דומיינים ב-${d.elapsedMs}ms · נמצאו ${d.matchCount} התאמות`;
+      document.getElementById('dnsBody').innerHTML = (d.results || []).map(item => {
         const cats = (item.categories || []).map(c => {
-          const cls = c.rule.includes('ALLOW') ? 'tag-allow' : (c.rule.includes('INSPECT') ? 'tag-inspect' : 'tag-block');
-          return `<span class="tag ${cls}">${esc(c.labelHe)} (${esc(c.rule)})</span>`;
+          const cls = c.effectiveAction === 'ALLOW' ? 'tag-allow' : (c.effectiveAction === 'INSPECT' ? 'tag-inspect' : 'tag-block');
+          return `<span class="tag ${cls}">${esc(c.labelHe)} -> ${esc(c.effectiveAction)}</span>`;
         }).join(' ');
-        return `<tr><td dir="ltr"><strong>${esc(item.domain)}</strong>${item.exact ? ' <span class="badge badge-ok">התאמה מדויקת</span>' : ''}</td><td dir="ltr"><code>${esc(item.maskHex)}</code></td><td>${cats}</td></tr>`;
-      }).join('');
-    }
-
-    async function loadAudit() {
-      const res = await api('/qa/audit?limit=150');
-      if (!res.ok) return;
-      latestAudit = res.data || {};
-      const ch = latestAudit.chain;
-      document.getElementById('auditStatus').textContent = ch
-        ? `שלמות שרשרת HMAC: ${ch.valid ? 'תקין ✅' : 'שגיאה ❌'} · סה״כ רשומות: ${ch.totalCount}`
-        : 'שרשרת הביקורת אינה זמינה (ודא ש-MagenCore פועל).';
-      renderAuditTables();
-    }
-
-    function renderAuditTables() {
-      const q = (document.getElementById('auditFilter').value || '').trim().toLowerCase();
-      const entries = (latestAudit.chain?.entries || []).filter(e => !q || JSON.stringify(e).toLowerCase().includes(q));
-      document.getElementById('auditChainBody').innerHTML = entries.length
-        ? entries.slice().reverse().map(e => `<tr><td>${esc(e.seq)}</td><td dir="ltr">${esc(e.timestampUtc)}</td><td>${esc(e.category)}</td><td>${esc(e.action)}</td><td>${esc(e.detail)}</td><td dir="ltr"><code>${esc(String(e.hmacHex || '').slice(0,12))}…</code></td></tr>`).join('')
-        : '<tr><td colspan="6" class="muted">אין רשומות תואמות.</td></tr>';
-
-      const rec = Array.isArray(latestAudit.recent) ? latestAudit.recent : (latestAudit.recent?.entries || latestAudit.recent?.items || []);
-      const fRec = rec.filter(e => !q || JSON.stringify(e).toLowerCase().includes(q));
-      document.getElementById('auditRecentBody').innerHTML = fRec.length
-        ? fRec.map(e => `<tr><td dir="ltr">${esc(e.domain || e.host || '')}</td><td>${esc(e.directive || e.action || '')}</td><td>${esc(e.reason || '')}</td><td dir="ltr">${esc(e.timestampUtc || '')}</td></tr>`).join('')
-        : '<tr><td colspan="4" class="muted">אין חסימות אחרונות עדיין.</td></tr>';
-    }
-
-    function toggleAutoRefresh() {
-      clearInterval(autoRefreshTimer);
-      if (document.getElementById('autoRefreshChk').checked) {
-        autoRefreshTimer = setInterval(loadAudit, 3000);
-      }
+        return `<tr><td dir="ltr"><strong>${esc(item.domain)}</strong>${item.exact ? ' <span class="badge badge-ok">מדויק</span>' : ''}</td><td dir="ltr"><code>${esc(item.maskHex)}</code></td><td>${cats}</td></tr>`;
+      }).join('') || '<tr><td colspan="3" class="muted">לא נמצאו תוצאות.</td></tr>';
     }
 
     async function loadDataInspector() {
       const res = await api('/qa/data-inspector');
       if (!res.ok) return;
       latestInspector = res.data;
-      const models = res.data.models || [];
-      document.getElementById('modelsBody').innerHTML = models.length
-        ? models.map(m => `<tr><td dir="ltr">${esc(m.file)}</td><td>${m.sizeMb} MB</td><td>${m.hasSig ? '✅ חתום' : '—'}</td><td>${m.hasSha ? '✅ קיים' : '—'}</td></tr>`).join('')
-        : '<tr><td colspan="4" class="muted">לא נמצאו מודלים בתיקיית ההתקנה.</td></tr>';
-
-      const cfgSel = document.getElementById('cfgFileSelect');
+      document.getElementById('modelsBody').innerHTML = (res.data.models || []).map(m =>
+        `<tr><td dir="ltr">${esc(m.file)}</td><td>${m.sizeMb} MB</td><td>${m.hasSig ? '✅' : '—'}</td><td>${m.hasSha ? '✅' : '—'}</td></tr>`
+      ).join('') || '<tr><td colspan="4" class="muted">לא נמצאו מודלים.</td></tr>';
+      const sel = document.getElementById('cfgFileSelect');
       const keys = Object.keys(res.data.configFiles || {});
-      cfgSel.innerHTML = keys.map(k => `<option value="${esc(k)}">${esc(k)}</option>`).join('');
+      sel.innerHTML = keys.map(k => `<option value="${esc(k)}">${esc(k)}</option>`).join('');
       showSelectedConfigFile();
-
-      const logSel = document.getElementById('logFileSelect');
-      const logs = res.data.logs || [];
-      logSel.innerHTML = logs.length
-        ? logs.map((l,i) => `<option value="${i}">${esc(l.name)} (${l.sizeKb} KB · ${l.modified})</option>`).join('')
-        : '<option value="-1">אין קובצי לוג בתיקייה</option>';
-      showSelectedLogFile();
     }
 
     function showSelectedConfigFile() {
@@ -690,17 +765,11 @@
       document.getElementById('cfgFilePreview').textContent = latestInspector?.configFiles?.[k] || '(ריק)';
     }
 
-    function showSelectedLogFile() {
-      const idx = Number(document.getElementById('logFileSelect').value);
-      const l = latestInspector?.logs?.[idx];
-      document.getElementById('logFilePreview').textContent = l ? l.tail : '(אין לוגים)';
-    }
-
     function copyOfflineKey() {
       const v = document.getElementById('offlineKeyBox').value;
-      if (!v) { toast('אין מפתח שחזור שמור בסשן', true); return; }
+      if (!v) return;
       navigator.clipboard?.writeText(v);
-      toast('מפתח השחזור הועתק ללוח!');
+      toast('מפתח השחזור הועתק!');
     }
 
     refreshAll();

@@ -181,6 +181,11 @@ public sealed class Wave44_OfflineInstallerAndFallbackTests
         Assert.DoesNotContain("Add-MpPreference", serverPs1, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("/api/auth/unlock", serverPs1, StringComparison.Ordinal);
         Assert.Contains("/qa/dns-search", serverPs1, StringComparison.Ordinal);
+        Assert.Contains("/qa/logs", serverPs1, StringComparison.Ordinal);
+        Assert.Contains("/qa/network", serverPs1, StringComparison.Ordinal);
+        Assert.Contains("/qa/explain-filter", serverPs1, StringComparison.Ordinal);
+        Assert.Contains("/qa/benchmark/speed", serverPs1, StringComparison.Ordinal);
+        Assert.Contains("/qa/tests/run-suite", serverPs1, StringComparison.Ordinal);
     }
 
     private static string FindRepoRoot()
