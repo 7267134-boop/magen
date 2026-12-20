@@ -393,11 +393,8 @@ jobs:
             }
 
             # 6. LIVE REAL WINDOWS SERVICE (LocalSystem) + MULTI-USER PROXY + WFP + DNS :53353 + MITM :8080 E2E PROOF!
-            $ErrorActionPreference = 'Stop'
-            # Re-seed credentials and install Root CA cleanly for live service run
+            # Credentials & MGC2 config were already seeded in Step 3; re-install Root CA cleanly for live service run.
             $ErrorActionPreference = 'Continue'
-            $null = ("MagenCiLive!2026`nci-live@magen.local`n60`n" | & $coreExe --seed-install-credentials)
-            if ($LASTEXITCODE -ne 0) { Fail-Smoke 'LiveReseed' "Live re-seed failed ($LASTEXITCODE)" }
             & $coreExe --install-ca
             if ($LASTEXITCODE -ne 0) { Fail-Smoke 'LiveInstallCa' "Live --install-ca failed ($LASTEXITCODE)" }
 

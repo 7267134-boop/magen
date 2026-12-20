@@ -473,6 +473,11 @@ begin
       end;
       Result := True;
     end
+    else if Pos('already configured', LowerCase(StdOutAll)) > 0 then
+    begin
+      // Upgrade/re-install over existing installation: keep existing password untouched.
+      Result := True;
+    end
     else
     begin
       ErrorDetailOut := 'ExitCode=' + IntToStr(ExitCode) + #13#10 + Trim(StdOutAll);

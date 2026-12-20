@@ -451,10 +451,14 @@ internal sealed class AdminQaEngine : IDisposable
             Emit("זורע סיסמת מעבדה והגדרות MGC2 מוצפנות דרך STDIN (בלי אשף סיסמאות)...");
             var stdinPayload = $"{pwd}\nqa-trustee@magen.local\n{Math.Clamp(initialIntensity, 0, 100)}\n";
             var seedRes = await RunProcessAsync(coreExe, "--seed-install-credentials", stdinPayload, 30_000, ct).ConfigureAwait(false);
-            if (seedRes.ExitCode != 0)
+            if (seedRes.ExitCode != 0 && !seedRes.Output.Contains("already configured", StringComparison.OrdinalIgnoreCase))
             {
                 Emit($"שגיאה בזריעת סיסמה (Exit={seedRes.ExitCode}): {seedRes.Output}");
                 return (false, log.ToString());
+            }
+            if (seedRes.Output.Contains("already configured", StringComparison.OrdinalIgnoreCase))
+            {
+                Emit("סיסמה כבר מוגדרת במערכת — שומר על ההגדרות המוצפנות הקיימות וממשיך ✅");
             }
             foreach (var line in seedRes.Output.Split('\n'))
             {
