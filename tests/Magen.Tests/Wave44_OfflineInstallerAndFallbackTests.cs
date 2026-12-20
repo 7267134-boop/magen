@@ -1,9 +1,13 @@
 extern alias aiworker;
 
 using System;
+using System.Buffers.Binary;
 using System.IO;
 using System.Linq;
+using System.Net;
 using Magen.FastPath;
+using Magen.Inspect.MitmProxy;
+using Magen.Interception;
 using Magen.Shared;
 using Xunit;
 using InspectDi = Magen.Inspect.DependencyInjection;
@@ -145,6 +149,98 @@ public sealed class Wave44_OfflineInstallerAndFallbackTests
         // Service hosts explicitly pin ContentRoot to AppContext.BaseDirectory
         Assert.Contains(".UseContentRoot(AppContext.BaseDirectory)", coreProgram, StringComparison.Ordinal);
         Assert.Contains(".UseContentRoot(AppContext.BaseDirectory)", watchdogProgram, StringComparison.Ordinal);
+        Assert.Contains("MagenFileLoggerProvider", coreProgram, StringComparison.Ordinal);
+
+        // Native Desktop Control Center (Magen.App.exe) installed instead of browser URL shortcut,
+        // and CreateProcessW passes CoreExePath explicitly (never empty string '').
+        Assert.Contains("Magen.App.exe", iss, StringComparison.Ordinal);
+        Assert.DoesNotContain("Filename: \"http://127.0.0.1:8099/\"", iss, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("CreateProcessW(\r\n       CoreExePath,".Replace("\r\n", Environment.NewLine), iss.Replace("\r\n", Environment.NewLine).Replace("\n", Environment.NewLine), StringComparison.Ordinal);
+        Assert.True(File.Exists(Path.Combine(repoRoot, "src", "Magen.App", "Magen.App.csproj")));
+        Assert.True(File.Exists(Path.Combine(repoRoot, "src", "Magen.App", "app.manifest")));
+    }
+
+    [Fact]
+    public void SystemProxyConfigurer_IsInteractiveUserSid_MatchesOnlyRealUserHives()
+    {
+        Assert.True(SystemProxyConfigurer.IsInteractiveUserSid("S-1-5-21-3623811015-3361044348-30300820-1001"));
+        Assert.True(SystemProxyConfigurer.IsInteractiveUserSid("s-1-5-21-100-200-300-500"));
+        Assert.False(SystemProxyConfigurer.IsInteractiveUserSid("S-1-5-21-3623811015-3361044348-30300820-1001_Classes"));
+        Assert.False(SystemProxyConfigurer.IsInteractiveUserSid(".DEFAULT"));
+        Assert.False(SystemProxyConfigurer.IsInteractiveUserSid("S-1-5-18"));
+        Assert.False(SystemProxyConfigurer.IsInteractiveUserSid("S-1-5-19"));
+        Assert.False(SystemProxyConfigurer.IsInteractiveUserSid("S-1-5-20"));
+        Assert.False(SystemProxyConfigurer.IsInteractiveUserSid(""));
+        Assert.False(SystemProxyConfigurer.IsInteractiveUserSid(null));
+    }
+
+    [Fact]
+    public void MitmProxyCore_MagenDnsQueryAndResponseParser_HandlesAllowedAndSinkholeBlocked()
+    {
+        Assert.True(MitmProxyCore.TryBuildDnsAQuery("example.com", out var query, out var txId));
+        Assert.True(query.Length > 12);
+
+        // 1. NXDOMAIN response (RCODE=3) -> must be marked blocked
+        var nxResp = (byte[])query.Clone();
+        nxResp[2] = 0x81; // QR=1, RD=1
+        nxResp[3] = 0x83; // RA=1, RCODE=3 (NXDOMAIN)
+        Assert.True(MitmProxyCore.TryParseDnsResponse(nxResp, txId, out var nxIps, out var nxBlocked));
+        Assert.True(nxBlocked);
+        Assert.Empty(nxIps);
+
+        // 2. Valid A-record response (93.184.216.34)
+        var okResp = new byte[query.Length + 16];
+        Buffer.BlockCopy(query, 0, okResp, 0, query.Length);
+        okResp[2] = 0x81;
+        okResp[3] = 0x80; // NOERROR
+        BinaryPrimitives.WriteUInt16BigEndian(okResp.AsSpan(6, 2), 1); // ANCOUNT=1
+        var off = query.Length;
+        okResp[off] = 0xC0; okResp[off + 1] = 0x0C; // compression pointer to QNAME
+        BinaryPrimitives.WriteUInt16BigEndian(okResp.AsSpan(off + 2, 2), 1);  // TYPE=A
+        BinaryPrimitives.WriteUInt16BigEndian(okResp.AsSpan(off + 4, 2), 1);  // CLASS=IN
+        BinaryPrimitives.WriteUInt32BigEndian(okResp.AsSpan(off + 6, 4), 60); // TTL=60
+        BinaryPrimitives.WriteUInt16BigEndian(okResp.AsSpan(off + 10, 2), 4); // RDLENGTH=4
+        okResp[off + 12] = 93; okResp[off + 13] = 184; okResp[off + 14] = 216; okResp[off + 15] = 34;
+
+        Assert.True(MitmProxyCore.TryParseDnsResponse(okResp, txId, out var okIps, out var okBlocked));
+        Assert.False(okBlocked);
+        Assert.Single(okIps);
+        Assert.Equal(IPAddress.Parse("93.184.216.34"), okIps[0]);
+
+        // 3. Sinkhole 0.0.0.0 A-record -> must be marked blocked
+        okResp[off + 12] = 0; okResp[off + 13] = 0; okResp[off + 14] = 0; okResp[off + 15] = 0;
+        Assert.True(MitmProxyCore.TryParseDnsResponse(okResp, txId, out _, out var zeroBlocked));
+        Assert.True(zeroBlocked);
+    }
+
+    [Fact]
+    public void NativeAdminQaDesktopApp_ExistsOutsideSrc_AndUsesLivePortsAndStdinPiping()
+    {
+        var repoRoot = FindRepoRoot();
+        var adminDir = Path.Combine(repoRoot, "tools", "Magen.AdminQA");
+        Assert.True(Directory.Exists(adminDir), "Missing separate tools/Magen.AdminQA desktop app directory");
+
+        string[] requiredFiles =
+        {
+            "Magen.AdminQA.csproj",
+            "app.manifest",
+            "App.xaml",
+            "MainWindow.xaml",
+            "MainWindow.xaml.cs",
+            "AdminQaEngine.cs",
+            "MagenAdminQA.iss"
+        };
+        foreach (var rel in requiredFiles)
+            Assert.True(File.Exists(Path.Combine(adminDir, rel)), $"Missing Admin QA desktop file: {rel}");
+
+        var engineCs = File.ReadAllText(Path.Combine(adminDir, "AdminQaEngine.cs"));
+        var adminIss = File.ReadAllText(Path.Combine(adminDir, "MagenAdminQA.iss"));
+        Assert.Contains("DnsSinkholePort = 53353", engineCs, StringComparison.Ordinal);
+        Assert.Contains("MitmProxyPort = 8080", engineCs, StringComparison.Ordinal);
+        Assert.Contains("--seed-install-credentials", engineCs, StringComparison.Ordinal);
+        Assert.DoesNotContain("--password=", engineCs, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Magen.AdminQA.exe", adminIss, StringComparison.Ordinal);
+        Assert.Contains("magen-runtime", adminIss, StringComparison.Ordinal);
     }
 
     [Fact]

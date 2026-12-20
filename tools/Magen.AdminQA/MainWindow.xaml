@@ -1,0 +1,493 @@
+<Window x:Class="Magen.AdminQA.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="מגן 3.7.3 — תוכנת מנהל ובדיקות QA חיות (מעבדה נפרדת)"
+        Width="1320" Height="850"
+        MinWidth="1040" MinHeight="680"
+        WindowStartupLocation="CenterScreen"
+        FlowDirection="RightToLeft"
+        Background="#090F1E"
+        Foreground="#F8FAFC"
+        FontFamily="Segoe UI">
+
+    <Grid Margin="14">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <!-- TOP LIVE CONTROL BAR -->
+        <Border Grid.Row="0" Background="#111C33" BorderBrush="#293855" BorderThickness="1" CornerRadius="12" Padding="14,10" Margin="0,0,0,10">
+            <DockPanel LastChildFill="True">
+                <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button x:Name="BtnToggleMode" Content="🎯 מצב ממוקד (לחץ לעומק)" Click="BtnToggleMode_Click" Background="#4F46E5" Margin="0,0,8,0" />
+                    <Button x:Name="BtnToggleLive" Content="🟢 LIVE 2s" Click="BtnToggleLive_Click" Background="#15803D" Margin="0,0,8,0" />
+                    <Button Content="📥 דוח QA (JSON)" Click="BtnExportReport_Click" Background="#334155" />
+                </StackPanel>
+
+                <StackPanel Margin="12,0,0,0">
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <TextBlock Text="🔬 מגן 3.7.3 — תוכנת מנהל, שליטה ובדיקות QA בלייב" FontSize="19" FontWeight="Bold" Foreground="#F8FAFC" />
+                        <Border Background="#7C2D12" CornerRadius="8" Padding="8,2" Margin="10,0,0,0" VerticalAlignment="Center">
+                            <TextBlock Text="סביבת QA נפרדת מפרודקשן" FontSize="11" FontWeight="SemiBold" Foreground="#FED7AA" />
+                        </Border>
+                    </StackPanel>
+                    <WrapPanel Margin="0,6,0,0">
+                        <Border Background="#0B1220" BorderBrush="#334155" BorderThickness="1" CornerRadius="7" Padding="9,3" Margin="0,0,6,0">
+                            <TextBlock x:Name="PillCore" Text="Core: ..." FontSize="11.5" Foreground="#CBD5E1" />
+                        </Border>
+                        <Border Background="#0B1220" BorderBrush="#334155" BorderThickness="1" CornerRadius="7" Padding="9,3" Margin="0,0,6,0">
+                            <TextBlock x:Name="PillWatchdog" Text="Watchdog: ..." FontSize="11.5" Foreground="#CBD5E1" />
+                        </Border>
+                        <Border Background="#0B1220" BorderBrush="#334155" BorderThickness="1" CornerRadius="7" Padding="9,3" Margin="0,0,6,0">
+                            <TextBlock x:Name="PillAiWorker" Text="AI Worker: ..." FontSize="11.5" Foreground="#CBD5E1" />
+                        </Border>
+                        <Border Background="#0B1220" BorderBrush="#334155" BorderThickness="1" CornerRadius="7" Padding="9,3" Margin="0,0,6,0">
+                            <TextBlock x:Name="PillProxy" Text="Proxy: ..." FontSize="11.5" Foreground="#CBD5E1" />
+                        </Border>
+                        <Border Background="#0B1220" BorderBrush="#334155" BorderThickness="1" CornerRadius="7" Padding="9,3" Margin="0,0,6,0">
+                            <TextBlock x:Name="PillApi" Text="API :8099: ..." FontSize="11.5" Foreground="#CBD5E1" />
+                        </Border>
+                        <Border Background="#0B1220" BorderBrush="#334155" BorderThickness="1" CornerRadius="7" Padding="9,3">
+                            <TextBlock x:Name="PillAutoUnlock" Text="Auto-Unlock: פעיל" FontSize="11.5" Foreground="#4ADE80" />
+                        </Border>
+                    </WrapPanel>
+                </StackPanel>
+            </DockPanel>
+        </Border>
+
+        <!-- STATUS BANNER -->
+        <Border x:Name="Banner" Grid.Row="1" Visibility="Collapsed" CornerRadius="8" Padding="10,7" Margin="0,0,0,8" Background="#1E3A8A" BorderBrush="#3B82F6" BorderThickness="1">
+            <TextBlock x:Name="BannerTxt" FontSize="12.5" Foreground="#F8FAFC" TextWrapping="Wrap" />
+        </Border>
+
+        <!-- 6 LIVE QA TABS -->
+        <TabControl Grid.Row="2" Background="#090F1E" BorderBrush="#293855" Foreground="#F8FAFC">
+            <TabControl.Resources>
+                <Style TargetType="TabItem">
+                    <Setter Property="Background" Value="#111C33" />
+                    <Setter Property="Foreground" Value="#CBD5E1" />
+                    <Setter Property="FontSize" Value="12.5" />
+                    <Setter Property="FontWeight" Value="SemiBold" />
+                    <Setter Property="Padding" Value="12,8" />
+                    <Setter Property="Template">
+                        <Setter.Value>
+                            <ControlTemplate TargetType="TabItem">
+                                <Border x:Name="Bd" Background="{TemplateBinding Background}" BorderBrush="#293855" BorderThickness="1,1,1,0" CornerRadius="8,8,0,0" Padding="{TemplateBinding Padding}" Margin="0,0,3,0">
+                                    <ContentPresenter ContentSource="Header" />
+                                </Border>
+                                <ControlTemplate.Triggers>
+                                    <Trigger Property="IsSelected" Value="True">
+                                        <Setter TargetName="Bd" Property="Background" Value="#2563EB" />
+                                        <Setter Property="Foreground" Value="#FFFFFF" />
+                                    </Trigger>
+                                </ControlTemplate.Triggers>
+                            </ControlTemplate>
+                        </Setter.Value>
+                    </Setter>
+                </Style>
+            </TabControl.Resources>
+
+            <!-- TAB 1: INSTANT DEPLOY & ZERO-PASSWORD CONTROL -->
+            <TabItem Header="⚡ התקנה מהירה ושליטה">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="12">
+                    <StackPanel>
+                        <Border Background="#111C33" BorderBrush="#293855" BorderThickness="1" CornerRadius="10" Padding="14" Margin="0,0,0,10">
+                            <StackPanel>
+                                <TextBlock Text="התקנה, הפעלה והסרה מהירה במכונה הווירטואלית (ללא הקלדת סיסמה כל פעם)" FontSize="15" FontWeight="Bold" Foreground="#38BDF8" Margin="0,0,0,8" />
+                                <WrapPanel Margin="0,0,0,10">
+                                    <Button x:Name="BtnDeployInstant" Content="🚀 התקן והפעל מגן מיד (אופליין מלא)" Click="BtnDeployInstant_Click" Background="#16A34A" Margin="0,0,8,6" />
+                                    <Button Content="▶ הפעל שירותים" Click="BtnSvcStart_Click" Background="#0284C7" Margin="0,0,8,6" />
+                                    <Button Content="🔄 הפעל מחדש" Click="BtnSvcRestart_Click" Background="#D97706" Margin="0,0,8,6" />
+                                    <Button Content="⏹ עצור שירותים" Click="BtnSvcStop_Click" Background="#475569" Margin="0,0,8,6" />
+                                    <Button Content="🛡️ פתח תוכנת משתמש (Magen.App)" Click="BtnLaunchUserApp_Click" Background="#7C3AED" Margin="0,0,8,6" />
+                                    <Button x:Name="BtnCleanUninstall" Content="🗑️ הסרה נקייה (אוטומטית)" Click="BtnCleanUninstall_Click" Background="#DC2626" Margin="0,0,8,6" />
+                                </WrapPanel>
+                                <WrapPanel VerticalAlignment="Center" Margin="0,0,0,8">
+                                    <TextBlock Text="סיסמת מעבדה אוטומטית (STDIN):" VerticalAlignment="Center" Foreground="#CBD5E1" Margin="0,0,8,0" />
+                                    <TextBox x:Name="TxtLabPassword" Width="170" FlowDirection="LeftToRight" FontFamily="Consolas" Margin="0,0,14,0" />
+                                    <CheckBox x:Name="ChkAutoUnlock" Content="Auto-Unlock שקוף לכל שינוי הגדרה (בלי להקליד סיסמה)" IsChecked="True" Foreground="#4ADE80" VerticalAlignment="Center" Checked="ChkAutoUnlock_Changed" Unchecked="ChkAutoUnlock_Changed" />
+                                </WrapPanel>
+                                <TextBox x:Name="TxtDeployLog" IsReadOnly="True" AcceptsReturn="True" Height="115" VerticalScrollBarVisibility="Auto"
+                                         FlowDirection="LeftToRight" FontFamily="Consolas" FontSize="11.5" Background="#050914" Foreground="#A7F3D0" />
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Instant Policy Control -->
+                        <Border Background="#111C33" BorderBrush="#293855" BorderThickness="1" CornerRadius="10" Padding="14">
+                            <StackPanel>
+                                <DockPanel Margin="0,0,0,8">
+                                    <TextBlock DockPanel.Dock="Left" x:Name="TxtQaIntensity" Text="50 / 100" FontSize="22" FontWeight="Bold" Foreground="#38BDF8" />
+                                    <TextBlock Text="שליטה חיה בעוצמת סינון ורשימות (עם Auto-Unlock אוטומטי)" FontSize="15" FontWeight="Bold" Foreground="#F8FAFC" />
+                                </DockPanel>
+                                <Slider x:Name="SliderQaIntensity" Minimum="0" Maximum="100" Value="50" ValueChanged="SliderQaIntensity_ValueChanged" Margin="0,0,0,8" />
+                                <UniformGrid Columns="7" Margin="0,0,0,10">
+                                    <Button Content="0 בסיסי" Tag="0" Click="QaTier_Click" Background="#334155" Margin="2" Padding="4,6" FontSize="11" />
+                                    <Button Content="20 משפחתי" Tag="20" Click="QaTier_Click" Background="#334155" Margin="2" Padding="4,6" FontSize="11" />
+                                    <Button Content="35 מסורתי" Tag="35" Click="QaTier_Click" Background="#334155" Margin="2" Padding="4,6" FontSize="11" />
+                                    <Button Content="50 דתי-לאומי" Tag="50" Click="QaTier_Click" Background="#1D4ED8" Margin="2" Padding="4,6" FontSize="11" />
+                                    <Button Content="65 תורני" Tag="65" Click="QaTier_Click" Background="#334155" Margin="2" Padding="4,6" FontSize="11" />
+                                    <Button Content="80 חרדי" Tag="80" Click="QaTier_Click" Background="#334155" Margin="2" Padding="4,6" FontSize="11" />
+                                    <Button Content="95 מהדרין" Tag="95" Click="QaTier_Click" Background="#7C3AED" Margin="2" Padding="4,6" FontSize="11" />
+                                </UniformGrid>
+                                <Grid Margin="0,0,0,10">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="10" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0">
+                                        <TextBlock Text="✅ רשימה לבנה אישית (Whitelist):" Foreground="#4ADE80" Margin="0,0,0,4" />
+                                        <TextBox x:Name="TxtQaWhitelist" AcceptsReturn="True" Height="95" FlowDirection="LeftToRight" FontFamily="Consolas" FontSize="12" />
+                                    </StackPanel>
+                                    <StackPanel Grid.Column="2">
+                                        <TextBlock Text="⛔ רשימה שחורה אישית (Blacklist):" Foreground="#F87171" Margin="0,0,0,4" />
+                                        <TextBox x:Name="TxtQaBlacklist" AcceptsReturn="True" Height="95" FlowDirection="LeftToRight" FontFamily="Consolas" FontSize="12" />
+                                    </StackPanel>
+                                </Grid>
+                                <StackPanel Orientation="Horizontal">
+                                    <Button Content="💾 החל הגדרות מיד (בלי סיסמה)" Click="BtnQaSaveConfig_Click" Background="#16A34A" Margin="0,0,8,0" />
+                                    <Button Content="🔄 טען הגדרות נוכחיות מהשירות" Click="BtnQaReloadConfig_Click" Background="#334155" />
+                                </StackPanel>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+
+            <!-- TAB 2: LIVE EXPERIMENTS — MULTI-DNS, IMAGES & RANDOM WEB SEARCH -->
+            <TabItem Header="🎯 ניסויים בלייב (DNS / תמונות / חיפוש)">
+                <Grid Margin="10">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="*" />
+                        <RowDefinition Height="145" />
+                    </Grid.RowDefinitions>
+
+                    <Grid Grid.Row="0" Margin="0,0,0,8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="1.15*" />
+                            <ColumnDefinition Width="10" />
+                            <ColumnDefinition Width="1.05*" />
+                            <ColumnDefinition Width="10" />
+                            <ColumnDefinition Width="1*" />
+                        </Grid.ColumnDefinitions>
+
+                        <!-- Column 1: Live Multi-DNS Batch Runner (:53353) -->
+                        <Border Grid.Column="0" Background="#111C33" BorderBrush="#293855" BorderThickness="1" CornerRadius="10" Padding="10">
+                            <DockPanel>
+                                <StackPanel DockPanel.Dock="Top">
+                                    <TextBlock Text="🌐 בדיקת DNS חיה במקביל (127.0.0.1:53353)" FontWeight="Bold" Foreground="#38BDF8" Margin="0,0,0,6" />
+                                    <TextBox x:Name="TxtDnsBatch" AcceptsReturn="True" Height="110" FlowDirection="LeftToRight" FontFamily="Consolas" FontSize="11.5"
+                                             Text="pornhub.com&#x0a;xvideos.com&#x0a;bet365.com&#x0a;gov.il&#x0a;wikipedia.org&#x0a;example.com" />
+                                    <WrapPanel Margin="0,6,0,6">
+                                        <Button Content="▶ הרץ DNS בלייב" Click="BtnRunDnsBatch_Click" Background="#16A34A" Margin="0,0,5,4" Padding="9,5" FontSize="11.5" />
+                                        <Button Content="+ רשימות אישיות" Click="BtnDnsAddPersonal_Click" Background="#0284C7" Margin="0,0,5,4" Padding="8,5" FontSize="11" />
+                                        <Button Content="+ אקראי" Click="BtnDnsAddRandom_Click" Background="#7C3AED" Padding="8,5" FontSize="11" />
+                                    </WrapPanel>
+                                </StackPanel>
+                                <DataGrid x:Name="GridDnsResults" AutoGenerateColumns="False" IsReadOnly="True"
+                                          Background="#050914" Foreground="#F8FAFC" RowBackground="#0B1220" AlternatingRowBackground="#111C33"
+                                          HeadersVisibility="Column" GridLinesVisibility="Horizontal" BorderThickness="0">
+                                    <DataGrid.Columns>
+                                        <DataGridTextColumn Header="דומיין" Binding="{Binding Domain}" Width="*" />
+                                        <DataGridTextColumn Header="הכרעה" Binding="{Binding Verdict}" Width="125" />
+                                        <DataGridTextColumn Header="IP" Binding="{Binding ResolvedIp}" Width="95" />
+                                        <DataGridTextColumn Header="ms" Binding="{Binding LatencyMs}" Width="48" />
+                                    </DataGrid.Columns>
+                                </DataGrid>
+                            </DockPanel>
+                        </Border>
+
+                        <!-- Column 2: Live Image Testing Lab -->
+                        <Border Grid.Column="2" Background="#111C33" BorderBrush="#293855" BorderThickness="1" CornerRadius="10" Padding="10">
+                            <DockPanel>
+                                <StackPanel DockPanel.Dock="Top">
+                                    <TextBlock Text="🖼️ בדיקת תמונות בלייב (L3/L4 + פרוקסי :8080)" FontWeight="Bold" Foreground="#F472B6" Margin="0,0,0,6" />
+                                    <WrapPanel Margin="0,0,0,6">
+                                        <Button Content="🌊 נוף נקי" Click="BtnImgSynthClean_Click" Background="#0284C7" Margin="0,0,4,4" Padding="8,5" FontSize="11" />
+                                        <Button Content="📄 מסמך נקי" Click="BtnImgSynthDoc_Click" Background="#334155" Margin="0,0,4,4" Padding="8,5" FontSize="11" />
+                                        <Button Content="🧪 בדיקת חסימה (Skin)" Click="BtnImgSynthSkin_Click" Background="#DC2626" Margin="0,0,4,4" Padding="8,5" FontSize="11" />
+                                        <Button Content="📂 העלה תמונה" Click="BtnImgUpload_Click" Background="#7C3AED" Margin="0,0,0,4" Padding="8,5" FontSize="11" />
+                                    </WrapPanel>
+                                    <DockPanel Margin="0,0,0,6">
+                                        <Button DockPanel.Dock="Left" Content="בדוק URL" Click="BtnImgUrl_Click" Background="#16A34A" Padding="8,5" FontSize="11" Margin="6,0,0,0" />
+                                        <TextBox x:Name="TxtImgUrl" Text="https://upload.wikimedia.org/wikipedia/commons/thumb/4/47/PNG_transparency_demonstration_1.png/240px-PNG_transparency_demonstration_1.png"
+                                                 FlowDirection="LeftToRight" FontFamily="Consolas" FontSize="11" />
+                                    </DockPanel>
+                                </StackPanel>
+
+                                <StackPanel>
+                                    <Border Background="#050914" BorderBrush="#334155" BorderThickness="1" CornerRadius="8" Height="165" Margin="0,2,0,8">
+                                        <Image x:Name="ImgPreview" Stretch="Uniform" />
+                                    </Border>
+                                    <TextBox x:Name="TxtImgVerdict" IsReadOnly="True" AcceptsReturn="True" TextWrapping="Wrap" Height="115"
+                                             FontSize="12" Background="#050914" Foreground="#FDE68A" />
+                                </StackPanel>
+                            </DockPanel>
+                        </Border>
+
+                        <!-- Column 3: Live Random Internet Search Through Proxy :8080 -->
+                        <Border Grid.Column="4" Background="#111C33" BorderBrush="#293855" BorderThickness="1" CornerRadius="10" Padding="10">
+                            <DockPanel>
+                                <StackPanel DockPanel.Dock="Top">
+                                    <TextBlock Text="🔎 חיפוש אינטרנט חי דרך מגן (:8080)" FontWeight="Bold" Foreground="#4ADE80" Margin="0,0,0,6" />
+                                    <ComboBox x:Name="CmbSearchEngine" SelectedIndex="0" Margin="0,0,0,6">
+                                        <ComboBoxItem Content="DuckDuckGo" />
+                                        <ComboBoxItem Content="Wikipedia" />
+                                        <ComboBoxItem Content="Google" />
+                                        <ComboBoxItem Content="DirectURL" />
+                                    </ComboBox>
+                                    <TextBox x:Name="TxtSearchQuery" Text="ירושלים" Margin="0,0,0,6" />
+                                    <WrapPanel Margin="0,0,0,8">
+                                        <Button Content="▶ חפש בלייב" Click="BtnRunWebSearch_Click" Background="#16A34A" Margin="0,0,6,4" Padding="10,5" FontSize="11.5" />
+                                        <Button Content="🎲 חיפוש אקראי" Click="BtnRunRandomSearch_Click" Background="#D97706" Margin="0,0,6,4" Padding="10,5" FontSize="11.5" />
+                                        <Button Content="⛔ בדוק חסימת אתר" Click="BtnTestBlockedConnect_Click" Background="#DC2626" Padding="8,5" FontSize="11" />
+                                    </WrapPanel>
+                                </StackPanel>
+                                <TextBox x:Name="TxtSearchOutput" IsReadOnly="True" AcceptsReturn="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"
+                                         FontSize="11.5" Background="#050914" Foreground="#E2E8F0" />
+                            </DockPanel>
+                        </Border>
+                    </Grid>
+
+                    <!-- Bottom Live Session Experiment Feed -->
+                    <Border Grid.Row="1" Background="#111C33" BorderBrush="#293855" BorderThickness="1" CornerRadius="8" Padding="8">
+                        <DockPanel>
+                            <TextBlock DockPanel.Dock="Top" Text="📡 פיד ניסויים חי בסשן הנוכחי (כל בדיקת DNS / תמונה / חיפוש)" FontWeight="Bold" Foreground="#38BDF8" Margin="2,0,2,4" />
+                            <DataGrid x:Name="GridExperimentFeed" AutoGenerateColumns="False" IsReadOnly="True"
+                                      Background="#050914" Foreground="#F8FAFC" RowBackground="#0B1220" AlternatingRowBackground="#111C33"
+                                      HeadersVisibility="Column" GridLinesVisibility="Horizontal" BorderThickness="0">
+                                <DataGrid.Columns>
+                                    <DataGridTextColumn Header="זמן" Binding="{Binding Time}" Width="72" />
+                                    <DataGridTextColumn Header="סוג" Binding="{Binding Type}" Width="80" />
+                                    <DataGridTextColumn Header="יעד" Binding="{Binding Target}" Width="180" />
+                                    <DataGridTextColumn Header="הכרעה" Binding="{Binding Verdict}" Width="170" />
+                                    <DataGridTextColumn Header="פירוט" Binding="{Binding Detail}" Width="*" />
+                                    <DataGridTextColumn Header="ms" Binding="{Binding LatencyMs}" Width="55" />
+                                </DataGrid.Columns>
+                            </DataGrid>
+                        </DockPanel>
+                    </Border>
+                </Grid>
+            </TabItem>
+
+            <!-- TAB 3: 12-CHECK SUITE & L0-L4 FILTER EXPLAINER -->
+            <TabItem Header="🧪 12 טסטים ופירוט סינון L0–L4">
+                <Grid Margin="12">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="1.25*" />
+                        <ColumnDefinition Width="12" />
+                        <ColumnDefinition Width="1*" />
+                    </Grid.ColumnDefinitions>
+
+                    <Border Grid.Column="0" Background="#111C33" BorderBrush="#293855" BorderThickness="1" CornerRadius="10" Padding="12">
+                        <DockPanel>
+                            <DockPanel DockPanel.Dock="Top" Margin="0,0,0,8">
+                                <Button DockPanel.Dock="Left" x:Name="BtnRun12Checks" Content="▶ הרץ 12 בדיקות מערכת מלאות" Click="BtnRun12Checks_Click" Background="#16A34A" />
+                                <TextBlock x:Name="TxtSuiteSummary" Text="לחץ להרצת אימות מלא של שירותים, CA, פרוקסי, DNS ו-MITM" VerticalAlignment="Center" FontWeight="Bold" Foreground="#38BDF8" Margin="12,0,0,0" />
+                            </DockPanel>
+                            <DataGrid x:Name="GridSuiteChecks" AutoGenerateColumns="False" IsReadOnly="True"
+                                      Background="#050914" Foreground="#F8FAFC" RowBackground="#0B1220" AlternatingRowBackground="#111C33"
+                                      HeadersVisibility="Column" GridLinesVisibility="Horizontal" BorderThickness="0">
+                                <DataGrid.Columns>
+                                    <DataGridTextColumn Header="#" Binding="{Binding Number}" Width="35" />
+                                    <DataGridTextColumn Header="בדיקה" Binding="{Binding Name}" Width="210" />
+                                    <DataGridTextColumn Header="סטטוס" Binding="{Binding Status}" Width="65" />
+                                    <DataGridTextColumn Header="פירוט חי" Binding="{Binding Detail}" Width="*" />
+                                    <DataGridTextColumn Header="ms" Binding="{Binding LatencyMs}" Width="55" />
+                                </DataGrid.Columns>
+                            </DataGrid>
+                        </DockPanel>
+                    </Border>
+
+                    <Border Grid.Column="2" Background="#111C33" BorderBrush="#293855" BorderThickness="1" CornerRadius="10" Padding="12">
+                        <DockPanel>
+                            <StackPanel DockPanel.Dock="Top">
+                                <TextBlock Text="🧠 מנתח החלטות סינון שלב-אחר-שלב (L0 → L4)" FontWeight="Bold" FontSize="14" Foreground="#FBBF24" Margin="0,0,0,8" />
+                                <TextBlock Text="דומיין או URL לניתוח:" Foreground="#CBD5E1" Margin="0,0,0,4" />
+                                <TextBox x:Name="TxtExplainUrl" Text="https://pornhub.com" FlowDirection="LeftToRight" FontFamily="Consolas" Margin="0,0,0,6" />
+                                <TextBlock Text="טקסט לדוגמה (אופציונלי):" Foreground="#CBD5E1" Margin="0,0,0,4" />
+                                <TextBox x:Name="TxtExplainSample" Height="55" AcceptsReturn="True" Margin="0,0,0,8" />
+                                <Button Content="🔍 נתח והסבר למה נחסם / הותר" Click="BtnExplainFilter_Click" Background="#D97706" Margin="0,0,0,10" HorizontalAlignment="Right" />
+                            </StackPanel>
+                            <TextBox x:Name="TxtExplainOut" IsReadOnly="True" AcceptsReturn="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"
+                                     FlowDirection="LeftToRight" FontFamily="Consolas" FontSize="12" Background="#050914" Foreground="#A7F3D0" />
+                        </DockPanel>
+                    </Border>
+                </Grid>
+            </TabItem>
+
+            <!-- TAB 4: SPEED BENCHMARKS & PROCESS TELEMETRY -->
+            <TabItem Header="🚀 מהירויות וביצועים">
+                <Grid Margin="12">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="*" />
+                        <RowDefinition Height="12" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+
+                    <Border Grid.Row="0" Background="#111C33" BorderBrush="#293855" BorderThickness="1" CornerRadius="10" Padding="12">
+                        <DockPanel>
+                            <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="0,0,0,8">
+                                <TextBlock Text="מדידת מהירות מבוקרת (Min / p50 / p95 / Max ms):" VerticalAlignment="Center" FontWeight="Bold" Foreground="#38BDF8" Margin="0,0,12,0" />
+                                <Button Content="▶ 3 איטרציות" Tag="3" Click="BtnRunBench_Click" Background="#0284C7" Margin="0,0,6,0" />
+                                <Button Content="▶ 5 איטרציות" Tag="5" Click="BtnRunBench_Click" Background="#16A34A" Margin="0,0,6,0" />
+                                <Button Content="▶ 10 איטרציות" Tag="10" Click="BtnRunBench_Click" Background="#7C3AED" />
+                            </StackPanel>
+                            <DataGrid x:Name="GridBenchmarks" AutoGenerateColumns="False" IsReadOnly="True"
+                                      Background="#050914" Foreground="#F8FAFC" RowBackground="#0B1220" AlternatingRowBackground="#111C33"
+                                      HeadersVisibility="Column" GridLinesVisibility="Horizontal" BorderThickness="0">
+                                <DataGrid.Columns>
+                                    <DataGridTextColumn Header="רכיב נמדד" Binding="{Binding Target}" Width="*" />
+                                    <DataGridTextColumn Header="איטרציות" Binding="{Binding Iterations}" Width="75" />
+                                    <DataGridTextColumn Header="Min (ms)" Binding="{Binding MinMs}" Width="80" />
+                                    <DataGridTextColumn Header="p50 (ms)" Binding="{Binding P50Ms}" Width="80" />
+                                    <DataGridTextColumn Header="p95 (ms)" Binding="{Binding P95Ms}" Width="80" />
+                                    <DataGridTextColumn Header="Max (ms)" Binding="{Binding MaxMs}" Width="80" />
+                                    <DataGridTextColumn Header="תקינות" Binding="{Binding Status}" Width="90" />
+                                </DataGrid.Columns>
+                            </DataGrid>
+                        </DockPanel>
+                    </Border>
+
+                    <Border Grid.Row="2" Background="#111C33" BorderBrush="#293855" BorderThickness="1" CornerRadius="10" Padding="12">
+                        <DockPanel>
+                            <TextBlock DockPanel.Dock="Top" Text="צריכת משאבים חיה של תהליכי מגן (RAM / Private / Threads / Handles / CPU)" FontWeight="Bold" Foreground="#4ADE80" Margin="0,0,0,8" />
+                            <DataGrid x:Name="GridProcesses" AutoGenerateColumns="False" IsReadOnly="True"
+                                      Background="#050914" Foreground="#F8FAFC" RowBackground="#0B1220" AlternatingRowBackground="#111C33"
+                                      HeadersVisibility="Column" GridLinesVisibility="Horizontal" BorderThickness="0">
+                                <DataGrid.Columns>
+                                    <DataGridTextColumn Header="תהליך" Binding="{Binding Name}" Width="*" />
+                                    <DataGridTextColumn Header="PID" Binding="{Binding Pid}" Width="75" />
+                                    <DataGridTextColumn Header="Working Set (MB)" Binding="{Binding WorkingSetMb}" Width="125" />
+                                    <DataGridTextColumn Header="Private (MB)" Binding="{Binding PrivateMb}" Width="110" />
+                                    <DataGridTextColumn Header="Threads" Binding="{Binding Threads}" Width="80" />
+                                    <DataGridTextColumn Header="Handles" Binding="{Binding Handles}" Width="85" />
+                                    <DataGridTextColumn Header="CPU Time" Binding="{Binding CpuTime}" Width="110" />
+                                </DataGrid.Columns>
+                            </DataGrid>
+                        </DockPanel>
+                    </Border>
+                </Grid>
+            </TabItem>
+
+            <!-- TAB 5: NETWORK, PROXY, PORTS & RESCUE -->
+            <TabItem Header="🌐 מעבר, רשת וניתוב">
+                <Grid Margin="12">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+
+                    <Border Grid.Row="0" Background="#111C33" BorderBrush="#293855" BorderThickness="1" CornerRadius="10" Padding="12" Margin="0,0,0,10">
+                        <StackPanel>
+                            <TextBlock Text="בקרת מעבר רשת, פרוקסי לכל המשתמשים ומצב חירום" FontWeight="Bold" FontSize="14" Foreground="#38BDF8" Margin="0,0,0,8" />
+                            <WrapPanel>
+                                <Button Content="🛡️ החל פרוקסי (127.0.0.1:8080) לכל המשתמשים" Click="BtnApplyProxyAll_Click" Background="#16A34A" Margin="0,0,8,6" />
+                                <Button Content="🛟 חילוץ חירום — בטל פרוקסי (ProxyEnable=0)" Click="BtnRescueDisableProxy_Click" Background="#DC2626" Margin="0,0,8,6" />
+                                <Button Content="🧹 נקה מטמון DNS" Click="BtnFlushDns_Click" Background="#0284C7" Margin="0,0,8,6" />
+                                <Button Content="🗑️ נקה מטמון הכרעות" Click="BtnClearVerdictCache_Click" Background="#D97706" Margin="0,0,14,6" />
+                                <TextBlock x:Name="TxtInterceptionMode" Text="Interception.Mode: ..." VerticalAlignment="Center" Foreground="#FDE68A" FontWeight="SemiBold" Margin="0,0,8,6" />
+                                <Button Content="WfpAndSystemProxy" Tag="WfpAndSystemProxy" Click="BtnSwitchMode_Click" Background="#334155" Margin="0,0,4,6" Padding="8,5" FontSize="11" />
+                                <Button Content="Auto" Tag="Auto" Click="BtnSwitchMode_Click" Background="#334155" Margin="0,0,4,6" Padding="8,5" FontSize="11" />
+                            </WrapPanel>
+                        </StackPanel>
+                    </Border>
+
+                    <Border Grid.Row="1" Background="#111C33" BorderBrush="#293855" BorderThickness="1" CornerRadius="10" Padding="10" Margin="0,0,0,10">
+                        <DockPanel>
+                            <TextBlock DockPanel.Dock="Top" Text="מצב פרוקסי מערכת בכל פרופיל משתמש (HKCU + HKEY_USERS\S-1-5-21-*)" FontWeight="Bold" Foreground="#4ADE80" Margin="0,0,0,6" />
+                            <DataGrid x:Name="GridUserProxies" AutoGenerateColumns="False" IsReadOnly="True"
+                                      Background="#050914" Foreground="#F8FAFC" RowBackground="#0B1220" AlternatingRowBackground="#111C33"
+                                      HeadersVisibility="Column" GridLinesVisibility="Horizontal" BorderThickness="0">
+                                <DataGrid.Columns>
+                                    <DataGridTextColumn Header="כוורת משתמש" Binding="{Binding Hive}" Width="290" />
+                                    <DataGridTextColumn Header="פעיל" Binding="{Binding Enabled}" Width="65" />
+                                    <DataGridTextColumn Header="שרת פרוקסי" Binding="{Binding ProxyServer}" Width="180" />
+                                    <DataGridTextColumn Header="עקיפות (ProxyOverride)" Binding="{Binding ProxyOverride}" Width="*" />
+                                </DataGrid.Columns>
+                            </DataGrid>
+                        </DockPanel>
+                    </Border>
+
+                    <Border Grid.Row="2" Background="#111C33" BorderBrush="#293855" BorderThickness="1" CornerRadius="10" Padding="10">
+                        <DockPanel>
+                            <TextBlock DockPanel.Dock="Top" Text="פורטים וחיבורים חיים של מגן (UDP 53353 / TCP 8080 / TCP 8099)" FontWeight="Bold" Foreground="#38BDF8" Margin="0,0,0,6" />
+                            <DataGrid x:Name="GridPorts" AutoGenerateColumns="False" IsReadOnly="True"
+                                      Background="#050914" Foreground="#F8FAFC" RowBackground="#0B1220" AlternatingRowBackground="#111C33"
+                                      HeadersVisibility="Column" GridLinesVisibility="Horizontal" BorderThickness="0">
+                                <DataGrid.Columns>
+                                    <DataGridTextColumn Header="רכיב" Binding="{Binding Service}" Width="*" />
+                                    <DataGridTextColumn Header="פרוטוקול" Binding="{Binding Protocol}" Width="85" />
+                                    <DataGridTextColumn Header="פורט" Binding="{Binding Port}" Width="80" />
+                                    <DataGridTextColumn Header="מצב האזנה" Binding="{Binding State}" Width="150" />
+                                    <DataGridTextColumn Header="חיבורים פעילים" Binding="{Binding ActiveConnections}" Width="120" />
+                                </DataGrid.Columns>
+                            </DataGrid>
+                        </DockPanel>
+                    </Border>
+                </Grid>
+            </TabItem>
+
+            <!-- TAB 6: LIVE STREAMING LOGS & 793K DNS SEARCH -->
+            <TabItem Header="📜 לוגים בלייב וחיפוש 793K">
+                <Grid Margin="12">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="1.35*" />
+                        <ColumnDefinition Width="12" />
+                        <ColumnDefinition Width="1*" />
+                    </Grid.ColumnDefinitions>
+
+                    <Border Grid.Column="0" Background="#111C33" BorderBrush="#293855" BorderThickness="1" CornerRadius="10" Padding="10">
+                        <DockPanel>
+                            <DockPanel DockPanel.Dock="Top" Margin="0,0,0,8">
+                                <Button DockPanel.Dock="Left" Content="🔄 רענן עכשיו" Click="BtnRefreshLogsNow_Click" Background="#0284C7" Margin="8,0,0,0" />
+                                <TextBox x:Name="TxtLogFilter" ToolTip="סינון לוגים חי לפי מילה..." />
+                            </DockPanel>
+                            <DataGrid x:Name="GridLiveLogs" AutoGenerateColumns="False" IsReadOnly="True"
+                                      Background="#050914" Foreground="#F8FAFC" RowBackground="#0B1220" AlternatingRowBackground="#111C33"
+                                      HeadersVisibility="Column" GridLinesVisibility="Horizontal" BorderThickness="0">
+                                <DataGrid.Columns>
+                                    <DataGridTextColumn Header="זמן" Binding="{Binding Time}" Width="72" />
+                                    <DataGridTextColumn Header="מקור" Binding="{Binding Source}" Width="115" />
+                                    <DataGridTextColumn Header="רמה" Binding="{Binding Level}" Width="55" />
+                                    <DataGridTextColumn Header="הודעה" Binding="{Binding Message}" Width="*" />
+                                </DataGrid.Columns>
+                            </DataGrid>
+                        </DockPanel>
+                    </Border>
+
+                    <Border Grid.Column="2" Background="#111C33" BorderBrush="#293855" BorderThickness="1" CornerRadius="10" Padding="10">
+                        <DockPanel>
+                            <StackPanel DockPanel.Dock="Top" Margin="0,0,0,8">
+                                <TextBlock Text="🔎 חיפוש מהיר במאגר 793,174 דומיינים (magen-dns-v3.2)" FontWeight="Bold" Foreground="#F472B6" Margin="0,0,0,6" />
+                                <DockPanel>
+                                    <Button DockPanel.Dock="Left" Content="חפש" Click="BtnSearch793k_Click" Background="#7C3AED" Margin="6,0,0,0" />
+                                    <TextBox x:Name="TxtDns793kQuery" Text="porn" FlowDirection="LeftToRight" FontFamily="Consolas" />
+                                </DockPanel>
+                            </StackPanel>
+                            <DataGrid x:Name="GridDns793k" AutoGenerateColumns="False" IsReadOnly="True"
+                                      Background="#050914" Foreground="#F8FAFC" RowBackground="#0B1220" AlternatingRowBackground="#111C33"
+                                      HeadersVisibility="Column" GridLinesVisibility="Horizontal" BorderThickness="0">
+                                <DataGrid.Columns>
+                                    <DataGridTextColumn Header="דומיין" Binding="{Binding Domain}" Width="*" />
+                                    <DataGridTextColumn Header="קטגוריות בעברית" Binding="{Binding CategoriesHebrew}" Width="170" />
+                                    <DataGridTextColumn Header="Mask" Binding="{Binding CategoryMask}" Width="55" />
+                                </DataGrid.Columns>
+                            </DataGrid>
+                        </DockPanel>
+                    </Border>
+                </Grid>
+            </TabItem>
+        </TabControl>
+
+        <!-- FOOTER -->
+        <DockPanel Grid.Row="3" Margin="0,8,0,0">
+            <TextBlock DockPanel.Dock="Left" x:Name="TxtFooter" Text="" FontSize="11.5" Foreground="#64748B" />
+            <TextBlock Text="Magen 3.7.3 Admin QA Lab — אפליקציית שולחן עבודה נפרדת לבדיקות חיות ב-VM (DNS :53353 | Proxy :8080 | API :8099)" FontSize="11.5" Foreground="#64748B" />
+        </DockPanel>
+    </Grid>
+</Window>

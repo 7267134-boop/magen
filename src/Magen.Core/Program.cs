@@ -14,6 +14,7 @@ using Magen.Shared;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 
 // ============================================================================
 // MAGENCORE.EXE COMPOSITION ROOT (Magen 3.2 Unified — Div 1..7 Canonical Merge).
@@ -63,6 +64,10 @@ internal static class Program
         var builder = Host.CreateDefaultBuilder(args)
             .UseContentRoot(AppContext.BaseDirectory)
             .UseWindowsService(options => { options.ServiceName = "MagenCore"; })
+            .ConfigureLogging(logging =>
+            {
+                logging.AddProvider(new MagenFileLoggerProvider());
+            })
             .ConfigureServices((ctx, services) =>
             {
                 var interceptionOptions = new InterceptionOptions();

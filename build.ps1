@@ -165,7 +165,8 @@ try {
         $publishTargets = @(
             'src\Magen.Core\Magen.Core.csproj',
             'src\Magen.Watchdog\Magen.Watchdog.csproj',
-            'src\Magen.AI.Worker\Magen.AI.Worker.csproj'
+            'src\Magen.AI.Worker\Magen.AI.Worker.csproj',
+            'src\Magen.App\Magen.App.csproj'
         )
         $code = 0
         foreach ($proj in $publishTargets) {
@@ -211,6 +212,7 @@ try {
                 'Magen.Core.exe',
                 'Magen.Watchdog.exe',
                 'Magen.AI.Worker.exe',
+                'Magen.App.exe',
                 'appsettings.json',
                 'models\dictionary_v2.mdic',
                 'models\magen-dict-signing.pub',

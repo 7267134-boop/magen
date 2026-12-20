@@ -20,7 +20,7 @@
 ;     starting MagenCore and MagenWatchdog — ZERO command-line passwords, ZERO temp files,
 ;     ZERO PowerShell, and displays the generated OFFLINE_RECOVERY_KEY to the user!
 ;   - Safe uninstall via --prepare-uninstall (password OR offline recovery key)
-;   - Dashboard shortcut opens http://127.0.0.1:8099/ (served by LoopbackConfigApi)
+;   - Installs native Windows Desktop Control Center (Magen.App.exe) with Start Menu & Desktop shortcuts
 ;   - Full AV/SmartScreen compliance (Compression=lzma2/normal, SolidCompression=no)
 ; ============================================================================
 
@@ -35,6 +35,7 @@
 #define CoreExe "Magen.Core.exe"
 #define WatchdogExe "Magen.Watchdog.exe"
 #define WorkerExe "Magen.AI.Worker.exe"
+#define AppExe "Magen.App.exe"
 #define StagingDir "..\artifacts\publish-staging"
 
 [Setup]
@@ -88,7 +89,7 @@ he.StatusSandboxAcl=מגדיר הרשאות AppContainer Sandbox על תיקיי
 he.StatusCoreSvc=מתקין שירות ליבה (MagenCore)…
 he.StatusWatchdogSvc=מתקין שירות השגחה (MagenWatchdog)…
 he.StatusStartSvcs=מפעיל את שירותי מגן 3.7.3…
-he.RunDashboard=פתח את לוח הבקרה של מגן 3.7.3 (http://127.0.0.1:8099)
+he.RunDashboard=הפעל את תוכנת השליטה והבקרה של מגן 3.7.3 (Magen.App)
 he.CredPageTitle=הגדרת סיסמת מגן ונאמן התאוששות (חובה)
 he.CredPageSubTitle=נתונים אלו נזרעים באופן מוצפן (DPAPI + MGC2) לפני הפעלת שירותי מגן 3.7.3.
 he.CredPageDesc=הזן סיסמת ניהול (לפחות 8 תווים), כתובת אימייל של נאמן לשחזור סיסמה, ועוצמת סינון ראשונית (0-100):
@@ -113,7 +114,7 @@ en.StatusSandboxAcl=Granting AppContainer Sandbox Read/Execute ACLs...
 en.StatusCoreSvc=Registering MagenCore service...
 en.StatusWatchdogSvc=Registering MagenWatchdog service...
 en.StatusStartSvcs=Starting Magen 3.7.3 services...
-en.RunDashboard=Open Magen 3.7.3 Dashboard (http://127.0.0.1:8099)
+en.RunDashboard=Launch Magen 3.7.3 Desktop Control Center (Magen.App)
 en.CredPageTitle=Configure Magen Password & Recovery Trustee (Required)
 en.CredPageSubTitle=Credentials are seeded securely via STDIN (DPAPI + MGC2) before Magen 3.7.3 services start.
 en.CredPageDesc=Enter an administrator password (at least 8 characters), a valid trustee recovery email, and initial filtering intensity (0-100):
@@ -187,8 +188,8 @@ Root: HKLM; Subkey: "SOFTWARE\Magen"; ValueType: string; ValueName: "Version"; V
 Root: HKLM; Subkey: "SOFTWARE\Magen"; ValueType: string; ValueName: "DataDir"; ValueData: "{commonappdata}\Magen"
 
 [Icons]
-Name: "{group}\לוח הבקרה של מגן 3.7.3"; Filename: "http://127.0.0.1:8099/"
-Name: "{userdesktop}\מגן 3.7.3 — לוח בקרה"; Filename: "http://127.0.0.1:8099/"
+Name: "{group}\מגן 3.7.3 — תוכנת שליטה ובקרה"; Filename: "{app}\{#AppExe}"; WorkingDir: "{app}"
+Name: "{commondesktop}\מגן 3.7.3 — תוכנת שליטה ובקרה"; Filename: "{app}\{#AppExe}"; WorkingDir: "{app}"
 
 [Run]
 #ifdef BundleVcRedist
@@ -208,7 +209,7 @@ Filename: "{sys}\sc.exe"; Parameters: "config MagenWatchdog binPath= ""\""{app}\
 Filename: "{sys}\sc.exe"; Parameters: "failure MagenWatchdog reset= 86400 actions= restart/5000/restart/5000/restart/10000"; Flags: waituntilterminated; Check: IsCredentialsSeeded
 Filename: "{sys}\sc.exe"; Parameters: "start MagenCore"; Flags: waituntilterminated; StatusMsg: "{cm:StatusStartSvcs}"; Check: IsCredentialsSeeded
 Filename: "{sys}\sc.exe"; Parameters: "start MagenWatchdog"; Flags: waituntilterminated; Check: IsCredentialsSeeded
-Filename: "http://127.0.0.1:8099/"; Description: "{cm:RunDashboard}"; Flags: postinstall shellexec nowait skipifsilent unchecked; Check: IsCredentialsSeeded
+Filename: "{app}\{#AppExe}"; Description: "{cm:RunDashboard}"; Flags: postinstall nowait skipifsilent; Check: IsCredentialsSeeded
 
 [UninstallRun]
 Filename: "{sys}\sc.exe"; Parameters: "config MagenWatchdog start= disabled"; Flags: waituntilterminated; RunOnceId: "DisableWdog"
@@ -365,12 +366,13 @@ begin
   end;
 end;
 
-function RunSeedCredentialsViaStdinPipe(const CoreExePath, Password, TrusteeEmail, Intensity: String; var OfflineKeyOut: String): Boolean;
+function RunSeedCredentialsViaStdinPipe(const CoreExePath, Password, TrusteeEmail, Intensity: String; var OfflineKeyOut, ErrorDetailOut: String): Boolean;
 var
   SA: TSecurityAttributes;
   hInRead, hInWrite, hOutRead, hOutWrite: THandle;
   SI: TStartupInfoW;
   PI: TProcessInformation;
+  CmdLine: String;
   Payload: AnsiString;
   Written, BytesRead, ExitCode: DWORD;
   Chunk: AnsiString;
@@ -379,16 +381,22 @@ var
 begin
   Result := False;
   OfflineKeyOut := '';
+  ErrorDetailOut := '';
 
   SA.nLength := SizeOf(SA);
   SA.lpSecurityDescriptor := 0;
   SA.bInheritHandle := True;
 
-  if not CreatePipe(hInRead, hInWrite, SA, 0) then Exit;
+  if not CreatePipe(hInRead, hInWrite, SA, 0) then
+  begin
+    ErrorDetailOut := 'CreatePipe(STDIN) failed.';
+    Exit;
+  end;
   if not CreatePipe(hOutRead, hOutWrite, SA, 0) then
   begin
     CloseHandle(hInRead);
     CloseHandle(hInWrite);
+    ErrorDetailOut := 'CreatePipe(STDOUT) failed.';
     Exit;
   end;
 
@@ -397,15 +405,29 @@ begin
   SetHandleInformation(hOutRead, HANDLE_FLAG_INHERIT, 0);
 
   SI.cb := SizeOf(SI);
+  SI.lpReserved := 0;
+  SI.lpDesktop := 0;
+  SI.lpTitle := 0;
+  SI.dwX := 0;
+  SI.dwY := 0;
+  SI.dwXSize := 0;
+  SI.dwYSize := 0;
+  SI.dwXCountChars := 0;
+  SI.dwYCountChars := 0;
+  SI.dwFillAttribute := 0;
   SI.dwFlags := STARTF_USESTDHANDLES or STARTF_USESHOWWINDOW;
   SI.wShowWindow := SW_HIDE;
+  SI.cbReserved2 := 0;
+  SI.lpReserved2 := 0;
   SI.hStdInput := hInRead;
   SI.hStdOutput := hOutWrite;
   SI.hStdError := hOutWrite;
 
+  // Pass CoreExePath explicitly as lpApplicationName (NEVER '' in Pascal Script, which passes non-NULL empty string!)
+  CmdLine := '"' + CoreExePath + '" --seed-install-credentials';
   if CreateProcessW(
-       '',
-       '"' + CoreExePath + '" --seed-install-credentials',
+       CoreExePath,
+       CmdLine,
        0, 0, True, CREATE_NO_WINDOW, 0,
        ExtractFileDir(CoreExePath), SI, PI) then
   begin
@@ -420,7 +442,7 @@ begin
     Payload := '';
     CloseHandle(hInWrite);
 
-    // Read STDOUT to capture OFFLINE_RECOVERY_KEY=...
+    // Read STDOUT/STDERR to capture OFFLINE_RECOVERY_KEY=... or diagnostics
     StdOutAll := '';
     SetLength(Chunk, 512);
     while True do
@@ -450,10 +472,15 @@ begin
         OfflineKeyOut := Trim(OfflineKeyOut);
       end;
       Result := True;
+    end
+    else
+    begin
+      ErrorDetailOut := 'ExitCode=' + IntToStr(ExitCode) + #13#10 + Trim(StdOutAll);
     end;
   end
   else
   begin
+    ErrorDetailOut := 'CreateProcessW failed for: ' + CoreExePath;
     CloseHandle(hInRead);
     CloseHandle(hInWrite);
     CloseHandle(hOutRead);
@@ -463,7 +490,7 @@ end;
 
 function SeedCredentialsViaStdinOnce: Boolean;
 var
-  CorePath, Pwd, Email, Intensity, OfflineKey: String;
+  CorePath, Pwd, Email, Intensity, OfflineKey, ErrorDetail: String;
 begin
   if CredentialsSeedAttempted then
   begin
@@ -481,7 +508,7 @@ begin
   CredentialsPage.Values[0] := '';
   CredentialsPage.Values[1] := '';
 
-  if RunSeedCredentialsViaStdinPipe(CorePath, Pwd, Email, Intensity, OfflineKey) then
+  if RunSeedCredentialsViaStdinPipe(CorePath, Pwd, Email, Intensity, OfflineKey, ErrorDetail) then
   begin
     CredentialsSeeded := True;
     if (OfflineKey <> '') and (not WizardSilent) then
@@ -492,7 +519,7 @@ begin
   else
   begin
     CredentialsSeeded := False;
-    MsgBox(CustomMessage('CredSeedFailed'), mbCriticalError, MB_OK);
+    MsgBox(CustomMessage('CredSeedFailed') + #13#10#13#10 + ErrorDetail, mbCriticalError, MB_OK);
   end;
 
   Pwd := '';

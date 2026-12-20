@@ -1,0 +1,22 @@
+<Window x:Class="Magen.App.UnlockDialog"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="אימות סיסמת מגן"
+        Width="420" Height="230"
+        WindowStartupLocation="CenterOwner"
+        ResizeMode="NoResize"
+        FlowDirection="RightToLeft"
+        Background="#0F172A"
+        Foreground="#F8FAFC">
+    <Border Margin="18" Padding="18" Background="#1E293B" CornerRadius="12" BorderBrush="#334155" BorderThickness="1">
+        <StackPanel>
+            <TextBlock Text="🔐 נדרש אימות סיסמת ניהול" FontSize="16" FontWeight="Bold" Foreground="#38BDF8" Margin="0,0,0,6" />
+            <TextBlock x:Name="PromptText" Text="הזן את סיסמת מגן לפתיחת חלון שינויים (5 דקות):" FontSize="13" Foreground="#CBD5E1" TextWrapping="Wrap" Margin="0,0,0,10" />
+            <PasswordBox x:Name="PwdBox" FontSize="14" KeyDown="PwdBox_KeyDown" Margin="0,0,0,14" />
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Left">
+                <Button Content="אישור ופתיחה" Click="Ok_Click" Background="#22C55E" Margin="0,0,10,0" />
+                <Button Content="ביטול" Click="Cancel_Click" Background="#475569" />
+            </StackPanel>
+        </StackPanel>
+    </Border>
+</Window>

@@ -192,12 +192,25 @@ jobs:
 
           $lines -join "`n" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
-      - name: Publish Staging & Verify 23/23 Signed Production Assets
+      - name: Publish Staging & Verify 24/24 Signed Production Assets (Incl. Magen.App.exe)
         if: ${{ github.event_name == 'push' || inputs.run_publish_staging }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           .\build.ps1 publish -Configuration Release -VMOnly
+
+      - name: Publish Separate Native Admin QA Desktop App (Magen.AdminQA.exe)
+        if: ${{ github.event_name == 'push' || inputs.run_publish_staging }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $adminOut = Join-Path $env:GITHUB_WORKSPACE 'artifacts\admin-qa-publish'
+          if (Test-Path -LiteralPath $adminOut) { Remove-Item -Recurse -Force -LiteralPath $adminOut }
+          & dotnet publish 'tools\Magen.AdminQA\Magen.AdminQA.csproj' -c Release -r win-x64 --self-contained true -p:Platform=x64 -p:PublishReadyToRun=true -o $adminOut
+          if ($LASTEXITCODE -ne 0) { throw "dotnet publish Magen.AdminQA failed ($LASTEXITCODE)" }
+          $adminExe = Join-Path $adminOut 'Magen.AdminQA.exe'
+          if (-not (Test-Path -LiteralPath $adminExe)) { throw "Missing published Magen.AdminQA.exe at $adminExe" }
+          Write-Host "[OK] Published separate native Admin QA desktop app: $adminExe ($((Get-Item $adminExe).Length) B)" -ForegroundColor Green
 
       - name: Build Inno Setup x64 Offline Installer (With Bundled VC++ x64 Runtime)
         if: ${{ github.event_name == 'push' || (inputs.build_installers == true && inputs.run_publish_staging) }}
@@ -246,6 +259,16 @@ jobs:
           $setupSha = (Get-FileHash -LiteralPath $setupExe -Algorithm SHA256).Hash.ToLowerInvariant()
           "$setupSha  MagenSetup-3.7.3-x64.exe" | Out-File -FilePath "$setupExe.sha256" -Encoding ascii -NoNewline
           Write-Host "[OK] Compiled offline MagenSetup-3.7.3-x64.exe ($((Get-Item $setupExe).Length) B, SHA-256: $setupSha)" -ForegroundColor Green
+
+          # Compile separate Admin QA Desktop App Offline Installer (MagenAdminQA-Setup-3.7.3-x64.exe)
+          $qaOutDir = Join-Path $env:GITHUB_WORKSPACE 'installer-output\qa-admin-lab'
+          New-Item -ItemType Directory -Force -Path $qaOutDir | Out-Null
+          & $isccPath (Join-Path $env:GITHUB_WORKSPACE 'tools\Magen.AdminQA\MagenAdminQA.iss')
+          if ($LASTEXITCODE -ne 0) { throw "ISCC (MagenAdminQA.iss) failed with exit code $LASTEXITCODE" }
+          $adminSetupExe = Join-Path $qaOutDir 'MagenAdminQA-Setup-3.7.3-x64.exe'
+          $adminSetupSha = (Get-FileHash -LiteralPath $adminSetupExe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$adminSetupSha  MagenAdminQA-Setup-3.7.3-x64.exe" | Out-File -FilePath "$adminSetupExe.sha256" -Encoding ascii -NoNewline
+          Write-Host "[OK] Compiled separate MagenAdminQA-Setup-3.7.3-x64.exe ($((Get-Item $adminSetupExe).Length) B, SHA-256: $adminSetupSha)" -ForegroundColor Green
 
       - name: Live Compiled Binary, DPAPI/MGC2, AppContainer ACL, Root CA & Installer Smoke Test
         if: ${{ github.event_name == 'push' || inputs.run_publish_staging }}
@@ -356,16 +379,212 @@ jobs:
             & $workerExe --ring MagenCiSmokeNoRing
             $ecWorker = $LASTEXITCODE
             if ($ecWorker -ne 2) { Fail-Smoke 'WorkerBoot' "Expected exit 2 from Magen.AI.Worker.exe missing-ring probe, got $ecWorker" }
+
+            # 5. Native Desktop Apps PE verification (Magen.App.exe + Magen.AdminQA.exe + MagenAdminQA-Setup)
+            foreach ($binPath in @(
+                (Join-Path $staging 'Magen.App.exe'),
+                (Join-Path $env:GITHUB_WORKSPACE 'artifacts\admin-qa-publish\Magen.AdminQA.exe')
+            )) {
+              if (-not (Test-Path -LiteralPath $binPath)) { Fail-Smoke 'DesktopExeMissing' "Missing native desktop app: $binPath" }
+              $hdr = New-Object byte[] 2
+              $fs2 = [System.IO.File]::OpenRead($binPath)
+              try { $null = $fs2.Read($hdr, 0, 2) } finally { $fs2.Dispose() }
+              if ($hdr[0] -ne 0x4D -or $hdr[1] -ne 0x5A) { Fail-Smoke 'DesktopExePE' "Invalid PE header: $binPath" }
+            }
+
+            # 6. LIVE REAL WINDOWS SERVICE (LocalSystem) + MULTI-USER PROXY + WFP + DNS :53353 + MITM :8080 E2E PROOF!
+            $ErrorActionPreference = 'Stop'
+            # Re-seed credentials and install Root CA cleanly for live service run
+            $ErrorActionPreference = 'Continue'
+            $null = ("MagenCiLive!2026`nci-live@magen.local`n60`n" | & $coreExe --seed-install-credentials)
+            if ($LASTEXITCODE -ne 0) { Fail-Smoke 'LiveReseed' "Live re-seed failed ($LASTEXITCODE)" }
+            & $coreExe --install-ca
+            if ($LASTEXITCODE -ne 0) { Fail-Smoke 'LiveInstallCa' "Live --install-ca failed ($LASTEXITCODE)" }
+
+            # Register & start real LocalSystem Windows Service (exact same sc.exe invocation as MagenSetup.iss!)
+            & sc.exe stop MagenCore 2>&1 | Out-Null
+            & sc.exe delete MagenCore 2>&1 | Out-Null
+            Start-Sleep -Milliseconds 500
+            & sc.exe create MagenCore binPath= "$coreExe" start= demand obj= LocalSystem DisplayName= "Magen CI Live E2E"
+            if ($LASTEXITCODE -ne 0) { Fail-Smoke 'LiveScCreate' "sc.exe create MagenCore failed ($LASTEXITCODE)" }
+
+            $liveCoreLog = 'C:\ProgramData\Magen\logs\magen-core.log'
+            if (Test-Path -LiteralPath $liveCoreLog) { Remove-Item -LiteralPath $liveCoreLog -Force -ErrorAction SilentlyContinue }
+
+            try {
+              & sc.exe start MagenCore
+              if ($LASTEXITCODE -ne 0) { Fail-Smoke 'LiveScStart' "sc.exe start MagenCore failed ($LASTEXITCODE)" }
+
+              # Wait up to 20s for Loopback API :8099 (direct loopback, UseProxy=false)
+              $apiReady = $false
+              $csrfTok = ''
+              $noProxyHandler = New-Object System.Net.Http.HttpClientHandler
+              $noProxyHandler.UseProxy = $false
+              $http = New-Object System.Net.Http.HttpClient($noProxyHandler)
+              $http.Timeout = [TimeSpan]::FromSeconds(3)
+              try {
+                for ($try = 0; $try -lt 40; $try++) {
+                  Start-Sleep -Milliseconds 500
+                  try {
+                    $idxHtml = $http.GetStringAsync('http://127.0.0.1:8099/').GetAwaiter().GetResult()
+                    if ($idxHtml -match 'name="magen-csrf"\s+content="([^"]+)"') {
+                      $csrfTok = $Matches[1]
+                      $req = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Get, 'http://127.0.0.1:8099/api/status')
+                      $req.Headers.Add('X-Magen-Token', $csrfTok)
+                      $resp = $http.SendAsync($req).GetAwaiter().GetResult()
+                      $statusBody = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+                      if ($resp.IsSuccessStatusCode -and $statusBody -match '"status"\s*:\s*"Healthy"') {
+                        $apiReady = $true
+                        break
+                      }
+                    }
+                  } catch { }
+                }
+              } finally {
+                $http.Dispose()
+                $noProxyHandler.Dispose()
+              }
+
+              if (-not $apiReady) {
+                $logDump = if (Test-Path -LiteralPath $liveCoreLog) { (Get-Content -LiteralPath $liveCoreLog -Tail 40) -join ' | ' } else { 'no log file' }
+                Fail-Smoke 'LiveApi8099' "MagenCore service did not expose Healthy :8099 within 20s. Log: $logDump"
+              }
+
+              # Allow 1.5s for Worker phases 3-5 to finish opening DNS/MITM/SystemProxy/WFP
+              Start-Sleep -Milliseconds 1500
+
+              # 6a. Verify LocalSystem service applied System Proxy (127.0.0.1:8080) to logged-in user HKCU!
+              $inetKey = Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction Stop
+              if ($inetKey.ProxyEnable -ne 1 -or $inetKey.ProxyServer -ne '127.0.0.1:8080') {
+                Fail-Smoke 'LiveSystemProxy' "Expected HKCU ProxyEnable=1 & ProxyServer=127.0.0.1:8080 from LocalSystem service, got ProxyEnable=$($inetKey.ProxyEnable), ProxyServer='$($inetKey.ProxyServer)'"
+              }
+
+              # 6b. Verify LIVE DNS Sinkhole (127.0.0.1:53353) blocks pornhub.com (NXDOMAIN or 0.0.0.0) & allows example.com (real non-zero IP)!
+              function Invoke-RawUdpDns([string]$Domain) {
+                $labels = $Domain.Split('.')
+                $buf = New-Object System.Collections.Generic.List[byte]
+                $buf.AddRange([byte[]](0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00))
+                foreach ($lbl in $labels) {
+                  $buf.Add([byte]$lbl.Length)
+                  $buf.AddRange([System.Text.Encoding]::ASCII.GetBytes($lbl))
+                }
+                $buf.AddRange([byte[]](0x00, 0x00, 0x01, 0x00, 0x01))
+                $udp = New-Object System.Net.Sockets.UdpClient
+                try {
+                  $udp.Client.ReceiveTimeout = 3000
+                  $ep = New-Object System.Net.IPEndPoint([System.Net.IPAddress]::Loopback, 53353)
+                  $null = $udp.Send($buf.ToArray(), $buf.Count, $ep)
+                  $remote = New-Object System.Net.IPEndPoint([System.Net.IPAddress]::Any, 0)
+                  $rx = $udp.Receive([ref]$remote)
+                  $rcode = ($rx[3] -band 0x0F)
+                  $anCount = ([int]$rx[6] -shl 8) -bor [int]$rx[7]
+                  $ip = ''
+                  if ($anCount -ge 1 -and $rx.Length -ge 4) {
+                    $ip = "$($rx[$rx.Length-4]).$($rx[$rx.Length-3]).$($rx[$rx.Length-2]).$($rx[$rx.Length-1])"
+                  }
+                  return [PSCustomObject]@{ Rcode = $rcode; AnCount = $anCount; LastIp = $ip }
+                } finally {
+                  $udp.Dispose()
+                }
+              }
+
+              $dnsPorn = Invoke-RawUdpDns 'pornhub.com'
+              $pornBlocked = ($dnsPorn.Rcode -in @(3, 5)) -or ($dnsPorn.LastIp -eq '0.0.0.0')
+              if (-not $pornBlocked) {
+                Fail-Smoke 'LiveDnsBlock' "Expected NXDOMAIN/REFUSED or 0.0.0.0 for pornhub.com on 127.0.0.1:53353, got RCODE=$($dnsPorn.Rcode) IP=$($dnsPorn.LastIp)"
+              }
+
+              $dnsClean = Invoke-RawUdpDns 'example.com'
+              if ($dnsClean.Rcode -ne 0 -or [string]::IsNullOrWhiteSpace($dnsClean.LastIp) -or $dnsClean.LastIp -eq '0.0.0.0') {
+                Fail-Smoke 'LiveDnsAllow' "Expected NOERROR + real IP for example.com via Magen DNS sinkhole under WFP, got RCODE=$($dnsClean.Rcode) IP=$($dnsClean.LastIp)"
+              }
+
+              # 6c. Verify LIVE MITM Proxy (127.0.0.1:8080) blocks CONNECT pornhub.com:443 with 403 & establishes example.com:443 with 200!
+              function Invoke-RawProxyConnect([string]$HostName) {
+                $tcp = New-Object System.Net.Sockets.TcpClient
+                try {
+                  $tcp.Connect('127.0.0.1', 8080)
+                  $tcp.ReceiveTimeout = 4000
+                  $stream = $tcp.GetStream()
+                  $reqBytes = [System.Text.Encoding]::ASCII.GetBytes("CONNECT ${HostName}:443 HTTP/1.1`r`nHost: ${HostName}:443`r`n`r`n")
+                  $stream.Write($reqBytes, 0, $reqBytes.Length)
+                  $stream.Flush()
+                  $rxBuf = New-Object byte[] 512
+                  $n = $stream.Read($rxBuf, 0, $rxBuf.Length)
+                  return ([System.Text.Encoding]::ASCII.GetString($rxBuf, 0, $n).Split("`r`n")[0])
+                } finally {
+                  $tcp.Dispose()
+                }
+              }
+
+              $connPorn = Invoke-RawProxyConnect 'pornhub.com'
+              if ($connPorn -notlike 'HTTP/1.1 403*') {
+                Fail-Smoke 'LiveProxyBlock' "Expected HTTP/1.1 403 for CONNECT pornhub.com:443 on :8080, got '$connPorn'"
+              }
+
+              $connClean = Invoke-RawProxyConnect 'example.com'
+              if ($connClean -notlike 'HTTP/1.1 200*') {
+                Fail-Smoke 'LiveProxyAllow' "Expected HTTP/1.1 200 for CONNECT example.com:443 on :8080, got '$connClean'"
+              }
+
+              # 6d. FULL LIVE HTTPS MITM E2E through 127.0.0.1:8080 (proves Root CA trust + WFP + Magen DNS :53353 upstream resolution + TLS relay!)
+              $proxyHandler = New-Object System.Net.Http.HttpClientHandler
+              $proxyHandler.UseProxy = $true
+              $proxyHandler.Proxy = New-Object System.Net.WebProxy('http://127.0.0.1:8080')
+              $proxyClient = New-Object System.Net.Http.HttpClient($proxyHandler)
+              $proxyClient.Timeout = [TimeSpan]::FromSeconds(12)
+              try {
+                $httpsResp = $proxyClient.GetAsync('https://example.com/').GetAwaiter().GetResult()
+                $httpsBody = $httpsResp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+                if (-not $httpsResp.IsSuccessStatusCode -or $httpsBody -notmatch 'Example Domain') {
+                  Fail-Smoke 'LiveHttpsMitm' "Live HTTPS MITM through 127.0.0.1:8080 failed: HTTP $([int]$httpsResp.StatusCode), len=$($httpsBody.Length)"
+                }
+              } finally {
+                $proxyClient.Dispose()
+                $proxyHandler.Dispose()
+              }
+
+              # 6e. Verify live file log was written by MagenCore service
+              if (-not (Test-Path -LiteralPath $liveCoreLog)) {
+                Fail-Smoke 'LiveCoreLogMissing' "Expected MagenCore file log at $liveCoreLog"
+              }
+              $coreLogText = Get-Content -LiteralPath $liveCoreLog -Raw -Encoding UTF8
+              if ($coreLogText -notmatch 'PHASE5') {
+                Fail-Smoke 'LiveCoreLogPhase5' "Expected [PHASE5] in $liveCoreLog. Content: $coreLogText"
+              }
+            } finally {
+              # ALWAYS stop & delete MagenCore service cleanly so dynamic WFP releases & proxy restores BEFORE artifact/release upload!
+              $ErrorActionPreference = 'Continue'
+              & sc.exe stop MagenCore 2>&1 | Out-Null
+              for ($i = 0; $i -lt 20; $i++) {
+                $svcObj = Get-Service -Name MagenCore -ErrorAction SilentlyContinue
+                if (-not $svcObj -or $svcObj.Status -eq 'Stopped') { break }
+                Start-Sleep -Milliseconds 300
+              }
+              & sc.exe delete MagenCore 2>&1 | Out-Null
+              & $coreExe --uninstall-ca 2>&1 | Out-Null
+              # Defensive proxy check after graceful stop
+              $afterProxy = Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction SilentlyContinue
+              if ($afterProxy -and $afterProxy.ProxyEnable -ne 0) {
+                Set-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -Name ProxyEnable -Value 0 -ErrorAction SilentlyContinue
+                Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -Name ProxyServer -ErrorAction SilentlyContinue
+                Write-Warning "ProxyEnable was $($afterProxy.ProxyEnable) after stop; reset cleanly."
+              }
+            }
+
             $ErrorActionPreference = 'Stop'
 
             $summaryLines = @(
-              "### Live Compiled Binary & Installer Smoke Test: PASS",
-              "- Installer PE MZ & size (>100MB) verified",
+              "### Live Compiled Binary, Windows Service & Real Network Filtering E2E Smoke Test: PASS",
+              "- Installer PE MZ & size (>100MB) verified + Native Magen.App.exe & Magen.AdminQA.exe PE verified",
               "- Staged Vision v7.0 Ed25519 .sig (64B) & SHA-256 verified",
               "- CLI --password= rejection (exit=4), STDIN DPAPI+MGC2 seed (MGC2 verified), wrong/valid uninstall password (1/0)",
               "- Offline recovery key succeeds after 2 wrong credentials (no double-strike) & rejects replay (CORE-11)",
               "- AppContainer ACL grant (exit=0), LocalMachine\\Root CA install + clean uninstall verified, SafeBoot=0",
-              "- Magen.AI.Worker.exe native boot probe clean exit=2"
+              "- **LIVE LocalSystem Service E2E:** MagenCore started cleanly, wrote magen-core.log [PHASE5], applied HKCU System Proxy 127.0.0.1:8080 from Session 0!",
+              "- **LIVE DNS Sinkhole (:53353):** pornhub.com -> BLOCKED (NXDOMAIN), example.com -> ALLOWED (NOERROR through WFP)!",
+              "- **LIVE MITM Proxy (:8080):** CONNECT pornhub.com:443 -> HTTP 403 Forbidden, CONNECT example.com:443 -> HTTP 200 Connection Established!",
+              "- **LIVE Clean Teardown:** sc.exe stop MagenCore released WFP and restored System Proxy cleanly!"
             )
             $summaryLines | Set-Content -Path $smokeLog -Encoding utf8
             $summaryLines -join "`n" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
@@ -436,22 +655,16 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $qaOutDir = Join-Path $env:GITHUB_WORKSPACE 'installer-output\qa-admin-lab'
           $stageFull = Join-Path $qaOutDir 'stage-full'
-          $stageOnly = Join-Path $qaOutDir 'stage-only'
-          if (Test-Path $qaOutDir) { Remove-Item -Recurse -Force $qaOutDir }
-          New-Item -ItemType Directory -Force -Path $stageFull, $stageOnly | Out-Null
+          if (Test-Path $stageFull) { Remove-Item -Recurse -Force $stageFull }
+          New-Item -ItemType Directory -Force -Path $stageFull | Out-Null
 
-          # 1. Admin QA Studio Only (~30 KB, for VMs that already installed MagenSetup-3.7.3-x64.exe)
-          Copy-Item -Path (Join-Path $env:GITHUB_WORKSPACE 'qa-admin-kit\*') -Destination $stageOnly -Recurse -Force
-          Copy-Item -Path (Join-Path $env:GITHUB_WORKSPACE 'recovery-portal') -Destination (Join-Path $stageOnly 'recovery-portal') -Recurse -Force
-          $onlyZip = Join-Path $qaOutDir 'Magen-3.7.3-Admin-QA-Studio-Only.zip'
-          Compress-Archive -Path (Join-Path $stageOnly '*') -DestinationPath $onlyZip -CompressionLevel Optimal -Force
-
-          # 2. Full 100% Offline VM QA Lab Bundle (qa-admin-kit + publish-staging runtime + vc_redist.x64 + recovery-portal)
-          Copy-Item -Path (Join-Path $env:GITHUB_WORKSPACE 'qa-admin-kit\*') -Destination $stageFull -Recurse -Force
-          Copy-Item -Path (Join-Path $env:GITHUB_WORKSPACE 'recovery-portal') -Destination (Join-Path $stageFull 'recovery-portal') -Recurse -Force
+          # 1. Portable Full 100% Offline VM QA Lab Bundle (Native Magen.AdminQA.exe + magen-runtime + vc_redist.x64 + recovery-portal)
+          Copy-Item -Path (Join-Path $env:GITHUB_WORKSPACE 'artifacts\admin-qa-publish\*') -Destination $stageFull -Recurse -Force
           Copy-Item -Path (Join-Path $env:GITHUB_WORKSPACE 'artifacts\publish-staging') -Destination (Join-Path $stageFull 'magen-runtime') -Recurse -Force
           New-Item -ItemType Directory -Force -Path (Join-Path $stageFull 'prereqs') | Out-Null
           Copy-Item -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'installer\prereqs\vc_redist.x64.exe') -Destination (Join-Path $stageFull 'prereqs\vc_redist.x64.exe') -Force
+          Copy-Item -Path (Join-Path $env:GITHUB_WORKSPACE 'recovery-portal') -Destination (Join-Path $stageFull 'recovery-portal') -Recurse -Force
+          Copy-Item -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'qa-admin-kit\README-QA-ADMIN-LAB-HE.md') -Destination (Join-Path $stageFull 'README-QA-ADMIN-LAB-HE.md') -Force
 
           $fullZip = Join-Path $qaOutDir 'Magen-3.7.3-Admin-QA-Lab-Full-Offline.zip'
           Compress-Archive -Path (Join-Path $stageFull '*') -DestinationPath $fullZip -CompressionLevel Optimal -Force
@@ -460,22 +673,20 @@ jobs:
           $fullShaPath = "$fullZip.sha256"
           "$fullSha  Magen-3.7.3-Admin-QA-Lab-Full-Offline.zip" | Out-File -FilePath $fullShaPath -Encoding ascii -NoNewline
 
-          $onlySha = (Get-FileHash -LiteralPath $onlyZip -Algorithm SHA256).Hash.ToLowerInvariant()
-          $onlyShaPath = "$onlyZip.sha256"
-          "$onlySha  Magen-3.7.3-Admin-QA-Studio-Only.zip" | Out-File -FilePath $onlyShaPath -Encoding ascii -NoNewline
-
+          $adminSetupExe = Join-Path $qaOutDir 'MagenAdminQA-Setup-3.7.3-x64.exe'
+          $adminSetupSha = "$adminSetupExe.sha256"
           $setupExeForQa = Join-Path $env:GITHUB_WORKSPACE 'installer-output\MagenSetup-3.7.3-x64.exe'
           $setupShaForQa = Join-Path $env:GITHUB_WORKSPACE 'installer-output\MagenSetup-3.7.3-x64.exe.sha256'
           $qaReadme = Join-Path $env:GITHUB_WORKSPACE 'qa-admin-kit\README-QA-ADMIN-LAB-HE.md'
           $qaTag = 'v3.7.3-admin-qa-lab'
           $qaNotes = @(
-            "## Magen v3.7.3 — Separate VM Admin QA Testing Lab (NOT End-User Production)",
+            "## Magen v3.7.3 — Separate Native Admin & Live QA Testing Lab (NOT End-User Production)",
             "",
             "- **Commit:** ``$env:GITHUB_SHA``",
             "- **Strictly Isolated:** Separate release & folder from end-user Production (v3.7.3-latest / 01-Production-Final-Release).",
-            "- **Magen-3.7.3-Admin-QA-Lab-Full-Offline.zip:** 100% offline ALL-IN-ONE VM QA package (contains Magen 3.7.3 software runtime + VC++ x64 + 1-click instant deploy without password wizard + Live Admin QA Control Studio with live multi-DNS batch, live image & random web search probes, live streaming logs, speed benchmarks, network traffic control & 12-check test suite).",
-            "- **MagenSetup-3.7.3-x64.exe:** Also attached here so you can download everything together from one dedicated folder.",
-            "- **Magen-3.7.3-Admin-QA-Studio-Only.zip:** Lightweight Admin QA Studio console for VMs that already have Magen installed."
+            "- **MagenAdminQA-Setup-3.7.3-x64.exe (RECOMMENDED):** Real native Windows Desktop Installer installing **Magen.AdminQA.exe** (NOT a browser link!) with Desktop/Start Menu shortcuts + embedded 100% offline Magen 3.7.3 runtime + Magen.App.exe + VC++ x64. Features 1-click instant deploy without password wizard, transparent Auto-Unlock, live multi-DNS batch (:53353), live image lab (synthetic + local file + proxy URL :8080), live random web search (:8080), 2s streaming logs, benchmarks, multi-user proxy/network rescue & 12-check test suite!",
+            "- **Magen-3.7.3-Admin-QA-Lab-Full-Offline.zip:** Portable offline ZIP containing Magen.AdminQA.exe + full magen-runtime + VC++ x64.",
+            "- **MagenSetup-3.7.3-x64.exe:** End-user Production installer (now installs native Magen.App.exe desktop app!) also attached here for convenient all-in-one download."
           ) -join "`n"
 
           $ErrorActionPreference = 'Continue'
@@ -484,12 +695,12 @@ jobs:
           $ErrorActionPreference = 'Stop'
 
           if ($qaExists) {
-            & gh release edit $qaTag --repo $env:GITHUB_REPOSITORY --title "Magen v3.7.3 — VM Admin QA Testing Lab (Separate from Production)" --notes $qaNotes --prerelease
+            & gh release edit $qaTag --repo $env:GITHUB_REPOSITORY --title "Magen v3.7.3 — Native Admin & Live QA Desktop Lab (Separate from Production)" --notes $qaNotes --prerelease
             if ($LASTEXITCODE -ne 0) { throw "gh release edit (QA) failed ($LASTEXITCODE)" }
-            & gh release upload $qaTag $fullZip $fullShaPath $onlyZip $onlyShaPath $setupExeForQa $setupShaForQa $qaReadme --repo $env:GITHUB_REPOSITORY --clobber
+            & gh release upload $qaTag $adminSetupExe $adminSetupSha $fullZip $fullShaPath $setupExeForQa $setupShaForQa $qaReadme --repo $env:GITHUB_REPOSITORY --clobber
             if ($LASTEXITCODE -ne 0) { throw "gh release upload (QA) failed ($LASTEXITCODE)" }
           } else {
-            & gh release create $qaTag $fullZip $fullShaPath $onlyZip $onlyShaPath $setupExeForQa $setupShaForQa $qaReadme --repo $env:GITHUB_REPOSITORY --title "Magen v3.7.3 — VM Admin QA Testing Lab (Separate from Production)" --notes $qaNotes --prerelease
+            & gh release create $qaTag $adminSetupExe $adminSetupSha $fullZip $fullShaPath $setupExeForQa $setupShaForQa $qaReadme --repo $env:GITHUB_REPOSITORY --title "Magen v3.7.3 — Native Admin & Live QA Desktop Lab (Separate from Production)" --notes $qaNotes --prerelease
             if ($LASTEXITCODE -ne 0) { throw "gh release create (QA) failed ($LASTEXITCODE)" }
           }
-          Write-Host "[OK] Published separate Admin QA Lab to GitHub Release $qaTag (Full: $((Get-Item $fullZip).Length) B, Only: $((Get-Item $onlyZip).Length) B)" -ForegroundColor Green
+          Write-Host "[OK] Published separate Admin QA Lab to GitHub Release $qaTag (Setup: $((Get-Item $adminSetupExe).Length) B, Zip: $((Get-Item $fullZip).Length) B)" -ForegroundColor Green

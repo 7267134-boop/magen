@@ -9,6 +9,7 @@ using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Authentication;
+using System.Security.Cryptography;
 using System.Text.Json;
 using Magen.Shared;
 using SkiaSharp;
@@ -620,7 +621,7 @@ internal sealed class MitmProxyCore : IDisposable
             using var dnsCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             dnsCts.CancelAfter(SniDnsVerifyTimeout);
 
-            var resolved = await Dns.GetHostAddressesAsync(sni, dnsCts.Token).ConfigureAwait(false);
+            var resolved = await ResolveHostAddressesViaMagenDnsAsync(sni, dnsCts.Token).ConfigureAwait(false);
             var ipSet = new HashSet<IPAddress>();
             if (cached.Ips is not null && nowTicks < cached.ExpiresUtcTicks)
             {
@@ -726,7 +727,9 @@ internal sealed class MitmProxyCore : IDisposable
                 return new IPEndPoint(explicitIp, targetPort);
             }
 
-            var resolvedAddrs = await Dns.GetHostAddressesAsync(explicitHost, ct).ConfigureAwait(false);
+            var resolvedAddrs = _allowLoopbackUpstreamForTesting
+                ? await Dns.GetHostAddressesAsync(explicitHost, ct).ConfigureAwait(false)
+                : await ResolveHostAddressesViaMagenDnsAsync(explicitHost, ct).ConfigureAwait(false);
             // Red-Team anti-DNS-rebinding: verify ALL returned IPs before dialing any.
             IPEndPoint? selected = null;
             foreach (var addr in resolvedAddrs)
@@ -803,7 +806,9 @@ internal sealed class MitmProxyCore : IDisposable
         if (IPAddress.TryParse(hostToResolve, out var literalIp))
             return (!_allowLoopbackUpstreamForTesting && IsDisallowedUpstreamAddress(literalIp)) ? null : new IPEndPoint(literalIp, defaultPort);
 
-        var addrs = await Dns.GetHostAddressesAsync(hostToResolve, ct).ConfigureAwait(false);
+        var addrs = _allowLoopbackUpstreamForTesting
+            ? await Dns.GetHostAddressesAsync(hostToResolve, ct).ConfigureAwait(false)
+            : await ResolveHostAddressesViaMagenDnsAsync(hostToResolve, ct).ConfigureAwait(false);
         IPEndPoint? picked = null;
         foreach (var addr in addrs)
         {
@@ -813,6 +818,222 @@ internal sealed class MitmProxyCore : IDisposable
         }
 
         return picked;
+    }
+
+    /// <summary>
+    /// Resolves upstream hostnames directly through Magen's own local DNS sinkhole
+    /// (<c>127.0.0.1:53353</c>) using a raw RFC 1035 UDP A query issued from Magen.Core.exe
+    /// (which is permitted at WFP Weight 15). Eliminates the WFP deadlock where Windows
+    /// <c>Dns.GetHostAddressesAsync</c> delegates to <c>svchost.exe</c> UDP/53 (blocked at Weight 10).
+    /// Returns an empty array immediately if Magen's sinkhole returns NXDOMAIN, REFUSED, or 0.0.0.0.
+    /// Falls back to <see cref="Dns.GetHostAddressesAsync(string, CancellationToken)"/> ONLY when
+    /// the local sinkhole socket is unavailable (e.g., isolated unit tests).
+    /// </summary>
+    internal static async Task<IPAddress[]> ResolveHostAddressesViaMagenDnsAsync(
+        string host,
+        CancellationToken ct,
+        int? dnsPortOverride = null,
+        bool allowSystemFallback = true)
+    {
+        if (string.IsNullOrWhiteSpace(host))
+            return Array.Empty<IPAddress>();
+
+        var cleanHost = host.Trim().TrimEnd('.');
+        if (IPAddress.TryParse(cleanHost, out var literal))
+            return new[] { literal };
+
+        var dnsPort = dnsPortOverride is > 0 and <= 65535 ? dnsPortOverride.Value : Constants.DnsSinkholePort;
+        if (TryBuildDnsAQuery(cleanHost, out var queryBytes, out var txId))
+        {
+            try
+            {
+                using var udp = new UdpClient(AddressFamily.InterNetwork);
+                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                timeoutCts.CancelAfter(1500);
+
+                var endpoint = new IPEndPoint(IPAddress.Loopback, dnsPort);
+                await udp.SendAsync(queryBytes, endpoint, timeoutCts.Token).ConfigureAwait(false);
+                var recv = await udp.ReceiveAsync(timeoutCts.Token).ConfigureAwait(false);
+
+                if (TryParseDnsResponse(recv.Buffer, txId, out var resolved, out var isBlocked))
+                {
+                    if (isBlocked)
+                        return Array.Empty<IPAddress>();
+                    if (resolved.Length > 0)
+                        return resolved;
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception)
+            {
+                // Sinkhole unreachable / not started (e.g. unit test without DnsSinkholeResponder) -> controlled fallback below.
+            }
+        }
+
+        if (!allowSystemFallback)
+            return Array.Empty<IPAddress>();
+
+        try
+        {
+            return await Dns.GetHostAddressesAsync(cleanHost, ct).ConfigureAwait(false);
+        }
+        catch (SocketException)
+        {
+            return Array.Empty<IPAddress>();
+        }
+    }
+
+    internal static bool TryBuildDnsAQuery(string host, out byte[] packet, out ushort txId)
+    {
+        packet = Array.Empty<byte>();
+        txId = 0;
+
+        var trimmed = host.Trim().TrimEnd('.');
+        if (trimmed.Length == 0 || trimmed.Length > 253)
+            return false;
+
+        var labels = trimmed.Split('.');
+        var nameLen = 1; // terminal zero byte
+        foreach (var label in labels)
+        {
+            if (label.Length is 0 or > 63)
+                return false;
+            nameLen += 1 + label.Length;
+        }
+
+        var buf = new byte[12 + nameLen + 4];
+        Span<byte> txBytes = stackalloc byte[2];
+        RandomNumberGenerator.Fill(txBytes);
+        txId = BinaryPrimitives.ReadUInt16BigEndian(txBytes);
+
+        BinaryPrimitives.WriteUInt16BigEndian(buf.AsSpan(0, 2), txId);
+        buf[2] = 0x01; // RD=1 (recursion desired)
+        buf[5] = 0x01; // QDCOUNT=1
+
+        var pos = 12;
+        foreach (var label in labels)
+        {
+            buf[pos++] = (byte)label.Length;
+            for (var i = 0; i < label.Length; i++)
+            {
+                var ch = label[i];
+                if (ch > 0x7F)
+                    return false;
+                buf[pos++] = (byte)ch;
+            }
+        }
+        buf[pos++] = 0x00;
+        BinaryPrimitives.WriteUInt16BigEndian(buf.AsSpan(pos, 2), 1); // QTYPE=A
+        BinaryPrimitives.WriteUInt16BigEndian(buf.AsSpan(pos + 2, 2), 1); // QCLASS=IN
+
+        packet = buf;
+        return true;
+    }
+
+    internal static bool TryParseDnsResponse(
+        ReadOnlySpan<byte> response, ushort expectedTxId, out IPAddress[] addresses, out bool isBlocked)
+    {
+        addresses = Array.Empty<IPAddress>();
+        isBlocked = false;
+
+        if (response.Length < 12)
+            return false;
+
+        var rxId = BinaryPrimitives.ReadUInt16BigEndian(response.Slice(0, 2));
+        if (rxId != expectedTxId)
+            return false;
+
+        if ((response[2] & 0x80) == 0) // QR bit must be 1 (response)
+            return false;
+
+        var rcode = response[3] & 0x0F;
+        if (rcode == 3 || rcode == 5) // NXDOMAIN or REFUSED -> sinkhole block
+        {
+            isBlocked = true;
+            return true;
+        }
+        if (rcode != 0)
+            return false;
+
+        var qdCount = BinaryPrimitives.ReadUInt16BigEndian(response.Slice(4, 2));
+        var anCount = BinaryPrimitives.ReadUInt16BigEndian(response.Slice(6, 2));
+        var pos = 12;
+
+        for (var q = 0; q < qdCount; q++)
+        {
+            if (!TrySkipDnsName(response, ref pos) || pos + 4 > response.Length)
+                return false;
+            pos += 4; // QTYPE + QCLASS
+        }
+
+        var ips = new List<IPAddress>(anCount);
+        for (var a = 0; a < anCount; a++)
+        {
+            if (!TrySkipDnsName(response, ref pos) || pos + 10 > response.Length)
+                return false;
+
+            var rType = BinaryPrimitives.ReadUInt16BigEndian(response.Slice(pos, 2));
+            var rdLen = BinaryPrimitives.ReadUInt16BigEndian(response.Slice(pos + 8, 2));
+            pos += 10;
+            if (pos + rdLen > response.Length)
+                return false;
+
+            if (rType == 1 && rdLen == 4)
+            {
+                var ip = new IPAddress(response.Slice(pos, 4));
+                if (ip.Equals(IPAddress.Any))
+                {
+                    isBlocked = true;
+                    return true;
+                }
+                ips.Add(ip);
+            }
+            else if (rType == 28 && rdLen == 16)
+            {
+                var ip6 = new IPAddress(response.Slice(pos, 16));
+                if (ip6.Equals(IPAddress.IPv6Any))
+                {
+                    isBlocked = true;
+                    return true;
+                }
+                ips.Add(ip6);
+            }
+
+            pos += rdLen;
+        }
+
+        addresses = ips.ToArray();
+        return true;
+    }
+
+    private static bool TrySkipDnsName(ReadOnlySpan<byte> msg, ref int pos)
+    {
+        var steps = 0;
+        while (pos < msg.Length && steps++ < 128)
+        {
+            var len = msg[pos];
+            if (len == 0)
+            {
+                pos++;
+                return true;
+            }
+            if ((len & 0xC0) == 0xC0)
+            {
+                if (pos + 2 > msg.Length)
+                    return false;
+                pos += 2;
+                return true;
+            }
+            if ((len & 0xC0) != 0)
+                return false;
+            pos += 1 + len;
+            if (pos > msg.Length)
+                return false;
+        }
+        return false;
     }
 
     /// <summary>Blocks loopback, unspecified, link-local, and multicast targets (SSRF/loop defense).</summary>

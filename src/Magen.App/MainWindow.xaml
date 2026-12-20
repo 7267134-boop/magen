@@ -1,0 +1,305 @@
+<Window x:Class="Magen.App.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="מגן 3.7.3 — תוכנת שליטה ובקרה"
+        Width="1120" Height="760"
+        MinWidth="920" MinHeight="640"
+        WindowStartupLocation="CenterScreen"
+        FlowDirection="RightToLeft"
+        Background="#0F172A"
+        Foreground="#F8FAFC"
+        FontFamily="Segoe UI">
+
+    <Grid Margin="16">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <!-- Header & Live Service/Proxy Health Bar -->
+        <Border Grid.Row="0" Background="#1E293B" BorderBrush="#334155" BorderThickness="1" CornerRadius="12" Padding="16,12" Margin="0,0,0,12">
+            <DockPanel LastChildFill="True">
+                <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button x:Name="BtnUnlock" Content="🔓 פתיחת נעילה" Click="BtnUnlock_Click" Background="#0EA5E9" Margin="0,0,8,0" />
+                    <Button x:Name="BtnRefresh" Content="🔄 רענן" Click="BtnRefresh_Click" Background="#334155" />
+                </StackPanel>
+
+                <StackPanel Orientation="Vertical" Margin="12,0,0,0">
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <TextBlock Text="🛡️ מגן 3.7.3 — תוכנת שליטה ובקרה למשתמש" FontSize="20" FontWeight="Bold" Foreground="#F8FAFC" />
+                        <Border x:Name="BadgeApi" Background="#334155" CornerRadius="10" Padding="10,3" Margin="12,0,0,0" VerticalAlignment="Center">
+                            <TextBlock x:Name="TxtApiState" Text="מתחבר לשירות..." FontSize="12" FontWeight="SemiBold" Foreground="#E2E8F0" />
+                        </Border>
+                    </StackPanel>
+
+                    <WrapPanel Margin="0,8,0,0">
+                        <Border x:Name="PillCore" Background="#0F172A" BorderBrush="#334155" BorderThickness="1" CornerRadius="8" Padding="10,4" Margin="0,0,8,0">
+                            <TextBlock x:Name="TxtCoreSvc" Text="שירות ליבה: בודק..." FontSize="12" Foreground="#CBD5E1" />
+                        </Border>
+                        <Border x:Name="PillWatchdog" Background="#0F172A" BorderBrush="#334155" BorderThickness="1" CornerRadius="8" Padding="10,4" Margin="0,0,8,0">
+                            <TextBlock x:Name="TxtWatchdogSvc" Text="שירות השגחה: בודק..." FontSize="12" Foreground="#CBD5E1" />
+                        </Border>
+                        <Border x:Name="PillProxy" Background="#0F172A" BorderBrush="#334155" BorderThickness="1" CornerRadius="8" Padding="10,4" Margin="0,0,8,0">
+                            <TextBlock x:Name="TxtProxyState" Text="פרוקסי מערכת: בודק..." FontSize="12" Foreground="#CBD5E1" />
+                        </Border>
+                        <Border Background="#0F172A" BorderBrush="#334155" BorderThickness="1" CornerRadius="8" Padding="10,4" Margin="0,0,8,0">
+                            <TextBlock x:Name="TxtUnlockState" Text="מצב הגדרות: נעול" FontSize="12" Foreground="#FBBF24" />
+                        </Border>
+                    </WrapPanel>
+                </StackPanel>
+            </DockPanel>
+        </Border>
+
+        <!-- Alert / Feedback Banner -->
+        <Border x:Name="BannerBox" Grid.Row="1" Visibility="Collapsed" CornerRadius="8" Padding="12,8" Margin="0,0,0,10" Background="#1E3A8A" BorderBrush="#3B82F6" BorderThickness="1">
+            <TextBlock x:Name="BannerText" Text="" FontSize="13" Foreground="#F8FAFC" TextWrapping="Wrap" />
+        </Border>
+
+        <!-- Main Tabs -->
+        <TabControl Grid.Row="2" Background="#0F172A" BorderBrush="#334155" Foreground="#F8FAFC">
+            <TabControl.Resources>
+                <Style TargetType="TabItem">
+                    <Setter Property="Background" Value="#1E293B" />
+                    <Setter Property="Foreground" Value="#CBD5E1" />
+                    <Setter Property="FontSize" Value="13" />
+                    <Setter Property="FontWeight" Value="SemiBold" />
+                    <Setter Property="Padding" Value="14,8" />
+                    <Setter Property="Template">
+                        <Setter.Value>
+                            <ControlTemplate TargetType="TabItem">
+                                <Border x:Name="TabBd" Background="{TemplateBinding Background}" BorderBrush="#334155" BorderThickness="1,1,1,0" CornerRadius="8,8,0,0" Padding="{TemplateBinding Padding}" Margin="0,0,4,0">
+                                    <ContentPresenter ContentSource="Header" />
+                                </Border>
+                                <ControlTemplate.Triggers>
+                                    <Trigger Property="IsSelected" Value="True">
+                                        <Setter TargetName="TabBd" Property="Background" Value="#2563EB" />
+                                        <Setter Property="Foreground" Value="#FFFFFF" />
+                                    </Trigger>
+                                </ControlTemplate.Triggers>
+                            </ControlTemplate>
+                        </Setter.Value>
+                    </Setter>
+                </Style>
+            </TabControl.Resources>
+
+            <!-- TAB 1: Filtering Control 0-100 & Lists -->
+            <TabItem Header="🛡️ בקרת סינון (0–100)">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="12">
+                    <StackPanel>
+                        <Border Background="#1E293B" BorderBrush="#334155" BorderThickness="1" CornerRadius="10" Padding="16" Margin="0,0,0,12">
+                            <StackPanel>
+                                <DockPanel Margin="0,0,0,8">
+                                    <TextBlock DockPanel.Dock="Left" x:Name="TxtIntensityBig" Text="50 / 100" FontSize="26" FontWeight="Bold" Foreground="#38BDF8" />
+                                    <StackPanel>
+                                        <TextBlock Text="עוצמת סינון הלכתית (7 מדרגות כיול)" FontSize="16" FontWeight="Bold" Foreground="#F8FAFC" />
+                                        <TextBlock x:Name="TxtTierName" Text="דרגה 4: דתי-לאומי מאוזן" FontSize="13" Foreground="#94A3B8" Margin="0,2,0,0" />
+                                    </StackPanel>
+                                </DockPanel>
+
+                                <Slider x:Name="SliderIntensity" Minimum="0" Maximum="100" Value="50" TickFrequency="5" IsSnapToTickEnabled="False"
+                                        ValueChanged="SliderIntensity_ValueChanged" Margin="0,8,0,12" />
+
+                                <UniformGrid Columns="7" Margin="0,0,0,4">
+                                    <Button Content="1. בסיסי&#x0a;(0–14)" Tag="7" Click="TierQuick_Click" Background="#334155" Margin="3" Padding="6,8" FontSize="11" />
+                                    <Button Content="2. משפחתי&#x0a;(15–29)" Tag="22" Click="TierQuick_Click" Background="#334155" Margin="3" Padding="6,8" FontSize="11" />
+                                    <Button Content="3. מסורתי&#x0a;(30–44)" Tag="37" Click="TierQuick_Click" Background="#334155" Margin="3" Padding="6,8" FontSize="11" />
+                                    <Button Content="4. דתי-לאומי&#x0a;(45–59)" Tag="52" Click="TierQuick_Click" Background="#1D4ED8" Margin="3" Padding="6,8" FontSize="11" />
+                                    <Button Content="5. תורני&#x0a;(60–74)" Tag="67" Click="TierQuick_Click" Background="#334155" Margin="3" Padding="6,8" FontSize="11" />
+                                    <Button Content="6. חרדי&#x0a;(75–89)" Tag="82" Click="TierQuick_Click" Background="#334155" Margin="3" Padding="6,8" FontSize="11" />
+                                    <Button Content="7. מהדרין&#x0a;(90–100)" Tag="95" Click="TierQuick_Click" Background="#7C3AED" Margin="3" Padding="6,8" FontSize="11" />
+                                </UniformGrid>
+                            </StackPanel>
+                        </Border>
+
+                        <Grid Margin="0,0,0,12">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="12" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+
+                            <Border Grid.Column="0" Background="#1E293B" BorderBrush="#334155" BorderThickness="1" CornerRadius="10" Padding="14">
+                                <StackPanel>
+                                    <TextBlock Text="✅ רשימה לבנה אישית (דומיין בכל שורה)" FontWeight="Bold" FontSize="14" Foreground="#4ADE80" Margin="0,0,0,6" />
+                                    <TextBox x:Name="TxtWhitelist" AcceptsReturn="True" Height="150" VerticalScrollBarVisibility="Auto" FlowDirection="LeftToRight" FontFamily="Consolas" FontSize="12" />
+                                </StackPanel>
+                            </Border>
+
+                            <Border Grid.Column="2" Background="#1E293B" BorderBrush="#334155" BorderThickness="1" CornerRadius="10" Padding="14">
+                                <StackPanel>
+                                    <TextBlock Text="⛔ רשימה שחורה אישית (דומיין בכל שורה)" FontWeight="Bold" FontSize="14" Foreground="#F87171" Margin="0,0,0,6" />
+                                    <TextBox x:Name="TxtBlacklist" AcceptsReturn="True" Height="150" VerticalScrollBarVisibility="Auto" FlowDirection="LeftToRight" FontFamily="Consolas" FontSize="12" />
+                                </StackPanel>
+                            </Border>
+                        </Grid>
+
+                        <Border Background="#1E293B" BorderBrush="#334155" BorderThickness="1" CornerRadius="10" Padding="14">
+                            <DockPanel LastChildFill="True">
+                                <Button DockPanel.Dock="Left" x:Name="BtnSaveConfig" Content="💾 שמור והחל שינויים (MGC2 מוצפן)" Click="BtnSaveConfig_Click" Background="#16A34A" Padding="18,10" FontSize="14" />
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="16,0,0,0">
+                                    <TextBlock Text="מטמון דיסק מוצפן (MB):" VerticalAlignment="Center" Foreground="#CBD5E1" Margin="0,0,10,0" />
+                                    <Slider x:Name="SliderDiskCache" Minimum="0" Maximum="4096" Value="1024" Width="180" VerticalAlignment="Center" ValueChanged="SliderDiskCache_ValueChanged" />
+                                    <TextBlock x:Name="TxtDiskCacheMb" Text="1024 MB" VerticalAlignment="Center" Foreground="#38BDF8" FontWeight="Bold" Margin="10,0,16,0" />
+                                    <TextBlock Text="מצב חירום: Fail-Closed (נעול)" VerticalAlignment="Center" Foreground="#4ADE80" FontWeight="SemiBold" />
+                                </StackPanel>
+                            </DockPanel>
+                        </Border>
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+
+            <!-- TAB 2: Live Blocks, Signed Audit Chain & Engine Logs -->
+            <TabItem Header="📜 יומן חסימות וביקורת">
+                <Grid Margin="12">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                        <RowDefinition Height="170" />
+                    </Grid.RowDefinitions>
+
+                    <Border Grid.Row="0" Background="#1E293B" BorderBrush="#334155" BorderThickness="1" CornerRadius="8" Padding="12,8" Margin="0,0,0,10">
+                        <DockPanel>
+                            <Button DockPanel.Dock="Left" Content="🔄 רענן יומנים" Click="BtnRefreshLogs_Click" Background="#0284C7" />
+                            <TextBlock x:Name="TxtAuditChainStatus" Text="בודק שרשרת HMAC-SHA256..." VerticalAlignment="Center" FontSize="13" FontWeight="SemiBold" Foreground="#4ADE80" Margin="12,0,0,0" />
+                        </DockPanel>
+                    </Border>
+
+                    <Grid Grid.Row="1" Margin="0,0,0,10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="10" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+
+                        <Border Grid.Column="0" Background="#1E293B" BorderBrush="#334155" BorderThickness="1" CornerRadius="8" Padding="8">
+                            <DockPanel>
+                                <TextBlock DockPanel.Dock="Top" Text="חסימות אחרונות בזמן אמת" FontWeight="Bold" Foreground="#F87171" Margin="4,0,4,6" />
+                                <DataGrid x:Name="GridRecentBlocks" AutoGenerateColumns="False" IsReadOnly="True"
+                                          Background="#0F172A" Foreground="#F8FAFC" RowBackground="#0F172A" AlternatingRowBackground="#1E293B"
+                                          HeadersVisibility="Column" GridLinesVisibility="Horizontal" BorderThickness="0">
+                                    <DataGrid.Columns>
+                                        <DataGridTextColumn Header="זמן" Binding="{Binding Timestamp}" Width="110" />
+                                        <DataGridTextColumn Header="דומיין" Binding="{Binding Host}" Width="*" />
+                                        <DataGridTextColumn Header="פעולה" Binding="{Binding Directive}" Width="105" />
+                                        <DataGridTextColumn Header="סיבה" Binding="{Binding Reason}" Width="130" />
+                                    </DataGrid.Columns>
+                                </DataGrid>
+                            </DockPanel>
+                        </Border>
+
+                        <Border Grid.Column="2" Background="#1E293B" BorderBrush="#334155" BorderThickness="1" CornerRadius="8" Padding="8">
+                            <DockPanel>
+                                <TextBlock DockPanel.Dock="Top" Text="שרשרת ביקורת חתומה (HMAC-SHA256)" FontWeight="Bold" Foreground="#38BDF8" Margin="4,0,4,6" />
+                                <DataGrid x:Name="GridAuditChain" AutoGenerateColumns="False" IsReadOnly="True"
+                                          Background="#0F172A" Foreground="#F8FAFC" RowBackground="#0F172A" AlternatingRowBackground="#1E293B"
+                                          HeadersVisibility="Column" GridLinesVisibility="Horizontal" BorderThickness="0">
+                                    <DataGrid.Columns>
+                                        <DataGridTextColumn Header="#" Binding="{Binding Sequence}" Width="45" />
+                                        <DataGridTextColumn Header="זמן" Binding="{Binding Timestamp}" Width="110" />
+                                        <DataGridTextColumn Header="קטגוריה" Binding="{Binding Category}" Width="80" />
+                                        <DataGridTextColumn Header="פירוט" Binding="{Binding Detail}" Width="*" />
+                                    </DataGrid.Columns>
+                                </DataGrid>
+                            </DockPanel>
+                        </Border>
+                    </Grid>
+
+                    <Border Grid.Row="2" Background="#1E293B" BorderBrush="#334155" BorderThickness="1" CornerRadius="8" Padding="8">
+                        <DockPanel>
+                            <TextBlock DockPanel.Dock="Top" Text="לוג חי של שירות MagenCore (C:\ProgramData\Magen\logs\magen-core.log)" FontWeight="Bold" Foreground="#CBD5E1" Margin="4,0,4,4" />
+                            <TextBox x:Name="TxtCoreLogTail" IsReadOnly="True" AcceptsReturn="True" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
+                                     FlowDirection="LeftToRight" FontFamily="Consolas" FontSize="11.5" Background="#020617" Foreground="#94A3B8" />
+                        </DockPanel>
+                    </Border>
+                </Grid>
+            </TabItem>
+
+            <!-- TAB 3: Read-Only Dry-Run Site Diagnostics -->
+            <TabItem Header="🧪 בדיקת אתר (Dry-Run)">
+                <StackPanel Margin="16">
+                    <Border Background="#1E293B" BorderBrush="#334155" BorderThickness="1" CornerRadius="10" Padding="16">
+                        <StackPanel>
+                            <TextBlock Text="בדיקת החלטת סינון לאתר או טקסט (קריאה בלבד)" FontSize="16" FontWeight="Bold" Foreground="#38BDF8" Margin="0,0,0,10" />
+                            <TextBlock Text="כתובת URL או דומיין:" Foreground="#CBD5E1" Margin="0,0,0,4" />
+                            <TextBox x:Name="TxtDryRunUrl" Text="https://example.com" FlowDirection="LeftToRight" FontFamily="Consolas" Margin="0,0,0,10" />
+                            <TextBlock Text="דוגמת טקסט אופציונלית:" Foreground="#CBD5E1" Margin="0,0,0,4" />
+                            <TextBox x:Name="TxtDryRunSample" Height="80" AcceptsReturn="True" Margin="0,0,0,12" />
+                            <Button Content="▶ הרץ בדיקת אבחון" Click="BtnRunDryRun_Click" HorizontalAlignment="Right" Background="#0284C7" />
+                        </StackPanel>
+                    </Border>
+
+                    <Border Background="#1E293B" BorderBrush="#334155" BorderThickness="1" CornerRadius="10" Padding="16" Margin="0,12,0,0">
+                        <StackPanel>
+                            <TextBlock Text="תוצאת ניתוח השכבות (L0–L4):" FontWeight="Bold" Foreground="#F8FAFC" Margin="0,0,0,8" />
+                            <TextBox x:Name="TxtDryRunResult" IsReadOnly="True" AcceptsReturn="True" Height="220" FlowDirection="LeftToRight" FontFamily="Consolas" FontSize="12" Background="#020617" Foreground="#A7F3D0" />
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+            </TabItem>
+
+            <!-- TAB 4: Password & MAGEN-R2 Recovery -->
+            <TabItem Header="🔐 סיסמה ושחזור">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="16">
+                    <StackPanel>
+                        <Border Background="#1E293B" BorderBrush="#334155" BorderThickness="1" CornerRadius="10" Padding="14" Margin="0,0,0,12">
+                            <TextBlock x:Name="TxtAuthSummary" Text="טוען מצב סיסמה ונאמן..." FontSize="13" Foreground="#E2E8F0" TextWrapping="Wrap" />
+                        </Border>
+
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="14" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+
+                            <!-- Change Password -->
+                            <Border Grid.Column="0" Background="#1E293B" BorderBrush="#334155" BorderThickness="1" CornerRadius="10" Padding="16">
+                                <StackPanel>
+                                    <TextBlock Text="שינוי סיסמת ניהול" FontSize="15" FontWeight="Bold" Foreground="#38BDF8" Margin="0,0,0,10" />
+                                    <TextBlock Text="סיסמה נוכחית:" Foreground="#CBD5E1" />
+                                    <PasswordBox x:Name="PwdCurrent" Margin="0,4,0,8" />
+                                    <TextBlock Text="סיסמה חדשה (לפחות 8 תווים):" Foreground="#CBD5E1" />
+                                    <PasswordBox x:Name="PwdNew" Margin="0,4,0,8" />
+                                    <TextBlock Text="אימות סיסמה חדשה:" Foreground="#CBD5E1" />
+                                    <PasswordBox x:Name="PwdNewConfirm" Margin="0,4,0,8" />
+                                    <TextBlock Text="אימייל נאמן חדש (אופציונלי):" Foreground="#CBD5E1" />
+                                    <TextBox x:Name="TxtNewTrusteeEmail" FlowDirection="LeftToRight" Margin="0,4,0,12" />
+                                    <Button Content="עדכן סיסמה" Click="BtnChangePassword_Click" Background="#2563EB" />
+                                </StackPanel>
+                            </Border>
+
+                            <!-- MAGEN-R2 & Offline Recovery Key -->
+                            <Border Grid.Column="2" Background="#1E293B" BorderBrush="#334155" BorderThickness="1" CornerRadius="10" Padding="16">
+                                <StackPanel>
+                                    <TextBlock Text="שחזור סיסמה (MAGEN-R2 / מפתח לא-מקוון)" FontSize="15" FontWeight="Bold" Foreground="#FBBF24" Margin="0,0,0,10" />
+                                    <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
+                                        <Button Content="הפק אתגר MAGEN-R2" Click="BtnIssueChallenge_Click" Background="#D97706" Margin="0,0,8,0" />
+                                        <Button Content="העתק אתגר" Click="BtnCopyChallenge_Click" Background="#475569" />
+                                    </StackPanel>
+                                    <TextBox x:Name="TxtChallengeOut" IsReadOnly="True" Height="56" AcceptsReturn="True" TextWrapping="Wrap" FlowDirection="LeftToRight" FontFamily="Consolas" FontSize="11" Margin="0,0,0,10" />
+
+                                    <TextBlock Text="טוקן איפוס חתום מהנאמן OR מפתח שחזור לא-מקוון:" Foreground="#CBD5E1" />
+                                    <TextBox x:Name="TxtRecoveryToken" FlowDirection="LeftToRight" FontFamily="Consolas" Margin="0,4,0,8" />
+                                    <TextBlock Text="סיסמה חדשה לאחר שחזור:" Foreground="#CBD5E1" />
+                                    <PasswordBox x:Name="PwdRecoveryNew" Margin="0,4,0,12" />
+                                    <StackPanel Orientation="Horizontal">
+                                        <Button Content="אפס באמצעות טוקן נאמן" Click="BtnVerifyToken_Click" Background="#16A34A" Margin="0,0,8,0" />
+                                        <Button Content="אפס באמצעות מפתח אופליין" Click="BtnOfflineKeyReset_Click" Background="#7C3AED" />
+                                    </StackPanel>
+                                </StackPanel>
+                            </Border>
+                        </Grid>
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+        </TabControl>
+
+        <!-- Footer -->
+        <DockPanel Grid.Row="3" Margin="0,10,0,0">
+            <TextBlock DockPanel.Dock="Left" x:Name="TxtFooterTime" Text="" FontSize="11.5" Foreground="#64748B" />
+            <TextBlock Text="מגן 3.7.3 — אפליקציית שליטה ובקרה מקומית (100% אופליין, ללא דפדפן, תקשורת מאובטחת 127.0.0.1:8099)" FontSize="11.5" Foreground="#64748B" />
+        </DockPanel>
+    </Grid>
+</Window>

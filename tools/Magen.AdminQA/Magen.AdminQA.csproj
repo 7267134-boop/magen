@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>14</LangVersion>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <Platforms>x64</Platforms>
+    <PlatformTarget>x64</PlatformTarget>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <OutputType>WinExe</OutputType>
+    <UseWPF>true</UseWPF>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <RootNamespace>Magen.AdminQA</RootNamespace>
+    <AssemblyName>Magen.AdminQA</AssemblyName>
+    <AssemblyTitle>Magen 3.7.3 Admin &amp; Live QA Testing Studio</AssemblyTitle>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <Version>3.7.3</Version>
+    <AssemblyVersion>3.7.3.0</AssemblyVersion>
+    <FileVersion>3.7.3.0</FileVersion>
+    <Company>Magen Security Project</Company>
+    <Product>Magen Admin QA Testing Lab</Product>
+    <Description>Standalone Windows Admin and Live QA Testing Control Studio for Magen 3.7.3 VM Verification</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="System.ServiceProcess.ServiceController" Version="10.0.0" />
+    <PackageReference Include="System.Diagnostics.EventLog" Version="10.0.0" />
+  </ItemGroup>
+</Project>
