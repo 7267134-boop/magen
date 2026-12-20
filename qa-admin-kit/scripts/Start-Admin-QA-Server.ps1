@@ -460,6 +460,202 @@ function Invoke-LiveProxyProbe([string]$Url) {
     }
 }
 
+function Invoke-DnsBatchProbe([string[]]$Domains) {
+    $cfg = Invoke-MagenApi -Method 'GET' -Path '/api/config'
+    $intensity = if ($cfg.ok -and $null -ne $cfg.data.intensity) { [int]$cfg.data.intensity } else { 50 }
+    $wl = @(); if ($cfg.ok -and $cfg.data.whitelist) { $wl = @($cfg.data.whitelist) }
+    $bl = @(); if ($cfg.ok -and $cfg.data.blacklist) { $bl = @($cfg.data.blacklist) }
+
+    $results = New-Object System.Collections.Generic.List[object]
+    foreach ($raw in $Domains) {
+        $dom = ($raw.Trim().ToLowerInvariant() -replace '^https?://', '' -split '/')[0].TrimEnd('.')
+        if ([string]::IsNullOrWhiteSpace($dom)) { continue }
+        $probe = Invoke-LiveDnsProbe $dom
+        $inWl = ($wl | Where-Object { $dom -eq $_ -or $dom.EndsWith(".$_") }).Count -gt 0
+        $inBl = ($bl | Where-Object { $dom -eq $_ -or $dom.EndsWith(".$_") }).Count -gt 0
+        $sourceTag = if ($inBl) { 'רשימה שחורה אישית' } elseif ($inWl) { 'רשימה לבנה אישית' } else { 'מאגר 793K / מדיניות כללית' }
+        $results.Add([ordered]@{
+            domain    = $dom
+            source    = $sourceTag
+            ok        = $probe.ok
+            blocked   = $probe.blocked
+            verdict   = if ($probe.ok) { $probe.verdict } else { "שגיאה: $($probe.error)" }
+            rcode     = $probe.rcode
+            answers   = $probe.answers
+            elapsedMs = $probe.elapsedMs
+        })
+    }
+    $blockedCnt = @($results | Where-Object { $_.blocked }).Count
+    $allowedCnt = @($results | Where-Object { $_.ok -and -not $_.blocked }).Count
+    return [ordered]@{
+        ok         = $true
+        intensity  = $intensity
+        total      = $results.Count
+        blocked    = $blockedCnt
+        allowed    = $allowedCnt
+        results    = $results.ToArray()
+    }
+}
+
+function Invoke-LiveImageUrlProbe([string]$ImageUrl) {
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $targetUrl = $ImageUrl.Trim()
+    if ($targetUrl -notmatch '^https?://') { $targetUrl = "https://$targetUrl" }
+    try {
+        $req = [System.Net.HttpWebRequest]::Create($targetUrl)
+        $req.Proxy = New-Object System.Net.WebProxy('http://127.0.0.1:8080')
+        $req.Timeout = 8000
+        $req.AllowAutoRedirect = $true
+        $req.UserAgent = 'Magen-QA-Image-Probe/3.7.3'
+        try {
+            $resp = [System.Net.HttpWebResponse]$req.GetResponse()
+            $code = [int]$resp.StatusCode
+            $ctype = [string]$resp.ContentType
+            $ms = New-Object System.IO.MemoryStream
+            $resp.GetResponseStream().CopyTo($ms)
+            $bytes = $ms.ToArray()
+            $resp.Close()
+            $sw.Stop()
+
+            $isImage = $ctype -match '^image/'
+            $isBlocked = ($code -in @(403, 451)) -or (-not $isImage -and $bytes.Length -lt 8192 -and ([System.Text.Encoding]::UTF8.GetString($bytes) -match 'Magen|מגן|נחסם'))
+            $previewDataUri = ''
+            if ($isImage -and $bytes.Length -gt 0 -and $bytes.Length -le 2097152) {
+                $mimeClean = ($ctype -split ';')[0].Trim()
+                $previewDataUri = "data:$mimeClean;base64," + [Convert]::ToBase64String($bytes)
+            }
+            $pixelAnalysis = if ($isImage -and $bytes.Length -gt 0) { Analyze-ImagePixelsAndCalibration $bytes } else { $null }
+            return [ordered]@{
+                ok             = $true
+                url            = $targetUrl
+                statusCode     = $code
+                contentType    = $ctype
+                sizeBytes      = $bytes.Length
+                blocked        = $isBlocked
+                verdict        = if ($isBlocked) { "נחסם ע״י הפרוקסי (HTTP $code)" } elseif ($isImage) { "עבר / עובד דרך פרוקסי :8080 (HTTP $code)" } else { "תגובה לא-תמונה (HTTP $code)" }
+                previewDataUri = $previewDataUri
+                pixelAnalysis  = $pixelAnalysis
+                elapsedMs      = [math]::Round($sw.Elapsed.TotalMilliseconds, 1)
+            }
+        } catch [System.Net.WebException] {
+            $sw.Stop()
+            $code = 0
+            $msg = $_.Exception.Message
+            if ($_.Exception.Response) {
+                $hr = [System.Net.HttpWebResponse]$_.Exception.Response
+                $code = [int]$hr.StatusCode
+                $hr.Close()
+            }
+            return [ordered]@{
+                ok         = $true
+                url        = $targetUrl
+                statusCode = $code
+                blocked    = $true
+                verdict    = "נחסם / נסגר ע״י מגן (HTTP $code)"
+                error      = $msg
+                elapsedMs  = [math]::Round($sw.Elapsed.TotalMilliseconds, 1)
+            }
+        }
+    } catch {
+        $sw.Stop()
+        return [ordered]@{ ok = $false; url = $targetUrl; error = $_.Exception.Message; elapsedMs = [math]::Round($sw.Elapsed.TotalMilliseconds, 1) }
+    }
+}
+
+function Analyze-ImagePixelsAndCalibration([byte[]]$ImageBytes) {
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    try {
+        Add-Type -AssemblyName System.Drawing -ErrorAction SilentlyContinue
+        $ms = New-Object System.IO.MemoryStream(,$ImageBytes)
+        $bmp = [System.Drawing.Bitmap]::FromStream($ms)
+        try {
+            $w = $bmp.Width; $h = $bmp.Height
+            $stepX = [Math]::Max(1, [int]($w / 96))
+            $stepY = [Math]::Max(1, [int]($h / 96))
+            $total = 0; $skin = 0
+            for ($y = 0; $y -lt $h; $y += $stepY) {
+                for ($x = 0; $x -lt $w; $x += $stepX) {
+                    $c = $bmp.GetPixel($x, $y)
+                    $total++
+                    # Exact Magen Constants YCbCr + HSV skin classifier
+                    $cb = 128.0 - 0.168736 * $c.R - 0.331264 * $c.G + 0.5 * $c.B
+                    $cr = 128.0 + 0.5 * $c.R - 0.418688 * $c.G - 0.081312 * $c.B
+                    if ($cb -ge 77 -and $cb -le 127 -and $cr -ge 133 -and $cr -le 173) {
+                        $rN = $c.R / 255.0; $gN = $c.G / 255.0; $bN = $c.B / 255.0
+                        $maxC = [Math]::Max($rN, [Math]::Max($gN, $bN))
+                        $minC = [Math]::Min($rN, [Math]::Min($gN, $bN))
+                        $delta = $maxC - $minC
+                        $sat = if ($maxC -gt 0.001) { $delta / $maxC } else { 0.0 }
+                        if ($sat -ge 0.20 -and $sat -le 0.60 -and $maxC -gt 0.20) {
+                            $skin++
+                        }
+                    }
+                }
+            }
+            $ratio = if ($total -gt 0) { $skin / [double]$total } else { 0.0 }
+            $cfg = Invoke-MagenApi -Method 'GET' -Path '/api/config'
+            $intensity = if ($cfg.ok -and $null -ne $cfg.data.intensity) { [int]$cfg.data.intensity } else { 50 }
+            # Threshold tightens as intensity increases (0..100)
+            $skinLimit = [Math]::Round([Math]::Max(0.12, 0.55 - ($intensity / 100.0) * 0.40), 3)
+            $decision = if ($ratio -ge $skinLimit) { 'ESCALATE_L4_AI / BLOCK_OR_BLUR' } elseif ($ratio -ge ($skinLimit * 0.6)) { 'GRAY_BAND (L4 AI CHECK)' } else { 'CLEAN_ALLOW (L3 FAST-PASS)' }
+            $sw.Stop()
+            return [ordered]@{
+                ok             = $true
+                width          = $w
+                height         = $h
+                sampledPixels  = $total
+                skinRatioPct   = [math]::Round($ratio * 100.0, 2)
+                thresholdPct   = [math]::Round($skinLimit * 100.0, 1)
+                intensity      = $intensity
+                l3Verdict      = $decision
+                elapsedMs      = [math]::Round($sw.Elapsed.TotalMilliseconds, 1)
+            }
+        } finally {
+            $bmp.Dispose()
+            $ms.Dispose()
+        }
+    } catch {
+        $sw.Stop()
+        return [ordered]@{ ok = $false; error = $_.Exception.Message; elapsedMs = [math]::Round($sw.Elapsed.TotalMilliseconds, 1) }
+    }
+}
+
+function New-SyntheticTestImageBytes([string]$Kind) {
+    Add-Type -AssemblyName System.Drawing -ErrorAction SilentlyContinue
+    $bmp = New-Object System.Drawing.Bitmap(192, 192)
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    try {
+        switch ($Kind) {
+            'clean_landscape' {
+                $g.Clear([System.Drawing.Color]::FromArgb(40, 120, 210))
+                $g.FillRectangle([System.Drawing.Brushes]::ForestGreen, 0, 120, 192, 72)
+                $g.FillEllipse([System.Drawing.Brushes]::Gold, 130, 18, 36, 36)
+            }
+            'clean_document' {
+                $g.Clear([System.Drawing.Color]::White)
+                for ($y = 20; $y -lt 170; $y += 18) {
+                    $g.FillRectangle([System.Drawing.Brushes]::DarkSlateGray, 16, $y, 160, 6)
+                }
+            }
+            'high_skin_test' {
+                # Synthetic warm skin-tone color swatch (safe synthetic pixels to verify L3/L4 skin threshold trigger)
+                $brush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(228, 178, 146))
+                $g.FillRectangle($brush, 0, 0, 192, 192)
+                $brush.Dispose()
+            }
+            default {
+                $g.Clear([System.Drawing.Color]::Teal)
+            }
+        }
+        $ms = New-Object System.IO.MemoryStream
+        $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
+        return $ms.ToArray()
+    } finally {
+        $g.Dispose()
+        $bmp.Dispose()
+    }
+}
+
 function Get-FilterExplanation([string]$Url, [string]$SampleText) {
     $sess = Get-LabSession
     $cfgResp = Invoke-MagenApi -Method 'GET' -Path '/api/config'
@@ -1245,6 +1441,60 @@ try {
                 $intensity = if ($cfg.ok -and $null -ne $cfg.data.intensity) { [int]$cfg.data.intensity } else { 50 }
                 $result = Search-DnsDatabase -Query $q -Limit $lim -Intensity $intensity
                 Send-HttpResponse $res 200 ($result | ConvertTo-Json -Depth 10 -Compress)
+                continue
+            }
+
+            if ($method -eq 'POST' -and $path -eq '/qa/probe/dns-batch') {
+                $sr = New-Object System.IO.StreamReader($req.InputStream, [System.Text.Encoding]::UTF8)
+                $body = $sr.ReadToEnd() | ConvertFrom-Json
+                $sr.Close()
+                $doms = @($body.domains)
+                $out = Invoke-DnsBatchProbe $doms
+                Send-HttpResponse $res 200 ($out | ConvertTo-Json -Depth 10 -Compress)
+                continue
+            }
+
+            if ($method -eq 'POST' -and $path -eq '/qa/probe/web-search') {
+                $sr = New-Object System.IO.StreamReader($req.InputStream, [System.Text.Encoding]::UTF8)
+                $body = $sr.ReadToEnd() | ConvertFrom-Json
+                $sr.Close()
+                $q = [string]$body.query
+                $engine = if ($body.engine) { [string]$body.engine } else { 'duckduckgo' }
+                $enc = [Uri]::EscapeDataString($q)
+                $targetUrl = switch ($engine) {
+                    'google'    { "https://www.google.com/search?q=$enc" }
+                    'wikipedia' { "https://he.wikipedia.org/w/index.php?search=$enc" }
+                    default     { "https://html.duckduckgo.com/html/?q=$enc" }
+                }
+                $proxyProbe = Invoke-LiveProxyProbe $targetUrl
+                $explain = Get-FilterExplanation -Url $targetUrl -SampleText $q
+                $payload = [ordered]@{ query = $q; engine = $engine; url = $targetUrl; proxyProbe = $proxyProbe; filterExplain = $explain }
+                Send-HttpResponse $res 200 ($payload | ConvertTo-Json -Depth 12 -Compress)
+                continue
+            }
+
+            if ($method -eq 'POST' -and $path -eq '/qa/probe/image') {
+                $sr = New-Object System.IO.StreamReader($req.InputStream, [System.Text.Encoding]::UTF8)
+                $body = $sr.ReadToEnd() | ConvertFrom-Json
+                $sr.Close()
+                if ($body.url) {
+                    $out = Invoke-LiveImageUrlProbe ([string]$body.url)
+                    Send-HttpResponse $res 200 ($out | ConvertTo-Json -Depth 10 -Compress)
+                } elseif ($body.syntheticKind) {
+                    $imgBytes = New-SyntheticTestImageBytes ([string]$body.syntheticKind)
+                    $analysis = Analyze-ImagePixelsAndCalibration $imgBytes
+                    $preview = 'data:image/png;base64,' + [Convert]::ToBase64String($imgBytes)
+                    $out = [ordered]@{ ok = $true; source = "synthetic:$($body.syntheticKind)"; sizeBytes = $imgBytes.Length; previewDataUri = $preview; pixelAnalysis = $analysis }
+                    Send-HttpResponse $res 200 ($out | ConvertTo-Json -Depth 10 -Compress)
+                } elseif ($body.base64Data) {
+                    $cleanB64 = ([string]$body.base64Data) -replace '^data:[^;]+;base64,', ''
+                    $imgBytes = [Convert]::FromBase64String($cleanB64)
+                    $analysis = Analyze-ImagePixelsAndCalibration $imgBytes
+                    $out = [ordered]@{ ok = $true; source = "upload:$($body.fileName)"; sizeBytes = $imgBytes.Length; pixelAnalysis = $analysis }
+                    Send-HttpResponse $res 200 ($out | ConvertTo-Json -Depth 10 -Compress)
+                } else {
+                    Send-HttpResponse $res 400 '{"ok":false,"error":"Provide url, syntheticKind, or base64Data"}'
+                }
                 continue
             }
 

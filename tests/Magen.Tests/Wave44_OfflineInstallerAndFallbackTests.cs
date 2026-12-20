@@ -186,6 +186,9 @@ public sealed class Wave44_OfflineInstallerAndFallbackTests
         Assert.Contains("/qa/explain-filter", serverPs1, StringComparison.Ordinal);
         Assert.Contains("/qa/benchmark/speed", serverPs1, StringComparison.Ordinal);
         Assert.Contains("/qa/tests/run-suite", serverPs1, StringComparison.Ordinal);
+        Assert.Contains("/qa/probe/dns-batch", serverPs1, StringComparison.Ordinal);
+        Assert.Contains("/qa/probe/image", serverPs1, StringComparison.Ordinal);
+        Assert.Contains("/qa/probe/web-search", serverPs1, StringComparison.Ordinal);
     }
 
     private static string FindRepoRoot()

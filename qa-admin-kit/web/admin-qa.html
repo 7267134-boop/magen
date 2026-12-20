@@ -105,7 +105,7 @@
 
   <header class="topbar">
     <div>
-      <h1>תוכנת המנהל לבדיקות וניתוח <span class="badge">v3.7.3 QA Lab</span> <span class="badge badge-ok">Auto-Unlock פעיל</span></h1>
+      <h1>תוכנת המנהל לבדיקות וניתוח <span class="badge">v3.7.3 QA Lab</span> <span class="badge badge-ok">Auto-Unlock פעיל</span> <button id="livePulseBtn" class="badge badge-ok" style="cursor:pointer" onclick="toggleGlobalLive()">🟢 LIVE פעיל (2 שנ׳)</button></h1>
       <div class="muted" id="topMeta">טוען נתונים חיים מהמערכת...</div>
     </div>
     <div class="status-strip">
@@ -119,10 +119,11 @@
 
   <nav class="tabs">
     <button class="tab active" onclick="showTab('control', this)">⚡ שליטה מהירה</button>
-    <button class="tab" onclick="showTab('tests', this)">🧪 טסטים ופירוט סינון</button>
+    <button class="tab" onclick="showTab('livebox', this)">🎯 ניסויים בלייב (DNS / תמונות / חיפוש)</button>
+    <button class="tab" onclick="showTab('tests', this)">🧪 12 טסטים ופירוט סינון</button>
     <button class="tab" onclick="showTab('speed', this)">🚀 מהירויות וביצועים</button>
     <button class="tab" onclick="showTab('network', this)">🌐 מעבר ותקשורת רשת</button>
-    <button class="tab" onclick="showTab('logs', this)">📜 לוגים וביקורת חתומה</button>
+    <button class="tab" onclick="showTab('logs', this)">📜 לוגים בלייב וביקורת</button>
     <button class="tab" onclick="showTab('dns', this)">🔍 מאגר 793K ונתוני מערכת</button>
   </nav>
 
@@ -196,6 +197,86 @@
               <button class="btn btn-blue" style="white-space:nowrap" onclick="saveLabPassword()">שמור ופתיחה</button>
             </div>
           </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 1.5: LIVE INTERACTIVE SANDBOX (MULTI-DNS + IMAGES + RANDOM SEARCH) -->
+    <section id="tab-livebox" class="panel">
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
+          <div>
+            <h2>🌐 הרצת קבוצת DNSים בלייב (לבנה / שחורה / 793K / אקראי מול <code>127.0.0.1:53</code>)</h2>
+            <p class="muted">שולח שאילתות DNS אמיתיות אחת-אחת לשרת מגן החי ובודק בפועל מה עובר ומה נחסם + זמן תגובה.</p>
+          </div>
+          <div class="btn-row">
+            <button class="btn" onclick="loadPersonalListsToDnsBatch()">+ צרף לבנה/שחורה אישית</button>
+            <button class="btn" onclick="addRandomDnsToBatch()">🎲 הוסף אקראיים</button>
+            <button class="btn btn-primary" onclick="runDnsBatchLive()">▶ הרץ את כולם בלייב (:53)</button>
+          </div>
+        </div>
+        <textarea id="dnsBatchBox" rows="4" style="margin-top:8px" dir="ltr">gov.il
+sefaria.org
+wikipedia.org
+youtube.com
+bet365.com
+pornhub.com
+dns.google</textarea>
+        <div class="muted" id="dnsBatchSummary" style="margin-top:6px">ערוך את הרשימה ולחץ "הרץ את כולם בלייב".</div>
+        <div class="table-wrap" style="margin-top:8px;max-height:280px">
+          <table>
+            <thead><tr><th>דומיין</th><th>מקור מדיניות</th><th>תוצאה חיה (:53)</th><th>RCODE</th><th>כתובת IP</th><th>זמן (ms)</th></tr></thead>
+            <tbody id="dnsBatchBody"><tr><td colspan="6" class="muted">טרם הורץ.</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h2>🖼️ בדיקת תמונות חיה (נקיות מול חסומות / העלאת קובץ / URL דרך פרוקסי :8080)</h2>
+          <p class="muted">בדוק תמונות מובנות, העלה תמונה מהמחשב, או הזן קישור תמונה מהרשת שייבדק בלייב דרך הפרוקסי <code>127.0.0.1:8080</code>.</p>
+          <div class="btn-row" style="margin-bottom:8px">
+            <button class="btn btn-primary" onclick="testSyntheticImage('clean_landscape')">🌲 תמונת נוף נקייה (עובר)</button>
+            <button class="btn" onclick="testSyntheticImage('clean_document')">📄 מסמך נקי (עובר)</button>
+            <button class="btn btn-warn" onclick="testSyntheticImage('high_skin_test')">🟠 תמונת טסט סף עור (L3/L4)</button>
+          </div>
+          <div style="margin-bottom:10px">
+            <label class="muted">או העלה תמונה מקומית לבדיקה (<code>JPG/PNG/WEBP</code>):</label>
+            <input id="imgFileInput" type="file" accept="image/*" onchange="testUploadedImage(this)">
+          </div>
+          <div style="display:flex;gap:8px">
+            <input id="imgUrlInput" type="text" dir="ltr" placeholder="https://upload.wikimedia.org/wikipedia/commons/thumb/a/a7/React-icon.svg/240px-React-icon.svg.png">
+            <button class="btn btn-blue" style="white-space:nowrap" onclick="testImageUrlLive()">בדוק URL דרך :8080</button>
+          </div>
+          <div id="imgResultBox" style="margin-top:10px"></div>
+          <pre id="imgRawPre" class="code deep-only"></pre>
+        </div>
+
+        <div class="card">
+          <h2>🔎 חיפוש אקראי באינטרנט בלייב דרך הפרוקסי (<code>127.0.0.1:8080</code>)</h2>
+          <p class="muted">שולח חיפוש אמיתי באינטרנט דרך מגן כדי לוודא שחיפושים תקינים עוברים וחיפושים בעייתיים נחסמים/מסוננים בזמן אמת.</p>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <input id="webSearchQuery" type="text" style="flex:1;min-width:180px" value="מזג אוויר בירושלים" placeholder="הקלד כל חיפוש שתרצה..." onkeydown="if(event.key==='Enter')runWebSearchLive()">
+            <select id="webSearchEngine" style="width:130px">
+              <option value="duckduckgo">DuckDuckGo</option>
+              <option value="wikipedia">ויקיפדיה</option>
+              <option value="google">Google</option>
+            </select>
+            <button class="btn btn-primary" onclick="runWebSearchLive()">חפש בלייב</button>
+            <button class="btn" onclick="runRandomWebSearch()">🎲 אקראי</button>
+          </div>
+          <div id="webSearchVisual" style="margin-top:10px"></div>
+          <pre id="webSearchRaw" class="code deep-only"></pre>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>⚡ פיד ניסויים חי (הפעולות שביצעת בסשן זה בזמן אמת)</h3>
+        <div class="table-wrap" style="max-height:200px">
+          <table>
+            <thead><tr><th>שעה</th><th>סוג בדיקה</th><th>מטרה</th><th>תוצאה</th><th>זמן (ms)</th></tr></thead>
+            <tbody id="liveFeedBody"><tr><td colspan="5" class="muted">כל בדיקה שתריץ תופיע כאן מיד בלייב...</td></tr></tbody>
+          </table>
         </div>
       </div>
     </section>
@@ -365,7 +446,7 @@
               <option value="200">200 אחרונים</option>
             </select>
             <input id="logSearch" type="text" style="width:200px" placeholder="חיפוש בלוגים..." onkeydown="if(event.key==='Enter')loadLogs()">
-            <label class="muted" style="display:flex;align-items:center;gap:4px"><input id="autoLogChk" type="checkbox" onchange="toggleAutoLogs()"> חי (3 שנ׳)</label>
+            <label class="muted" style="display:flex;align-items:center;gap:4px"><input id="autoLogChk" type="checkbox" checked onchange="toggleAutoLogs()"> 🟢 לייב (2 שנ׳)</label>
             <button class="btn btn-primary" onclick="loadLogs()">רענן</button>
           </div>
         </div>
@@ -449,6 +530,151 @@
     let latestOverview = null;
     let latestInspector = null;
     let autoLogTimer = null;
+    let globalLiveTimer = null;
+    let globalLiveOn = true;
+    const liveFeedItems = [];
+
+    function pushLiveFeed(kind, target, verdict, ms, isBlocked) {
+      const now = new Date().toLocaleTimeString('he-IL', { hour12: false });
+      liveFeedItems.unshift({ now, kind, target, verdict, ms, isBlocked });
+      if (liveFeedItems.length > 40) liveFeedItems.pop();
+      const tb = document.getElementById('liveFeedBody');
+      if (tb) {
+        tb.innerHTML = liveFeedItems.map(x => {
+          const cls = x.isBlocked ? 'tag-block' : 'tag-allow';
+          return `<tr><td dir="ltr">${esc(x.now)}</td><td><code>${esc(x.kind)}</code></td><td dir="ltr">${esc(x.target)}</td><td><span class="tag ${cls}">${esc(x.verdict)}</span></td><td>${esc(x.ms ?? '-')}</td></tr>`;
+        }).join('');
+      }
+    }
+
+    function toggleGlobalLive() {
+      globalLiveOn = !globalLiveOn;
+      const btn = document.getElementById('livePulseBtn');
+      btn.textContent = globalLiveOn ? '🟢 LIVE פעיל (2 שנ׳)' : '⏸ LIVE מושהה (לחץ להפעלה)';
+      btn.className = 'badge ' + (globalLiveOn ? 'badge-ok' : 'badge-warn');
+      clearInterval(globalLiveTimer);
+      if (globalLiveOn) startGlobalLiveTicker();
+    }
+
+    function startGlobalLiveTicker() {
+      clearInterval(globalLiveTimer);
+      globalLiveTimer = setInterval(() => {
+        if (!globalLiveOn) return;
+        const activeLogs = document.getElementById('tab-logs')?.classList.contains('active');
+        const activeNet = document.getElementById('tab-network')?.classList.contains('active');
+        if (activeLogs && document.getElementById('autoLogChk')?.checked) loadLogs();
+        if (activeNet) loadNetwork();
+      }, 2000);
+    }
+
+    function loadPersonalListsToDnsBatch() {
+      const cfg = latestOverview?.config || {};
+      const extra = [...(cfg.whitelist || []), ...(cfg.blacklist || [])].filter(Boolean);
+      if (!extra.length) { toast('אין כרגע דומיינים ברשימה הלבנה/שחורה האישית', true); return; }
+      const box = document.getElementById('dnsBatchBox');
+      const cur = new Set(box.value.split(/\r?\n/).map(s => s.trim()).filter(Boolean));
+      extra.forEach(d => cur.add(d));
+      box.value = Array.from(cur).join('\n');
+      toast(`צורפו ${extra.length} דומיינים מהרשימות האישיות.`);
+    }
+
+    function addRandomDnsToBatch() {
+      const pool = ['ynet.co.il', 'mako.co.il', 'clalit.co.il', 'github.com', 'reddit.com', 'xvideos.com', '888casino.com', 'protonvpn.com', 'he.wikipedia.org', 'chabad.org'];
+      const picks = pool.sort(() => Math.random() - 0.5).slice(0, 3);
+      const box = document.getElementById('dnsBatchBox');
+      const cur = new Set(box.value.split(/\r?\n/).map(s => s.trim()).filter(Boolean));
+      picks.forEach(d => cur.add(d));
+      box.value = Array.from(cur).join('\n');
+      toast('נוספו 3 דומיינים אקראיים לבדיקה: ' + picks.join(', '));
+    }
+
+    async function runDnsBatchLive() {
+      const domains = document.getElementById('dnsBatchBox').value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+      if (!domains.length) return;
+      document.getElementById('dnsBatchSummary').textContent = `שולח ${domains.length} שאילתות DNS חיות ל-127.0.0.1:53...`;
+      const res = await api('/qa/probe/dns-batch', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ domains }) });
+      const d = res.data || {};
+      document.getElementById('dnsBatchSummary').innerHTML =
+        `עוצמה ${d.intensity ?? '-'}: נבדקו <strong>${d.total ?? 0}</strong> · <span class="tag tag-allow">עברו: ${d.allowed ?? 0}</span> <span class="tag tag-block">נחסמו: ${d.blocked ?? 0}</span>`;
+      document.getElementById('dnsBatchBody').innerHTML = (d.results || []).map(r => {
+        const cls = r.blocked ? 'tag-block' : (r.ok ? 'tag-allow' : 'tag-warn');
+        pushLiveFeed('DNS :53', r.domain, r.verdict, r.elapsedMs, r.blocked);
+        return `<tr><td dir="ltr"><strong>${esc(r.domain)}</strong></td><td>${esc(r.source)}</td><td><span class="tag ${cls}">${esc(r.verdict)}</span></td><td><code>${esc(r.rcode || '-')}</code></td><td dir="ltr"><code>${esc((r.answers || []).join(', ') || '-')}</code></td><td>${r.elapsedMs ?? '-'}</td></tr>`;
+      }).join('');
+      toast(`בדיקת ${d.total} DNSים הושלמה בלייב!`);
+    }
+
+    function renderImageProbeResult(d, label) {
+      const pa = d.pixelAnalysis;
+      const blocked = !!d.blocked || (pa && String(pa.l3Verdict || '').includes('BLOCK'));
+      const cls = blocked ? 'tag-block' : 'tag-allow';
+      const verdictTxt = d.verdict || pa?.l3Verdict || d.error || '-';
+      const imgTag = d.previewDataUri ? `<img src="${d.previewDataUri}" alt="preview" style="max-width:140px;max-height:140px;border-radius:8px;border:1px solid var(--border);margin-top:8px">` : '';
+      const paHtml = pa && pa.ok
+        ? `<div class="muted">גודל: ${pa.width}×${pa.height} · אחוז עור מזוהה (L3 YCbCr+HSV): <strong>${pa.skinRatioPct}%</strong> (סף בעוצמה ${pa.intensity}: <strong>${pa.thresholdPct}%</strong>) · הכרעת L3: <code>${esc(pa.l3Verdict)}</code> (${pa.elapsedMs}ms)</div>`
+        : '';
+      document.getElementById('imgResultBox').innerHTML = `
+        <div class="stage-box">
+          <strong>${esc(label)}:</strong> <span class="tag ${cls}">${esc(verdictTxt)}</span>
+          ${d.statusCode ? ` · HTTP <code>${d.statusCode}</code>` : ''} ${d.elapsedMs ? ` · <strong>${d.elapsedMs}ms</strong>` : ''}
+          ${paHtml}
+          <div>${imgTag}</div>
+        </div>`;
+      document.getElementById('imgRawPre').textContent = JSON.stringify(d, null, 2);
+      pushLiveFeed('IMAGE', label, verdictTxt, d.elapsedMs || pa?.elapsedMs || 0, blocked);
+    }
+
+    async function testSyntheticImage(kind) {
+      document.getElementById('imgResultBox').innerHTML = '<div class="muted">מנתח תמונת בדיקה...</div>';
+      const res = await api('/qa/probe/image', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ syntheticKind: kind }) });
+      renderImageProbeResult(res.data || {}, kind);
+    }
+
+    function testUploadedImage(input) {
+      const file = input.files?.[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = async () => {
+        const dataUrl = String(reader.result || '');
+        document.getElementById('imgResultBox').innerHTML = `<div class="muted">מנתח תמונה מקומית (${esc(file.name)})...</div>`;
+        const res = await api('/qa/probe/image', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ fileName: file.name, base64Data: dataUrl }) });
+        const d = Object.assign({ previewDataUri: dataUrl }, res.data || {});
+        renderImageProbeResult(d, file.name);
+      };
+      reader.readAsDataURL(file);
+    }
+
+    async function testImageUrlLive() {
+      const url = document.getElementById('imgUrlInput').value.trim();
+      if (!url) { toast('הזן כתובת URL של תמונה', true); return; }
+      document.getElementById('imgResultBox').innerHTML = '<div class="muted">מושך ובודק תמונה בלייב דרך הפרוקסי 127.0.0.1:8080...</div>';
+      const res = await api('/qa/probe/image', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url }) });
+      renderImageProbeResult(res.data || {}, url);
+    }
+
+    async function runWebSearchLive() {
+      const query = document.getElementById('webSearchQuery').value.trim();
+      const engine = document.getElementById('webSearchEngine').value;
+      if (!query) return;
+      document.getElementById('webSearchVisual').innerHTML = '<div class="muted">שולח חיפוש חי דרך הפרוקסי 127.0.0.1:8080...</div>';
+      const res = await api('/qa/probe/web-search', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ query, engine }) });
+      const d = res.data || {};
+      const pp = d.proxyProbe || {};
+      const cls = pp.blocked ? 'tag-block' : 'tag-allow';
+      document.getElementById('webSearchVisual').innerHTML = `
+        <div class="stage-box"><strong>חיפוש (${esc(engine)}):</strong> "${esc(query)}" · <span class="tag ${cls}">${esc(pp.verdict || pp.error || '-')}</span> · <strong>${pp.elapsedMs ?? '-'}ms</strong> · HTTP <code>${esc(pp.statusCode ?? '-')}</code></div>
+        <div class="stage-box"><strong>הסבר סינון:</strong> ${esc(d.filterExplain?.finalAction || '-')} — ${esc(d.filterExplain?.finalReason || '')}</div>
+      `;
+      document.getElementById('webSearchRaw').textContent = JSON.stringify(d, null, 2);
+      pushLiveFeed('SEARCH :8080', `${engine}: ${query}`, pp.verdict || pp.error || '-', pp.elapsedMs, pp.blocked);
+    }
+
+    function runRandomWebSearch() {
+      const queries = ['חדשות ישראל היום', 'הלכות שבת קיצור שולחן ערוך', 'מתכון לעוגת שוקולד', 'רפואה מונעת משרד הבריאות', 'לימודי מדעי המחשב', 'online casino bet365'];
+      const pick = queries[Math.floor(Math.random() * queries.length)];
+      document.getElementById('webSearchQuery').value = pick;
+      runWebSearchLive();
+    }
 
     function toast(msg, isErr) {
       const t = document.getElementById('toast');
@@ -773,6 +999,7 @@
     }
 
     refreshAll();
+    startGlobalLiveTicker();
   </script>
 </body>
 </html>
