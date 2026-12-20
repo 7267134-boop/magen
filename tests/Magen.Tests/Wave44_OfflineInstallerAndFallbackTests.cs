@@ -5,6 +5,7 @@ using System.Buffers.Binary;
 using System.IO;
 using System.Linq;
 using System.Net;
+using System.Text.RegularExpressions;
 using Magen.FastPath;
 using Magen.Inspect.MitmProxy;
 using Magen.Interception;
@@ -155,7 +156,7 @@ public sealed class Wave44_OfflineInstallerAndFallbackTests
         // and CreateProcessW passes CoreExePath explicitly (never empty string '').
         Assert.Contains("Magen.App.exe", iss, StringComparison.Ordinal);
         Assert.DoesNotContain("Filename: \"http://127.0.0.1:8099/\"", iss, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("CreateProcessW(\r\n       CoreExePath,".Replace("\r\n", Environment.NewLine), iss.Replace("\r\n", Environment.NewLine).Replace("\n", Environment.NewLine), StringComparison.Ordinal);
+        Assert.Matches(new Regex(@"CreateProcessW\s*\(\s*CoreExePath\s*,"), iss);
         Assert.True(File.Exists(Path.Combine(repoRoot, "src", "Magen.App", "Magen.App.csproj")));
         Assert.True(File.Exists(Path.Combine(repoRoot, "src", "Magen.App", "app.manifest")));
     }
