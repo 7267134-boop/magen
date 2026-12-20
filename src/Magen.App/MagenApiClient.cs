@@ -1,5 +1,6 @@
 namespace Magen.App;
 
+using System.IO;
 using System.Net.Http;
 using System.Runtime.InteropServices;
 using System.ServiceProcess;
