@@ -1,0 +1,165 @@
+﻿<#
+.SYNOPSIS
+    Magen 3.7.3 VM QA Lab - 1-Click Instant Deploy, Auto-Seed (STDIN) & Launch Admin QA Studio.
+.DESCRIPTION
+    QA-LAB ONLY (strictly separate from Production Installer):
+    1. Detects bundled offline magen-runtime/ (from Magen-3.7.3-Admin-QA-Lab-Full-Offline.zip)
+       or existing C:\Program Files\Magen installation.
+    2. Installs bundled offline Visual C++ 2015-2022 x64 Redistributable if missing.
+    3. Provisions Root CA (--install-ca), AppContainer ACLs (--grant-sandbox-acls),
+       and seeds lab credentials via STDIN pipe (ZERO CLI password arguments!) using a local
+       VM Lab password saved to C:\ProgramData\Magen-QA-Lab\lab-session.json.
+    4. Registers & starts MagenCore and MagenWatchdog Windows Services.
+    5. Launches Magen Admin QA Studio (http://127.0.0.1:8199/) with auto-unlock enabled.
+#>
+[CmdletBinding()]
+param(
+    [string]$InstallDir = 'C:\Program Files\Magen',
+    [string]$LabPassword = '',
+    [string]$LabEmail = 'qa-lab@magen.local',
+    [int]$InitialIntensity = 50,
+    [switch]$SkipStudioLaunch
+)
+
+$ErrorActionPreference = 'Stop'
+$kitRoot = Split-Path -Parent $PSScriptRoot
+$labDataDir = 'C:\ProgramData\Magen-QA-Lab'
+$labConfigPath = Join-Path $labDataDir 'lab-session.json'
+
+Write-Host "=================================================================" -ForegroundColor Cyan
+Write-Host "  Magen 3.7.3 - VM QA Lab Instant Setup & Admin Studio Launcher  " -ForegroundColor Cyan
+Write-Host "=================================================================" -ForegroundColor Cyan
+
+# Resolve or initialize lab password (kept strictly inside isolated VM lab folder)
+New-Item -ItemType Directory -Force -Path $labDataDir | Out-Null
+$existingSession = $null
+if (Test-Path -LiteralPath $labConfigPath) {
+    try { $existingSession = Get-Content -LiteralPath $labConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json } catch {}
+}
+
+if ([string]::IsNullOrWhiteSpace($LabPassword)) {
+    if ($existingSession -and -not [string]::IsNullOrWhiteSpace($existingSession.labPassword)) {
+        $LabPassword = [string]$existingSession.labPassword
+    } else {
+        $LabPassword = 'MagenLab!2026'
+    }
+}
+
+# 1. Install bundled offline VC++ 2015-2022 x64 Runtime if needed
+$sys32 = [Environment]::GetFolderPath('System')
+$needVc = (-not (Test-Path (Join-Path $sys32 'vcruntime140.dll'))) -or
+          (-not (Test-Path (Join-Path $sys32 'vcruntime140_1.dll'))) -or
+          (-not (Test-Path (Join-Path $sys32 'msvcp140.dll')))
+$vcExe = Join-Path $kitRoot 'prereqs\vc_redist.x64.exe'
+if ($needVc -and (Test-Path -LiteralPath $vcExe)) {
+    Write-Host "[1/6] Installing bundled offline Visual C++ x64 Runtime..." -ForegroundColor Yellow
+    $p = Start-Process -FilePath $vcExe -ArgumentList '/install /quiet /norestart' -Wait -PassThru
+    Write-Host "      vc_redist.x64.exe exited with code $($p.ExitCode)." -ForegroundColor Green
+} else {
+    Write-Host "[1/6] Visual C++ x64 Runtime already present." -ForegroundColor Green
+}
+
+# 2. Deploy runtime files from bundled magen-runtime\ if available
+$bundledRuntime = Join-Path $kitRoot 'magen-runtime'
+$coreExe = Join-Path $InstallDir 'Magen.Core.exe'
+$watchdogExe = Join-Path $InstallDir 'Magen.Watchdog.exe'
+
+if (Test-Path -LiteralPath (Join-Path $bundledRuntime 'Magen.Core.exe')) {
+    Write-Host "[2/6] Stopping existing Magen services (if any) and deploying bundled runtime..." -ForegroundColor Yellow
+    foreach ($svcName in @('MagenWatchdog', 'MagenCore')) {
+        $svc = Get-Service -Name $svcName -ErrorAction SilentlyContinue
+        if ($svc -and $svc.Status -ne 'Stopped') {
+            Stop-Service -Name $svcName -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Milliseconds 600
+        }
+    }
+    New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+    Copy-Item -Path (Join-Path $bundledRuntime '*') -Destination $InstallDir -Recurse -Force
+    Write-Host "      Deployed Magen 3.7.3 runtime to $InstallDir." -ForegroundColor Green
+} elseif (Test-Path -LiteralPath $coreExe) {
+    Write-Host "[2/6] Using existing Magen installation at $InstallDir." -ForegroundColor Green
+} else {
+    throw "Magen.Core.exe not found in '$InstallDir' or '$bundledRuntime'. Extract Magen-3.7.3-Admin-QA-Lab-Full-Offline.zip OR install MagenSetup-3.7.3-x64.exe first."
+}
+
+# Ensure ProgramData directories exist
+foreach ($sub in @('config', 'bundles', 'certs', 'logs', 'state', 'verdict-store')) {
+    New-Item -ItemType Directory -Force -Path (Join-Path 'C:\ProgramData\Magen' $sub) | Out-Null
+}
+
+# 3. Root CA + AppContainer Sandbox ACLs
+Write-Host "[3/6] Provisioning Root CA and AppContainer Sandbox ACLs..." -ForegroundColor Yellow
+$ErrorActionPreference = 'Continue'
+& $coreExe --install-ca
+& $coreExe --grant-sandbox-acls
+$ErrorActionPreference = 'Stop'
+
+# 4. Seed lab credentials via STDIN pipe if not already seeded
+$secretsHash = 'C:\ProgramData\Magen\secrets\uninstall.hash.bin'
+$offlineKey = if ($existingSession -and $existingSession.offlineRecoveryKey) { [string]$existingSession.offlineRecoveryKey } else { '' }
+if (-not (Test-Path -LiteralPath $secretsHash)) {
+    Write-Host "[4/6] Seeding VM Lab credentials via STDIN pipe (zero CLI passwords)..." -ForegroundColor Yellow
+    $ErrorActionPreference = 'Continue'
+    $seedOut = @("$LabPassword`n$LabEmail`n$InitialIntensity`n" | & $coreExe --seed-install-credentials 2>&1)
+    $seedEc = $LASTEXITCODE
+    $ErrorActionPreference = 'Stop'
+    if ($seedEc -ne 0) {
+        throw "Credential seeding failed (exit=$seedEc): $($seedOut -join ' | ')"
+    }
+    $keyLine = $seedOut | Where-Object { $_ -match '^OFFLINE_RECOVERY_KEY=' } | Select-Object -First 1
+    if ($keyLine) {
+        $offlineKey = ($keyLine -replace '^OFFLINE_RECOVERY_KEY=', '').Trim()
+    }
+    Write-Host "      Credentials seeded (Intensity=$InitialIntensity). Offline recovery key saved to lab-session.json." -ForegroundColor Green
+} else {
+    Write-Host "[4/6] Existing Magen credentials detected (skipping re-seed)." -ForegroundColor Green
+}
+
+# Persist lab session metadata for zero-prompt Admin QA Studio & 1-click uninstall
+$sessionObj = [ordered]@{
+    installDir         = $InstallDir
+    labPassword        = $LabPassword
+    labEmail           = $LabEmail
+    offlineRecoveryKey = $offlineKey
+    magenApiUrl        = 'http://127.0.0.1:8099'
+    qaStudioUrl        = 'http://127.0.0.1:8199'
+    updatedUtc         = (Get-Date).ToUniversalTime().ToString('o')
+}
+$sessionObj | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $labConfigPath -Encoding UTF8
+
+# 5. Register & start Windows Services
+Write-Host "[5/6] Registering and starting MagenCore & MagenWatchdog services..." -ForegroundColor Yellow
+$ErrorActionPreference = 'Continue'
+& sc.exe create MagenCore binPath= "`"$coreExe`"" start= auto obj= LocalSystem DisplayName= "Magen 3.7.3 - Core (QA Lab)" | Out-Null
+& sc.exe config MagenCore binPath= "`"$coreExe`"" start= auto obj= LocalSystem | Out-Null
+& sc.exe failure MagenCore reset= 86400 actions= restart/5000/restart/5000/restart/10000 | Out-Null
+
+& sc.exe create MagenWatchdog binPath= "`"$watchdogExe`"" start= auto obj= LocalSystem DisplayName= "Magen 3.7.3 - Watchdog (QA Lab)" | Out-Null
+& sc.exe config MagenWatchdog binPath= "`"$watchdogExe`"" start= auto obj= LocalSystem | Out-Null
+& sc.exe failure MagenWatchdog reset= 86400 actions= restart/5000/restart/5000/restart/10000 | Out-Null
+
+& sc.exe start MagenCore | Out-Null
+Start-Sleep -Seconds 2
+& sc.exe start MagenWatchdog | Out-Null
+$ErrorActionPreference = 'Stop'
+
+# Wait briefly for LoopbackConfigApi (:8099)
+$ready = $false
+for ($i = 0; $i -lt 15; $i++) {
+    try {
+        $r = Invoke-WebRequest -Uri 'http://127.0.0.1:8099/' -UseBasicParsing -TimeoutSec 2
+        if ($r.StatusCode -eq 200) { $ready = $true; break }
+    } catch {}
+    Start-Sleep -Milliseconds 600
+}
+if ($ready) {
+    Write-Host "[OK] MagenCore Loopback API is LIVE at http://127.0.0.1:8099/" -ForegroundColor Green
+} else {
+    Write-Host "[WARN] MagenCore is still starting; Admin QA Studio will auto-reconnect." -ForegroundColor Yellow
+}
+
+# 6. Launch Admin QA Studio
+if (-not $SkipStudioLaunch) {
+    Write-Host "[6/6] Launching Magen Admin QA Studio at http://127.0.0.1:8199/ ..." -ForegroundColor Cyan
+    & (Join-Path $PSScriptRoot 'Start-Admin-QA-Server.ps1') -InstallDir $InstallDir
+}

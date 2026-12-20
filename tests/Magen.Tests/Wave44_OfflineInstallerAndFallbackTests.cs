@@ -147,6 +147,42 @@ public sealed class Wave44_OfflineInstallerAndFallbackTests
         Assert.Contains(".UseContentRoot(AppContext.BaseDirectory)", watchdogProgram, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void SeparateAdminQaKit_ExistsAndStaysIsolatedFromProductionSource()
+    {
+        var repoRoot = FindRepoRoot();
+        var kitRoot = Path.Combine(repoRoot, "qa-admin-kit");
+        Assert.True(Directory.Exists(kitRoot), "Missing separate qa-admin-kit directory");
+
+        string[] requiredFiles =
+        {
+            "1-Start-Magen-QA-Instant.cmd",
+            "2-Open-Admin-QA-Studio.cmd",
+            "3-Stop-And-Uninstall-QA.cmd",
+            "README-QA-ADMIN-LAB-HE.md",
+            Path.Combine("scripts", "Quick-Start-Magen-QA.ps1"),
+            Path.Combine("scripts", "Quick-Uninstall-Magen-QA.ps1"),
+            Path.Combine("scripts", "Start-Admin-QA-Server.ps1"),
+            Path.Combine("web", "admin-qa.html")
+        };
+
+        foreach (var rel in requiredFiles)
+        {
+            var full = Path.Combine(kitRoot, rel);
+            Assert.True(File.Exists(full), $"Missing QA Admin Kit file: {rel}");
+        }
+
+        // Verify QA Admin scripts never use forbidden AV/security bypass patterns and always use STDIN piping
+        var quickStart = File.ReadAllText(Path.Combine(kitRoot, "scripts", "Quick-Start-Magen-QA.ps1"));
+        var serverPs1 = File.ReadAllText(Path.Combine(kitRoot, "scripts", "Start-Admin-QA-Server.ps1"));
+        Assert.Contains("--seed-install-credentials", quickStart, StringComparison.Ordinal);
+        Assert.DoesNotContain("--password=", quickStart, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("Invoke-Expression", serverPs1, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("Add-MpPreference", serverPs1, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("/api/auth/unlock", serverPs1, StringComparison.Ordinal);
+        Assert.Contains("/qa/dns-search", serverPs1, StringComparison.Ordinal);
+    }
+
     private static string FindRepoRoot()
     {
         var dir = new DirectoryInfo(AppContext.BaseDirectory);

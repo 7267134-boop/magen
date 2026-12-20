@@ -426,3 +426,67 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "gh release create failed ($LASTEXITCODE)" }
           }
           Write-Host "[OK] Published direct offline installer to GitHub Release $tag" -ForegroundColor Green
+
+      - name: Package & Publish Separate Admin QA Testing Lab Release (v3.7.3-admin-qa-lab)
+        if: ${{ success() && (github.event_name == 'push' || (inputs.build_installers == true && inputs.run_publish_staging)) }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $qaOutDir = Join-Path $env:GITHUB_WORKSPACE 'installer-output\qa-admin-lab'
+          $stageFull = Join-Path $qaOutDir 'stage-full'
+          $stageOnly = Join-Path $qaOutDir 'stage-only'
+          if (Test-Path $qaOutDir) { Remove-Item -Recurse -Force $qaOutDir }
+          New-Item -ItemType Directory -Force -Path $stageFull, $stageOnly | Out-Null
+
+          # 1. Admin QA Studio Only (~30 KB, for VMs that already installed MagenSetup-3.7.3-x64.exe)
+          Copy-Item -Path (Join-Path $env:GITHUB_WORKSPACE 'qa-admin-kit\*') -Destination $stageOnly -Recurse -Force
+          Copy-Item -Path (Join-Path $env:GITHUB_WORKSPACE 'recovery-portal') -Destination (Join-Path $stageOnly 'recovery-portal') -Recurse -Force
+          $onlyZip = Join-Path $qaOutDir 'Magen-3.7.3-Admin-QA-Studio-Only.zip'
+          Compress-Archive -Path (Join-Path $stageOnly '*') -DestinationPath $onlyZip -CompressionLevel Optimal -Force
+
+          # 2. Full 100% Offline VM QA Lab Bundle (qa-admin-kit + publish-staging runtime + vc_redist.x64 + recovery-portal)
+          Copy-Item -Path (Join-Path $env:GITHUB_WORKSPACE 'qa-admin-kit\*') -Destination $stageFull -Recurse -Force
+          Copy-Item -Path (Join-Path $env:GITHUB_WORKSPACE 'recovery-portal') -Destination (Join-Path $stageFull 'recovery-portal') -Recurse -Force
+          Copy-Item -Path (Join-Path $env:GITHUB_WORKSPACE 'artifacts\publish-staging') -Destination (Join-Path $stageFull 'magen-runtime') -Recurse -Force
+          New-Item -ItemType Directory -Force -Path (Join-Path $stageFull 'prereqs') | Out-Null
+          Copy-Item -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'installer\prereqs\vc_redist.x64.exe') -Destination (Join-Path $stageFull 'prereqs\vc_redist.x64.exe') -Force
+
+          $fullZip = Join-Path $qaOutDir 'Magen-3.7.3-Admin-QA-Lab-Full-Offline.zip'
+          Compress-Archive -Path (Join-Path $stageFull '*') -DestinationPath $fullZip -CompressionLevel Optimal -Force
+
+          $fullSha = (Get-FileHash -LiteralPath $fullZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          $fullShaPath = "$fullZip.sha256"
+          "$fullSha  Magen-3.7.3-Admin-QA-Lab-Full-Offline.zip" | Out-File -FilePath $fullShaPath -Encoding ascii -NoNewline
+
+          $onlySha = (Get-FileHash -LiteralPath $onlyZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          $onlyShaPath = "$onlyZip.sha256"
+          "$onlySha  Magen-3.7.3-Admin-QA-Studio-Only.zip" | Out-File -FilePath $onlyShaPath -Encoding ascii -NoNewline
+
+          $qaReadme = Join-Path $env:GITHUB_WORKSPACE 'qa-admin-kit\README-QA-ADMIN-LAB-HE.md'
+          $qaTag = 'v3.7.3-admin-qa-lab'
+          $qaNotes = @(
+            "## Magen v3.7.3 — Separate VM Admin QA Testing Lab (NOT End-User Production)",
+            "",
+            "- **Commit:** ``$env:GITHUB_SHA``",
+            "- **Strictly Isolated:** Separate release & folder from end-user Production (v3.7.3-latest / MagenSetup-3.7.3-x64.exe).",
+            "- **Magen-3.7.3-Admin-QA-Lab-Full-Offline.zip:** 100% offline all-in-one VM QA bundle (1-click instant deploy without password wizard, Auto-Unlock Admin QA Studio on http://127.0.0.1:8199/, 793K DNS database search, live DNS/Proxy probes, signed audit viewer, data/model inspector, 1-click clean uninstall).",
+            "- **Magen-3.7.3-Admin-QA-Studio-Only.zip:** Lightweight Admin QA Studio console for VMs that already have MagenSetup-3.7.3-x64.exe installed."
+          ) -join "`n"
+
+          $ErrorActionPreference = 'Continue'
+          & gh release view $qaTag --repo $env:GITHUB_REPOSITORY 2>&1 | Out-Null
+          $qaExists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = 'Stop'
+
+          if ($qaExists) {
+            & gh release edit $qaTag --repo $env:GITHUB_REPOSITORY --title "Magen v3.7.3 — VM Admin QA Testing Lab (Separate from Production)" --notes $qaNotes --prerelease
+            if ($LASTEXITCODE -ne 0) { throw "gh release edit (QA) failed ($LASTEXITCODE)" }
+            & gh release upload $qaTag $fullZip $fullShaPath $onlyZip $onlyShaPath $qaReadme --repo $env:GITHUB_REPOSITORY --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload (QA) failed ($LASTEXITCODE)" }
+          } else {
+            & gh release create $qaTag $fullZip $fullShaPath $onlyZip $onlyShaPath $qaReadme --repo $env:GITHUB_REPOSITORY --title "Magen v3.7.3 — VM Admin QA Testing Lab (Separate from Production)" --notes $qaNotes --prerelease
+            if ($LASTEXITCODE -ne 0) { throw "gh release create (QA) failed ($LASTEXITCODE)" }
+          }
+          Write-Host "[OK] Published separate Admin QA Lab to GitHub Release $qaTag (Full: $((Get-Item $fullZip).Length) B, Only: $((Get-Item $onlyZip).Length) B)" -ForegroundColor Green
