@@ -93,7 +93,8 @@ internal static class WorkerMain
     {
         "text_dictabert_int8.onnx",
         "text_dictabert_v2_int8.onnx",
-        "student_4096_v2_int8.onnx"
+        "student_4096_v2_int8.onnx",
+        "v3.6-production/student_4096_v2_int8.onnx"
     };
 
     internal static readonly string[] DefaultVisionModelCandidates =
@@ -105,13 +106,15 @@ internal static class WorkerMain
         "magen-vision-v5.5-ultra-int8-fast.onnx",
         "magen-vision-v5.5-ultra-w8a16.onnx",
         "magen-vision-v4.7-ultra-fp32.onnx",
+        "v3.6-production/magen-vision-v4.7-ultra-fp32.onnx",
         "vision_mobilenetv3_v4_2_int8.onnx",
         "vision_mobilenetv3_v4_1_qa_int8.onnx"
     };
 
     internal static readonly string[] DefaultYoloModelCandidates =
     {
-        "yolo11n_person1c_roi_320_int8.onnx"
+        "yolo11n_person1c_roi_320_int8.onnx",
+        "v3.6-production/yolo11n_person1c_roi_320_int8.onnx"
     };
 
     public static Task<int> RunAsync(string[] args) =>
@@ -288,8 +291,9 @@ internal static class WorkerMain
     }
 
     /// <summary>
-    /// Auto-resolves the best available model from an ordered fallback ladder (1C-BUG-03):
-    /// explicit env var first (strictly validated), then v2 INT8 -> v1 INT8 -> starter -> legacy.
+    /// Auto-resolves the best available model from an ordered fallback ladder (1C-BUG-03 / Wave 44):
+    /// explicit env var first (strictly validated; if the explicit safe path exists it is used directly,
+    /// and if it is absent on disk, falls back to the ordered ladder of installed signed models).
     /// </summary>
     internal static bool TryResolveModelFromLadder(
         string? envValue,
@@ -299,7 +303,32 @@ internal static class WorkerMain
     {
         if (!string.IsNullOrWhiteSpace(envValue))
         {
-            return TryResolveModelPath(envValue, candidateFileNames[0], out resolvedPath, out error);
+            if (!TryResolveModelPath(envValue, candidateFileNames[0], out var envResolved, out error))
+            {
+                resolvedPath = string.Empty;
+                return false;
+            }
+            if (File.Exists(envResolved))
+            {
+                resolvedPath = envResolved;
+                error = string.Empty;
+                return true;
+            }
+            // Explicit safe env path does not exist on this machine -> try fallback ladder before reporting missing.
+            foreach (var candidate in candidateFileNames)
+            {
+                if (TryResolveModelPath(null, candidate, out var path, out _) && File.Exists(path))
+                {
+                    Console.Error.WriteLine(
+                        $"[magen-ai] Configured model '{envValue}' not found; falling back to installed '{candidate}'.");
+                    resolvedPath = path;
+                    error = string.Empty;
+                    return true;
+                }
+            }
+            resolvedPath = envResolved;
+            error = string.Empty;
+            return true;
         }
 
         foreach (var candidate in candidateFileNames)
@@ -314,6 +343,29 @@ internal static class WorkerMain
 
         // Fall back to first candidate path for clear diagnostic logging.
         return TryResolveModelPath(null, candidateFileNames[0], out resolvedPath, out error);
+    }
+
+    /// <summary>
+    /// Enumerates all existing, safe, non-duplicate candidate paths in priority order (env var first,
+    /// then fallback ladder) for graceful runtime ONNX fallback if an opset/EP fails on a given VM.
+    /// </summary>
+    private static List<string> CollectExistingLadderPaths(string primaryPath, string[] candidateFileNames)
+    {
+        var result = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (!string.IsNullOrWhiteSpace(primaryPath) && File.Exists(primaryPath) && seen.Add(primaryPath))
+            result.Add(primaryPath);
+
+        foreach (var candidate in candidateFileNames)
+        {
+            if (TryResolveModelPath(null, candidate, out var path, out _) &&
+                File.Exists(path) &&
+                seen.Add(path))
+            {
+                result.Add(path);
+            }
+        }
+        return result;
     }
 
     /// <summary>
@@ -347,46 +399,65 @@ internal static class WorkerMain
         return new FailClosedPayloadScorer();
 #endif
 
-        if (!TryLoadVerifiedModel(modelPath, out var modelBytes))
+        if (!TryLoadVerifiedModel(modelPath, out var primaryModelBytes))
             return new FailClosedPayloadScorer();
 
-        try
+        // 1C-BUG-03: Pre-verify companion vocab.txt via ModelIntegrity.VerifyCompanionFile
+        // so OnnxTextScorer receives TOCTOU-free verified bytes instead of skipping signature checks.
+        byte[]? verifiedVocabBytes = null;
+        var vocabEnv = Environment.GetEnvironmentVariable("MAGEN_BERT_VOCAB_PATH");
+        if (TryResolveModelPath(vocabEnv, "vocab.txt", out var vocabPath, out var vocabPathErr))
         {
-            // 1C-BUG-03: Pre-verify companion vocab.txt via ModelIntegrity.VerifyCompanionFile
-            // so OnnxTextScorer receives TOCTOU-free verified bytes instead of skipping signature checks.
-            byte[]? vocabBytes = null;
-            var vocabEnv = Environment.GetEnvironmentVariable("MAGEN_BERT_VOCAB_PATH");
-            if (TryResolveModelPath(vocabEnv, "vocab.txt", out var vocabPath, out var vocabPathErr))
+            if (File.Exists(vocabPath))
             {
-                if (File.Exists(vocabPath))
+                if (ModelIntegrity.VerifyCompanionFile(vocabPath, out var verifiedVocab, out var vocabErr))
                 {
-                    if (ModelIntegrity.VerifyCompanionFile(vocabPath, out var verifiedVocab, out var vocabErr))
-                    {
-                        vocabBytes = verifiedVocab;
-                    }
-                    else
-                    {
-                        Console.Error.WriteLine($"[magen-ai] VOCAB REJECTED '{vocabPath}': {vocabErr}.");
-                    }
+                    verifiedVocabBytes = verifiedVocab;
+                }
+                else
+                {
+                    Console.Error.WriteLine($"[magen-ai] VOCAB REJECTED '{vocabPath}': {vocabErr}.");
                 }
             }
-            else
+        }
+        else
+        {
+            Console.Error.WriteLine($"[magen-ai] VOCAB PATH REJECTED: {vocabPathErr}.");
+        }
+
+        // Wave 44: Try primary cryptographically-verified text model first; if ONNX Runtime throws on
+        // opset/EP mismatch, gracefully step down to the next cryptographically-verified model in the ladder.
+        var orderedPaths = CollectExistingLadderPaths(modelPath, DefaultTextModelCandidates);
+        for (int i = 0; i < orderedPaths.Count; i++)
+        {
+            var candidatePath = orderedPaths[i];
+            byte[] modelBytes;
+            if (i == 0)
             {
-                Console.Error.WriteLine($"[magen-ai] VOCAB PATH REJECTED: {vocabPathErr}.");
+                modelBytes = primaryModelBytes;
+            }
+            else if (!TryLoadVerifiedModel(candidatePath, out modelBytes))
+            {
+                continue;
             }
 
-            var scorer = vocabBytes is not null
-                ? new OnnxTextScorer(modelBytes, vocabBytes)
-                : new OnnxTextScorer(modelBytes);
+            try
+            {
+                var scorer = verifiedVocabBytes is not null
+                    ? new OnnxTextScorer(modelBytes, verifiedVocabBytes)
+                    : new OnnxTextScorer(modelBytes);
 
-            // PERF-03: Release large LOH modelBytes/vocabBytes references immediately after init.
-            modelBytes = Array.Empty<byte>();
-            vocabBytes = null;
-            return scorer;
-        }
-        catch (Exception ex)
-        {
-            Console.Error.WriteLine($"[magen-ai] TEXT MODEL LOAD FAILED: {ex.Message}. Using baseline scorer.");
+                // PERF-03: Release large LOH modelBytes/vocabBytes references immediately after init.
+                primaryModelBytes = Array.Empty<byte>();
+                modelBytes = Array.Empty<byte>();
+                verifiedVocabBytes = null;
+                return scorer;
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine(
+                    $"[magen-ai] TEXT MODEL LOAD FAILED for '{Path.GetFileName(candidatePath)}': {ex.Message}.");
+            }
         }
         #if DEBUG
         return new HashBaselineScorer();
@@ -422,24 +493,44 @@ internal static class WorkerMain
         return new FailClosedVisionScorer();
 #endif
 
-        if (!TryLoadVerifiedModel(modelPath, out var modelBytes))
+        if (!TryLoadVerifiedModel(modelPath, out var primaryModelBytes))
             return new FailClosedVisionScorer();
 
-        try
+        // Wave 44: Try primary cryptographically-verified vision model first; if ONNX Runtime fails
+        // to initialize (e.g., opset/provider/hardware incompatibility on a VM), gracefully fall back
+        // to the next cryptographically-verified non-legacy model on disk.
+        var orderedPaths = CollectExistingLadderPaths(modelPath, DefaultVisionModelCandidates);
+        for (int i = 0; i < orderedPaths.Count; i++)
         {
-            var policyTable = LoadSignedCalibrationTable(modelPath);
-            var yoloEngine = TryCreateVerifiedYoloEngine(modelPath);
-            var scorer = new OnnxVisionScorer(
-                modelBytes,
-                policyTable,
-                yoloEngine,
-                ownsYoloEngine: yoloEngine is not null);
-            modelBytes = Array.Empty<byte>(); // PERF-03
-            return scorer;
-        }
-        catch (Exception ex)
-        {
-            Console.Error.WriteLine($"[magen-ai] VISION MODEL LOAD FAILED: {ex.Message}. Using heuristic scorer.");
+            var candidatePath = orderedPaths[i];
+            byte[] modelBytes;
+            if (i == 0)
+            {
+                modelBytes = primaryModelBytes;
+            }
+            else if (!TryLoadVerifiedModel(candidatePath, out modelBytes))
+            {
+                continue;
+            }
+
+            try
+            {
+                var policyTable = LoadSignedCalibrationTable(candidatePath);
+                var yoloEngine = TryCreateVerifiedYoloEngine(candidatePath);
+                var scorer = new OnnxVisionScorer(
+                    modelBytes,
+                    policyTable,
+                    yoloEngine,
+                    ownsYoloEngine: yoloEngine is not null);
+                primaryModelBytes = Array.Empty<byte>();
+                modelBytes = Array.Empty<byte>(); // PERF-03
+                return scorer;
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine(
+                    $"[magen-ai] VISION MODEL LOAD FAILED for '{Path.GetFileName(candidatePath)}': {ex.Message}.");
+            }
         }
         #if DEBUG
         return new HeuristicVisionScorer();

@@ -1,0 +1,158 @@
+extern alias aiworker;
+
+using System;
+using System.IO;
+using System.Linq;
+using Magen.FastPath;
+using Magen.Shared;
+using Xunit;
+using InspectDi = Magen.Inspect.DependencyInjection;
+using WorkerMain = aiworker::Magen.AI.Worker.WorkerMain;
+
+namespace Magen.Tests;
+
+/// <summary>
+/// Wave 44 — Verifies 100% offline VM installer hardening (MagenSetup.iss + bundled VC++ x64),
+/// Windows Service CWD=System32 path resilience (UseContentRoot + AppContext.BaseDirectory),
+/// and multi-version asset/model fallback ladders (DNS, MDIC dictionary, calibration, ONNX).
+/// </summary>
+public sealed class Wave44_OfflineInstallerAndFallbackTests
+{
+    [Fact]
+    public void ServiceConfigSearchPaths_IncludeAppContextBaseDirectoryArtifacts()
+    {
+        var expectedTrust = Path.Combine(AppContext.BaseDirectory, "artifacts", "trust-policy.json");
+        var expectedDynamic = Path.Combine(AppContext.BaseDirectory, "artifacts", "dynamic-filtering.json");
+
+        Assert.Contains(expectedTrust, Constants.TrustPolicySearchPaths, StringComparer.OrdinalIgnoreCase);
+        Assert.Contains(expectedDynamic, Constants.DynamicProfileSearchPaths, StringComparer.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void DnsSourceFetcher_DiscoverBestVersionedDnsSeed_PrefersSignedHighestVersion()
+    {
+        var tmpDir = Path.Combine(Path.GetTempPath(), $"magen-w44-dns-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            var v25 = Path.Combine(tmpDir, "magen-dns-v2.5-categorized.tsv.gz");
+            var v32 = Path.Combine(tmpDir, "magen-dns-v3.2-categorized.tsv.gz");
+            var v35Signed = Path.Combine(tmpDir, "magen-dns-v3.5-categorized.tsv.gz");
+            var v40Unsigned = Path.Combine(tmpDir, "magen-dns-v4.0-categorized.tsv.gz");
+
+            File.WriteAllBytes(v25, new byte[] { 1 });
+            File.WriteAllBytes(v25 + ".sig", new byte[64]);
+            File.WriteAllBytes(v32, new byte[] { 2 });
+            File.WriteAllBytes(v32 + ".sig", new byte[64]);
+            File.WriteAllBytes(v35Signed, new byte[] { 3 });
+            File.WriteAllBytes(v35Signed + ".sig", new byte[64]);
+            File.WriteAllBytes(v40Unsigned, new byte[] { 4 });
+
+            var chosen = DnsSourceFetcher.DiscoverBestVersionedDnsSeed(new[] { tmpDir });
+            Assert.Equal(Path.GetFullPath(v35Signed), chosen, ignoreCase: true);
+        }
+        finally
+        {
+            Directory.Delete(tmpDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void InspectDependencyInjection_EnumerateVersionedCandidates_DiscoversFallbackMdicAndCalibration()
+    {
+        var tmpDir = Path.Combine(Path.GetTempPath(), $"magen-w44-assets-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            var mdic2 = Path.Combine(tmpDir, "dictionary_v2.mdic");
+            var mdic3 = Path.Combine(tmpDir, "magen-lexicon-v3.2.mdic");
+            var cal45 = Path.Combine(tmpDir, "modesty-calibration-0-100-v4.5.json");
+            var cal47 = Path.Combine(tmpDir, "modesty-calibration-0-100-v4.7.json");
+
+            File.WriteAllBytes(mdic2, new byte[] { 1 });
+            File.WriteAllBytes(mdic3, new byte[] { 2 });
+            File.WriteAllText(cal45, "{}");
+            File.WriteAllText(cal47, "{}");
+
+            var dicts = InspectDi.EnumerateVersionedCandidates(
+                new[] { tmpDir }, new[] { "dictionary_v*.mdic", "magen-lexicon-v*.mdic" }).ToList();
+            Assert.Equal(2, dicts.Count);
+            Assert.Contains(Path.GetFullPath(mdic2), dicts, StringComparer.OrdinalIgnoreCase);
+            Assert.Contains(Path.GetFullPath(mdic3), dicts, StringComparer.OrdinalIgnoreCase);
+
+            var cals = InspectDi.EnumerateVersionedCandidates(
+                new[] { tmpDir }, new[] { "modesty-calibration-0-100*.json" }).ToList();
+            Assert.Equal(2, cals.Count);
+            Assert.Equal(Path.GetFullPath(cal47), cals[0], ignoreCase: true);
+        }
+        finally
+        {
+            Directory.Delete(tmpDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void WorkerMain_ModelLadders_IncludeV36ProductionSubfolder_AndFallbackWhenEnvModelMissing()
+    {
+        Assert.Contains("v3.6-production/magen-vision-v4.7-ultra-fp32.onnx", WorkerMain.DefaultVisionModelCandidates);
+        Assert.Contains("v3.6-production/student_4096_v2_int8.onnx", WorkerMain.DefaultTextModelCandidates);
+        Assert.Contains("v3.6-production/yolo11n_person1c_roi_320_int8.onnx", WorkerMain.DefaultYoloModelCandidates);
+
+        // Path traversal must still be strictly rejected
+        Assert.False(WorkerMain.TryResolveModelFromLadder(
+            "..\\..\\windows\\system32\\evil.onnx",
+            WorkerMain.DefaultVisionModelCandidates,
+            out _,
+            out _));
+
+        // Missing safe env var falls back to an existing candidate in the ladder (if any model is staged in BaseDirectory/models)
+        var modelsDir = Path.Combine(AppContext.BaseDirectory, "models");
+        if (Directory.Exists(modelsDir) &&
+            WorkerMain.DefaultVisionModelCandidates.Any(c => File.Exists(Path.Combine(modelsDir, c.Replace('/', Path.DirectorySeparatorChar)))))
+        {
+            var ok = WorkerMain.TryResolveModelFromLadder(
+                "nonexistent-vision-v99.onnx",
+                WorkerMain.DefaultVisionModelCandidates,
+                out var resolved,
+                out var err);
+            Assert.True(ok, err);
+            Assert.True(File.Exists(resolved), $"Expected fallback to existing model, got '{resolved}'");
+            Assert.DoesNotContain("nonexistent-vision-v99.onnx", resolved, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    [Fact]
+    public void OfflineInstallerAndServiceHosts_MeetWave44CompatibilityAndHygieneContract()
+    {
+        var repoRoot = FindRepoRoot();
+        var iss = File.ReadAllText(Path.Combine(repoRoot, "installer", "MagenSetup.iss"));
+        var coreProgram = File.ReadAllText(Path.Combine(repoRoot, "src", "Magen.Core", "Program.cs"));
+        var watchdogProgram = File.ReadAllText(Path.Combine(repoRoot, "src", "Magen.Watchdog", "Program.cs"));
+
+        // Offline installer VC++ x64 bundling, Windows 10 1809+ MinVersion, and built-in VM guide/verifier
+        Assert.Contains("MinVersion=10.0.17763", iss, StringComparison.Ordinal);
+        Assert.Contains("BundleVcRedist", iss, StringComparison.Ordinal);
+        Assert.Contains("vc_redist.x64.exe", iss, StringComparison.Ordinal);
+        Assert.Contains("NeedsVcRedistX64", iss, StringComparison.Ordinal);
+        Assert.Contains("Check-MagenInstalled.ps1", iss, StringComparison.Ordinal);
+        Assert.Contains("EASY-VM-INSTALL-GUIDE-HE.md", iss, StringComparison.Ordinal);
+        Assert.DoesNotContain("runhidden", iss, StringComparison.OrdinalIgnoreCase);
+
+        // Bundled docs & verifier script exist in repository
+        Assert.True(File.Exists(Path.Combine(repoRoot, "installer", "Check-MagenInstalled.ps1")));
+        Assert.True(File.Exists(Path.Combine(repoRoot, "docs", "EASY-VM-INSTALL-GUIDE-HE.md")));
+
+        // Service hosts explicitly pin ContentRoot to AppContext.BaseDirectory
+        Assert.Contains(".UseContentRoot(AppContext.BaseDirectory)", coreProgram, StringComparison.Ordinal);
+        Assert.Contains(".UseContentRoot(AppContext.BaseDirectory)", watchdogProgram, StringComparison.Ordinal);
+    }
+
+    private static string FindRepoRoot()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null && !Directory.Exists(Path.Combine(dir.FullName, "src")))
+            dir = dir.Parent;
+        Assert.NotNull(dir);
+        return dir!.FullName;
+    }
+}

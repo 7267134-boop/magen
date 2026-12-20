@@ -13,6 +13,7 @@ using Microsoft.Extensions.Hosting;
 // SecurityHardening:EnableRuntimeServiceDaclLockdown in appsettings.json.
 // ============================================================================
 var builder = Host.CreateDefaultBuilder(args)
+    .UseContentRoot(AppContext.BaseDirectory)
     .UseWindowsService(options =>
     {
         options.ServiceName = MagenWatchdogService.WatchdogServiceName;

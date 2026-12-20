@@ -1,11 +1,18 @@
 ; ============================================================================
-; Magen 3.2 Unified — Production Windows Installer (Inno Setup 7)
-; What/How/Why (Round 2 Hardened Fix 03 — [R2-P1-01], [R2-P0-07]):
-;   - Version 3.2.0, reads unified ..\artifacts\publish-staging\ from build.ps1 publish
+; Magen 3.7.3 Unified — Production Offline Windows Installer (Inno Setup 6/7)
+; What/How/Why (Round 2 Hardened Fix 03 + Wave 44 Offline VM Hardening):
+;   - Version 3.7.3, reads unified ..\artifacts\publish-staging\ from build.ps1 publish
+;   - 100% Offline Self-Contained Installer:
+;       * Self-contained .NET 10 win-x64 runtime (ZERO .NET download required)
+;       * Optional bundled Microsoft Visual C++ 2015-2022 x64 Redistributable (#ifdef BundleVcRedist)
+;         with automatic offline detection & silent install if vcruntime140_1.dll/msvcp140.dll is absent
+;       * Compatible with Windows 10 1809+ / Windows 11 / Windows Server 2019-2025 (MinVersion=10.0.17763)
 ;   - Packages 100% of signed production assets:
 ;       * artifacts\dns\magen-dns-v3.2-categorized.tsv.gz + .sig + .sha256 + magen-dns-signing.pub
 ;       * artifacts\modesty-calibration-0-100.json + .sig + .sha256
 ;       * models\dictionary_v2.mdic + .sha256 + dictionary_v2.manifest.json + magen-dict-signing.pub
+;       * models\magen-vision-v7.0-ultra-int8-fast.onnx + vision_mobilenetv3_v4_1_qa_int8.onnx +
+;         text_dictabert_int8.onnx + v3.6-production fallback models (all Ed25519 signed)
 ;   - Mandatory Pascal Script Wizard Page (CredentialsPage) collecting Admin Password
 ;     (min 8 chars + confirm), Trustee Email (required, validated), and Initial Intensity (0-100).
 ;   - Pipes the 3 lines to Magen.Core.exe --seed-install-credentials strictly via Windows
@@ -21,8 +28,8 @@
   #define AppVersion "3.7.3"
 #endif
 
-#define AppName "Magen 3.2 Unified"
-#define AppNameHe "מגן 3.2 מאוחד"
+#define AppName "Magen 3.7.3 Unified"
+#define AppNameHe "מגן 3.7.3 מאוחד"
 #define AppPublisher "Magen Security Project"
 #define AppURL "https://github.com/magen-project/magen"
 #define CoreExe "Magen.Core.exe"
@@ -41,11 +48,12 @@ AppSupportURL={#AppURL}
 AppUpdatesURL={#AppURL}
 VersionInfoVersion={#AppVersion}.0
 VersionInfoCompany={#AppPublisher}
-VersionInfoDescription=Magen 3.2 Unified local content protection and network filtering service
+VersionInfoDescription=Magen 3.7.3 Unified local content protection and network filtering service
 VersionInfoProductName=Magen Content Protection
 VersionInfoProductVersion={#AppVersion}
 
-MinVersion=10.0.19041
+; Windows 10 1809+ / Windows Server 2019-2025 / Windows 11 x64
+MinVersion=10.0.17763
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 DefaultDirName={autopf}\Magen
@@ -74,14 +82,15 @@ Name: "he"; MessagesFile: "compiler:Languages\Hebrew.isl"
 Name: "en"; MessagesFile: "compiler:Default.isl"
 
 [CustomMessages]
+he.StatusVcRedist=מתקין רכיב Visual C++ x64 (אופליין, נדרש למנוע ה-AI)…
 he.StatusRootCA=מתקין את תעודת השורש (Magen Local Filtering CA)…
 he.StatusSandboxAcl=מגדיר הרשאות AppContainer Sandbox על תיקיית המודלים…
 he.StatusCoreSvc=מתקין שירות ליבה (MagenCore)…
 he.StatusWatchdogSvc=מתקין שירות השגחה (MagenWatchdog)…
-he.StatusStartSvcs=מפעיל את שירותי מגן 3.2…
-he.RunDashboard=פתח את לוח הבקרה של מגן 3.2 (http://127.0.0.1:8099)
+he.StatusStartSvcs=מפעיל את שירותי מגן 3.7.3…
+he.RunDashboard=פתח את לוח הבקרה של מגן 3.7.3 (http://127.0.0.1:8099)
 he.CredPageTitle=הגדרת סיסמת מגן ונאמן התאוששות (חובה)
-he.CredPageSubTitle=נתונים אלו נזרעים באופן מוצפן (DPAPI + MGC2) לפני הפעלת שירותי מגן 3.2.
+he.CredPageSubTitle=נתונים אלו נזרעים באופן מוצפן (DPAPI + MGC2) לפני הפעלת שירותי מגן 3.7.3.
 he.CredPageDesc=הזן סיסמת ניהול (לפחות 8 תווים), כתובת אימייל של נאמן לשחזור סיסמה, ועוצמת סינון ראשונית (0-100):
 he.CredPasswordLabel=סיסמת ניהול והסרה (מינימום 8 תווים):
 he.CredConfirmLabel=אימות סיסמת ניהול:
@@ -98,14 +107,15 @@ he.UninstallAuthInvalid=סיסמת ההסרה שגויה (קוד יציאה 1). 
 he.UninstallAuthEmpty=לא הוזנה סיסמה או שהאימות בוטל (קוד יציאה 2). ההסרה הופסקה.
 he.UninstallAuthLockedOut=אימות ההסרה ננעל זמנית עקב ריבוי ניסיונות שגויים (קוד יציאה 3).
 he.UninstallVerifierMissing=רכיב אימות ההסרה (Magen.Core.exe) לא נמצא.
+en.StatusVcRedist=Installing Visual C++ x64 Runtime (offline, required for ONNX AI)...
 en.StatusRootCA=Provisioning Magen Local Filtering CA...
 en.StatusSandboxAcl=Granting AppContainer Sandbox Read/Execute ACLs...
 en.StatusCoreSvc=Registering MagenCore service...
 en.StatusWatchdogSvc=Registering MagenWatchdog service...
-en.StatusStartSvcs=Starting Magen 3.2 services...
-en.RunDashboard=Open Magen 3.2 Dashboard (http://127.0.0.1:8099)
+en.StatusStartSvcs=Starting Magen 3.7.3 services...
+en.RunDashboard=Open Magen 3.7.3 Dashboard (http://127.0.0.1:8099)
 en.CredPageTitle=Configure Magen Password & Recovery Trustee (Required)
-en.CredPageSubTitle=Credentials are seeded securely via STDIN (DPAPI + MGC2) before Magen 3.2 services start.
+en.CredPageSubTitle=Credentials are seeded securely via STDIN (DPAPI + MGC2) before Magen 3.7.3 services start.
 en.CredPageDesc=Enter an administrator password (at least 8 characters), a valid trustee recovery email, and initial filtering intensity (0-100):
 en.CredPasswordLabel=Administrator / Uninstall Password (min 8 chars):
 en.CredConfirmLabel=Confirm Password:
@@ -162,6 +172,14 @@ Source: "..\artifacts\modesty-calibration-0-100.json"; DestDir: "{app}\artifacts
 Source: "..\artifacts\modesty-calibration-0-100.json.sig"; DestDir: "{app}\artifacts"; Flags: ignoreversion
 Source: "..\artifacts\modesty-calibration-0-100.json.sha256"; DestDir: "{app}\artifacts"; Flags: ignoreversion
 Source: "appsettings.prod.json"; DestDir: "{app}"; DestName: "appsettings.json"; Flags: ignoreversion
+; Bundled VM diagnostic verifier & Hebrew quick-start documentation
+Source: "Check-MagenInstalled.ps1"; DestDir: "{app}\docs"; Flags: ignoreversion
+Source: "Verify-MagenVM.ps1"; DestDir: "{app}\docs"; Flags: ignoreversion
+Source: "..\docs\EASY-VM-INSTALL-GUIDE-HE.md"; DestDir: "{app}\docs"; Flags: ignoreversion
+#ifdef BundleVcRedist
+; Bundled official Microsoft Visual C++ 2015-2022 x64 Redistributable (100% offline install when missing)
+Source: "prereqs\vc_redist.x64.exe"; DestDir: "{tmp}"; Flags: deleteafterinstall
+#endif
 
 [Registry]
 Root: HKLM; Subkey: "SOFTWARE\Magen"; ValueType: string; ValueName: "InstallDir"; ValueData: "{app}"; Flags: uninsdeletekeyifempty
@@ -169,20 +187,24 @@ Root: HKLM; Subkey: "SOFTWARE\Magen"; ValueType: string; ValueName: "Version"; V
 Root: HKLM; Subkey: "SOFTWARE\Magen"; ValueType: string; ValueName: "DataDir"; ValueData: "{commonappdata}\Magen"
 
 [Icons]
-Name: "{group}\לוח הבקרה של מגן 3.2"; Filename: "http://127.0.0.1:8099/"
-Name: "{userdesktop}\מגן 3.2 — לוח בקרה"; Filename: "http://127.0.0.1:8099/"
+Name: "{group}\לוח הבקרה של מגן 3.7.3"; Filename: "http://127.0.0.1:8099/"
+Name: "{userdesktop}\מגן 3.7.3 — לוח בקרה"; Filename: "http://127.0.0.1:8099/"
 
 [Run]
+#ifdef BundleVcRedist
+; Step 0: Install bundled offline VC++ 2015-2022 x64 Runtime if missing/outdated on clean VM
+Filename: "{tmp}\vc_redist.x64.exe"; Parameters: "/install /quiet /norestart"; Flags: waituntilterminated; StatusMsg: "{cm:StatusVcRedist}"; Check: NeedsVcRedistX64
+#endif
 ; Step 1: Provision Root CA & AppContainer Sandbox ACLs
 Filename: "{app}\{#CoreExe}"; Parameters: "--install-ca"; Flags: waituntilterminated; StatusMsg: "{cm:StatusRootCA}"
 Filename: "{app}\{#CoreExe}"; Parameters: "--grant-sandbox-acls"; Flags: waituntilterminated; StatusMsg: "{cm:StatusSandboxAcl}"
 ; Step 2: Register services (NOTE: Mandatory credential seeding runs via Pascal Script STDIN Pipe
-;         in CurStepChanged(ssPostInstall) BEFORE MagenCore and MagenWatchdog are started!)
-Filename: "{sys}\sc.exe"; Parameters: "create MagenCore binPath= ""\""{app}\{#CoreExe}\"""" start= auto obj= LocalSystem DisplayName= ""מגן 3.2 - שירות ליבה"""; Flags: waituntilterminated; StatusMsg: "{cm:StatusCoreSvc}"; Check: SeedCredentialsViaStdinOnce
-Filename: "{sys}\sc.exe"; Parameters: "config MagenCore binPath= ""\""{app}\{#CoreExe}\"""" start= auto obj= LocalSystem DisplayName= ""מגן 3.2 - שירות ליבה"""; Flags: waituntilterminated; Check: IsCredentialsSeeded
+;         BEFORE MagenCore and MagenWatchdog are started!)
+Filename: "{sys}\sc.exe"; Parameters: "create MagenCore binPath= ""\""{app}\{#CoreExe}\"""" start= auto obj= LocalSystem DisplayName= ""מגן 3.7.3 - שירות ליבה"""; Flags: waituntilterminated; StatusMsg: "{cm:StatusCoreSvc}"; Check: SeedCredentialsViaStdinOnce
+Filename: "{sys}\sc.exe"; Parameters: "config MagenCore binPath= ""\""{app}\{#CoreExe}\"""" start= auto obj= LocalSystem DisplayName= ""מגן 3.7.3 - שירות ליבה"""; Flags: waituntilterminated; Check: IsCredentialsSeeded
 Filename: "{sys}\sc.exe"; Parameters: "failure MagenCore reset= 86400 actions= restart/5000/restart/5000/restart/10000"; Flags: waituntilterminated; Check: IsCredentialsSeeded
-Filename: "{sys}\sc.exe"; Parameters: "create MagenWatchdog binPath= ""\""{app}\{#WatchdogExe}\"""" start= auto obj= LocalSystem DisplayName= ""מגן 3.2 - שירות השגחה"""; Flags: waituntilterminated; StatusMsg: "{cm:StatusWatchdogSvc}"; Check: IsCredentialsSeeded
-Filename: "{sys}\sc.exe"; Parameters: "config MagenWatchdog binPath= ""\""{app}\{#WatchdogExe}\"""" start= auto obj= LocalSystem DisplayName= ""מגן 3.2 - שירות השגחה"""; Flags: waituntilterminated; Check: IsCredentialsSeeded
+Filename: "{sys}\sc.exe"; Parameters: "create MagenWatchdog binPath= ""\""{app}\{#WatchdogExe}\"""" start= auto obj= LocalSystem DisplayName= ""מגן 3.7.3 - שירות השגחה"""; Flags: waituntilterminated; StatusMsg: "{cm:StatusWatchdogSvc}"; Check: IsCredentialsSeeded
+Filename: "{sys}\sc.exe"; Parameters: "config MagenWatchdog binPath= ""\""{app}\{#WatchdogExe}\"""" start= auto obj= LocalSystem DisplayName= ""מגן 3.7.3 - שירות השגחה"""; Flags: waituntilterminated; Check: IsCredentialsSeeded
 Filename: "{sys}\sc.exe"; Parameters: "failure MagenWatchdog reset= 86400 actions= restart/5000/restart/5000/restart/10000"; Flags: waituntilterminated; Check: IsCredentialsSeeded
 Filename: "{sys}\sc.exe"; Parameters: "start MagenCore"; Flags: waituntilterminated; StatusMsg: "{cm:StatusStartSvcs}"; Check: IsCredentialsSeeded
 Filename: "{sys}\sc.exe"; Parameters: "start MagenWatchdog"; Flags: waituntilterminated; Check: IsCredentialsSeeded
@@ -201,6 +223,7 @@ Filename: "{app}\{#CoreExe}"; Parameters: "--uninstall-ca"; Flags: waituntilterm
 Type: filesandordirs; Name: "{app}\models"
 Type: filesandordirs; Name: "{app}\artifacts"
 Type: filesandordirs; Name: "{app}\ui"
+Type: filesandordirs; Name: "{app}\docs"
 
 [Code]
 type
@@ -479,6 +502,29 @@ end;
 function IsCredentialsSeeded: Boolean;
 begin
   Result := CredentialsSeeded;
+end;
+
+function NeedsVcRedistX64: Boolean;
+var
+  Installed: Cardinal;
+  Bld: Cardinal;
+begin
+  Result := True;
+  if not FileExists(ExpandConstant('{sys}\vcruntime140.dll')) then Exit;
+  if not FileExists(ExpandConstant('{sys}\vcruntime140_1.dll')) then Exit;
+  if not FileExists(ExpandConstant('{sys}\msvcp140.dll')) then Exit;
+
+  if RegQueryDWordValue(HKLM, 'SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64', 'Installed', Installed) then
+  begin
+    if Installed = 1 then
+    begin
+      if RegQueryDWordValue(HKLM, 'SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64', 'Bld', Bld) then
+      begin
+        if Bld >= 32000 then
+          Result := False;
+      end;
+    end;
+  end;
 end;
 
 function InitializeUninstall(): Boolean;

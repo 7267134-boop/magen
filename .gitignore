@@ -19,3 +19,7 @@ __pycache__/
 # Reassembled >100 MB DictaBERT ONNX binary (reassembled in CI/build from models-chunks/dictabert/)
 src/Magen.AI.Worker/models/text_dictabert_int8.onnx
 models-chunks/dictabert/text_dictabert_v2_int8.onnx
+
+# Installer build outputs & downloaded offline prerequisites
+installer-output/
+installer/prereqs/

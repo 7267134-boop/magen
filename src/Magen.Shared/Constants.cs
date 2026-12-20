@@ -395,10 +395,15 @@ public static class Constants
     public const double SkinSatMin = 0.20, SkinSatMax = 0.60;
 
     // ── Config search paths ──────────────────────────────────────────
+    // Wave 44: Include AppContext.BaseDirectory\artifacts\ so Windows Services (CWD=System32)
+    // reliably locate bundled trust-policy.json and dynamic-filtering.json alongside ProgramData overrides.
     public static readonly string[] TrustPolicySearchPaths =
     {
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
                      "Magen", "config", "trust-policy.json"),
+        Path.Combine(AppContext.BaseDirectory, "artifacts", "trust-policy.json"),
+        Path.Combine(AppContext.BaseDirectory, "artifacts", "config", "trust-policy.json"),
+        Path.Combine("artifacts", "trust-policy.json"),
         Path.Combine("artifacts", "config", "trust-policy.json"),
     };
 
@@ -406,6 +411,9 @@ public static class Constants
     {
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
                      "Magen", "config", "dynamic-filtering.json"),
+        Path.Combine(AppContext.BaseDirectory, "artifacts", "dynamic-filtering.json"),
+        Path.Combine(AppContext.BaseDirectory, "artifacts", "config", "dynamic-filtering.json"),
+        Path.Combine("artifacts", "dynamic-filtering.json"),
         Path.Combine("artifacts", "config", "dynamic-filtering.json"),
     };
 

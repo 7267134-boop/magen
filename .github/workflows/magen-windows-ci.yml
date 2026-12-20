@@ -27,7 +27,7 @@ on:
       - main
 
 permissions:
-  contents: read
+  contents: write
 
 env:
   MAGEN_VM_VERIFIED: '1'
@@ -199,7 +199,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           .\build.ps1 publish -Configuration Release -VMOnly
 
-      - name: Build Inno Setup x64 Installer (Unsigned CI Smoke Build)
+      - name: Build Inno Setup x64 Offline Installer (With Bundled VC++ x64 Runtime)
         if: ${{ github.event_name == 'push' || (inputs.build_installers == true && inputs.run_publish_staging) }}
         shell: pwsh
         run: |
@@ -220,14 +220,32 @@ jobs:
             $isccPath = $iscc.Source
           }
           if (-not $isccPath) { throw "Could not locate ISCC.exe after installation." }
-          # Compile without /S signtool wrapper in unsigned CI smoke mode
+
+          # Download & verify official Microsoft Visual C++ 2015-2022 x64 Redistributable for 100% offline VM install
+          $prereqDir = Join-Path $env:GITHUB_WORKSPACE 'installer\prereqs'
+          New-Item -ItemType Directory -Force -Path $prereqDir | Out-Null
+          $vcRedistPath = Join-Path $prereqDir 'vc_redist.x64.exe'
+          Invoke-WebRequest -Uri 'https://aka.ms/vs/17/release/vc_redist.x64.exe' -OutFile $vcRedistPath -UseBasicParsing
+          $sig = Get-AuthenticodeSignature -FilePath $vcRedistPath
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Microsoft Corporation') {
+            throw "vc_redist.x64.exe Authenticode verification failed: Status=$($sig.Status), Subject=$($sig.SignerCertificate.Subject)"
+          }
+          Write-Host "[OK] Verified Microsoft vc_redist.x64.exe ($((Get-Item $vcRedistPath).Length) B)" -ForegroundColor Green
+
+          # Compile without /S signtool wrapper in unsigned CI smoke mode, with /DBundleVcRedist enabled
           $issRaw = Get-Content -LiteralPath 'installer\MagenSetup.iss' -Raw -Encoding UTF8
           $issCi  = $issRaw -replace '(?m)^SignTool=.*$', '; SignTool disabled in unsigned CI smoke build' -replace '(?m)^SignedUninstaller=.*$', 'SignedUninstaller=no'
           $ciIssPath = Join-Path $env:GITHUB_WORKSPACE 'installer\MagenSetup.ci.iss'
           [System.IO.File]::WriteAllText($ciIssPath, $issCi, [System.Text.Encoding]::UTF8)
-          & $isccPath $ciIssPath
+          & $isccPath '/DBundleVcRedist' $ciIssPath
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
           Remove-Item -LiteralPath $ciIssPath -Force -ErrorAction SilentlyContinue
+
+          # Generate SHA-256 checksum for the compiled offline installer
+          $setupExe = Join-Path $env:GITHUB_WORKSPACE 'installer-output\MagenSetup-3.7.3-x64.exe'
+          $setupSha = (Get-FileHash -LiteralPath $setupExe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$setupSha  MagenSetup-3.7.3-x64.exe" | Out-File -FilePath "$setupExe.sha256" -Encoding ascii -NoNewline
+          Write-Host "[OK] Compiled offline MagenSetup-3.7.3-x64.exe ($((Get-Item $setupExe).Length) B, SHA-256: $setupSha)" -ForegroundColor Green
 
       - name: Live Compiled Binary, DPAPI/MGC2, AppContainer ACL, Root CA & Installer Smoke Test
         if: ${{ github.event_name == 'push' || inputs.run_publish_staging }}
@@ -369,3 +387,42 @@ jobs:
             installer-output/
           if-no-files-found: ignore
           retention-days: 30
+
+      - name: Publish Offline VM Installer to GitHub Release (Direct Login-Free Download)
+        if: ${{ success() && (github.event_name == 'push' || (inputs.build_installers == true && inputs.run_publish_staging)) }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = 'v3.7.3-latest'
+          $setupExe = Join-Path $env:GITHUB_WORKSPACE 'installer-output\MagenSetup-3.7.3-x64.exe'
+          $setupSha = Join-Path $env:GITHUB_WORKSPACE 'installer-output\MagenSetup-3.7.3-x64.exe.sha256'
+          $checkPs1 = Join-Path $env:GITHUB_WORKSPACE 'installer\Check-MagenInstalled.ps1'
+          $wsbTmpl  = Join-Path $env:GITHUB_WORKSPACE 'installer\MagenTest.wsb.template'
+          $guideMd  = Join-Path $env:GITHUB_WORKSPACE 'docs\EASY-VM-INSTALL-GUIDE-HE.md'
+
+          $notes = @(
+            "## Magen v3.7.3 — 100% Offline Self-Contained Windows x64 VM Installer",
+            "",
+            "- **Commit:** ``$env:GITHUB_SHA``",
+            "- **Self-Contained:** Includes .NET 10 win-x64 runtime, bundled offline Microsoft Visual C++ 2015-2022 x64 Redistributable, all Ed25519-signed ONNX AI models (Vision v7.0 + v4.1 + DictaBERT INT8 + v3.6 fallbacks), signed 793K DNS DB, MDIC dictionary, and calibration profile.",
+            "- **Zero external downloads or login required inside the VM.**",
+            "- **OS Support:** Windows 10 1809+ / Windows 11 / Windows Server 2019-2025 (x64)."
+          ) -join "`n"
+
+          $ErrorActionPreference = 'Continue'
+          & gh release view $tag --repo $env:GITHUB_REPOSITORY 2>&1 | Out-Null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = 'Stop'
+
+          if ($exists) {
+            & gh release edit $tag --repo $env:GITHUB_REPOSITORY --title "Magen v3.7.3 — Easy Offline VM Installer" --notes $notes --latest
+            if ($LASTEXITCODE -ne 0) { throw "gh release edit failed ($LASTEXITCODE)" }
+            & gh release upload $tag $setupExe $setupSha $checkPs1 $wsbTmpl $guideMd --repo $env:GITHUB_REPOSITORY --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed ($LASTEXITCODE)" }
+          } else {
+            & gh release create $tag $setupExe $setupSha $checkPs1 $wsbTmpl $guideMd --repo $env:GITHUB_REPOSITORY --title "Magen v3.7.3 — Easy Offline VM Installer" --notes $notes --latest
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed ($LASTEXITCODE)" }
+          }
+          Write-Host "[OK] Published direct offline installer to GitHub Release $tag" -ForegroundColor Green

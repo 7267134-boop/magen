@@ -61,6 +61,7 @@ internal static class Program
     private static async Task<int> RunServiceHostAsync(string[] args)
     {
         var builder = Host.CreateDefaultBuilder(args)
+            .UseContentRoot(AppContext.BaseDirectory)
             .UseWindowsService(options => { options.ServiceName = "MagenCore"; })
             .ConfigureServices((ctx, services) =>
             {

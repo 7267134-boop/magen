@@ -12,15 +12,19 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 public static class DependencyInjection
 {
     /// <summary>
-    /// [R14-P0-02] Unified MDIC v2 dictionary search paths (models/dictionary_v2.mdic canonical default,
-    /// with fallback to ProgramData and legacy paths).
+    /// [R14-P0-02 / Wave 44] Unified MDIC v2/v3 dictionary search paths (AppContext.BaseDirectory canonical
+    /// install paths first so Windows Services with CWD=System32 always locate bundled dictionaries, followed
+    /// by v3.6-production lexicon, ProgramData, and legacy fallbacks).
     /// </summary>
     private static readonly string[] DictionarySearchPaths =
     {
-        Path.Combine("models", "dictionary_v2.mdic"),
         Path.Combine(AppContext.BaseDirectory, "models", "dictionary_v2.mdic"),
+        Path.Combine(AppContext.BaseDirectory, "models", "v3.6-production", "magen-lexicon-v3.2.mdic"),
+        Path.Combine("models", "dictionary_v2.mdic"),
+        Path.Combine("models", "v3.6-production", "magen-lexicon-v3.2.mdic"),
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
             "Magen", "models", "dictionary_v2.mdic"),
+        Path.Combine(AppContext.BaseDirectory, "artifacts", "models", "dictionary_v2.mdic"),
         Path.Combine("artifacts", "models", "dictionary_v2.mdic"),
         Path.Combine("bundles", "dictionary.dat"),
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
@@ -28,11 +32,19 @@ public static class DependencyInjection
         Path.Combine("artifacts", "dictionaries", "flagged.dat"),
     };
 
-    /// <summary>Default search paths for the 101-point Halachic modesty calibration curve.</summary>
+    /// <summary>
+    /// [Wave 44] Default search paths for the 101-point Halachic modesty calibration curve,
+    /// including AppContext.BaseDirectory\artifacts\ for Windows Service deployments (CWD=System32).
+    /// </summary>
     private static readonly string[] CalibrationSearchPaths =
     {
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
             "Magen", "calibration", "modesty-calibration-0-100.json"),
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+            "Magen", "config", "modesty-calibration-0-100.json"),
+        Path.Combine(AppContext.BaseDirectory, "artifacts", "modesty-calibration-0-100.json"),
+        Path.Combine(AppContext.BaseDirectory, "artifacts", "calibration", "modesty-calibration-0-100.json"),
+        Path.Combine(AppContext.BaseDirectory, "models", "v3.6-production", "modesty-calibration-0-100-v4.5.json"),
         Path.Combine("artifacts", "modesty-calibration-0-100.json"),
         Path.Combine("artifacts", "calibration", "modesty-calibration-0-100.json"),
         "modesty-calibration-0-100.json",
@@ -224,22 +236,66 @@ public static class DependencyInjection
         IReadOnlyDictionary<string, int> SeverityByTerm,
         DictionaryHealthStatus Health);
 
+    internal static IEnumerable<string> EnumerateVersionedCandidates(
+        IEnumerable<string> directories,
+        string[] patterns)
+    {
+        var discovered = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var dir in directories)
+        {
+            if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir)) continue;
+            foreach (var pattern in patterns)
+            {
+                try
+                {
+                    foreach (var file in Directory.EnumerateFiles(dir, pattern, SearchOption.TopDirectoryOnly))
+                    {
+                        var full = Path.GetFullPath(file);
+                        if (seen.Add(full))
+                            discovered.Add(full);
+                    }
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+        }
+
+        // Prefer highest filename/version descending (e.g., v3.2 > v2, v4.7 > v4.5)
+        discovered.Sort((a, b) => string.Compare(Path.GetFileName(b), Path.GetFileName(a), StringComparison.OrdinalIgnoreCase));
+        return discovered;
+    }
+
     private static LoadedDictionaryPayload LoadConfiguredDictionaryV2(string? explicitPath)
     {
-        var candidates = string.IsNullOrWhiteSpace(explicitPath)
+        var fallbackDirs = new[]
+        {
+            Path.Combine(AppContext.BaseDirectory, "models"),
+            Path.Combine(AppContext.BaseDirectory, "models", "v3.6-production"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Magen", "models"),
+            Path.Combine("models"),
+        };
+
+        var baseCandidates = string.IsNullOrWhiteSpace(explicitPath)
             ? DictionarySearchPaths
-            : new[] { explicitPath }.Concat(DictionarySearchPaths);
+            : new[] { explicitPath, Path.Combine(AppContext.BaseDirectory, explicitPath) }.Concat(DictionarySearchPaths);
+
+        var candidates = baseCandidates.Concat(
+            EnumerateVersionedCandidates(fallbackDirs, new[] { "dictionary_v*.mdic", "magen-lexicon-v*.mdic", "*.mdic" }));
 
         string? lastError = null;
+        var tried = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var path in candidates)
         {
             if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) continue;
+            var full = Path.GetFullPath(path);
+            if (!tried.Add(full)) continue;
             try
             {
-                using var dict = BinaryDictionary.Open(path);
+                using var dict = BinaryDictionary.Open(full);
                 if (dict.Count == 0)
                 {
-                    lastError = $"Dictionary '{path}' loaded with 0 flagged terms.";
+                    lastError = $"Dictionary '{full}' loaded with 0 flagged terms.";
                     continue;
                 }
 
@@ -249,7 +305,7 @@ public static class DependencyInjection
                     AllowlistEntryCount: dict.AllowlistTerms.Count,
                     FormatVersion: dict.FormatVersion,
                     SignatureVerified: dict.SignatureVerified,
-                    LoadedPath: path,
+                    LoadedPath: full,
                     FailureReason: null);
 
                 return new LoadedDictionaryPayload(
@@ -260,7 +316,7 @@ public static class DependencyInjection
             }
             catch (Exception ex)
             {
-                lastError = $"Failed to load dictionary '{path}': {ex.Message}";
+                lastError = $"Failed to load dictionary '{full}': {ex.Message}";
             }
         }
 
@@ -278,18 +334,34 @@ public static class DependencyInjection
                 FailureReason: lastError ?? "No dictionary_v2.mdic found in configured search paths."));
     }
 
-    private static string? ResolveCalibrationPath(string? explicitPath)
+    internal static string? ResolveCalibrationPath(string? explicitPath)
     {
-        var candidates = string.IsNullOrWhiteSpace(explicitPath)
+        var baseCandidates = string.IsNullOrWhiteSpace(explicitPath)
             ? CalibrationSearchPaths
-            : new[] { explicitPath }.Concat(CalibrationSearchPaths);
+            : new[] { explicitPath, Path.Combine(AppContext.BaseDirectory, explicitPath) }.Concat(CalibrationSearchPaths);
 
-        foreach (var path in candidates)
+        foreach (var path in baseCandidates)
         {
             if (!string.IsNullOrWhiteSpace(path) && File.Exists(path))
             {
                 return path;
             }
+        }
+
+        // Wave 44: Versioned fallback discovery if exact modesty-calibration-0-100.json is absent.
+        var fallbackDirs = new[]
+        {
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Magen", "calibration"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Magen", "config"),
+            Path.Combine(AppContext.BaseDirectory, "artifacts"),
+            Path.Combine(AppContext.BaseDirectory, "models", "v3.6-production"),
+            Path.Combine("artifacts"),
+        };
+
+        foreach (var candidate in EnumerateVersionedCandidates(fallbackDirs, new[] { "modesty-calibration-0-100*.json" }))
+        {
+            if (File.Exists(candidate))
+                return candidate;
         }
 
         return null;

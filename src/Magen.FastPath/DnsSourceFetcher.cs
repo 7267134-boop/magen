@@ -215,12 +215,25 @@ internal sealed class DnsSourceFetcher : BackgroundService
     }
 
     /// <summary>
-    /// Resolves the bundled Magen 3.2 signed categorized DNS seed (prefers v3.2, falls back to v2.5).
+    /// Resolves the bundled Magen signed categorized DNS seed (prefers explicit config and v3.2,
+    /// then dynamically discovers the highest-versioned signed <c>magen-dns-v*-categorized.tsv.gz</c>,
+    /// falling back to v2.5). Always resolves relative paths against <see cref="AppContext.BaseDirectory"/>
+    /// so Windows Services (CWD=System32) always find bundled seeds.
     /// </summary>
     internal string? ResolveBundledSeedPath()
     {
-        if (!string.IsNullOrWhiteSpace(_options.BundledDnsSeedPath) && File.Exists(_options.BundledDnsSeedPath))
-            return _options.BundledDnsSeedPath;
+        if (!string.IsNullOrWhiteSpace(_options.BundledDnsSeedPath))
+        {
+            if (File.Exists(_options.BundledDnsSeedPath))
+                return _options.BundledDnsSeedPath;
+            if (!Path.IsPathRooted(_options.BundledDnsSeedPath))
+            {
+                var baseRel = Path.Combine(AppContext.BaseDirectory, _options.BundledDnsSeedPath);
+                if (File.Exists(baseRel))
+                    return baseRel;
+            }
+        }
+
         string[] candidates =
         [
             Path.Combine(AppContext.BaseDirectory, "artifacts", "dns", "magen-dns-v3.2-categorized.tsv.gz"),
@@ -233,7 +246,71 @@ internal sealed class DnsSourceFetcher : BackgroundService
             if (File.Exists(candidates[i]))
                 return candidates[i];
         }
-        return null;
+
+        // Wave 44: Dynamic multi-version fallback scan (preferring files that carry a .sig sidecar,
+        // ordered by highest semantic version descending). Cryptographic Ed25519 verification still
+        // runs unconditionally inside LoadCategorizedTsvGzAsync.
+        string[] searchDirs =
+        [
+            Path.Combine(AppContext.BaseDirectory, "artifacts", "dns"),
+            _cacheDir,
+            Path.Combine(Directory.GetCurrentDirectory(), "artifacts", "dns"),
+        ];
+        return DiscoverBestVersionedDnsSeed(searchDirs);
+    }
+
+    internal static string? DiscoverBestVersionedDnsSeed(IEnumerable<string> searchDirs)
+    {
+        var matches = new List<(bool HasSig, Version Ver, string Path)>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var dir in searchDirs)
+        {
+            if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir)) continue;
+            try
+            {
+                foreach (var file in Directory.EnumerateFiles(dir, "magen-dns-v*-categorized.tsv.gz", SearchOption.TopDirectoryOnly))
+                {
+                    var full = Path.GetFullPath(file);
+                    if (!seen.Add(full)) continue;
+                    var hasSig = File.Exists(full + ".sig");
+                    var ver = ParseDnsSeedVersion(Path.GetFileName(full));
+                    matches.Add((hasSig, ver, full));
+                }
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+
+        if (matches.Count == 0)
+            return null;
+
+        matches.Sort((a, b) =>
+        {
+            int sigCmp = b.HasSig.CompareTo(a.HasSig);
+            if (sigCmp != 0) return sigCmp;
+            int verCmp = b.Ver.CompareTo(a.Ver);
+            if (verCmp != 0) return verCmp;
+            return string.Compare(b.Path, a.Path, StringComparison.OrdinalIgnoreCase);
+        });
+        return matches[0].Path;
+    }
+
+    private static Version ParseDnsSeedVersion(string fileName)
+    {
+        // Expected pattern: magen-dns-v<major>.<minor>[.<patch>]-categorized.tsv.gz
+        const string prefix = "magen-dns-v";
+        const string suffix = "-categorized.tsv.gz";
+        if (fileName.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) &&
+            fileName.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+        {
+            var token = fileName.Substring(prefix.Length, fileName.Length - prefix.Length - suffix.Length);
+            if (Version.TryParse(token, out var parsed))
+                return parsed;
+            if (int.TryParse(token, out var major) && major >= 0)
+                return new Version(major, 0);
+        }
+        return new Version(0, 0);
     }
 
     /// <summary>
