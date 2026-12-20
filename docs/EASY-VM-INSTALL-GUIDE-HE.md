@@ -28,3 +28,4 @@
 - שירות `MagenCore` (`LocalSystem`) מחיל אוטומטית פרוקסי `127.0.0.1:8080` על כל כוורות המשתמשים המחוברים (`HKEY_USERS\S-1-5-21-*`) עם סנכרון תקופתי.
 - הפרוקסי (`KestrelMitmProxy`) מפענח שמות דומיינים ישירות דרך ה-DNS Sinkhole של מגן (`127.0.0.1:53353`) המורשה ב-WFP, כך שגלישה רגילה וסינון עובדים יחד ללא חסימת DNS.
 - לוגי השירות נכתבים בזמן אמת אל `C:\ProgramData\Magen\logs\magen-core.log` וזמינים לצפייה ישירות מתוך `Magen.App.exe` ו-`Magen.AdminQA.exe`.
+- במצב `UseDynamicWfpSession=true` (ברירת מחדל), חוקי ההיתר וחסימת העקיפות של WFP נרשמים אטומית על אותו Dynamic WFP Session של שכבת המשנה (`SubLayerKey`), כך ש-Windows BFE מאשר את הפעלת השירות ללא שגיאת `0x8032000C` (`FWP_E_DYNAMIC_SESSION_IN_PROGRESS`) ומשחרר אוטומטית את כל החוקים בעצירה נקייה.

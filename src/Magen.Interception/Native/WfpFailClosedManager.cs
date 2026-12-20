@@ -78,8 +78,10 @@ internal sealed class WfpFailClosedManager : IDisposable
     private readonly object _lifecycleLock = new();
     private readonly bool _useDynamicWfpSession;
     private readonly InterceptionMode _interceptionMode;
+    private readonly List<Guid> _dynamicSessionFilterKeys = new();
     private WfpNative.WfpEngineHandle? _persistentEngine;
     private WfpNative.WfpEngineHandle? _dynamicEngine;
+    private bool _dynamicPermitsOnBaseSession;
     private bool _disposed;
 
     public WfpFailClosedManager(InterceptionOptions? options = null)
@@ -302,8 +304,35 @@ internal sealed class WfpFailClosedManager : IDisposable
 
     private void OpenDynamicPermitsLocked(InterceptionMode effectiveMode)
     {
-        if (_dynamicEngine != null && !_dynamicEngine.IsInvalid && !_dynamicEngine.IsClosed)
+        if ((_dynamicEngine != null && !_dynamicEngine.IsInvalid && !_dynamicEngine.IsClosed) ||
+            _dynamicPermitsOnBaseSession)
             return; // idempotent: never leak an existing dynamic permit session
+
+        // Standard consumer dynamic mode: SubLayerKey was created dynamically on _persistentEngine.
+        // Windows BFE rejects referencing a dynamic sublayer from a different dynamic session with
+        // 0x8032000C (FWP_E_DYNAMIC_SESSION_IN_PROGRESS), so add permit/enforcement filters directly
+        // on _persistentEngine inside an atomic transaction and track their GUIDs for RemovePermits().
+        if (_useDynamicWfpSession &&
+            _persistentEngine != null && !_persistentEngine.IsInvalid && !_persistentEngine.IsClosed)
+        {
+            var addedKeys = new List<Guid>(18);
+            using var txn = new WfpTransaction(_persistentEngine);
+            if (effectiveMode == InterceptionMode.WinDivert)
+            {
+                addedKeys.Add(AddPermit(_persistentEngine, WfpNative.FWPM_LAYER_ALE_AUTH_CONNECT_V4, "V4"));
+                addedKeys.Add(AddPermit(_persistentEngine, WfpNative.FWPM_LAYER_ALE_AUTH_CONNECT_V6, "V6"));
+            }
+            else
+            {
+                ApplyProxyEnforcementRulesLocked(_persistentEngine, Environment.ProcessPath, addedKeys);
+            }
+            txn.Commit();
+
+            _dynamicSessionFilterKeys.Clear();
+            _dynamicSessionFilterKeys.AddRange(addedKeys);
+            _dynamicPermitsOnBaseSession = true;
+            return;
+        }
 
         var session = new WfpNative.FWPM_SESSION0 { flags = WfpNative.FWPM_SESSION_FLAG_DYNAMIC };
 
@@ -317,8 +346,8 @@ internal sealed class WfpFailClosedManager : IDisposable
             if (effectiveMode == InterceptionMode.WinDivert)
             {
                 // Explicit WinDivert kernel-driver mode: WinDivert intercepts outbound 80/443/53/853/QUIC directly.
-                AddPermit(dynamicEngine, WfpNative.FWPM_LAYER_ALE_AUTH_CONNECT_V4, "V4");
-                AddPermit(dynamicEngine, WfpNative.FWPM_LAYER_ALE_AUTH_CONNECT_V6, "V6");
+                _ = AddPermit(dynamicEngine, WfpNative.FWPM_LAYER_ALE_AUTH_CONNECT_V4, "V4");
+                _ = AddPermit(dynamicEngine, WfpNative.FWPM_LAYER_ALE_AUTH_CONNECT_V6, "V6");
             }
             else
             {
@@ -326,7 +355,7 @@ internal sealed class WfpFailClosedManager : IDisposable
                 // Instead, install hermetic proxy-enforcement rules:
                 // - Weight 15 PERMIT ONLY for Magen.Core.exe (ALE_APP_ID) so the local MITM proxy + DNS sinkhole can reach upstream.
                 // - Weight 12 BLOCK for UDP/443 (QUIC) and TCP+UDP/853 (DoT/DoQ) for all processes.
-                // - Weight 10 BLOCK for direct outbound TCP 80/443/8080/8443 and TCP+UDP 53 (forces all browsers/apps through 127.0.0.1:8443).
+                // - Weight 10 BLOCK for direct outbound TCP 80/443/8080/8443 and TCP+UDP 53 (forces all browsers/apps through 127.0.0.1:8080).
                 // - Weight 5 PERMIT for non-web/non-DNS ports (e.g., RDP/SSH/VPN/LAN) while direct web/DNS bypass remains blocked at weight 10.
                 ApplyProxyEnforcementRulesLocked(dynamicEngine, Environment.ProcessPath);
             }
@@ -349,6 +378,24 @@ internal sealed class WfpFailClosedManager : IDisposable
         {
             dyn = _dynamicEngine;
             _dynamicEngine = null;
+
+            if (_dynamicPermitsOnBaseSession)
+            {
+                var keys = _dynamicSessionFilterKeys.ToArray();
+                _dynamicSessionFilterKeys.Clear();
+                _dynamicPermitsOnBaseSession = false;
+
+                if (_persistentEngine != null && !_persistentEngine.IsInvalid && !_persistentEngine.IsClosed && keys.Length > 0)
+                {
+                    using var txn = new WfpTransaction(_persistentEngine);
+                    for (int i = 0; i < keys.Length; i++)
+                    {
+                        var k = keys[i];
+                        DeleteFilterIgnoreNotFound(_persistentEngine, ref k);
+                    }
+                    txn.Commit();
+                }
+            }
         }
         dyn?.Dispose();
     }
@@ -739,46 +786,63 @@ internal sealed class WfpFailClosedManager : IDisposable
     /// 3. Weight 10 BLOCK for direct outbound TCP 80, 443, 8080, 8443 and TCP+UDP 53 (forces all browsers/apps via 127.0.0.1:8443).
     /// 4. Weight 5 dynamic PERMIT for non-web/non-DNS ports so legitimate non-HTTP services stay operational.
     /// </summary>
-    private void ApplyProxyEnforcementRulesLocked(WfpNative.WfpEngineHandle dynamicEngine, string? magenCoreExecutablePath)
+    private void ApplyProxyEnforcementRulesLocked(
+        WfpNative.WfpEngineHandle dynamicEngine,
+        string? magenCoreExecutablePath,
+        List<Guid>? trackedKeys = null)
     {
         if (!string.IsNullOrWhiteSpace(magenCoreExecutablePath) && File.Exists(magenCoreExecutablePath))
         {
             TryAddAppIdPermit(dynamicEngine, PermitMagenCoreV4Key,
                 WfpNative.FWPM_LAYER_ALE_AUTH_CONNECT_V4, magenCoreExecutablePath, "Magen.Core V4", persistent: false);
+            trackedKeys?.Add(PermitMagenCoreV4Key);
             TryAddAppIdPermit(dynamicEngine, PermitMagenCoreV6Key,
                 WfpNative.FWPM_LAYER_ALE_AUTH_CONNECT_V6, magenCoreExecutablePath, "Magen.Core V6", persistent: false);
+            trackedKeys?.Add(PermitMagenCoreV6Key);
         }
 
         AddQuicAndEncryptedDnsBlocks(dynamicEngine, persistent: false);
 
         AddProtocolPortBlock(dynamicEngine, BlockDirectHttp80V4Key, WfpNative.FWPM_LAYER_ALE_AUTH_CONNECT_V4,
             ProtoTcp, HttpCrlOcspPort, WeightDirectBypassBlock, "Magen Block Direct HTTP/80 V4", persistent: false);
+        trackedKeys?.Add(BlockDirectHttp80V4Key);
         AddProtocolPortBlock(dynamicEngine, BlockDirectHttp80V6Key, WfpNative.FWPM_LAYER_ALE_AUTH_CONNECT_V6,
             ProtoTcp, HttpCrlOcspPort, WeightDirectBypassBlock, "Magen Block Direct HTTP/80 V6", persistent: false);
+        trackedKeys?.Add(BlockDirectHttp80V6Key);
         AddProtocolPortBlock(dynamicEngine, BlockDirectHttps443V4Key, WfpNative.FWPM_LAYER_ALE_AUTH_CONNECT_V4,
             ProtoTcp, HttpsPort, WeightDirectBypassBlock, "Magen Block Direct HTTPS/443 V4", persistent: false);
+        trackedKeys?.Add(BlockDirectHttps443V4Key);
         AddProtocolPortBlock(dynamicEngine, BlockDirectHttps443V6Key, WfpNative.FWPM_LAYER_ALE_AUTH_CONNECT_V6,
             ProtoTcp, HttpsPort, WeightDirectBypassBlock, "Magen Block Direct HTTPS/443 V6", persistent: false);
+        trackedKeys?.Add(BlockDirectHttps443V6Key);
         AddProtocolPortBlock(dynamicEngine, BlockDirectAlt8080V4Key, WfpNative.FWPM_LAYER_ALE_AUTH_CONNECT_V4,
             ProtoTcp, AltHttpPort, WeightDirectBypassBlock, "Magen Block Direct Alt-HTTP/8080 V4", persistent: false);
+        trackedKeys?.Add(BlockDirectAlt8080V4Key);
         AddProtocolPortBlock(dynamicEngine, BlockDirectAlt8080V6Key, WfpNative.FWPM_LAYER_ALE_AUTH_CONNECT_V6,
             ProtoTcp, AltHttpPort, WeightDirectBypassBlock, "Magen Block Direct Alt-HTTP/8080 V6", persistent: false);
+        trackedKeys?.Add(BlockDirectAlt8080V6Key);
         AddProtocolPortBlock(dynamicEngine, BlockDirectAlt8443V4Key, WfpNative.FWPM_LAYER_ALE_AUTH_CONNECT_V4,
             ProtoTcp, AltHttpsPort, WeightDirectBypassBlock, "Magen Block Direct Alt-HTTPS/8443 V4", persistent: false);
+        trackedKeys?.Add(BlockDirectAlt8443V4Key);
         AddProtocolPortBlock(dynamicEngine, BlockDirectAlt8443V6Key, WfpNative.FWPM_LAYER_ALE_AUTH_CONNECT_V6,
             ProtoTcp, AltHttpsPort, WeightDirectBypassBlock, "Magen Block Direct Alt-HTTPS/8443 V6", persistent: false);
+        trackedKeys?.Add(BlockDirectAlt8443V6Key);
         AddProtocolPortBlock(dynamicEngine, BlockDirectDnsUdp53V4Key, WfpNative.FWPM_LAYER_ALE_AUTH_CONNECT_V4,
             ProtoUdp, DnsPort, WeightDirectBypassBlock, "Magen Block Direct DNS UDP/53 V4", persistent: false);
+        trackedKeys?.Add(BlockDirectDnsUdp53V4Key);
         AddProtocolPortBlock(dynamicEngine, BlockDirectDnsUdp53V6Key, WfpNative.FWPM_LAYER_ALE_AUTH_CONNECT_V6,
             ProtoUdp, DnsPort, WeightDirectBypassBlock, "Magen Block Direct DNS UDP/53 V6", persistent: false);
+        trackedKeys?.Add(BlockDirectDnsUdp53V6Key);
         AddProtocolPortBlock(dynamicEngine, BlockDirectDnsTcp53V4Key, WfpNative.FWPM_LAYER_ALE_AUTH_CONNECT_V4,
             ProtoTcp, DnsPort, WeightDirectBypassBlock, "Magen Block Direct DNS TCP/53 V4", persistent: false);
+        trackedKeys?.Add(BlockDirectDnsTcp53V4Key);
         AddProtocolPortBlock(dynamicEngine, BlockDirectDnsTcp53V6Key, WfpNative.FWPM_LAYER_ALE_AUTH_CONNECT_V6,
             ProtoTcp, DnsPort, WeightDirectBypassBlock, "Magen Block Direct DNS TCP/53 V6", persistent: false);
+        trackedKeys?.Add(BlockDirectDnsTcp53V6Key);
 
         // Weight 5 baseline permit strictly BELOW weight 10 direct-web/DNS blocks and weight 12 QUIC/DoT blocks.
-        AddWeightedPermit(dynamicEngine, WfpNative.FWPM_LAYER_ALE_AUTH_CONNECT_V4, "V4-NonWeb", weight: 5);
-        AddWeightedPermit(dynamicEngine, WfpNative.FWPM_LAYER_ALE_AUTH_CONNECT_V6, "V6-NonWeb", weight: 5);
+        trackedKeys?.Add(AddWeightedPermit(dynamicEngine, WfpNative.FWPM_LAYER_ALE_AUTH_CONNECT_V4, "V4-NonWeb", weight: 5));
+        trackedKeys?.Add(AddWeightedPermit(dynamicEngine, WfpNative.FWPM_LAYER_ALE_AUTH_CONNECT_V6, "V6-NonWeb", weight: 5));
     }
 
     private void AddProtocolPortBlock(
@@ -841,11 +905,12 @@ internal sealed class WfpFailClosedManager : IDisposable
         }
     }
 
-    private void AddWeightedPermit(WfpNative.WfpEngineHandle engine, Guid layer, string label, byte weight)
+    private Guid AddWeightedPermit(WfpNative.WfpEngineHandle engine, Guid layer, string label, byte weight)
     {
+        var key = Guid.NewGuid();
         var filter = new WfpNative.FWPM_FILTER0
         {
-            filterKey = Guid.NewGuid(),
+            filterKey = key,
             layerKey = layer,
             subLayerKey = SubLayerKey,
             action = new WfpNative.FWPM_ACTION0 { type = WfpNative.FWP_ACTION_PERMIT },
@@ -859,6 +924,7 @@ internal sealed class WfpFailClosedManager : IDisposable
         uint prc = WfpNative.FwpmFilterAdd0(engine, ref filter, IntPtr.Zero, out _);
         if (prc != 0)
             throw new InvalidOperationException($"Permit add ({label}) failed: 0x{prc:X8}");
+        return key;
     }
 
     /// <summary>
@@ -943,11 +1009,12 @@ internal sealed class WfpFailClosedManager : IDisposable
             throw new InvalidOperationException($"FwpmFilterAdd0 failed: 0x{rc2:X8}");
     }
 
-    private void AddPermit(WfpNative.WfpEngineHandle engine, Guid layer, string label)
+    private Guid AddPermit(WfpNative.WfpEngineHandle engine, Guid layer, string label)
     {
+        var key = Guid.NewGuid();
         var filter = new WfpNative.FWPM_FILTER0
         {
-            filterKey = Guid.NewGuid(),
+            filterKey = key,
             layerKey = layer,
             subLayerKey = SubLayerKey,
             action = new WfpNative.FWPM_ACTION0 { type = WfpNative.FWP_ACTION_PERMIT },
@@ -961,6 +1028,7 @@ internal sealed class WfpFailClosedManager : IDisposable
         uint prc = WfpNative.FwpmFilterAdd0(engine, ref filter, IntPtr.Zero, out _);
         if (prc != 0)
             throw new InvalidOperationException($"Permit add failed: 0x{prc:X8}");
+        return key;
     }
 
     public void Dispose()
