@@ -414,6 +414,7 @@ jobs:
 
               # Wait up to 20s for Loopback API :8099 (direct loopback, UseProxy=false)
               $apiReady = $false
+              $crit01Leaked = $false
               $csrfTok = ''
               $noProxyHandler = New-Object System.Net.Http.HttpClientHandler
               $noProxyHandler.UseProxy = $false
@@ -424,7 +425,16 @@ jobs:
                   Start-Sleep -Milliseconds 500
                   try {
                     $idxHtml = $http.GetStringAsync('http://127.0.0.1:8099/').GetAwaiter().GetResult()
-                    if ($idxHtml -match 'name="magen-csrf"\s+content="([^"]+)"') {
+                    # CRIT-01 live proof: GET / MUST NOT leak SessionToken via <meta name="magen-csrf">!
+                    if ($idxHtml -match 'name="magen-csrf"\s+content="[^"]+"') {
+                      $crit01Leaked = $true
+                      break
+                    }
+                    # Obtain authenticated session token via POST /api/auth/session-token (also proves HIGH-22 kept password intact!)
+                    $authContent = New-Object System.Net.Http.StringContent('{"password":"MagenCiSmoke!2026"}', [System.Text.Encoding]::UTF8, 'application/json')
+                    $authResp = $http.PostAsync('http://127.0.0.1:8099/api/auth/session-token', $authContent).GetAwaiter().GetResult()
+                    $authBody = $authResp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+                    if ($authResp.IsSuccessStatusCode -and $authBody -match '"token"\s*:\s*"([^"]+)"') {
                       $csrfTok = $Matches[1]
                       $req = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Get, 'http://127.0.0.1:8099/api/status')
                       $req.Headers.Add('X-Magen-Token', $csrfTok)
@@ -440,6 +450,10 @@ jobs:
               } finally {
                 $http.Dispose()
                 $noProxyHandler.Dispose()
+              }
+
+              if ($crit01Leaked) {
+                Fail-Smoke 'Crit01TokenLeak' 'GET / leaked SessionToken in <meta name="magen-csrf"> (CRIT-01 regression)!'
               }
 
               if (-not $apiReady) {
