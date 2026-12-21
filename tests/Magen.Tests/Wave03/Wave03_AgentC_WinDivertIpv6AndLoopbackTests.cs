@@ -523,4 +523,32 @@ public sealed class Wave03_AgentC_WinDivertIpv6AndLoopbackTests
     {
         Assert.Equal(expectedMs, WinDivertBoundary.ComputeTransientErrorBackoffMs(consecutiveErrors));
     }
+
+    [Fact]
+    public async Task High28_LoopbackDnsProbePacket_AnsweredLocallyByRealDnsSinkholeResponderWithoutUpstream()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var engine = new Magen.FastPath.DomainVerdictEngine(
+            new Magen.FastPath.BloomFilter(1024),
+            new Magen.FastPath.RadixRuleSet(),
+            new Magen.FastPath.VerdictCache(64));
+        var feedback = new Magen.FastPath.DnsFeedbackCache(64);
+        var dnsOpts = new StaticOptionsMonitor<DnsOptions>(new DnsOptions { UpstreamDnsIp = "203.0.113.1" });
+        await using var sinkhole = new Magen.FastPath.DnsSinkholeResponder(engine, dnsOpts, feedback);
+
+        byte[] probe = WinDivertBoundary.BuildLoopbackDnsProbePacket();
+        byte[]? reply = await sinkhole.HandleQueryAsync(probe, ct);
+        Assert.NotNull(reply);
+        Assert.True(reply!.Length >= 12);
+        Assert.Equal(0x4D, reply[0]);
+        Assert.Equal(0x47, reply[1]);
+        Assert.True((reply[2] & 0x80) != 0, "Expected DNS response QR=1 bit.");
+    }
+
+    private sealed class StaticOptionsMonitor<T>(T value) : Microsoft.Extensions.Options.IOptionsMonitor<T>
+    {
+        public T CurrentValue => value;
+        public T Get(string? name) => value;
+        public IDisposable? OnChange(Action<T, string?> listener) => null;
+    }
 }

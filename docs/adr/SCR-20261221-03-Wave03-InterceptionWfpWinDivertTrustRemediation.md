@@ -34,3 +34,4 @@
 ## 3. תיקון תאימות Windows-Native (מאומת על Windows 11 x64 Release)
 - **`PersistentSignedProcessTrustLedger.cs`:** ב-`TryApplySystemOnlyDirectoryAcl` ו-`TryApplySystemOnlyFileAcl`, תחת `NT AUTHORITY\SYSTEM` נשמרת נעילת `LocalSystemSid`-ONLY מוחלטת, ובתהליך שאינו `SYSTEM` (כגון ריצת טסטים/CI) מצורף אך ורק ה-SID של הבעלים הנוכחי (`currentId.User`, ללא `Users`/`Everyone`/`Administrators`) למניעת נעילה-עצמית לפני `Flush()`.
 - תוצאה על Windows Release x64: `492/492` עברו (`0 Failed, 0 Skipped`).
+- **`WinDivertBoundary.ProbeUdpLoopbackAsync`:** שודרג משאילתת `QDCOUNT=0` (שנדחית בשקט ע"י `DnsSinkholeResponder.ParseQueryDomain` וגורמת ל-timeout של 1500ms ולעצירת `OpenDynamicPermits` ב-Phase 5) לשאילתת RFC 1035 תקינה (`QDCOUNT=1`, `probe.magen.local`, `QTYPE=65 HTTPS`) שמקבלת תשובת NODATA מקומית מיידית מ-`DnsSinkholeResponder` ללא תלות ברשת חיצונית גם תחת WFP `DENY-ALL`.

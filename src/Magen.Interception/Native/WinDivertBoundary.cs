@@ -204,12 +204,25 @@ internal sealed class WinDivertBoundary : IInterceptionEngine, ITrafficSteeringE
         return client.Connected;
     }
 
+    internal static byte[] BuildLoopbackDnsProbePacket() =>
+    [
+        0x4D, 0x47, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        5, (byte)'p', (byte)'r', (byte)'o', (byte)'b', (byte)'e',
+        5, (byte)'m', (byte)'a', (byte)'g', (byte)'e', (byte)'n',
+        5, (byte)'l', (byte)'o', (byte)'c', (byte)'a', (byte)'l',
+        0x00,
+        0x00, 0x41, // QTYPE = 65 (HTTPS)
+        0x00, 0x01, // QCLASS = 1 (IN)
+    ];
+
     private static async Task<bool> ProbeUdpLoopbackAsync(int port, CancellationToken ct)
     {
         using var udp = new UdpClient(AddressFamily.InterNetwork);
         udp.Connect(IPAddress.Loopback, port);
-        // Minimal 12-byte RFC 1035 DNS header probe (TxId=0x4D47 "MG", RD=1, QDCOUNT=0).
-        byte[] probePacket = [0x4D, 0x47, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        // Standard RFC 1035 DNS HTTPS (TYPE=65) probe for "probe.magen.local" (TxId=0x4D47 "MG", RD=1, QDCOUNT=1).
+        // DnsSinkholeResponder answers TYPE=HTTPS locally (ECH strip NODATA / Block) with zero upstream network I/O,
+        // avoiding a Phase 4->5 deadlock under WFP DENY-ALL before OpenDynamicPermits() opens MagenCore upstream access.
+        byte[] probePacket = BuildLoopbackDnsProbePacket();
         await udp.SendAsync(probePacket, ct).ConfigureAwait(false);
         var recv = await udp.ReceiveAsync(ct).ConfigureAwait(false);
         return recv.Buffer.Length >= 12 && recv.Buffer[0] == 0x4D && recv.Buffer[1] == 0x47;
