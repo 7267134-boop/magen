@@ -296,10 +296,11 @@ public sealed class Wave24UltraFunnelTests
                     new TrustRule("chrome-rule", TrustRuleMatchType.FileNameExact, "chrome.exe", TrafficTrust.TrustedSystem, RequireSignature: true),
                 ]);
 
+            const string fakeCertThumbprint = "A1B2C3D4E5F60718293A4B5C6D7E8F90A1B2C3D4E5F60718293A4B5C6D7E8F90";
             var rep = new CountingReputationProvider(fakeExe, "Microsoft Corporation");
             using (var ledger = new PersistentSignedProcessTrustLedger(ledgerPath))
             {
-                var classifier = new TrustClassifier(rep, policy, getProcessStartTimeUtcTicks: _ => null, processLedger: ledger);
+                var classifier = new TrustClassifier(rep, policy, getProcessStartTimeUtcTicks: _ => null, processLedger: ledger, getCertSha256Thumbprint: _ => fakeCertThumbprint);
 
                 var d1 = classifier.Classify(1001, DateTime.UtcNow.Ticks);
                 Assert.Equal(TrafficTrust.TrustedSystem, d1.Trust);
@@ -317,7 +318,7 @@ public sealed class Wave24UltraFunnelTests
             // Reopen ledger from disk -> still 0 extra signature checks!
             using (var reopened = new PersistentSignedProcessTrustLedger(ledgerPath))
             {
-                var classifier2 = new TrustClassifier(rep, policy, getProcessStartTimeUtcTicks: _ => null, processLedger: reopened);
+                var classifier2 = new TrustClassifier(rep, policy, getProcessStartTimeUtcTicks: _ => null, processLedger: reopened, getCertSha256Thumbprint: _ => fakeCertThumbprint);
                 var d3 = classifier2.Classify(1003, DateTime.UtcNow.Ticks);
                 Assert.Equal(TrafficTrust.TrustedSystem, d3.Trust);
                 Assert.Equal(1, rep.SignatureChecks);
