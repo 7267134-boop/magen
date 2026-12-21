@@ -4,17 +4,24 @@ using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.IO.Hashing;
 using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
+using System.Security.AccessControl;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 using Magen.Shared;
 
 /// <summary>
-/// Layer L0 Persistent Signed-Process Trust Ledger (Magen 2.4).
+/// Layer L0 Persistent Signed-Process Trust Ledger (Magen 3.7.3 — SCR-20261221-03 Hardened).
 /// Persists verified signed-binary trust decisions keyed by
 /// (NormalizedPath, FileSizeBytes, LastWriteTimeUtcTicks, CertSha256Thumbprint, PeHeaderXxHash64)
 /// on disk with HMAC-SHA256 integrity verification + O(1) RAM lookup.
-/// Legitimate signed background apps verify ONCE and bypass MITM/AI in nanoseconds;
-/// any binary tampering (size, mtime, cert, or PE header change) invalidates the cached entry immediately.
+///
+/// Hardening (CRIT-20):
+/// - Mandatory non-empty CertSha256Thumbprint pinning on both Record() and TryLookup() (never bypassed when empty).
+/// - Eliminated predictable MachineName+path SHA-256 fallback key (uses ephemeral CSPRNG key on I/O fault).
+/// - SYSTEM/Administrators-only ACL lockdown on Windows .key file &amp; directory (0600 on Unix).
+/// - Strict Enum &amp; invariant validation in LoadFromDiskFailClosed() (rejects forged/out-of-range Trust/Action or empty cert).
 /// </summary>
 internal sealed class PersistentSignedProcessTrustLedger : IPersistentProcessTrustLedger
 {
@@ -64,8 +71,12 @@ internal sealed class PersistentSignedProcessTrustLedger : IPersistentProcessTru
     public bool TryLookup(in ProcessTrustIdentity identity, out TrustDecision decision)
     {
         decision = default!;
-        if (string.IsNullOrWhiteSpace(identity.NormalizedPath))
+        // SCR-20261221-03 (CRIT-20): Require non-empty CertSha256Thumbprint on every lookup (never skip cert pinning).
+        if (string.IsNullOrWhiteSpace(identity.NormalizedPath) ||
+            string.IsNullOrWhiteSpace(identity.CertSha256Thumbprint))
+        {
             return false;
+        }
 
         string key = NormalizePath(identity.NormalizedPath);
         if (!_entries.TryGetValue(key, out var rec))
@@ -88,8 +99,17 @@ internal sealed class PersistentSignedProcessTrustLedger : IPersistentProcessTru
             return false;
         }
 
-        if (!string.IsNullOrEmpty(identity.CertSha256Thumbprint) &&
-            !string.Equals(rec.Identity.CertSha256Thumbprint, identity.CertSha256Thumbprint, StringComparison.OrdinalIgnoreCase))
+        // SCR-20261221-03 (CRIT-20): Strict mandatory thumbprint match (both stored and queried must be non-empty and equal).
+        if (string.IsNullOrWhiteSpace(rec.Identity.CertSha256Thumbprint) ||
+            !string.Equals(rec.Identity.CertSha256Thumbprint.Trim(), identity.CertSha256Thumbprint.Trim(), StringComparison.OrdinalIgnoreCase))
+        {
+            _entries.TryRemove(new KeyValuePair<string, LedgerRecord>(key, rec));
+            Volatile.Write(ref _dirty, 1);
+            return false;
+        }
+
+        if (rec.Decision.Trust != TrafficTrust.TrustedSystem ||
+            rec.Decision.Action != TrustAction.BypassDeepInspection)
         {
             _entries.TryRemove(new KeyValuePair<string, LedgerRecord>(key, rec));
             Volatile.Write(ref _dirty, 1);
@@ -103,8 +123,12 @@ internal sealed class PersistentSignedProcessTrustLedger : IPersistentProcessTru
     public void Record(in ProcessTrustIdentity identity, TrustDecision decision)
     {
         ArgumentNullException.ThrowIfNull(decision);
-        if (string.IsNullOrWhiteSpace(identity.NormalizedPath))
+        // SCR-20261221-03 (CRIT-20): Never persist an identity lacking a verified certificate SHA-256 thumbprint.
+        if (string.IsNullOrWhiteSpace(identity.NormalizedPath) ||
+            string.IsNullOrWhiteSpace(identity.CertSha256Thumbprint))
+        {
             return;
+        }
 
         // INT-04: Enforce invariant — only persist TrustedSystem + BypassDeepInspection decisions.
         if (decision.Trust != TrafficTrust.TrustedSystem || decision.Action != TrustAction.BypassDeepInspection)
@@ -114,7 +138,7 @@ internal sealed class PersistentSignedProcessTrustLedger : IPersistentProcessTru
         var normalizedId = identity with
         {
             NormalizedPath = key,
-            CertSha256Thumbprint = identity.CertSha256Thumbprint ?? string.Empty,
+            CertSha256Thumbprint = identity.CertSha256Thumbprint.Trim(),
         };
 
         long expires = _nowUtcTicks() + _recordTtl.Ticks;
@@ -136,14 +160,23 @@ internal sealed class PersistentSignedProcessTrustLedger : IPersistentProcessTru
             {
                 string? dir = Path.GetDirectoryName(_ledgerFilePath);
                 if (!string.IsNullOrEmpty(dir))
+                {
                     Directory.CreateDirectory(dir);
+                    if (OperatingSystem.IsWindows())
+                        TryApplySystemOnlyDirectoryAcl(dir);
+                }
 
                 long now = _nowUtcTicks();
                 var live = new List<LedgerRecord>(_entries.Count);
                 foreach (var kv in _entries)
                 {
-                    if (kv.Value.ExpiresUtcTicks > now)
+                    if (kv.Value.ExpiresUtcTicks > now &&
+                        !string.IsNullOrWhiteSpace(kv.Value.Identity.CertSha256Thumbprint) &&
+                        kv.Value.Decision.Trust == TrafficTrust.TrustedSystem &&
+                        kv.Value.Decision.Action == TrustAction.BypassDeepInspection)
+                    {
                         live.Add(kv.Value);
+                    }
                 }
 
                 using var ms = new MemoryStream(Math.Max(256, live.Count * 160));
@@ -228,7 +261,7 @@ internal sealed class PersistentSignedProcessTrustLedger : IPersistentProcessTru
                 NormalizedPath: NormalizePath(filePath),
                 FileSizeBytes: fi.Length,
                 LastWriteTimeUtcTicks: fi.LastWriteTimeUtc.Ticks,
-                CertSha256Thumbprint: certSha256Thumbprint ?? string.Empty,
+                CertSha256Thumbprint: certSha256Thumbprint?.Trim() ?? string.Empty,
                 PeHeaderXxHash64: peHash);
             return true;
         }
@@ -264,8 +297,33 @@ internal sealed class PersistentSignedProcessTrustLedger : IPersistentProcessTru
         }
     }
 
-    internal static string NormalizePath(string path) =>
-        path.Trim().Replace('/', '\\').ToLowerInvariant();
+    internal static string NormalizePath(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return string.Empty;
+        string p = path.Trim().Replace('/', '\\');
+        if (p.StartsWith(@"\\?\", StringComparison.Ordinal) || p.StartsWith(@"\\.\", StringComparison.Ordinal))
+            p = p[4..];
+        // Strip NTFS Alternate Data Stream suffix (e.g., "file.exe:stream") after drive colon
+        int adsColon = p.IndexOf(':', p.Length > 2 && p[1] == ':' ? 2 : 0);
+        if (adsColon >= 0)
+            p = p[..adsColon];
+        return p.TrimEnd(' ', '.').ToLowerInvariant();
+    }
+
+    /// <summary>
+    /// Returns true if a deserialized ledger record satisfies all CRIT-20 security invariants:
+    /// valid defined Enum values, strictly TrustedSystem + BypassDeepInspection, and non-empty CertSha256Thumbprint.
+    /// </summary>
+    internal static bool IsValidPersistedRecord(byte rawTrust, byte rawAction, string? certThumbprint, string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || string.IsNullOrWhiteSpace(certThumbprint))
+            return false;
+        var trust = (TrafficTrust)rawTrust;
+        var action = (TrustAction)rawAction;
+        if (!Enum.IsDefined(trust) || !Enum.IsDefined(action))
+            return false;
+        return trust == TrafficTrust.TrustedSystem && action == TrustAction.BypassDeepInspection;
+    }
 
     private void LoadFromDiskFailClosed()
     {
@@ -307,6 +365,7 @@ internal sealed class PersistentSignedProcessTrustLedger : IPersistentProcessTru
                     return;
 
                 long now = _nowUtcTicks();
+                var staged = new Dictionary<string, LedgerRecord>(Math.Min(count, 4096), StringComparer.Ordinal);
                 for (int i = 0; i < count; i++)
                 {
                     string path = br.ReadString();
@@ -314,20 +373,37 @@ internal sealed class PersistentSignedProcessTrustLedger : IPersistentProcessTru
                     long mtime = br.ReadInt64();
                     string cert = br.ReadString();
                     ulong peHash = br.ReadUInt64();
-                    var trust = (TrafficTrust)br.ReadByte();
-                    var action = (TrustAction)br.ReadByte();
+                    byte rawTrust = br.ReadByte();
+                    byte rawAction = br.ReadByte();
                     string ruleId = br.ReadString();
                     string imgPath = br.ReadString();
                     long expires = br.ReadInt64();
+
+                    // SCR-20261221-03 (CRIT-20): Strict enum & thumbprint invariant validation -> fail-closed on any forgery.
+                    if (!IsValidPersistedRecord(rawTrust, rawAction, cert, path))
+                    {
+                        _entries.Clear();
+                        return;
+                    }
 
                     if (expires <= now)
                         continue;
 
                     string normPath = NormalizePath(path);
-                    var id = new ProcessTrustIdentity(normPath, size, mtime, cert, peHash);
-                    var dec = new TrustDecision(trust, action, ruleId, imgPath);
-                    _entries[normPath] = new LedgerRecord(id, dec, expires);
+                    var id = new ProcessTrustIdentity(normPath, size, mtime, cert.Trim(), peHash);
+                    var dec = new TrustDecision((TrafficTrust)rawTrust, (TrustAction)rawAction, ruleId, imgPath);
+                    staged[normPath] = new LedgerRecord(id, dec, expires);
                 }
+
+                // Ensure no unparsed trailing garbage bytes exist inside payload.
+                if (ms.Position != payloadLen)
+                {
+                    _entries.Clear();
+                    return;
+                }
+
+                foreach (var kv in staged)
+                    _entries[kv.Key] = kv.Value;
             }
             catch (Exception)
             {
@@ -338,15 +414,12 @@ internal sealed class PersistentSignedProcessTrustLedger : IPersistentProcessTru
     }
 
     /// <summary>
-    /// Loads or generates a high-entropy 32-byte HMAC key persisted beside the ledger file,
-    /// protected with Windows DPAPI (CRYPTPROTECT_LOCAL_MACHINE) on Windows (INT-03).
+    /// Loads or generates a high-entropy 32-byte CSPRNG HMAC key persisted beside the ledger file,
+    /// protected with Windows DPAPI + SYSTEM/Administrators-only ACL on Windows (or 0600 on Unix).
+    /// SCR-20261221-03 (CRIT-20): Eliminates the predictable MachineName+path SHA-256 fallback key;
+    /// if key persistence fails, generates a fresh ephemeral CSPRNG key in RAM (fail-closed).
     /// </summary>
-    /// <remarks>
-    /// What: Replaces the predictable MachineName+path SHA-256 key with CSPRNG entropy persisted in a companion .key file.
-    /// How: Uses crypt32.dll CryptProtectData/CryptUnprotectData on Windows (zero extra NuGet deps) and falls back cleanly on non-Windows/read-only paths.
-    /// Why: Prevents an unprivileged local attacker from forging valid HMAC-SHA256 tags for the process trust ledger.
-    /// </remarks>
-    private static byte[] LoadOrCreateMachineKey(string ledgerPath)
+    internal static byte[] LoadOrCreateMachineKey(string ledgerPath)
     {
         try
         {
@@ -372,25 +445,98 @@ internal sealed class PersistentSignedProcessTrustLedger : IPersistentProcessTru
             byte[] generated = RandomNumberGenerator.GetBytes(HmacKeyLengthBytes);
             string? dir = Path.GetDirectoryName(keyPath);
             if (!string.IsNullOrEmpty(dir))
+            {
                 Directory.CreateDirectory(dir);
+                if (OperatingSystem.IsWindows())
+                    TryApplySystemOnlyDirectoryAcl(dir);
+            }
 
-            byte[] toPersist = OperatingSystem.IsWindows() && TryDpapiProtect(generated, out var protectedBlob)
-                ? protectedBlob
-                : generated;
+            if (OperatingSystem.IsWindows())
+            {
+                // SCR-20261221-03 (CRIT-20 / Red-Team v2): NEVER persist plaintext HMAC key if DPAPI Protect fails.
+                if (!TryDpapiProtect(generated, out var protectedBlob))
+                    return generated; // ephemeral in-memory CSPRNG key only
 
-            File.WriteAllBytes(keyPath, toPersist);
+                File.WriteAllBytes(keyPath, protectedBlob);
+                TryApplySystemOnlyFileAcl(keyPath);
+            }
+            else
+            {
+                // Atomic 0600 file creation on Unix (zero TOCTOU permission window).
+                var opts = new FileStreamOptions
+                {
+                    Mode = FileMode.Create,
+                    Access = FileAccess.Write,
+                    Share = FileShare.None,
+                    UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite
+                };
+                using var fs = new FileStream(keyPath, opts);
+                fs.Write(generated, 0, generated.Length);
+                fs.Flush(flushToDisk: true);
+            }
+
             return generated;
         }
         catch
         {
-            return DeriveDefaultMachineKey(ledgerPath);
+            // SCR-20261221-03 (CRIT-20): NEVER fall back to a predictable hash of MachineName/path.
+            // Return an ephemeral CSPRNG key so forged ledgers are always rejected fail-closed.
+            return RandomNumberGenerator.GetBytes(HmacKeyLengthBytes);
         }
     }
 
-    private static byte[] DeriveDefaultMachineKey(string ledgerPath)
+    [SupportedOSPlatform("windows")]
+    private static void TryApplySystemOnlyDirectoryAcl(string dirPath)
     {
-        string seed = $"Magen-2.4-ProcessLedger|{Environment.MachineName}|{Path.GetFullPath(ledgerPath).ToLowerInvariant()}";
-        return SHA256.HashData(Encoding.UTF8.GetBytes(seed));
+        try
+        {
+            var di = new DirectoryInfo(dirPath);
+            var security = new DirectorySecurity();
+            security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+            // SCR-20261221-03 (CRIT-20 / Red-Team v2): SYSTEM-only ACL on cache directory.
+            var systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+            security.AddAccessRule(new FileSystemAccessRule(
+                systemSid, FileSystemRights.FullControl,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                PropagationFlags.None, AccessControlType.Allow));
+            di.SetAccessControl(security);
+        }
+        catch
+        {
+            // Best-effort under non-elevated test runners.
+        }
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static void TryApplySystemOnlyFileAcl(string filePath)
+    {
+        try
+        {
+            var fi = new FileInfo(filePath);
+            var security = new FileSecurity();
+            security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+            // SCR-20261221-03 (CRIT-20 / Red-Team v2): SYSTEM-only ACL on HMAC key & ledger files.
+            var systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+            security.AddAccessRule(new FileSystemAccessRule(systemSid, FileSystemRights.FullControl, AccessControlType.Allow));
+            fi.SetAccessControl(security);
+        }
+        catch
+        {
+            // Best-effort under non-elevated test runners.
+        }
+    }
+
+    private static void TryApplyOwnerOnlyUnixMode(string filePath)
+    {
+        try
+        {
+            if (!OperatingSystem.IsWindows())
+                File.SetUnixFileMode(filePath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        }
+        catch
+        {
+            // Best-effort on filesystems without POSIX permissions.
+        }
     }
 
     [StructLayout(LayoutKind.Sequential)]

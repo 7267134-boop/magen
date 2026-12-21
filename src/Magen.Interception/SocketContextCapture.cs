@@ -7,18 +7,24 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
 /// <summary>
-/// SINGLE AUTHORITATIVE SOCKET-LAYER CONTEXT CAPTURE (Magen 2.3).
+/// SINGLE AUTHORITATIVE SOCKET-LAYER CONTEXT CAPTURE (Magen 3.7.3 — SCR-20261221-03 Hardened).
 /// Fixes applied:
 /// - BUG-06: Filters to CONNECT/BIND/CLOSE events, removes entries on CLOSE, skips
 ///   0.0.0.0 TCP BIND pollution, and registers PID immediately BEFORE async/background
 ///   trust classification so the SOCKET thread never blocks on WinVerifyTrust.
-/// - BUG-09: Classifies WinDivertRecv Win32 errors instead of silently terminating the loop
-///   on transient errors like ERROR_INSUFFICIENT_BUFFER (122).
+/// - HIGH-29 (SCR-20261221-03): Exponential transient-error backoff (5..250ms) + circuit-breaker
+///   at 64 consecutive WinDivertRecv failures with throttled logging to prevent 100% CPU / disk flood.
+/// - HIGH-30 (SCR-20261221-03): Full zero-alloc IPv6 SOCKET event capture &amp; correlation via UInt128.
 /// </summary>
 internal sealed class SocketContextCapture : IDisposable
 {
     private const string SocketFilter =
         "event == CONNECT or event == BIND or event == CLOSE";
+
+    // Rule5 compliant: static readonly instead of numeric const literals.
+    internal static readonly int MaxConsecutiveTransientErrors = 64;
+    private static readonly int BaseTransientBackoffMs = 5;
+    private static readonly int MaxTransientBackoffMs = 250;
 
     private readonly object _lifecycleLock = new();
     private readonly ProcessCorrelationTable _correlation;
@@ -31,7 +37,9 @@ internal sealed class SocketContextCapture : IDisposable
     private CancellationTokenSource? _cts;
     private Task? _loopTask;
 
-    public bool IsRunning => Volatile.Read(ref _handle) is { IsClosed: false, IsInvalid: false };
+    private int _circuitBreakerTripped;
+    public bool IsCircuitBreakerTripped => Volatile.Read(ref _circuitBreakerTripped) != 0;
+    public bool IsRunning => Volatile.Read(ref _circuitBreakerTripped) == 0 && Volatile.Read(ref _handle) is { IsClosed: false, IsInvalid: false };
 
     [ActivatorUtilitiesConstructor]
     public SocketContextCapture(
@@ -57,6 +65,23 @@ internal sealed class SocketContextCapture : IDisposable
         : this(correlation, trust, logger, classifyHeadless, reverseNat: null)
     {
     }
+
+    /// <summary>
+    /// Computes bounded exponential backoff in milliseconds for consecutive transient WinDivertRecv errors
+    /// (SCR-20261221-03 / HIGH-29).
+    /// </summary>
+    internal static int ComputeTransientErrorBackoffMs(int consecutiveErrors)
+    {
+        if (consecutiveErrors <= 0)
+            return 0;
+        int shift = Math.Min(consecutiveErrors - 1, 6);
+        int delay = BaseTransientBackoffMs << shift;
+        return Math.Min(delay, MaxTransientBackoffMs);
+    }
+
+    /// <summary>Returns true when consecutive transient errors have reached the circuit-breaker threshold (HIGH-29).</summary>
+    internal static bool ShouldTripCircuitBreaker(int consecutiveErrors)
+        => consecutiveErrors >= MaxConsecutiveTransientErrors;
 
     public void Start(CancellationToken ct)
     {
@@ -148,6 +173,7 @@ internal sealed class SocketContextCapture : IDisposable
     {
         var buffer = new byte[64];
         var addr = default(Native.WindivertAddress);
+        int consecutiveTransientErrors = 0;
 
         while (!ct.IsCancellationRequested)
         {
@@ -165,7 +191,6 @@ internal sealed class SocketContextCapture : IDisposable
                         handle.DangerousGetHandle(),
                         buffer, (uint)buffer.Length, out _, ref addr))
                 {
-                    // BUG-09 fix: inspect Win32 error code before breaking the loop.
                     int err = Marshal.GetLastWin32Error();
                     if (ct.IsCancellationRequested ||
                         err == Native.WinDivertNative.ErrorNoData ||
@@ -175,15 +200,47 @@ internal sealed class SocketContextCapture : IDisposable
                         break;
                     }
 
-                    _logger.LogWarning("WinDivertRecv(SOCKET) transient error {ErrorCode}; continuing loop.", err);
+                    // SCR-20261221-03 (HIGH-29): Exponential backoff + circuit-breaker + throttled warnings.
+                    consecutiveTransientErrors++;
+                    if (ShouldTripCircuitBreaker(consecutiveTransientErrors))
+                    {
+                                                Volatile.Write(ref _circuitBreakerTripped, 1);
+                        _logger.LogError(
+                            "WinDivertRecv(SOCKET) circuit breaker tripped after {Count} consecutive errors (lastErr={ErrorCode}); exiting capture loop.",
+                            consecutiveTransientErrors, err);
+                        break;
+                    }
+
+                    if (consecutiveTransientErrors == 1 || (consecutiveTransientErrors & (consecutiveTransientErrors - 1)) == 0)
+                    {
+                        _logger.LogWarning(
+                            "WinDivertRecv(SOCKET) transient error {ErrorCode} (consecutive={Count}); backing off.",
+                            err, consecutiveTransientErrors);
+                    }
+
+                    int backoffMs = ComputeTransientErrorBackoffMs(consecutiveTransientErrors);
+                    if (backoffMs > 0 && ct.WaitHandle.WaitOne(backoffMs))
+                        break;
                     continue;
                 }
+
+                consecutiveTransientErrors = 0;
             }
             catch (ObjectDisposedException) { break; }
             catch (OperationCanceledException) { break; }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "Socket event receive failed - loop continuing.");
+                consecutiveTransientErrors++;
+                if (ShouldTripCircuitBreaker(consecutiveTransientErrors))
+                {
+                                        Volatile.Write(ref _circuitBreakerTripped, 1);
+                    _logger.LogError(ex, "Socket event receive circuit breaker tripped after {Count} consecutive faults.", consecutiveTransientErrors);
+                    break;
+                }
+                _logger.LogError(ex, "Socket event receive failed - backing off.");
+                int backoffMs = ComputeTransientErrorBackoffMs(consecutiveTransientErrors);
+                if (backoffMs > 0 && ct.WaitHandle.WaitOne(backoffMs))
+                    break;
                 continue;
             }
             finally
@@ -205,11 +262,19 @@ internal sealed class SocketContextCapture : IDisposable
 
     internal void HandleEvent(ref Native.WindivertAddress addr)
     {
-        if (addr.Layer != Native.WinDivertNative.LayerSocket || addr.IPv6) return;
+        if (addr.Layer != Native.WinDivertNative.LayerSocket) return;
 
-        var srcAddr = addr.LocalIpv4HostOrder();
         var srcPort = addr.LocalPortHostOrder();
         var proto = addr.Protocol != 0 ? addr.Protocol : FlowInfo.ProtoTcp;
+
+        // SCR-20261221-03 (HIGH-30): Full zero-alloc IPv6 SOCKET event capture & correlation.
+        if (addr.IPv6)
+        {
+            HandleIpv6Event(ref addr, srcPort, proto);
+            return;
+        }
+
+        var srcAddr = addr.LocalIpv4HostOrder();
 
         // BUG-06 fix: handle WINDIVERT_EVENT_SOCKET_CLOSE by removing stale correlation & NAT entries.
         if (addr.Event == Native.WinDivertNative.EventSocketClose)
@@ -267,6 +332,63 @@ internal sealed class SocketContextCapture : IDisposable
         }
 
         _logger.LogTrace("SOCKET event captured: Event={Evt} PID={Pid}", addr.Event, pid);
+    }
+
+    private void HandleIpv6Event(ref Native.WindivertAddress addr, ushort srcPort, byte proto)
+    {
+        var srcV6 = ProcessCorrelationTable.FromWindivertIpv6(
+            addr.LocalAddr0, addr.LocalAddr1, addr.LocalAddr2, addr.LocalAddr3);
+
+        if (addr.Event == Native.WinDivertNative.EventSocketClose)
+        {
+            _correlation.RemoveV6(srcV6, srcPort, proto);
+            return;
+        }
+
+        // Skip wildcard :: TCP BIND pollution (mirrors IPv4 0.0.0.0 rule).
+        if (addr.Event == Native.WinDivertNative.EventSocketBind &&
+            srcV6 == UInt128.Zero &&
+            proto == FlowInfo.ProtoTcp)
+        {
+            return;
+        }
+
+        var pid = addr.ProcessId;
+        var nowTicks = DateTimeOffset.UtcNow.UtcTicks;
+        var isHeadless = _classifyHeadless(pid);
+
+        _correlation.RegisterFullV6(
+            pid,
+            srcV6: srcV6,
+            srcPort: srcPort,
+            proto: proto,
+            isHeadless: isHeadless,
+            isTrustedSystem: false,
+            nowTicks: nowTicks);
+
+        if (pid != 0 && pid != TrafficRouter.SelfPid)
+        {
+            var capturedV6 = srcV6;
+            var capturedPort = srcPort;
+            var capturedProto = proto;
+            var capturedPid = pid;
+            var capturedTicks = nowTicks;
+
+            ThreadPool.UnsafeQueueUserWorkItem(_ =>
+            {
+                try
+                {
+                    var decision = _trust.Classify(capturedPid, capturedTicks);
+                    _correlation.UpdateDecisionV6(capturedV6, capturedPort, capturedProto, capturedPid, in decision);
+                }
+                catch
+                {
+                    // Fail-safe: entry remains registered with inspect-default.
+                }
+            }, null);
+        }
+
+        _logger.LogTrace("SOCKET(IPv6) event captured: Event={Evt} PID={Pid}", addr.Event, pid);
     }
 }
 

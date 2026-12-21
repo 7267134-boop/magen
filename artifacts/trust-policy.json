@@ -1,11 +1,12 @@
 {
-  "$schema_note": "MAGEN 3.2 TRUST POLICY (schema: magen-trust-policy/2; aligned with TrustPolicyLoader & TrustClassifier — LOLBins hardened [R08-P1-02])",
+  "$schema_note": "MAGEN 3.7.3 TRUST POLICY (schema: magen-trust-policy/2; SCR-20261221-03 HIGH-31 — Strict Windows Update/Defender allowlist + LOLBins/WebView2 deny-bypass)",
   "schemaVersion": 2,
   "safety_rules": [
     "trustEnabled=false disables ALL bypass rules (everything inspects) - fail-safe master switch.",
     "requireSignature=true (mandatory for TrustedSystem/KnownApplication) demands valid Authenticode or Windows Catalog verification via IProcessReputationProvider.",
     "Only fields supported by TrustPolicyLoader (id, matchType, pattern, grantedTrust, requireSignature) are emitted; unsupported keys are omitted.",
-    "Browsers (chrome.exe, msedge.exe, firefox.exe) AND Microsoft-signed dual-use LOLBins (curl.exe, powershell.exe, pwsh.exe, certutil.exe, bitsadmin.exe, mshta.exe, rundll32.exe, regsvr32.exe, winget.exe, wsl.exe, wslhost.exe, hh.exe) are explicitly pinned to UntrustedWeb (full MITM + AI inspection) BEFORE any System32/Publisher TrustedSystem rules.",
+    "Browsers, WebView2 (msedgewebview2.exe), and Microsoft-signed dual-use LOLBins (curl, powershell, pwsh, wscript, cscript, msiexec, certutil, certreq, bitsadmin, mshta, rundll32, regsvr32, winget, wsl, wslhost, hh, msbuild, tar, python, node, cmd, ssh, ftp) are explicitly pinned to UntrustedWeb (full MITM + AI inspection).",
+    "Broad System32/SysWOW64/Microsoft-Windows publisher bypass rules are REMOVED (HIGH-31); ONLY explicit Windows Update/Servicing and Windows Defender executables receive TrustedSystem bypass.",
     "Unknown/unmatched processes ALWAYS inspect - absence of evidence is never evidence of trust."
   ],
   "trustEnabled": true,
@@ -21,6 +22,13 @@
       "id": "browser-edge-inspect",
       "matchType": "fileNameExact",
       "pattern": "msedge.exe",
+      "grantedTrust": "UntrustedWeb",
+      "requireSignature": false
+    },
+    {
+      "id": "browser-webview2-inspect",
+      "matchType": "fileNameExact",
+      "pattern": "msedgewebview2.exe",
       "grantedTrust": "UntrustedWeb",
       "requireSignature": false
     },
@@ -53,9 +61,37 @@
       "requireSignature": false
     },
     {
+      "id": "lolbin-wscript-inspect",
+      "matchType": "fileNameExact",
+      "pattern": "wscript.exe",
+      "grantedTrust": "UntrustedWeb",
+      "requireSignature": false
+    },
+    {
+      "id": "lolbin-cscript-inspect",
+      "matchType": "fileNameExact",
+      "pattern": "cscript.exe",
+      "grantedTrust": "UntrustedWeb",
+      "requireSignature": false
+    },
+    {
+      "id": "lolbin-msiexec-inspect",
+      "matchType": "fileNameExact",
+      "pattern": "msiexec.exe",
+      "grantedTrust": "UntrustedWeb",
+      "requireSignature": false
+    },
+    {
       "id": "lolbin-certutil-inspect",
       "matchType": "fileNameExact",
       "pattern": "certutil.exe",
+      "grantedTrust": "UntrustedWeb",
+      "requireSignature": false
+    },
+    {
+      "id": "lolbin-certreq-inspect",
+      "matchType": "fileNameExact",
+      "pattern": "certreq.exe",
       "grantedTrust": "UntrustedWeb",
       "requireSignature": false
     },
@@ -116,6 +152,62 @@
       "requireSignature": false
     },
     {
+      "id": "lolbin-msbuild-inspect",
+      "matchType": "fileNameExact",
+      "pattern": "msbuild.exe",
+      "grantedTrust": "UntrustedWeb",
+      "requireSignature": false
+    },
+    {
+      "id": "lolbin-tar-inspect",
+      "matchType": "fileNameExact",
+      "pattern": "tar.exe",
+      "grantedTrust": "UntrustedWeb",
+      "requireSignature": false
+    },
+    {
+      "id": "lolbin-python-inspect",
+      "matchType": "fileNameExact",
+      "pattern": "python.exe",
+      "grantedTrust": "UntrustedWeb",
+      "requireSignature": false
+    },
+    {
+      "id": "lolbin-python3-inspect",
+      "matchType": "fileNameExact",
+      "pattern": "python3.exe",
+      "grantedTrust": "UntrustedWeb",
+      "requireSignature": false
+    },
+    {
+      "id": "lolbin-node-inspect",
+      "matchType": "fileNameExact",
+      "pattern": "node.exe",
+      "grantedTrust": "UntrustedWeb",
+      "requireSignature": false
+    },
+    {
+      "id": "lolbin-cmd-inspect",
+      "matchType": "fileNameExact",
+      "pattern": "cmd.exe",
+      "grantedTrust": "UntrustedWeb",
+      "requireSignature": false
+    },
+    {
+      "id": "lolbin-ssh-inspect",
+      "matchType": "fileNameExact",
+      "pattern": "ssh.exe",
+      "grantedTrust": "UntrustedWeb",
+      "requireSignature": false
+    },
+    {
+      "id": "lolbin-ftp-inspect",
+      "matchType": "fileNameExact",
+      "pattern": "ftp.exe",
+      "grantedTrust": "UntrustedWeb",
+      "requireSignature": false
+    },
+    {
       "id": "os-windows-servicing",
       "matchType": "pathPrefix",
       "pattern": "c:\\windows\\servicing\\",
@@ -130,25 +222,261 @@
       "requireSignature": true
     },
     {
-      "id": "os-windows-system32",
-      "matchType": "pathPrefix",
-      "pattern": "c:\\windows\\system32\\",
+      "id": "os-defender-msmpeng",
+      "matchType": "fileNameExact",
+      "pattern": "msmpeng.exe",
       "grantedTrust": "TrustedSystem",
       "requireSignature": true
     },
     {
-      "id": "os-windows-syswow64",
-      "matchType": "pathPrefix",
-      "pattern": "c:\\windows\\syswow64\\",
+      "id": "os-defender-nissrv",
+      "matchType": "fileNameExact",
+      "pattern": "nissrv.exe",
       "grantedTrust": "TrustedSystem",
       "requireSignature": true
     },
     {
-      "id": "os-update-publisher",
-      "matchType": "publisherExact",
-      "pattern": "Microsoft Windows",
+      "id": "os-defender-mpcmdrun",
+      "matchType": "fileNameExact",
+      "pattern": "mpcmdrun.exe",
       "grantedTrust": "TrustedSystem",
       "requireSignature": true
+    },
+    {
+      "id": "os-wu-usoclient",
+      "matchType": "fileNameExact",
+      "pattern": "usoclient.exe",
+      "grantedTrust": "TrustedSystem",
+      "requireSignature": true
+    },
+    {
+      "id": "os-wu-mousocoreworker",
+      "matchType": "fileNameExact",
+      "pattern": "mousocoreworker.exe",
+      "grantedTrust": "TrustedSystem",
+      "requireSignature": true
+    },
+    {
+      "id": "os-wu-tiworker",
+      "matchType": "fileNameExact",
+      "pattern": "tiworker.exe",
+      "grantedTrust": "TrustedSystem",
+      "requireSignature": true
+    },
+    {
+      "id": "os-wu-trustedinstaller",
+      "matchType": "fileNameExact",
+      "pattern": "trustedinstaller.exe",
+      "grantedTrust": "TrustedSystem",
+      "requireSignature": true
+    },
+    {
+      "id": "lolbin-pythonw",
+      "matchType": "fileNameExact",
+      "pattern": "pythonw.exe",
+      "trust": "UntrustedWeb",
+      "requireSignature": false,
+      "comment": "SCR-20261221-03 (HIGH-31 / Red-Team v2): Dual-use LOLBin/browser synced with TrustClassifier deny-bypass list."
+    },
+    {
+      "id": "lolbin-scp",
+      "matchType": "fileNameExact",
+      "pattern": "scp.exe",
+      "trust": "UntrustedWeb",
+      "requireSignature": false,
+      "comment": "SCR-20261221-03 (HIGH-31 / Red-Team v2): Dual-use LOLBin/browser synced with TrustClassifier deny-bypass list."
+    },
+    {
+      "id": "lolbin-sftp",
+      "matchType": "fileNameExact",
+      "pattern": "sftp.exe",
+      "trust": "UntrustedWeb",
+      "requireSignature": false,
+      "comment": "SCR-20261221-03 (HIGH-31 / Red-Team v2): Dual-use LOLBin/browser synced with TrustClassifier deny-bypass list."
+    },
+    {
+      "id": "lolbin-finger",
+      "matchType": "fileNameExact",
+      "pattern": "finger.exe",
+      "trust": "UntrustedWeb",
+      "requireSignature": false,
+      "comment": "SCR-20261221-03 (HIGH-31 / Red-Team v2): Dual-use LOLBin/browser synced with TrustClassifier deny-bypass list."
+    },
+    {
+      "id": "lolbin-esentutl",
+      "matchType": "fileNameExact",
+      "pattern": "esentutl.exe",
+      "trust": "UntrustedWeb",
+      "requireSignature": false,
+      "comment": "SCR-20261221-03 (HIGH-31 / Red-Team v2): Dual-use LOLBin/browser synced with TrustClassifier deny-bypass list."
+    },
+    {
+      "id": "lolbin-expand",
+      "matchType": "fileNameExact",
+      "pattern": "expand.exe",
+      "trust": "UntrustedWeb",
+      "requireSignature": false,
+      "comment": "SCR-20261221-03 (HIGH-31 / Red-Team v2): Dual-use LOLBin/browser synced with TrustClassifier deny-bypass list."
+    },
+    {
+      "id": "lolbin-extrac32",
+      "matchType": "fileNameExact",
+      "pattern": "extrac32.exe",
+      "trust": "UntrustedWeb",
+      "requireSignature": false,
+      "comment": "SCR-20261221-03 (HIGH-31 / Red-Team v2): Dual-use LOLBin/browser synced with TrustClassifier deny-bypass list."
+    },
+    {
+      "id": "lolbin-makecab",
+      "matchType": "fileNameExact",
+      "pattern": "makecab.exe",
+      "trust": "UntrustedWeb",
+      "requireSignature": false,
+      "comment": "SCR-20261221-03 (HIGH-31 / Red-Team v2): Dual-use LOLBin/browser synced with TrustClassifier deny-bypass list."
+    },
+    {
+      "id": "lolbin-replace",
+      "matchType": "fileNameExact",
+      "pattern": "replace.exe",
+      "trust": "UntrustedWeb",
+      "requireSignature": false,
+      "comment": "SCR-20261221-03 (HIGH-31 / Red-Team v2): Dual-use LOLBin/browser synced with TrustClassifier deny-bypass list."
+    },
+    {
+      "id": "lolbin-findstr",
+      "matchType": "fileNameExact",
+      "pattern": "findstr.exe",
+      "trust": "UntrustedWeb",
+      "requireSignature": false,
+      "comment": "SCR-20261221-03 (HIGH-31 / Red-Team v2): Dual-use LOLBin/browser synced with TrustClassifier deny-bypass list."
+    },
+    {
+      "id": "lolbin-desktopimgdownldr",
+      "matchType": "fileNameExact",
+      "pattern": "desktopimgdownldr.exe",
+      "trust": "UntrustedWeb",
+      "requireSignature": false,
+      "comment": "SCR-20261221-03 (HIGH-31 / Red-Team v2): Dual-use LOLBin/browser synced with TrustClassifier deny-bypass list."
+    },
+    {
+      "id": "lolbin-installutil",
+      "matchType": "fileNameExact",
+      "pattern": "installutil.exe",
+      "trust": "UntrustedWeb",
+      "requireSignature": false,
+      "comment": "SCR-20261221-03 (HIGH-31 / Red-Team v2): Dual-use LOLBin/browser synced with TrustClassifier deny-bypass list."
+    },
+    {
+      "id": "lolbin-regasm",
+      "matchType": "fileNameExact",
+      "pattern": "regasm.exe",
+      "trust": "UntrustedWeb",
+      "requireSignature": false,
+      "comment": "SCR-20261221-03 (HIGH-31 / Red-Team v2): Dual-use LOLBin/browser synced with TrustClassifier deny-bypass list."
+    },
+    {
+      "id": "lolbin-regsvcs",
+      "matchType": "fileNameExact",
+      "pattern": "regsvcs.exe",
+      "trust": "UntrustedWeb",
+      "requireSignature": false,
+      "comment": "SCR-20261221-03 (HIGH-31 / Red-Team v2): Dual-use LOLBin/browser synced with TrustClassifier deny-bypass list."
+    },
+    {
+      "id": "lolbin-cmstp",
+      "matchType": "fileNameExact",
+      "pattern": "cmstp.exe",
+      "trust": "UntrustedWeb",
+      "requireSignature": false,
+      "comment": "SCR-20261221-03 (HIGH-31 / Red-Team v2): Dual-use LOLBin/browser synced with TrustClassifier deny-bypass list."
+    },
+    {
+      "id": "lolbin-odbcconf",
+      "matchType": "fileNameExact",
+      "pattern": "odbcconf.exe",
+      "trust": "UntrustedWeb",
+      "requireSignature": false,
+      "comment": "SCR-20261221-03 (HIGH-31 / Red-Team v2): Dual-use LOLBin/browser synced with TrustClassifier deny-bypass list."
+    },
+    {
+      "id": "lolbin-forfiles",
+      "matchType": "fileNameExact",
+      "pattern": "forfiles.exe",
+      "trust": "UntrustedWeb",
+      "requireSignature": false,
+      "comment": "SCR-20261221-03 (HIGH-31 / Red-Team v2): Dual-use LOLBin/browser synced with TrustClassifier deny-bypass list."
+    },
+    {
+      "id": "lolbin-pcalua",
+      "matchType": "fileNameExact",
+      "pattern": "pcalua.exe",
+      "trust": "UntrustedWeb",
+      "requireSignature": false,
+      "comment": "SCR-20261221-03 (HIGH-31 / Red-Team v2): Dual-use LOLBin/browser synced with TrustClassifier deny-bypass list."
+    },
+    {
+      "id": "lolbin-robocopy",
+      "matchType": "fileNameExact",
+      "pattern": "robocopy.exe",
+      "trust": "UntrustedWeb",
+      "requireSignature": false,
+      "comment": "SCR-20261221-03 (HIGH-31 / Red-Team v2): Dual-use LOLBin/browser synced with TrustClassifier deny-bypass list."
+    },
+    {
+      "id": "lolbin-brave",
+      "matchType": "fileNameExact",
+      "pattern": "brave.exe",
+      "trust": "UntrustedWeb",
+      "requireSignature": false,
+      "comment": "SCR-20261221-03 (HIGH-31 / Red-Team v2): Dual-use LOLBin/browser synced with TrustClassifier deny-bypass list."
+    },
+    {
+      "id": "lolbin-opera",
+      "matchType": "fileNameExact",
+      "pattern": "opera.exe",
+      "trust": "UntrustedWeb",
+      "requireSignature": false,
+      "comment": "SCR-20261221-03 (HIGH-31 / Red-Team v2): Dual-use LOLBin/browser synced with TrustClassifier deny-bypass list."
+    },
+    {
+      "id": "lolbin-vivaldi",
+      "matchType": "fileNameExact",
+      "pattern": "vivaldi.exe",
+      "trust": "UntrustedWeb",
+      "requireSignature": false,
+      "comment": "SCR-20261221-03 (HIGH-31 / Red-Team v2): Dual-use LOLBin/browser synced with TrustClassifier deny-bypass list."
+    },
+    {
+      "id": "lolbin-arc",
+      "matchType": "fileNameExact",
+      "pattern": "arc.exe",
+      "trust": "UntrustedWeb",
+      "requireSignature": false,
+      "comment": "SCR-20261221-03 (HIGH-31 / Red-Team v2): Dual-use LOLBin/browser synced with TrustClassifier deny-bypass list."
+    },
+    {
+      "id": "lolbin-tor",
+      "matchType": "fileNameExact",
+      "pattern": "tor.exe",
+      "trust": "UntrustedWeb",
+      "requireSignature": false,
+      "comment": "SCR-20261221-03 (HIGH-31 / Red-Team v2): Dual-use LOLBin/browser synced with TrustClassifier deny-bypass list."
+    },
+    {
+      "id": "lolbin-waterfox",
+      "matchType": "fileNameExact",
+      "pattern": "waterfox.exe",
+      "trust": "UntrustedWeb",
+      "requireSignature": false,
+      "comment": "SCR-20261221-03 (HIGH-31 / Red-Team v2): Dual-use LOLBin/browser synced with TrustClassifier deny-bypass list."
+    },
+    {
+      "id": "lolbin-librewolf",
+      "matchType": "fileNameExact",
+      "pattern": "librewolf.exe",
+      "trust": "UntrustedWeb",
+      "requireSignature": false,
+      "comment": "SCR-20261221-03 (HIGH-31 / Red-Team v2): Dual-use LOLBin/browser synced with TrustClassifier deny-bypass list."
     }
   ]
 }

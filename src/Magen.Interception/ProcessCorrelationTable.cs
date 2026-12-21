@@ -8,9 +8,11 @@ using System.Threading;
 using Magen.Shared;
 
 /// <summary>
-/// PID correlation (Magen 2.3).
+/// PID correlation (Magen 3.7.3 — SCR-20261221-03 Hardened).
 /// Event-driven ConcurrentDictionary with cached TrustDecision per flow (BUG-10 fix),
-/// explicit socket-close removal (BUG-06 fix), and O(1)-amortized batch eviction (BUG-12 fix).
+/// explicit socket-close removal (BUG-06 fix), O(1)-amortized batch eviction (BUG-12 fix),
+/// synchronous self-outbound socket tracking for CRIT-19 race elimination, and
+/// zero-allocation IPv6 UInt128 correlation with cached TrustDecision (HIGH-30).
 /// </summary>
 internal sealed class ProcessCorrelationTable : IDisposable
 {
@@ -59,9 +61,17 @@ internal sealed class ProcessCorrelationTable : IDisposable
 
     private readonly ConcurrentDictionary<(uint src, ushort port, byte proto), CorrelationEntry> _bySource = new();
     private readonly ConcurrentQueue<(uint src, ushort port, byte proto)> _insertionOrder = new();
-    // [R08-P1-03] Dual-Stack IPv6 correlation table keyed by allocation-free UInt128 address.
+    // [R08-P1-03 / HIGH-30] Dual-Stack IPv6 correlation table keyed by allocation-free UInt128 address.
     private readonly ConcurrentDictionary<(UInt128 srcV6, ushort port, byte proto), CorrelationEntry> _bySourceV6 = new();
     private readonly ConcurrentQueue<(UInt128 srcV6, ushort port, byte proto)> _insertionOrderV6 = new();
+
+    // SCR-20261221-03 (CRIT-19): Synchronous self-outbound socket sets registered by Magen.Core BEFORE ConnectAsync/SendAsync
+    // so WinDivertBoundary.HandlePacket NEVER races with async SocketContextCapture and NEVER loops Magen's own upstream traffic.
+    private static readonly int MaxSelfOutboundEntries = 4096;
+    internal static readonly long SelfOutboundTtlTicks = TimeSpan.FromMinutes(5).Ticks;
+    private readonly ConcurrentDictionary<(uint src, ushort port, byte proto), long> _selfOutboundV4 = new();
+    private readonly ConcurrentDictionary<(UInt128 srcV6, ushort port, byte proto), long> _selfOutboundV6 = new();
+
     private readonly Func<uint, bool> _classifyHeadless;
     private readonly TimeSpan _ttl;
     private readonly int _capacity;
@@ -71,6 +81,7 @@ internal sealed class ProcessCorrelationTable : IDisposable
     private int _disposed;
 
     public int Count => _bySource.Count + _bySourceV6.Count;
+    public int SelfOutboundCount => _selfOutboundV4.Count + _selfOutboundV6.Count;
 
     /// <summary>Converts an IPAddress (IPv4 or IPv6) into a canonical 128-bit key without heap allocations.</summary>
     internal static UInt128 ToCanonicalAddress128(IPAddress address)
@@ -84,6 +95,154 @@ internal sealed class ProcessCorrelationTable : IDisposable
         return new UInt128(hi, lo);
     }
 
+    /// <summary>
+    /// Converts 4 WinDivert 2.2 host-order 32-bit IPv6 address words (LSW-first: w0=bytes[12..15] .. w3=bytes[0..3])
+    /// into a canonical big-endian 128-bit key matching <see cref="FromIpv6BigEndianSpan"/> (HIGH-30 / Red-Team v2).
+    /// </summary>
+    internal static UInt128 FromWindivertIpv6(uint w0, uint w1, uint w2, uint w3)
+    {
+        ulong hi = ((ulong)w3 << 32) | w2;
+        ulong lo = ((ulong)w1 << 32) | w0;
+        return new UInt128(hi, lo);
+    }
+
+    /// <summary>Reads a 16-byte big-endian IPv6 address span directly into a canonical UInt128 with zero allocations (HIGH-30).</summary>
+    internal static UInt128 FromIpv6BigEndianSpan(ReadOnlySpan<byte> addr16)
+    {
+        if (addr16.Length < 16)
+            return UInt128.Zero;
+        ulong hi = BinaryPrimitives.ReadUInt64BigEndian(addr16[..8]);
+        ulong lo = BinaryPrimitives.ReadUInt64BigEndian(addr16.Slice(8, 8));
+        return new UInt128(hi, lo);
+    }
+
+    // ── CRIT-19: Synchronous Self-Outbound Socket Registration (IPv4 + IPv6) ──
+
+    /// <summary>
+    /// Synchronously registers an outbound IPv4 socket owned by Magen.Core BEFORE ConnectAsync/SendAsync
+    /// so WinDivertBoundary bypasses the very first SYN/datagram without racing SocketContextCapture (CRIT-19).
+    /// </summary>
+    public void RegisterSelfOutboundSocket(uint srcIp, ushort srcPort, byte proto)
+        => RegisterSelfOutboundSocket(srcIp, srcPort, proto, DateTime.UtcNow.Ticks);
+
+    internal void RegisterSelfOutboundSocket(uint srcIp, ushort srcPort, byte proto, long nowTicks)
+    {
+        if (srcPort == 0) return;
+        if (_selfOutboundV4.Count >= MaxSelfOutboundEntries)
+            EvictExpiredSelfOutbound(nowTicks);
+        _selfOutboundV4[(srcIp, srcPort, proto)] = nowTicks;
+    }
+
+    public bool UnregisterSelfOutboundSocket(uint srcIp, ushort srcPort, byte proto)
+        => _selfOutboundV4.TryRemove((srcIp, srcPort, proto), out _);
+
+    public bool IsSelfOutboundSocket(uint srcIp, ushort srcPort, byte proto)
+        => IsSelfOutboundSocket(srcIp, srcPort, proto, DateTime.UtcNow.Ticks);
+
+    internal bool IsSelfOutboundSocket(uint srcIp, ushort srcPort, byte proto, long nowTicks)
+    {
+        if (srcPort == 0) return false;
+        if (_selfOutboundV4.TryGetValue((srcIp, srcPort, proto), out long ts))
+        {
+            if (nowTicks - ts <= SelfOutboundTtlTicks)
+                return true;
+            _selfOutboundV4.TryRemove(new KeyValuePair<(uint, ushort, byte), long>((srcIp, srcPort, proto), ts));
+        }
+        // Wildcard INADDR_ANY (0.0.0.0) fallback for sockets bound before NIC route selection.
+        if (srcIp != 0u && _selfOutboundV4.TryGetValue((0u, srcPort, proto), out long wTs))
+        {
+            if (nowTicks - wTs <= SelfOutboundTtlTicks)
+                return true;
+            _selfOutboundV4.TryRemove(new KeyValuePair<(uint, ushort, byte), long>((0u, srcPort, proto), wTs));
+        }
+        return false;
+    }
+
+    /// <summary>Synchronously registers an outbound IPv6 socket owned by Magen.Core (CRIT-19 + HIGH-30).</summary>
+    public void RegisterSelfOutboundSocketV6(UInt128 srcIpV6, ushort srcPort, byte proto)
+        => RegisterSelfOutboundSocketV6(srcIpV6, srcPort, proto, DateTime.UtcNow.Ticks);
+
+    internal void RegisterSelfOutboundSocketV6(UInt128 srcIpV6, ushort srcPort, byte proto, long nowTicks)
+    {
+        if (srcPort == 0) return;
+        if (_selfOutboundV6.Count >= MaxSelfOutboundEntries)
+            EvictExpiredSelfOutbound(nowTicks);
+        _selfOutboundV6[(srcIpV6, srcPort, proto)] = nowTicks;
+    }
+
+    public bool UnregisterSelfOutboundSocketV6(UInt128 srcIpV6, ushort srcPort, byte proto)
+        => _selfOutboundV6.TryRemove((srcIpV6, srcPort, proto), out _);
+
+    public bool IsSelfOutboundSocketV6(UInt128 srcIpV6, ushort srcPort, byte proto)
+        => IsSelfOutboundSocketV6(srcIpV6, srcPort, proto, DateTime.UtcNow.Ticks);
+
+    internal bool IsSelfOutboundSocketV6(UInt128 srcIpV6, ushort srcPort, byte proto, long nowTicks)
+    {
+        if (srcPort == 0) return false;
+        if (_selfOutboundV6.TryGetValue((srcIpV6, srcPort, proto), out long ts))
+        {
+            if (nowTicks - ts <= SelfOutboundTtlTicks)
+                return true;
+            _selfOutboundV6.TryRemove(new KeyValuePair<(UInt128, ushort, byte), long>((srcIpV6, srcPort, proto), ts));
+        }
+        if (srcIpV6 != UInt128.Zero && _selfOutboundV6.TryGetValue((UInt128.Zero, srcPort, proto), out long wTs))
+        {
+            if (nowTicks - wTs <= SelfOutboundTtlTicks)
+                return true;
+            _selfOutboundV6.TryRemove(new KeyValuePair<(UInt128, ushort, byte), long>((UInt128.Zero, srcPort, proto), wTs));
+        }
+        return false;
+    }
+
+    internal int EvictExpiredSelfOutbound(long nowTicks)
+    {
+        int removed = 0;
+        foreach (var kv in _selfOutboundV4)
+        {
+            if (nowTicks - kv.Value > SelfOutboundTtlTicks &&
+                _selfOutboundV4.TryRemove(new KeyValuePair<(uint, ushort, byte), long>(kv.Key, kv.Value)))
+            {
+                removed++;
+            }
+        }
+        foreach (var kv in _selfOutboundV6)
+        {
+            if (nowTicks - kv.Value > SelfOutboundTtlTicks &&
+                _selfOutboundV6.TryRemove(new KeyValuePair<(UInt128, ushort, byte), long>(kv.Key, kv.Value)))
+            {
+                removed++;
+            }
+        }
+        return removed;
+    }
+
+    public void RegisterSelfOutboundSocket(IPAddress srcAddress, ushort srcPort, byte proto)
+    {
+        if (srcAddress.AddressFamily == AddressFamily.InterNetwork)
+        {
+            Span<byte> b4 = stackalloc byte[4];
+            if (srcAddress.TryWriteBytes(b4, out _))
+            {
+                RegisterSelfOutboundSocket(BinaryPrimitives.ReadUInt32BigEndian(b4), srcPort, proto);
+                return;
+            }
+        }
+        RegisterSelfOutboundSocketV6(ToCanonicalAddress128(srcAddress), srcPort, proto);
+    }
+
+    public bool UnregisterSelfOutboundSocket(IPAddress srcAddress, ushort srcPort, byte proto)
+    {
+        if (srcAddress.AddressFamily == AddressFamily.InterNetwork)
+        {
+            Span<byte> b4 = stackalloc byte[4];
+            if (srcAddress.TryWriteBytes(b4, out _))
+                return UnregisterSelfOutboundSocket(BinaryPrimitives.ReadUInt32BigEndian(b4), srcPort, proto);
+        }
+        return UnregisterSelfOutboundSocketV6(ToCanonicalAddress128(srcAddress), srcPort, proto);
+    }
+
+    // ── HIGH-30: Zero-Alloc IPv6 Correlation & Decision Caching ──
+
     /// <summary>Registers an IPv6 (or Dual-Stack) flow entry in the correlation table ([R08-P1-03]).</summary>
     public void OnConnectV6(uint pid, IPAddress srcAddress, ushort srcPort, byte proto, long nowTicks)
     {
@@ -96,10 +255,89 @@ internal sealed class ProcessCorrelationTable : IDisposable
                 return;
             }
         }
+        RegisterFullV6(pid, ToCanonicalAddress128(srcAddress), srcPort, proto, _classifyHeadless(pid), isTrustedSystem: false, nowTicks);
+    }
+
+    /// <summary>Zero-alloc IPv6 flow registration directly from UInt128 address (SCR-20261221-03 / HIGH-30).</summary>
+    public void RegisterFullV6(uint pid, UInt128 srcV6, ushort srcPort, byte proto,
+        bool isHeadless, bool isTrustedSystem, long nowTicks)
+    {
         EnsureCapacityV6(nowTicks);
-        var key = (ToCanonicalAddress128(srcAddress), srcPort, proto);
-        _bySourceV6[key] = new CorrelationEntry(pid, _classifyHeadless(pid), trustedOrKnown: false, nowTicks);
+        var key = (srcV6, srcPort, proto);
+        _bySourceV6[key] = new CorrelationEntry(pid, isHeadless, isTrustedSystem, nowTicks);
         EnqueueBoundedV6(key);
+    }
+
+    /// <summary>PID-guarded async TrustDecision backfill for IPv6 flows (HIGH-30).</summary>
+    public void UpdateDecisionV6(UInt128 srcV6, ushort srcPort, byte proto, uint expectedPid, in TrustDecision decision)
+    {
+        if (TryGetEntryV6WithWildcardFallback(srcV6, srcPort, proto, out var entry, out _) &&
+            entry.ProcessId == expectedPid)
+        {
+            entry.Decision = decision;
+            entry.TrustedOrKnown = decision.IsTrustedSystemOnly();
+            Volatile.Write(ref entry.HasDecision, true);
+        }
+    }
+
+    /// <summary>Zero-alloc IPv6 hot-path lookup returning cached TrustDecision (HIGH-30).</summary>
+    public bool TryGetV6WithDecision(
+        UInt128 srcV6,
+        ushort srcPort,
+        byte proto,
+        long nowTicks,
+        out uint pid,
+        out bool isHeadless,
+        out bool hasDecision,
+        out TrustDecision? decision)
+    {
+        if (!TryGetEntryV6WithWildcardFallback(srcV6, srcPort, proto, out var e, out var matchedKey))
+        {
+            pid = 0;
+            isHeadless = false;
+            hasDecision = false;
+            decision = null;
+            return false;
+        }
+
+        if (nowTicks - e.LastSeenTicks > _ttl.Ticks)
+        {
+            _bySourceV6.TryRemove(new KeyValuePair<(UInt128, ushort, byte), CorrelationEntry>(matchedKey, e));
+            pid = 0;
+            isHeadless = false;
+            hasDecision = false;
+            decision = null;
+            return false;
+        }
+
+        e.LastSeenTicks = nowTicks;
+        pid = e.ProcessId;
+        isHeadless = e.IsHeadless;
+        hasDecision = Volatile.Read(ref e.HasDecision);
+        decision = e.Decision;
+        return true;
+    }
+
+    private bool TryGetEntryV6WithWildcardFallback(
+        UInt128 srcV6,
+        ushort srcPort,
+        byte proto,
+        out CorrelationEntry entry,
+        out (UInt128 srcV6, ushort port, byte proto) matchedKey)
+    {
+        matchedKey = (srcV6, srcPort, proto);
+        if (_bySourceV6.TryGetValue(matchedKey, out entry!))
+            return true;
+
+        if (proto == FlowInfo.ProtoUdp && srcV6 != UInt128.Zero)
+        {
+            matchedKey = (UInt128.Zero, srcPort, proto);
+            if (_bySourceV6.TryGetValue(matchedKey, out entry!))
+                return true;
+        }
+
+        entry = default!;
+        return false;
     }
 
     /// <summary>Resolves an IPv6 (or Dual-Stack) flow entry from the correlation table ([R08-P1-03]).</summary>
@@ -112,28 +350,15 @@ internal sealed class ProcessCorrelationTable : IDisposable
             if (srcAddress.TryWriteBytes(b4, out _))
                 return TryGet(BinaryPrimitives.ReadUInt32BigEndian(b4), srcPort, proto, nowTicks, out pid, out isHeadless);
         }
-        var key = (ToCanonicalAddress128(srcAddress), srcPort, proto);
-        if (!_bySourceV6.TryGetValue(key, out var e))
-        {
-            pid = 0;
-            isHeadless = false;
-            return false;
-        }
-        if (nowTicks - e.LastSeenTicks > _ttl.Ticks)
-        {
-            _bySourceV6.TryRemove(new KeyValuePair<(UInt128, ushort, byte), CorrelationEntry>(key, e));
-            pid = 0;
-            isHeadless = false;
-            return false;
-        }
-        e.LastSeenTicks = nowTicks;
-        pid = e.ProcessId;
-        isHeadless = e.IsHeadless;
-        return true;
+        return TryGetV6WithDecision(ToCanonicalAddress128(srcAddress), srcPort, proto, nowTicks,
+            out pid, out isHeadless, out _, out _);
     }
 
     public bool RemoveV6(IPAddress srcAddress, ushort srcPort, byte proto)
-        => _bySourceV6.TryRemove((ToCanonicalAddress128(srcAddress), srcPort, proto), out _);
+        => RemoveV6(ToCanonicalAddress128(srcAddress), srcPort, proto);
+
+    public bool RemoveV6(UInt128 srcV6, ushort srcPort, byte proto)
+        => _bySourceV6.TryRemove((srcV6, srcPort, proto), out _);
 
     public ProcessCorrelationTable(
         Func<uint, bool>? classifyHeadless = null,
@@ -243,6 +468,7 @@ internal sealed class ProcessCorrelationTable : IDisposable
                 removed++;
             }
         }
+        removed += EvictExpiredSelfOutbound(nowTicks);
         return removed;
     }
 
@@ -305,10 +531,6 @@ internal sealed class ProcessCorrelationTable : IDisposable
         return true;
     }
 
-    /// <summary>
-    /// Hot-path lookup returning the cached <see cref="TrustDecision"/> when already resolved,
-    /// avoiding per-packet Process.GetProcessById / WinVerifyTrust calls (BUG-10 fix).
-    /// </summary>
     /// <summary>
     /// Hot-path lookup returning the cached <see cref="TrustDecision"/> with UDP wildcard
     /// <c>(0, srcPort, UDP)</c> fallback for sockets bound to INADDR_ANY (BUG-10 / INT-14).
@@ -379,7 +601,6 @@ internal sealed class ProcessCorrelationTable : IDisposable
         int maxQueue = Math.Max(64, _capacity * 2);
         if (_insertionOrder.Count >= maxQueue)
         {
-            // Opportunistically drain stale entries from queue head so memory stays bounded.
             int budget = Math.Max(16, _capacity / 4);
             while (budget-- > 0 && _insertionOrder.Count >= maxQueue && _insertionOrder.TryDequeue(out _)) { }
         }
@@ -396,7 +617,6 @@ internal sealed class ProcessCorrelationTable : IDisposable
         if (count < _capacity) return;
         if (Interlocked.CompareExchange(ref _evicting, 1, 0) != 0)
         {
-            // Cooperative hard-ceiling backpressure under multi-thread flood.
             if (count >= _capacity + Math.Max(16, _capacity / 4))
             {
                 for (int k = 0; k < 2 && _insertionOrder.TryDequeue(out var oldKey); k++)
@@ -411,14 +631,12 @@ internal sealed class ProcessCorrelationTable : IDisposable
             int targetRemove = excess + Math.Max(1, _capacity / 10);
             int removed = 0;
 
-            // Fast O(1) ring/FIFO drain first.
             while (removed < targetRemove && _insertionOrder.TryDequeue(out var key))
             {
                 if (_bySource.TryRemove(key, out _))
                     removed++;
             }
 
-            // Fallback bounded sweep if queue drifted below current table count.
             if (_bySource.Count >= _capacity)
             {
                 foreach (var kv in _bySource)
@@ -426,7 +644,7 @@ internal sealed class ProcessCorrelationTable : IDisposable
                     if (removed >= targetRemove) break;
                     if (nowTicks - kv.Value.LastSeenTicks > _ttl.Ticks || _bySource.Count >= _capacity)
                     {
-                        if (_bySource.TryRemove(kv.Key, out _))
+                        if (_bySource.TryRemove(new KeyValuePair<(uint, ushort, byte), CorrelationEntry>(kv.Key, kv.Value)))
                             removed++;
                     }
                 }
@@ -455,7 +673,6 @@ internal sealed class ProcessCorrelationTable : IDisposable
         if (count < _capacity) return;
         if (Interlocked.CompareExchange(ref _evictingV6, 1, 0) != 0)
         {
-            // Cooperative hard-ceiling backpressure under multi-thread flood.
             if (count >= _capacity + Math.Max(16, _capacity / 4))
             {
                 for (int k = 0; k < 2 && _insertionOrderV6.TryDequeue(out var oldKey); k++)

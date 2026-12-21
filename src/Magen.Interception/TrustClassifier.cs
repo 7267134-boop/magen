@@ -2,17 +2,19 @@ namespace Magen.Interception;
 
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Threading;
 using Magen.Shared;
 
 /// <summary>
-/// TRUST CLASSIFIER (Magen 2.4).
+/// TRUST CLASSIFIER (Magen 3.7.3 — SCR-20261221-03 Hardened).
 ///
 /// Layer L0 Ultra-Funnel:
 /// - O(1) RAM cache keyed by (PID, ProcessStartTimeUtcTicks) with extended 10-min TTL for TrustedSystem.
-/// - Optional persistent disk-backed <see cref="IPersistentProcessTrustLedger"/> so legitimate signed
-///   background apps (Windows Update, Defender, OneDrive, Office, Teams, Zoom, VS Code) verify ONCE
-///   and bypass MITM/AI in nanoseconds, while browsers remain pinned to UntrustedWeb.
+/// - Optional persistent disk-backed <see cref="IPersistentProcessTrustLedger"/> pinned strictly by real
+///   Authenticode SHA-256 certificate thumbprint (CRIT-20 — never empty string or publisher display name).
+/// - Comprehensive deny-bypass pinning for browsers, WebView2, and 40+ Microsoft/dual-use LOLBins (HIGH-31).
 /// </summary>
 internal sealed class TrustClassifier
 {
@@ -33,9 +35,10 @@ internal sealed class TrustClassifier
     };
 
     /// <summary>
-    /// [R08-P1-02] Microsoft-signed dual-use Living-Off-The-Land Binaries (LOLBins) capable of
-    /// fetching arbitrary web content. Even with a valid Microsoft Authenticode signature under
-    /// System32, these binaries MUST NEVER receive TrustedSystem bypass and always inspect via MITM.
+    /// [R08-P1-02 / SCR-20261221-03 / HIGH-31] Dual-use Living-Off-The-Land Binaries (LOLBins),
+    /// WebView2 hosts, and script/dev runtimes capable of fetching arbitrary web content.
+    /// Even with a valid Microsoft Authenticode signature under System32, these binaries MUST NEVER
+    /// receive TrustedSystem bypass and ALWAYS inspect via MITM.
     /// </summary>
     private static readonly HashSet<string> DualUseSignedBinariesDenyBypass = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -43,6 +46,7 @@ internal sealed class TrustClassifier
         "powershell.exe",
         "pwsh.exe",
         "certutil.exe",
+        "certreq.exe",
         "bitsadmin.exe",
         "mshta.exe",
         "rundll32.exe",
@@ -51,13 +55,47 @@ internal sealed class TrustClassifier
         "wsl.exe",
         "wslhost.exe",
         "hh.exe",
+        "msedgewebview2.exe",
+        "wscript.exe",
+        "cscript.exe",
+        "msiexec.exe",
+        "msbuild.exe",
+        "tar.exe",
+        "robocopy.exe",
+        "python.exe",
+        "python3.exe",
+        "pythonw.exe",
+        "node.exe",
+        "cmd.exe",
+        "ftp.exe",
+        "ssh.exe",
+        "scp.exe",
+        "sftp.exe",
+        "finger.exe",
+        "esentutl.exe",
+        "expand.exe",
+        "extrac32.exe",
+        "makecab.exe",
+        "replace.exe",
+        "findstr.exe",
+        "desktopimgdownldr.exe",
+        "installutil.exe",
+        "regasm.exe",
+        "regsvcs.exe",
+        "cmstp.exe",
+        "odbcconf.exe",
+        "forfiles.exe",
+        "pcalua.exe",
     };
+
+    internal static IReadOnlyCollection<string> DualUseDenyBypassList => DualUseSignedBinariesDenyBypass;
 
     private static readonly int MaxEvictionQueueEntries = Constants.TrustCacheCapacity * 2;
 
     private readonly IProcessReputationProvider _reputation;
     private readonly TrustPolicyDocument _policy;
     private readonly Func<uint, long?> _getProcessStartTimeUtcTicks;
+    private readonly Func<string, string?> _getCertSha256Thumbprint;
     private readonly bool _useAtomicWindowsIdentity;
     private readonly IPersistentProcessTrustLedger? _processLedger;
 
@@ -69,15 +107,41 @@ internal sealed class TrustClassifier
         IProcessReputationProvider reputation,
         TrustPolicyDocument? policy = null,
         Func<uint, long?>? getProcessStartTimeUtcTicks = null,
-        IPersistentProcessTrustLedger? processLedger = null)
+        IPersistentProcessTrustLedger? processLedger = null,
+        Func<string, string?>? getCertSha256Thumbprint = null)
     {
         _reputation = reputation ?? throw new ArgumentNullException(nameof(reputation));
         _policy = policy ?? TrustPolicyDocument.AllInspect;
         _getProcessStartTimeUtcTicks = getProcessStartTimeUtcTicks ?? ProcessAuthenticator.TryGetProcessStartTimeUtcTicks;
+        _getCertSha256Thumbprint = getCertSha256Thumbprint ?? TryGetSignerCertSha256Thumbprint;
         _useAtomicWindowsIdentity = OperatingSystem.IsWindows()
             && getProcessStartTimeUtcTicks is null
             && ReferenceEquals(_reputation, AuthenticodeProcessReputationProvider.Instance);
         _processLedger = processLedger;
+    }
+
+    /// <summary>
+    /// Extracts the real SHA-256 certificate thumbprint from an Authenticode-signed PE binary (CRIT-20).
+    /// Returns null if the file is missing, unsigned, or cannot be parsed.
+    /// </summary>
+    internal static string? TryGetSignerCertSha256Thumbprint(string filePath)
+    {
+        if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
+            return null;
+
+        try
+        {
+#pragma warning disable SYSLIB0057
+            using var baseCert = X509Certificate2.CreateFromSignedFile(filePath);
+#pragma warning restore SYSLIB0057
+            using var cert = X509CertificateLoader.LoadCertificate(baseCert.GetRawCertData());
+            string hash = cert.GetCertHashString(HashAlgorithmName.SHA256);
+            return string.IsNullOrWhiteSpace(hash) ? null : hash;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     /// <summary>Evaluate once per flow. Never throws (fail-safe doctrine).</summary>
@@ -197,12 +261,13 @@ internal sealed class TrustClassifier
         bool isDualUseLolBin = !isPinnedBrowser && IsDualUseLolBin(imagePath);
         bool denyTrustedBypass = isPinnedBrowser || isDualUseLolBin;
 
-        // BUG-07 fix: memoize signer publisher & signature validity per Evaluate() call
-        // so WinVerifyTrust is never invoked twice for the same imagePath.
+        // BUG-07 fix: memoize signer publisher, signature validity, and real SHA-256 cert thumbprint per Evaluate() call.
         bool publisherFetched = false;
         string? cachedPublisher = null;
         bool signatureFetched = false;
         bool? cachedSignatureValid = null;
+        bool thumbprintFetched = false;
+        string? cachedThumbprint = null;
 
         string? GetPublisherOnce()
         {
@@ -226,6 +291,17 @@ internal sealed class TrustClassifier
             return cachedSignatureValid;
         }
 
+        string? GetCertThumbprintOnce()
+        {
+            if (!thumbprintFetched)
+            {
+                thumbprintFetched = true;
+                try { cachedThumbprint = _getCertSha256Thumbprint(imagePath); }
+                catch { cachedThumbprint = null; }
+            }
+            return cachedThumbprint;
+        }
+
         // ── PASS 1 (INT-04): PolicyBlocked rules ALWAYS run FIRST — strictly BEFORE persistent ledger fast-path.
         foreach (var rule in _policy.Rules)
         {
@@ -234,18 +310,23 @@ internal sealed class TrustClassifier
                 return new TrustDecision(TrafficTrust.PolicyBlocked, TrustAction.Block, rule.Id, imagePath);
         }
 
-        // Layer L0 Persistent Signed-Process Ledger fast-path:
-        // Browsers are NEVER eligible for TrustedSystem bypass (always pinned to UntrustedWeb/full policy).
+        // Layer L0 Persistent Signed-Process Ledger fast-path (SCR-20261221-03 / CRIT-20):
+        // Browsers & LOLBins are NEVER eligible; lookup REQUIRES a real non-empty SHA-256 certificate thumbprint.
         ProcessTrustIdentity fileIdentity = default;
         bool hasFileIdentity = false;
         if (_processLedger is not null && !denyTrustedBypass)
         {
-            hasFileIdentity = PersistentSignedProcessTrustLedger.TryBuildIdentityFromFile(
-                imagePath, certSha256Thumbprint: string.Empty, out fileIdentity);
-            if (hasFileIdentity && _processLedger.TryLookup(in fileIdentity, out var persisted) &&
-                persisted.Trust == TrafficTrust.TrustedSystem)
+            var thumbprint = GetCertThumbprintOnce();
+            if (!string.IsNullOrWhiteSpace(thumbprint))
             {
-                return persisted;
+                hasFileIdentity = PersistentSignedProcessTrustLedger.TryBuildIdentityFromFile(
+                    imagePath, certSha256Thumbprint: thumbprint, out fileIdentity);
+                if (hasFileIdentity && _processLedger.TryLookup(in fileIdentity, out var persisted) &&
+                    persisted.Trust == TrafficTrust.TrustedSystem &&
+                    persisted.Action == TrustAction.BypassDeepInspection)
+                {
+                    return persisted;
+                }
             }
         }
 
@@ -275,13 +356,15 @@ internal sealed class TrustClassifier
                 _ => TrustDecision.FailSafeInspect($"unsupported-trust:{rule.Id}")
             };
 
+            // SCR-20261221-03 (CRIT-20): Persist strictly with verified SHA-256 cert thumbprint (never publisher name).
             if (_processLedger is not null &&
                 !denyTrustedBypass &&
                 hasFileIdentity &&
-                resolved.Trust == TrafficTrust.TrustedSystem)
+                !string.IsNullOrWhiteSpace(fileIdentity.CertSha256Thumbprint) &&
+                resolved.Trust == TrafficTrust.TrustedSystem &&
+                resolved.Action == TrustAction.BypassDeepInspection)
             {
-                var recordId = fileIdentity with { CertSha256Thumbprint = GetPublisherOnce() ?? string.Empty };
-                _processLedger.Record(in recordId, resolved);
+                _processLedger.Record(in fileIdentity, resolved);
             }
 
             return resolved;
@@ -299,16 +382,15 @@ internal sealed class TrustClassifier
         => MatchesPinnedExecutableSet(imagePath, PinnedBrowserExecutables);
 
     /// <summary>
-    /// Returns true if the executable is a Microsoft-signed dual-use LOLBin (by filename or PE OriginalFilename)
-    /// that must never bypass MITM inspection ([R08-P1-02]).
+    /// Returns true if the executable is a dual-use LOLBin or WebView2 host (by filename or PE OriginalFilename)
+    /// that must never bypass MITM inspection ([R08-P1-02 / HIGH-31]).
     /// </summary>
     internal static bool IsDualUseLolBin(string imagePath)
         => MatchesPinnedExecutableSet(imagePath, DualUseSignedBinariesDenyBypass);
 
     private static bool MatchesPinnedExecutableSet(string imagePath, HashSet<string> set)
     {
-        int lastSep = imagePath.LastIndexOfAny(new[] { '\\', '/' });
-        string fileName = lastSep >= 0 ? imagePath[(lastSep + 1)..] : imagePath;
+        string fileName = CanonicalizeFileName(imagePath);
         if (!string.IsNullOrEmpty(fileName) && set.Contains(fileName))
             return true;
 
@@ -348,11 +430,20 @@ internal sealed class TrustClassifier
         };
     }
 
+    internal static string CanonicalizeFileName(string imagePath)
+    {
+        if (string.IsNullOrWhiteSpace(imagePath)) return string.Empty;
+        int lastSep = imagePath.LastIndexOfAny(new[] { '\\', '/' });
+        string name = lastSep >= 0 ? imagePath[(lastSep + 1)..] : imagePath;
+        int ads = name.IndexOf(':');
+        if (ads >= 0) name = name[..ads];
+        return name.TrimEnd(' ', '.');
+    }
+
     private static string ExtractFileNameCrossPlatform(string path)
     {
         if (string.IsNullOrEmpty(path)) return string.Empty;
-        int sep = path.LastIndexOfAny(['\\', '/']);
-        return sep >= 0 ? path[(sep + 1)..] : path;
+        return CanonicalizeFileName(path);
     }
 
     private static bool MatchesPublisher(string publisherPattern, string? pub)

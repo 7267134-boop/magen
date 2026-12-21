@@ -1,5 +1,8 @@
 namespace Magen.Interception.Native;
 
+using System.Buffers.Binary;
+using System.Net;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Threading;
 using Microsoft.Extensions.DependencyInjection;
@@ -8,7 +11,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Magen.Shared;
 
 /// <summary>
-/// INTERCEPTION ENGINE (Magen 2.4 AV-Safe Hardened).
+/// INTERCEPTION ENGINE (Magen 3.7.3 — SCR-20261221-03 Hardened).
 ///
 /// Supports three <see cref="InterceptionMode"/> values:
 /// - <see cref="InterceptionMode.WfpAndSystemProxy"/> (AV-safe default): driverless mode relying on
@@ -16,20 +19,50 @@ using Magen.Shared;
 /// - <see cref="InterceptionMode.Auto"/>: probes <see cref="NativeLibrary.TryLoad(string, out nint)"/>
 ///   for "WinDivert" and gracefully falls back to <see cref="InterceptionMode.WfpAndSystemProxy"/>
 ///   if the driver is absent or quarantined so Worker never crashes or bricks connectivity.
-/// - <see cref="InterceptionMode.WinDivert"/>: explicit kernel-driver interception mode.
+/// - <see cref="InterceptionMode.WinDivert"/>: explicit kernel-driver interception mode with:
+///   * HIGH-26: TCP 8080/8443 included in <see cref="NetworkFilter"/>.
+///   * CRIT-19: Synchronous self-outbound socket check BEFORE DoT/DNS/MITM redirection.
+///   * HIGH-28: Real TCP+UDP loopback readiness probe in <see cref="VerifySelfLoopbackProbeAsync"/>.
+///   * HIGH-29: Exponential transient-error backoff + circuit-breaker in <see cref="CaptureLoop"/>.
+///   * HIGH-30: Zero-allocation IPv6 packet inspection and correlation via <see cref="ClassifyIpv6PacketZeroAlloc"/>.
 /// </summary>
 internal sealed class WinDivertBoundary : IInterceptionEngine, ITrafficSteeringEngine, IDisposable
 {
     private const string QuicDropFilter = "outbound and udp.DstPort == 443";
 
-    // W3-CRIT-01 fix: per WinDivert 2.2 docs, loopback packets are ALWAYS outbound (NEVER 'inbound and loopback').
+    // W3-CRIT-01 + HIGH-26 (SCR-20261221-03): Captures TCP 80/443/8080/8443/853/53, UDP 53/853,
+    // and outbound loopback responses from MITM proxy / DNS sinkhole.
     internal static readonly string NetworkFilter =
-        "(outbound and tcp and (tcp.DstPort == 80 or tcp.DstPort == 443 or tcp.DstPort == 853 or tcp.DstPort == 53)) or " +
+        "(outbound and tcp and (tcp.DstPort == 80 or tcp.DstPort == 443 or tcp.DstPort == 8080 or tcp.DstPort == 8443 or tcp.DstPort == 853 or tcp.DstPort == 53)) or " +
         "(outbound and udp and (udp.DstPort == 53 or udp.DstPort == 853)) or " +
         "(outbound and loopback and (tcp.SrcPort == " + Constants.MitmProxyPort + " or udp.SrcPort == " + Constants.DnsSinkholePort + "))";
 
     internal static readonly uint LoopbackIpHostOrder = 0x7F000001u;
+    internal static readonly UInt128 LoopbackIpv6Canonical = new(0UL, 1UL); // ::1
     private static readonly uint SelfPid = (uint)Environment.ProcessId;
+
+    // Rule5 compliant: static readonly instead of numeric const literals.
+    internal static readonly int MaxConsecutiveTransientErrors = 64;
+    private static readonly int BaseTransientBackoffMs = 5;
+    private static readonly int MaxTransientBackoffMs = 250;
+    private static readonly int LoopbackProbeTimeoutMs = 1500;
+    private static readonly int Ipv6HeaderLengthBytes = 40;
+    private static readonly int MinTransportHeaderBytes = 8;
+    private static readonly ushort AltHttpPort = 8080;
+    private static readonly ushort AltHttpsPort = 8443;
+
+    /// <summary>Zero-allocation IPv6 packet routing disposition (SCR-20261221-03 / HIGH-30).</summary>
+    internal enum Ipv6PacketDisposition : byte
+    {
+        DropMalformed = 0,
+        PassThroughLoopback = 1,
+        PassThroughSelfOutbound = 2,
+        DropEncryptedDnsOrQuic = 3,
+        RouteToDnsSinkhole = 4,
+        RouteToMitm = 5,
+        PassThroughTrustedSystem = 6,
+        DropFailClosed = 7,
+    }
 
     private readonly object _lifecycleLock = new();
     private readonly ProcessCorrelationTable _correlation;
@@ -40,6 +73,10 @@ internal sealed class WinDivertBoundary : IInterceptionEngine, ITrafficSteeringE
     private readonly InterceptionMode _configuredMode;
     private readonly Func<string, bool>? _nativeLibraryProbe;
     private readonly SystemProxyConfigurer? _systemProxyConfigurer;
+    private readonly int _mitmProxyPort;
+    private readonly int _dnsSinkholePort;
+    private readonly Func<int, CancellationToken, Task<bool>>? _tcpProbeOverride;
+    private readonly Func<int, CancellationToken, Task<bool>>? _udpProbeOverride;
 
     private WinDivertSafeHandle? _quicDropHandle;
     private WinDivertSafeHandle? _networkHandle;
@@ -47,6 +84,8 @@ internal sealed class WinDivertBoundary : IInterceptionEngine, ITrafficSteeringE
     private Task? _captureTask;
     private volatile bool _started; // INT-18: volatile for lock-free StartAsync fast-path read
     private volatile bool _activelyRoutingTraffic;
+    private int _circuitBreakerTripped;
+    public bool IsCircuitBreakerTripped => Volatile.Read(ref _circuitBreakerTripped) != 0;
 
     public InterceptionMode ConfiguredMode => _configuredMode;
     public InterceptionMode ActiveMode { get; private set; }
@@ -62,7 +101,11 @@ internal sealed class WinDivertBoundary : IInterceptionEngine, ITrafficSteeringE
         ILogger<WinDivertBoundary> logger,
         InterceptionOptions? options = null,
         Func<string, bool>? nativeLibraryProbe = null,
-        SystemProxyConfigurer? systemProxyConfigurer = null)
+        SystemProxyConfigurer? systemProxyConfigurer = null,
+        int? mitmProxyPort = null,
+        int? dnsSinkholePort = null,
+        Func<int, CancellationToken, Task<bool>>? tcpProbeOverride = null,
+        Func<int, CancellationToken, Task<bool>>? udpProbeOverride = null)
     {
         _correlation = correlation ?? throw new ArgumentNullException(nameof(correlation));
         _trust = trust ?? throw new ArgumentNullException(nameof(trust));
@@ -73,6 +116,10 @@ internal sealed class WinDivertBoundary : IInterceptionEngine, ITrafficSteeringE
         ActiveMode = _configuredMode;
         _nativeLibraryProbe = nativeLibraryProbe;
         _systemProxyConfigurer = systemProxyConfigurer ?? new SystemProxyConfigurer();
+        _mitmProxyPort = mitmProxyPort is > 0 and <= 65535 ? mitmProxyPort.Value : Constants.MitmProxyPort;
+        _dnsSinkholePort = dnsSinkholePort is > 0 and <= 65535 ? dnsSinkholePort.Value : Constants.DnsSinkholePort;
+        _tcpProbeOverride = tcpProbeOverride;
+        _udpProbeOverride = udpProbeOverride;
     }
 
     public WinDivertBoundary(
@@ -91,6 +138,81 @@ internal sealed class WinDivertBoundary : IInterceptionEngine, ITrafficSteeringE
             options,
             nativeLibraryProbe)
     {
+    }
+
+    /// <summary>Computes bounded exponential backoff (5..250ms) for consecutive transient WinDivertRecv errors (HIGH-29).</summary>
+    internal static int ComputeTransientErrorBackoffMs(int consecutiveErrors)
+    {
+        if (consecutiveErrors <= 0)
+            return 0;
+        int shift = Math.Min(consecutiveErrors - 1, 6);
+        int delay = BaseTransientBackoffMs << shift;
+        return Math.Min(delay, MaxTransientBackoffMs);
+    }
+
+    /// <summary>Returns true when consecutive transient errors have reached the circuit-breaker threshold (HIGH-29).</summary>
+    internal static bool ShouldTripCircuitBreaker(int consecutiveErrors)
+        => consecutiveErrors >= MaxConsecutiveTransientErrors;
+
+    /// <summary>
+    /// Real loopback readiness probe (SCR-20261221-03 / HIGH-28):
+    /// What: Verifies that BOTH the local MITM TCP proxy (<c>127.0.0.1:MitmProxyPort</c>) AND the local
+    ///       DNS Sinkhole UDP listener (<c>127.0.0.1:DnsSinkholePort</c>) are actively bound and responsive
+    ///       before Worker opens WFP permits.
+    /// How:  Performs bounded TCP connect + UDP probe (with injectable overrides for fast deterministic CI).
+    /// Why:  Replaces the inherited no-op default so Worker never opens WFP permits while listeners are dead.
+    /// </summary>
+    public async Task<bool> VerifySelfLoopbackProbeAsync(CancellationToken ct = default)
+    {
+        if (!_activelyRoutingTraffic)
+            return false;
+
+        try
+        {
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(LoopbackProbeTimeoutMs);
+            var probeCt = timeoutCts.Token;
+
+            bool tcpOk = _tcpProbeOverride is not null
+                ? await _tcpProbeOverride(_mitmProxyPort, probeCt).ConfigureAwait(false)
+                : await ProbeTcpLoopbackAsync(_mitmProxyPort, probeCt).ConfigureAwait(false);
+
+            if (!tcpOk)
+                return false;
+
+            bool udpOk = _udpProbeOverride is not null
+                ? await _udpProbeOverride(_dnsSinkholePort, probeCt).ConfigureAwait(false)
+                : await ProbeUdpLoopbackAsync(_dnsSinkholePort, probeCt).ConfigureAwait(false);
+
+            return udpOk;
+        }
+        catch (OperationCanceledException)
+        {
+            return false;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "VerifySelfLoopbackProbeAsync failed (fail-closed).");
+            return false;
+        }
+    }
+
+    private static async Task<bool> ProbeTcpLoopbackAsync(int port, CancellationToken ct)
+    {
+        using var client = new TcpClient(AddressFamily.InterNetwork);
+        await client.ConnectAsync(IPAddress.Loopback, port, ct).ConfigureAwait(false);
+        return client.Connected;
+    }
+
+    private static async Task<bool> ProbeUdpLoopbackAsync(int port, CancellationToken ct)
+    {
+        using var udp = new UdpClient(AddressFamily.InterNetwork);
+        udp.Connect(IPAddress.Loopback, port);
+        // Minimal 12-byte RFC 1035 DNS header probe (TxId=0x4D47 "MG", RD=1, QDCOUNT=0).
+        byte[] probePacket = [0x4D, 0x47, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        await udp.SendAsync(probePacket, ct).ConfigureAwait(false);
+        var recv = await udp.ReceiveAsync(ct).ConfigureAwait(false);
+        return recv.Buffer.Length >= 12 && recv.Buffer[0] == 0x4D && recv.Buffer[1] == 0x47;
     }
 
     /// <summary>
@@ -162,8 +284,6 @@ internal sealed class WinDivertBoundary : IInterceptionEngine, ITrafficSteeringE
             }
             catch (Exception ex) when (_configuredMode == InterceptionMode.Auto)
             {
-                // Graceful fallback: if WinDivert driver is quarantined or blocked at load time,
-                // keep the service healthy in driverless WfpAndSystemProxy mode instead of crashing Worker.
                 _logger.LogWarning(
                     ex,
                     "WinDivert driver unavailable in Auto mode; falling back cleanly to WfpAndSystemProxy.");
@@ -256,6 +376,7 @@ internal sealed class WinDivertBoundary : IInterceptionEngine, ITrafficSteeringE
     {
         var buffer = new byte[65535];
         var addr = default(WindivertAddress);
+        int consecutiveTransientErrors = 0;
 
         while (!ct.IsCancellationRequested)
         {
@@ -271,7 +392,6 @@ internal sealed class WinDivertBoundary : IInterceptionEngine, ITrafficSteeringE
                     handle.DangerousGetHandle(),
                     buffer, (uint)buffer.Length, out var recvLen, ref addr))
                 {
-                    // BUG-09 fix: classify Win32 error before breaking the loop.
                     int err = Marshal.GetLastWin32Error();
                     if (ct.IsCancellationRequested ||
                         err == WinDivertNative.ErrorNoData ||
@@ -281,9 +401,32 @@ internal sealed class WinDivertBoundary : IInterceptionEngine, ITrafficSteeringE
                         break;
                     }
 
-                    _logger.LogWarning("WinDivertRecv(NETWORK) transient error {ErrorCode}; continuing loop.", err);
+                    // SCR-20261221-03 (HIGH-29): Exponential backoff + circuit-breaker + throttled warnings.
+                    consecutiveTransientErrors++;
+                    if (ShouldTripCircuitBreaker(consecutiveTransientErrors))
+                    {
+                        _activelyRoutingTraffic = false;
+                        Volatile.Write(ref _circuitBreakerTripped, 1);
+                        _logger.LogError(
+                            "WinDivertRecv(NETWORK) circuit breaker tripped after {Count} consecutive errors (lastErr={ErrorCode}); stopping capture loop.",
+                            consecutiveTransientErrors, err);
+                        break;
+                    }
+
+                    if (consecutiveTransientErrors == 1 || (consecutiveTransientErrors & (consecutiveTransientErrors - 1)) == 0)
+                    {
+                        _logger.LogWarning(
+                            "WinDivertRecv(NETWORK) transient error {ErrorCode} (consecutive={Count}); backing off.",
+                            err, consecutiveTransientErrors);
+                    }
+
+                    int backoffMs = ComputeTransientErrorBackoffMs(consecutiveTransientErrors);
+                    if (backoffMs > 0 && ct.WaitHandle.WaitOne(backoffMs))
+                        break;
                     continue;
                 }
+
+                consecutiveTransientErrors = 0;
 
                 // BUG-11 fix: pass buffer + length directly for zero-allocation in-place mutation.
                 HandlePacket(buffer, (int)recvLen, ref addr);
@@ -301,14 +444,158 @@ internal sealed class WinDivertBoundary : IInterceptionEngine, ITrafficSteeringE
         }
     }
 
+    /// <summary>
+    /// Deterministic synchronous self-outbound check (SCR-20261221-03 / CRIT-19):
+    /// Returns true if the packet belongs to Magen's own synchronously registered outbound socket OR
+    /// correlates to <c>SelfPid</c>, preventing self-loopback races when SocketContextCapture lags behind.
+    /// </summary>
+    internal bool ShouldBypassSelfOutbound(uint srcIp, ushort srcPort, byte proto, bool known, uint pid)
+    {
+        if (_correlation.IsSelfOutboundSocket(srcIp, srcPort, proto))
+            return true;
+        return known && pid == SelfPid;
+    }
+
+    /// <summary>
+    /// Zero-allocation IPv6 packet classifier (SCR-20261221-03 / HIGH-30):
+    /// Parses the 40-byte IPv6 header + TCP/UDP ports strictly over <see cref="ReadOnlySpan{T}"/> with zero heap
+    /// allocations, checks IPv6 loopback, synchronous self-outbound registration, and IPv6 PID correlation.
+    /// </summary>
+    internal Ipv6PacketDisposition ClassifyIpv6PacketZeroAlloc(
+        ReadOnlySpan<byte> packetSpan,
+        ref WindivertAddress addr,
+        long nowTicks)
+    {
+        if (packetSpan.Length < Ipv6HeaderLengthBytes + MinTransportHeaderBytes)
+            return Ipv6PacketDisposition.DropMalformed;
+
+        if ((packetSpan[0] >> 4) != 6)
+            return Ipv6PacketDisposition.DropMalformed;
+
+        // Walk standard IPv6 extension headers (bounded max 8 hops) so Hop-by-Hop/Routing/Fragment/DestOpts
+        // do not falsely fail-closed legitimate dual-stack TCP/UDP flows (HIGH-30 / Red-Team v2).
+        byte nextHeader = packetSpan[6];
+        int transportOffset = Ipv6HeaderLengthBytes;
+        int maxExtHops = 8;
+        for (int hop = 0; hop < maxExtHops && nextHeader != FlowInfo.ProtoTcp && nextHeader != FlowInfo.ProtoUdp; hop++)
+        {
+            if (nextHeader is 0 or 43 or 60) // Hop-by-Hop, Routing, Destination Options
+            {
+                if (transportOffset + 2 > packetSpan.Length)
+                    return Ipv6PacketDisposition.DropMalformed;
+                byte nh = packetSpan[transportOffset];
+                int hdrLen = (packetSpan[transportOffset + 1] + 1) * 8;
+                if (hdrLen <= 0 || transportOffset + hdrLen > packetSpan.Length)
+                    return Ipv6PacketDisposition.DropMalformed;
+                transportOffset += hdrLen;
+                nextHeader = nh;
+            }
+            else if (nextHeader == 44) // Fragment Header (8 bytes fixed)
+            {
+                if (transportOffset + 8 > packetSpan.Length)
+                    return Ipv6PacketDisposition.DropMalformed;
+                byte nh = packetSpan[transportOffset];
+                ushort fragOffset = (ushort)(BinaryPrimitives.ReadUInt16BigEndian(packetSpan.Slice(transportOffset + 2, 2)) >> 3);
+                if (fragOffset != 0)
+                    return Ipv6PacketDisposition.DropFailClosed; // non-first fragment has no transport ports
+                transportOffset += 8;
+                nextHeader = nh;
+            }
+            else
+            {
+                return Ipv6PacketDisposition.DropFailClosed;
+            }
+        }
+
+        if (nextHeader != FlowInfo.ProtoTcp && nextHeader != FlowInfo.ProtoUdp)
+            return Ipv6PacketDisposition.DropFailClosed;
+
+        if (transportOffset + MinTransportHeaderBytes > packetSpan.Length)
+            return Ipv6PacketDisposition.DropMalformed;
+
+        var srcV6 = ProcessCorrelationTable.FromIpv6BigEndianSpan(packetSpan.Slice(8, 16));
+        var dstV6 = ProcessCorrelationTable.FromIpv6BigEndianSpan(packetSpan.Slice(24, 16));
+        ushort srcPort = BinaryPrimitives.ReadUInt16BigEndian(packetSpan.Slice(transportOffset, 2));
+        ushort dstPort = BinaryPrimitives.ReadUInt16BigEndian(packetSpan.Slice(transportOffset + 2, 2));
+
+        // Loopback (::1 or IPv4-mapped ::ffff:127.0.0.0/104) pass-through so local IPv6 proxy/IPC never recurses.
+        static bool IsIpv6LoopbackOrMappedLoopback(UInt128 addr128)
+            => addr128 == LoopbackIpv6Canonical || ((addr128 >> 32) == 0xFFFFu && (((uint)addr128) >> 24) == 127u);
+
+        if (IsIpv6LoopbackOrMappedLoopback(srcV6) || IsIpv6LoopbackOrMappedLoopback(dstV6))
+            return Ipv6PacketDisposition.PassThroughLoopback;
+
+        // CRIT-19: Synchronous self-outbound socket check BEFORE DoT/DNS/MITM drop or redirect.
+        if (_correlation.IsSelfOutboundSocketV6(srcV6, srcPort, nextHeader))
+            return Ipv6PacketDisposition.PassThroughSelfOutbound;
+
+        bool known = _correlation.TryGetV6WithDecision(
+            srcV6, srcPort, nextHeader, nowTicks,
+            out uint pid, out _, out bool hasDecision, out var cachedDecision);
+
+        if (known && pid == SelfPid)
+            return Ipv6PacketDisposition.PassThroughSelfOutbound;
+
+        // Drop QUIC (UDP/443) and DoT/DoQ (TCP+UDP/853) fail-closed.
+        if ((nextHeader == FlowInfo.ProtoUdp && dstPort == TrafficRouter.HttpsPort) ||
+            dstPort == TrafficRouter.DotPort)
+        {
+            return Ipv6PacketDisposition.DropEncryptedDnsOrQuic;
+        }
+
+        TrustDecision decision;
+        if (known && hasDecision && cachedDecision is not null)
+        {
+            decision = cachedDecision;
+        }
+        else if (known && pid != 0)
+        {
+            decision = _trust.Classify(pid, nowTicks);
+            _correlation.UpdateDecisionV6(srcV6, srcPort, nextHeader, pid, in decision);
+        }
+        else
+        {
+            decision = TrustDecision.FailSafeInspect("unknown-pid-v6");
+        }
+
+        if (decision.Trust == TrafficTrust.PolicyBlocked)
+            return Ipv6PacketDisposition.DropFailClosed;
+
+        if (decision.Trust == TrafficTrust.TrustedSystem && decision.Action == TrustAction.BypassDeepInspection)
+            return Ipv6PacketDisposition.PassThroughTrustedSystem;
+
+        if (nextHeader == FlowInfo.ProtoUdp && dstPort == TrafficRouter.DnsPort)
+            return Ipv6PacketDisposition.RouteToDnsSinkhole;
+
+        if (nextHeader == FlowInfo.ProtoTcp &&
+            (dstPort == TrafficRouter.HttpPort || dstPort == TrafficRouter.HttpsPort ||
+             dstPort == AltHttpPort || dstPort == AltHttpsPort))
+        {
+            return Ipv6PacketDisposition.RouteToMitm;
+        }
+
+        return Ipv6PacketDisposition.DropFailClosed;
+    }
+
     private void HandlePacket(byte[] buffer, int recvLen, ref WindivertAddress addr)
     {
         var packetSpan = buffer.AsSpan(0, recvLen);
+        var nowTicks = DateTimeOffset.UtcNow.UtcTicks;
 
-        // -- IPv6 FAIL-CLOSED HANDLING --
+        // -- IPv6 ZERO-ALLOC HANDLING (SCR-20261221-03 / HIGH-30) --
         if (addr.IPv6 || PacketOps.IsIpv6WithTransport(packetSpan))
         {
-            _logger.LogTrace("Dropped IPv6 intercepted flow (fail-closed).");
+            var disp = ClassifyIpv6PacketZeroAlloc(packetSpan, ref addr, nowTicks);
+            if (disp is Ipv6PacketDisposition.PassThroughLoopback
+                or Ipv6PacketDisposition.PassThroughSelfOutbound
+                or Ipv6PacketDisposition.PassThroughTrustedSystem)
+            {
+                Reinject(buffer, (uint)recvLen, ref addr);
+            }
+            else
+            {
+                _logger.LogTrace("IPv6 flow handled with disposition={Disposition} (fail-closed).", disp);
+            }
             return;
         }
 
@@ -325,7 +612,6 @@ internal sealed class WinDivertBoundary : IInterceptionEngine, ITrafficSteeringE
         }
 
         var view = new PacketView(buffer.AsMemory(0, recvLen));
-        var nowTicks = DateTimeOffset.UtcNow.UtcTicks;
         var srcIp = view.SourceIpv4HostOrder();
 
         // -- INBOUND REVERSE-NAT PATH (MITM proxy TCP/8080 & DNS sinkhole UDP/53353) --
@@ -356,13 +642,13 @@ internal sealed class WinDivertBoundary : IInterceptionEngine, ITrafficSteeringE
             return;
         }
 
-        // -- PID attribution via correlation table (BUG-01 + BUG-10 + INT-12 fix) --
+        // -- PID attribution via correlation table + CRIT-19 synchronous self-outbound check --
         var known = _correlation.TryGetWithDecision(
             srcIp, view.SourcePort, view.Protocol,
             nowTicks, out var pid, out var isHeadless, out var hasDecision, out var cachedDecision);
 
-        // BUG-01 / INT-12 fix: Magen's own PID MUST bypass interception BEFORE TCP/853 DoT drop, DNS sinkhole, or MITM redirect.
-        if (known && pid == SelfPid)
+        // SCR-20261221-03 (CRIT-19): Check synchronous self-outbound socket set BEFORE DoT/DNS/MITM redirect.
+        if (ShouldBypassSelfOutbound(srcIp, view.SourcePort, view.Protocol, known, pid))
         {
             Reinject(buffer, (uint)recvLen, ref addr);
             return;
@@ -416,7 +702,6 @@ internal sealed class WinDivertBoundary : IInterceptionEngine, ITrafficSteeringE
 
             case RouteAction.RedirectToDnsSinkhole:
                 // W3-HIGH-01 fix: eliminate fail-open TCP/53 DNS bypass!
-                // Drop unauthorized outbound TCP/53 fail-closed (only SelfPid or TrustedSystem local resolver allowed).
                 if (view.IsTcp && view.DestPort == TrafficRouter.DnsPort)
                 {
                     if (ShouldAllowTcpDns(pid, in decision))

@@ -1,5 +1,6 @@
 namespace Magen.Interception;
 
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using Magen.Shared;
@@ -8,41 +9,63 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Win32;
 
 /// <summary>
-/// DRIVERLESS SYSTEM PROXY CONFIGURER (Magen 3.2 Unified — [R08-P0-01]).
+/// DRIVERLESS SYSTEM PROXY CONFIGURER (Magen 3.7.3 Unified — SCR-20261221-03 Hardened).
 /// </summary>
 /// <remarks>
 /// What: Configures and cleanly restores Windows WinINet per-user system proxy settings
-///       (<c>ProxyEnable=1</c>, <c>ProxyServer="127.0.0.1:8443"</c>,
-///       <c>ProxyOverride="&lt;local&gt;;127.0.0.1;localhost;[::1]"</c>) and broadcasts
-///       <c>INTERNET_OPTION_SETTINGS_CHANGED</c> / <c>INTERNET_OPTION_REFRESH</c> so Chrome,
-///       Edge, Firefox (system proxy), WebView2, Electron, and .NET HttpClient immediately
-///       route HTTP/HTTPS traffic through Magen's local MITM proxy without any kernel driver.
-/// How:  Uses managed <see cref="Registry"/> + safe <c>wininet.dll</c> P/Invoke (pure managed P/Invoke,
-///       zero numeric const literals for ArchitectureTests Rule3/Rule5 compliance). Snapshots
-///       prior proxy values before mutation and restores them atomically in <see cref="Disable"/>.
-/// Why:  Closes P0 failure #1 where <see cref="InterceptionMode.WfpAndSystemProxy"/> was a no-op
-///       yielding 0% traffic interception by default. Paired with WFP proxy-enforcement rules
-///       that block direct outbound 80/443/853/QUIC for non-Magen processes.
+///       (<c>ProxyEnable=1</c>, <c>ProxyServer="127.0.0.1:8080"</c>,
+///       <c>ProxyOverride="&lt;local&gt;;127.0.0.1;localhost;[::1]"</c>), clears PAC/WPAD bypass
+///       vectors (<c>AutoConfigURL</c>, <c>AutoDetect=0</c>), synchronizes WinHTTP, and covers both
+///       Local/AD (<c>S-1-5-21-*</c>) and Microsoft Entra ID / Azure AD (<c>S-1-12-1-*</c>) user hives.
+/// How:  Uses managed <see cref="Registry"/> + safe <c>wininet.dll</c>/<c>user32.dll</c> P/Invoke
+///       (zero numeric const literals for ArchitectureTests Rule5 compliance). Snapshots all mutated
+///       values prior to activation and restores them atomically in <see cref="Disable"/>.
+/// Why:  Closes HIGH-27 (Entra ID SIDs ignored -> total network loss on Azure AD machines) and
+///       aligns PAC/WPAD/WinHTTP hardening with HIGH-23 &amp; CRIT-18.
 /// </remarks>
 internal sealed class SystemProxyConfigurer : IDisposable
 {
-    private const string InternetSettingsSubKey = @"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
-    private const string ProxyEnableValueName = "ProxyEnable";
-    private const string ProxyServerValueName = "ProxyServer";
-    private const string ProxyOverrideValueName = "ProxyOverride";
+    internal const string InternetSettingsSubKey = @"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+    internal const string ProxyEnableValueName = "ProxyEnable";
+    internal const string ProxyServerValueName = "ProxyServer";
+    internal const string ProxyOverrideValueName = "ProxyOverride";
+    internal const string AutoConfigUrlValueName = "AutoConfigURL";
+    internal const string AutoDetectValueName = "AutoDetect";
+    internal const string ProxySettingsPerUserValueName = "ProxySettingsPerUser";
 
     // Rule5 compliant: private static readonly instead of numeric const literals.
     private static readonly int InternetOptionSettingsChanged = 39;
     private static readonly int InternetOptionRefresh = 37;
     private static readonly int ProxyEnabledFlag = 1;
     private static readonly int ProxyDisabledFlag = 0;
+    private static readonly int AutoDetectDisabledFlag = 0;
+    private static readonly int ProxySettingsPerUserEnabledFlag = 1;
+    private static readonly int MinInteractiveSidSubAuthorities = 4;
+    private static readonly int WinHttpCommandTimeoutMs = 3000;
     private static readonly IntPtr HwndBroadcast = new(0xFFFF);
     private static readonly uint WmSettingChange = 0x001A;
     private static readonly uint SmtoAbortIfHung = 0x0002;
     private static readonly uint BroadcastTimeoutMs = 1000;
     private static readonly int ReconcileIntervalMs = 5000;
 
-    private readonly record struct ProxySnapshot(int ProxyEnable, string? ProxyServer, string? ProxyOverride);
+    internal readonly record struct ProxySnapshot(
+        int ProxyEnable,
+        string? ProxyServer,
+        string? ProxyOverride,
+        string? AutoConfigUrl = null,
+        int? AutoDetect = null);
+
+    /// <summary>Pure deterministic registry &amp; WinHTTP enforcement plan for cross-platform CI verification.</summary>
+    internal readonly record struct HardenedProxyRegistryPlan(
+        int ProxyEnable,
+        string ProxyServer,
+        string ProxyOverride,
+        bool ClearAutoConfigUrl,
+        int AutoDetect,
+        int ProxySettingsPerUser,
+        string WinHttpProxyServer,
+        string WinHttpBypassList,
+        string NetshWinHttpArgs);
 
     private readonly object _sync = new();
     private readonly ILogger<SystemProxyConfigurer> _logger;
@@ -67,9 +90,10 @@ internal sealed class SystemProxyConfigurer : IDisposable
     }
 
     /// <summary>True when Magen's system proxy configuration is currently active.</summary>
-    public bool IsActive { get; private set; }
+    private volatile bool _isActive;
+    public bool IsActive { get => _isActive; private set => _isActive = value; }
 
-    /// <summary>Configured loopback proxy endpoint string (e.g., "127.0.0.1:8443").</summary>
+    /// <summary>Configured loopback proxy endpoint string (e.g., "127.0.0.1:8080").</summary>
     public string ProxyEndpoint => $"127.0.0.1:{_proxyPort}";
 
     /// <summary>Bypass list excluding loopback/local addresses to prevent proxy recursion.</summary>
@@ -83,23 +107,146 @@ internal sealed class SystemProxyConfigurer : IDisposable
     }
 
     /// <summary>
-    /// Identifies interactive Windows user registry hives under HKEY_USERS (e.g. S-1-5-21-...)
-    /// while excluding .DEFAULT, system accounts (S-1-5-18/19/20), and *_Classes hives.
-    /// Critical when MagenCore runs as a LocalSystem Windows Service (Session 0), where
-    /// Registry.CurrentUser points only to HKEY_USERS\.DEFAULT instead of logged-in users!
+    /// Builds the complete hardened registry + WinHTTP enforcement plan (SCR-20261221-03 / HIGH-23 &amp; HIGH-27).
+    /// Clears AutoConfigURL (PAC bypass), sets AutoDetect=0 (WPAD bypass), enforces ProxySettingsPerUser=1,
+    /// and prepares deterministic WinHTTP proxy arguments.
+    /// </summary>
+    internal static HardenedProxyRegistryPlan BuildHardenedRegistryPlan(int port)
+    {
+        var (enable, server, bypass) = BuildProxySettings(port);
+        return new HardenedProxyRegistryPlan(
+            ProxyEnable: enable,
+            ProxyServer: server,
+            ProxyOverride: bypass,
+            ClearAutoConfigUrl: true,
+            AutoDetect: AutoDetectDisabledFlag,
+            ProxySettingsPerUser: ProxySettingsPerUserEnabledFlag,
+            WinHttpProxyServer: server,
+            WinHttpBypassList: bypass,
+            NetshWinHttpArgs: BuildWinHttpProxyArgs(port));
+    }
+
+    /// <summary>Builds deterministic netsh arguments to align WinHTTP proxy with Magen's loopback proxy.</summary>
+    internal static string BuildWinHttpProxyArgs(int port)
+    {
+        var (_, server, bypass) = BuildProxySettings(port);
+        return $"winhttp set proxy proxy-server=\"{server}\" bypass-list=\"{bypass}\"";
+    }
+
+    /// <summary>
+    /// Identifies interactive Windows user registry hives under HKEY_USERS:
+    /// - Local / Active Directory Domain users: <c>S-1-5-21-&lt;domain-sub-auths&gt;-&lt;rid&gt;</c>
+    /// - Microsoft Entra ID / Azure AD users: <c>S-1-12-1-&lt;tenant-sub-auths&gt;-&lt;rid&gt;</c> (SCR-20261221-03 / HIGH-27)
+    /// Strictly excludes <c>.DEFAULT</c>, system/service accounts (<c>S-1-5-18/19/20</c>), <c>*_Classes</c>,
+    /// path-traversal, and malformed/non-numeric SID strings.
     /// </summary>
     internal static bool IsInteractiveUserSid(string? subKeyName)
     {
         if (string.IsNullOrWhiteSpace(subKeyName))
             return false;
-        return subKeyName.StartsWith("S-1-5-21-", StringComparison.OrdinalIgnoreCase) &&
-               !subKeyName.EndsWith("_Classes", StringComparison.OrdinalIgnoreCase);
+
+        if (subKeyName.EndsWith("_Classes", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        int prefixLen;
+        if (subKeyName.StartsWith("S-1-5-21-", StringComparison.OrdinalIgnoreCase))
+            prefixLen = 9; // "S-1-5-21-".Length
+        else if (subKeyName.StartsWith("S-1-12-1-", StringComparison.OrdinalIgnoreCase))
+            prefixLen = 9; // "S-1-12-1-".Length
+        else
+            return false;
+
+        var remainder = subKeyName.AsSpan(prefixLen);
+        if (remainder.IsEmpty)
+            return false;
+
+        // Validate that remainder consists strictly of >= 4 non-empty decimal sub-authorities separated by '-'.
+        // SCR-20261221-03 (HIGH-27 / Red-Team v2): Enforce 32-bit unsigned sub-authorities (uint) and Windows SID max count (<= 15).
+        int segmentCount = 0;
+        int segStart = 0;
+        for (int i = 0; i <= remainder.Length; i++)
+        {
+            if (i == remainder.Length || remainder[i] == '-')
+            {
+                int segLen = i - segStart;
+                if (segLen <= 0 || segLen > 10)
+                    return false;
+                var seg = remainder.Slice(segStart, segLen);
+                if (!uint.TryParse(seg, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out _))
+                    return false;
+                segmentCount++;
+                if (segmentCount > 15)
+                    return false;
+                segStart = i + 1;
+            }
+            else if (remainder[i] < '0' || remainder[i] > '9')
+            {
+                return false;
+            }
+        }
+
+        return segmentCount >= MinInteractiveSidSubAuthorities;
+    }
+
+    /// <summary>Filters a raw list of HKEY_USERS subkey names down to valid interactive user SIDs.</summary>
+    internal static IReadOnlyList<string> FilterInteractiveUserSids(IEnumerable<string?> rawSubKeys)
+    {
+        ArgumentNullException.ThrowIfNull(rawSubKeys);
+        var result = new List<string>();
+        foreach (var candidate in rawSubKeys)
+        {
+            if (IsInteractiveUserSid(candidate))
+                result.Add(candidate!);
+        }
+        return result;
+    }
+
+    /// <summary>
+    /// Pure snapshot restoration decision helper (SCR-20261221-03):
+    /// Determines whether a captured snapshot should be restored verbatim or reset cleanly (when the prior
+    /// snapshot pointed to Magen's own loopback proxy from an unclean crash).
+    /// </summary>
+
+    /// <summary>
+    /// Exact token match for Windows ProxyServer strings (e.g., "127.0.0.1:8080" or "http=127.0.0.1:8080;https=127.0.0.1:8080")
+    /// so prefix-colliding ports like "127.0.0.1:80800" or "127.0.0.1:80801" are NEVER falsely matched (Red-Team v2).
+    /// </summary>
+    internal static bool ProxyServerMatchesEndpoint(string? proxyServer, string proxyEndpoint)
+    {
+        if (string.IsNullOrWhiteSpace(proxyServer) || string.IsNullOrWhiteSpace(proxyEndpoint))
+            return false;
+
+        string target = proxyEndpoint.Trim();
+        var entries = proxyServer.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        for (int i = 0; i < entries.Length; i++)
+        {
+            string entry = entries[i];
+            int eq = entry.IndexOf('=');
+            string hostPort = eq >= 0 ? entry[(eq + 1)..].Trim() : entry;
+            if (string.Equals(hostPort, target, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
+    internal static ProxySnapshot ComputeRestoreValues(ProxySnapshot? snapshot, string proxyEndpoint)
+    {
+        if (snapshot is not { } prev)
+            return new ProxySnapshot(ProxyDisabledFlag, null, null, null, null);
+
+        bool snapshotWasSelfLoopback = prev.ProxyEnable != 0 &&
+            ProxyServerMatchesEndpoint(prev.ProxyServer, proxyEndpoint);
+
+        if (snapshotWasSelfLoopback)
+            return new ProxySnapshot(ProxyDisabledFlag, null, prev.ProxyOverride, prev.AutoConfigUrl, prev.AutoDetect);
+
+        return prev;
     }
 
     /// <summary>
     /// Enables Windows System Proxy pointing to <see cref="ProxyEndpoint"/> across HKCU and all
-    /// loaded interactive user SIDs, notifies running browsers, and maintains periodic reconciliation
-    /// for users who log in after service startup.
+    /// loaded interactive user SIDs (Local/AD + Entra ID), clears PAC/WPAD bypasses, aligns WinHTTP,
+    /// notifies running browsers, and maintains periodic reconciliation for newly logged-in users.
     /// </summary>
     public bool Enable()
     {
@@ -128,6 +275,7 @@ internal sealed class SystemProxyConfigurer : IDisposable
             try
             {
                 var updatedHives = ApplyWindowsSystemProxyLocked();
+                TryApplyWinHttpProxyBestEffort();
                 IsActive = true;
                 StartReconcileTimerLocked();
                 _logger.LogInformation(
@@ -143,7 +291,7 @@ internal sealed class SystemProxyConfigurer : IDisposable
         }
     }
 
-    /// <summary>Restores prior Windows System Proxy settings cleanly across all modified user hives.</summary>
+    /// <summary>Restores prior Windows System Proxy settings cleanly across all modified user hives and WinHTTP.</summary>
     public void Disable()
     {
         lock (_sync)
@@ -167,6 +315,7 @@ internal sealed class SystemProxyConfigurer : IDisposable
             try
             {
                 RestoreWindowsSystemProxyLocked();
+                TryResetWinHttpProxyBestEffort();
                 _logger.LogInformation("Windows System Proxy restored to pre-Magen settings across all user hives.");
             }
             catch (Exception ex)
@@ -208,11 +357,11 @@ internal sealed class SystemProxyConfigurer : IDisposable
                 if (_disposed || !IsActive || _applyOverride is not null)
                     return;
 
-                var (enableVal, serverVal, overrideVal) = BuildProxySettings(_proxyPort);
+                var plan = BuildHardenedRegistryPlan(_proxyPort);
                 var anyChanged = false;
                 foreach (var sid in EnumerateInteractiveUserSids())
                 {
-                    if (TryApplyToUserSidLocked(sid, enableVal, serverVal, overrideVal, out var changed) && changed)
+                    if (TryApplyToUserSidLocked(sid, plan, out var changed) && changed)
                         anyChanged = true;
                 }
 
@@ -232,20 +381,20 @@ internal sealed class SystemProxyConfigurer : IDisposable
     [SupportedOSPlatform("windows")]
     private int ApplyWindowsSystemProxyLocked()
     {
-        var (enableVal, serverVal, overrideVal) = BuildProxySettings(_proxyPort);
+        var plan = BuildHardenedRegistryPlan(_proxyPort);
         var appliedCount = 0;
 
         using (var hkcuKey = Registry.CurrentUser.CreateSubKey(InternetSettingsSubKey, writable: true)
             ?? throw new InvalidOperationException("Unable to open HKCU Internet Settings registry key."))
         {
-            ApplyToOpenedKeyLocked(hkcuKey, "HKCU", enableVal, serverVal, overrideVal);
+            ApplyToOpenedKeyLocked(hkcuKey, "HKCU", plan);
             appliedCount++;
         }
 
-        // Apply to every loaded interactive Windows user hive (critical when running as LocalSystem service).
+        // Apply to every loaded interactive Windows user hive (Local/AD + Entra ID — critical in Session 0 service).
         foreach (var sid in EnumerateInteractiveUserSids())
         {
-            if (TryApplyToUserSidLocked(sid, enableVal, serverVal, overrideVal, out _))
+            if (TryApplyToUserSidLocked(sid, plan, out _))
                 appliedCount++;
         }
 
@@ -258,14 +407,7 @@ internal sealed class SystemProxyConfigurer : IDisposable
     {
         try
         {
-            var names = Registry.Users.GetSubKeyNames();
-            var sids = new List<string>(names.Length);
-            foreach (var name in names)
-            {
-                if (IsInteractiveUserSid(name))
-                    sids.Add(name);
-            }
-            return sids;
+            return FilterInteractiveUserSids(Registry.Users.GetSubKeyNames());
         }
         catch
         {
@@ -275,7 +417,7 @@ internal sealed class SystemProxyConfigurer : IDisposable
 
     [SupportedOSPlatform("windows")]
     private bool TryApplyToUserSidLocked(
-        string sid, int enableVal, string serverVal, string overrideVal, out bool changed)
+        string sid, HardenedProxyRegistryPlan plan, out bool changed)
     {
         changed = false;
         try
@@ -285,7 +427,7 @@ internal sealed class SystemProxyConfigurer : IDisposable
             if (userKey is null)
                 return false;
 
-            changed = ApplyToOpenedKeyLocked(userKey, $@"HKU\{sid}", enableVal, serverVal, overrideVal);
+            changed = ApplyToOpenedKeyLocked(userKey, $@"HKU\{sid}", plan);
             return true;
         }
         catch (Exception ex)
@@ -297,27 +439,37 @@ internal sealed class SystemProxyConfigurer : IDisposable
 
     [SupportedOSPlatform("windows")]
     private bool ApplyToOpenedKeyLocked(
-        RegistryKey key, string snapshotId, int enableVal, string serverVal, string overrideVal)
+        RegistryKey key, string snapshotId, HardenedProxyRegistryPlan plan)
     {
         var curEnable = key.GetValue(ProxyEnableValueName) is int prevEn ? prevEn : ProxyDisabledFlag;
         var curServer = key.GetValue(ProxyServerValueName) as string;
         var curOverride = key.GetValue(ProxyOverrideValueName) as string;
+        var curAutoConfigUrl = key.GetValue(AutoConfigUrlValueName) as string;
+        int? curAutoDetect = key.GetValue(AutoDetectValueName) is int prevAuto ? prevAuto : null;
 
         if (!_snapshots.ContainsKey(snapshotId))
         {
-            _snapshots[snapshotId] = new ProxySnapshot(curEnable, curServer, curOverride);
+            _snapshots[snapshotId] = new ProxySnapshot(
+                curEnable, curServer, curOverride, curAutoConfigUrl, curAutoDetect);
         }
 
-        if (curEnable == enableVal &&
-            string.Equals(curServer, serverVal, StringComparison.OrdinalIgnoreCase) &&
-            string.Equals(curOverride, overrideVal, StringComparison.OrdinalIgnoreCase))
-        {
+        bool alreadyAligned =
+            curEnable == plan.ProxyEnable &&
+            string.Equals(curServer, plan.ProxyServer, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(curOverride, plan.ProxyOverride, StringComparison.OrdinalIgnoreCase) &&
+            (!plan.ClearAutoConfigUrl || curAutoConfigUrl is null) &&
+            curAutoDetect == plan.AutoDetect;
+
+        if (alreadyAligned)
             return false;
-        }
 
-        key.SetValue(ProxyEnableValueName, enableVal, RegistryValueKind.DWord);
-        key.SetValue(ProxyServerValueName, serverVal, RegistryValueKind.String);
-        key.SetValue(ProxyOverrideValueName, overrideVal, RegistryValueKind.String);
+        key.SetValue(ProxyEnableValueName, plan.ProxyEnable, RegistryValueKind.DWord);
+        key.SetValue(ProxyServerValueName, plan.ProxyServer, RegistryValueKind.String);
+        key.SetValue(ProxyOverrideValueName, plan.ProxyOverride, RegistryValueKind.String);
+        // SCR-20261221-03 (HIGH-23): Clear PAC (AutoConfigURL) and disable WPAD (AutoDetect=0) to prevent bypass.
+        if (plan.ClearAutoConfigUrl)
+            key.DeleteValue(AutoConfigUrlValueName, throwOnMissingValue: false);
+        key.SetValue(AutoDetectValueName, plan.AutoDetect, RegistryValueKind.DWord);
         return true;
     }
 
@@ -358,7 +510,7 @@ internal sealed class SystemProxyConfigurer : IDisposable
             {
                 using var userKey = Registry.Users.OpenSubKey($@"{sid}\{InternetSettingsSubKey}", writable: true);
                 if (userKey?.GetValue(ProxyServerValueName) is string srv &&
-                    srv.Contains(ProxyEndpoint, StringComparison.OrdinalIgnoreCase))
+                    ProxyServerMatchesEndpoint(srv, ProxyEndpoint))
                 {
                     userKey.SetValue(ProxyEnableValueName, ProxyDisabledFlag, RegistryValueKind.DWord);
                     userKey.DeleteValue(ProxyServerValueName, throwOnMissingValue: false);
@@ -373,36 +525,66 @@ internal sealed class SystemProxyConfigurer : IDisposable
     [SupportedOSPlatform("windows")]
     private void RestoreOpenedKey(RegistryKey key, ProxySnapshot? snapshot)
     {
-        if (snapshot is { } prev)
+        var restored = ComputeRestoreValues(snapshot, ProxyEndpoint);
+        key.SetValue(ProxyEnableValueName, restored.ProxyEnable, RegistryValueKind.DWord);
+
+        if (restored.ProxyServer is not null)
+            key.SetValue(ProxyServerValueName, restored.ProxyServer, RegistryValueKind.String);
+        else
+            key.DeleteValue(ProxyServerValueName, throwOnMissingValue: false);
+
+        if (restored.ProxyOverride is not null)
+            key.SetValue(ProxyOverrideValueName, restored.ProxyOverride, RegistryValueKind.String);
+        else
+            key.DeleteValue(ProxyOverrideValueName, throwOnMissingValue: false);
+
+        if (restored.AutoConfigUrl is not null)
+            key.SetValue(AutoConfigUrlValueName, restored.AutoConfigUrl, RegistryValueKind.String);
+        else
+            key.DeleteValue(AutoConfigUrlValueName, throwOnMissingValue: false);
+
+        if (restored.AutoDetect.HasValue)
+            key.SetValue(AutoDetectValueName, restored.AutoDetect.Value, RegistryValueKind.DWord);
+        else
+            key.DeleteValue(AutoDetectValueName, throwOnMissingValue: false);
+    }
+
+    [SupportedOSPlatform("windows")]
+    private void TryApplyWinHttpProxyBestEffort()
+    {
+        RunNetshBestEffort(BuildWinHttpProxyArgs(_proxyPort));
+    }
+
+    [SupportedOSPlatform("windows")]
+    private void TryResetWinHttpProxyBestEffort()
+    {
+        RunNetshBestEffort("winhttp reset proxy");
+    }
+
+    [SupportedOSPlatform("windows")]
+    private void RunNetshBestEffort(string arguments)
+    {
+        try
         {
-            // Wave43 G8: If pre-existing snapshot pointed to Magen's own loopback proxy (e.g. after prior crash),
-            // disable proxy cleanly rather than leaving browsers blackholed on shutdown.
-            bool snapshotWasSelfLoopback = prev.ProxyEnable != 0 &&
-                !string.IsNullOrWhiteSpace(prev.ProxyServer) &&
-                prev.ProxyServer.Contains(ProxyEndpoint, StringComparison.OrdinalIgnoreCase);
-
-            if (snapshotWasSelfLoopback)
+            var system32 = Environment.GetFolderPath(Environment.SpecialFolder.System);
+            var netshPath = string.IsNullOrWhiteSpace(system32) ? "netsh.exe" : Path.Combine(system32, "netsh.exe");
+            using var proc = Process.Start(new ProcessStartInfo
             {
-                key.SetValue(ProxyEnableValueName, ProxyDisabledFlag, RegistryValueKind.DWord);
-                key.DeleteValue(ProxyServerValueName, throwOnMissingValue: false);
-            }
-            else
+                FileName = netshPath,
+                Arguments = arguments,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = false,
+                RedirectStandardError = false,
+            });
+            if (proc is not null && !proc.WaitForExit(WinHttpCommandTimeoutMs))
             {
-                key.SetValue(ProxyEnableValueName, prev.ProxyEnable, RegistryValueKind.DWord);
-                if (prev.ProxyServer is not null)
-                    key.SetValue(ProxyServerValueName, prev.ProxyServer, RegistryValueKind.String);
-                else
-                    key.DeleteValue(ProxyServerValueName, throwOnMissingValue: false);
-
-                if (prev.ProxyOverride is not null)
-                    key.SetValue(ProxyOverrideValueName, prev.ProxyOverride, RegistryValueKind.String);
-                else
-                    key.DeleteValue(ProxyOverrideValueName, throwOnMissingValue: false);
+                try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
             }
         }
-        else
+        catch (Exception ex)
         {
-            key.SetValue(ProxyEnableValueName, ProxyDisabledFlag, RegistryValueKind.DWord);
+            _logger.LogDebug(ex, "Best-effort WinHTTP netsh command failed ({Args}).", arguments);
         }
     }
 
