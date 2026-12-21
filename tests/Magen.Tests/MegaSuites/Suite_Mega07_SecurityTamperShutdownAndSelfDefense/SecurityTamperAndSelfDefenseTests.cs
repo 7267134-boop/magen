@@ -321,11 +321,14 @@ public sealed class SecurityTamperAndSelfDefenseTests
 
             var verifier = new TamperEvidentAuditChain(TestAuditKeyA, path);
 
-            // Expected: Forged tail entry signed with wrong key fails HMAC verification.
+            // Expected: Forged tail entry signed with wrong key is rejected via HMAC or HIGH-21 head anchor mismatch.
             var (valid, _, reason) = verifier.VerifyChain();
             Assert.False(valid);
             Assert.NotNull(reason);
-            Assert.Contains("Invalid HMAC", reason, StringComparison.Ordinal);
+            Assert.True(
+                reason.Contains("Invalid HMAC", StringComparison.Ordinal) ||
+                reason.Contains("head anchor mismatch", StringComparison.Ordinal),
+                $"Unexpected tamper reason: {reason}");
         }
         finally { TryDeleteDir(dir); }
     }

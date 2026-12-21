@@ -109,8 +109,11 @@ internal sealed class DpapiMachineSecretStore
     private readonly Func<DateTimeOffset> _clock;
     private readonly object _lockoutGate = new();
     private DateTimeOffset _lastSeenUtcWatermark = DateTimeOffset.MinValue;
+    private sealed record StagedUninstallAuth(string StageToken, string AuthorizedVia, DateTimeOffset ExpiresUtc);
+    private StagedUninstallAuth? _stagedUninstall;
 
     public bool ApplyAcl { get; }
+    public string SecretsDirectory => _dir;
 
     public DpapiMachineSecretStore(
         string? dir = null,
@@ -152,6 +155,10 @@ internal sealed class DpapiMachineSecretStore
                     var existing = _unprotect(File.ReadAllBytes(path), DataProtectionScope.LocalMachine);
                     if (existing.Length == 32)
                         return existing;
+
+                    // HIGH-21b (SCR-20261221-01): Fail-closed without overwriting a corrupt/truncated master key file.
+                    MagenTelemetry.Tamper("master-secret-corrupt-length");
+                    return null;
                 }
 
                 if (ApplyAcl) SecureDirectoryAcl.EnsureSystemOnlyDirectory(_dir, allowAdminDuringInstaller: true);
@@ -527,14 +534,31 @@ internal sealed class DpapiMachineSecretStore
     /// double-strike lockout penalty across separate password + recovery-key checks.
     /// </summary>
     public bool TryAuthorizeUninstallCredential(string secret, out string authorizedVia)
+        => TryStageUninstallAuthorization(secret, out authorizedVia, out _);
+
+    /// <summary>
+    /// HIGH-22 (SCR-20261221-01): Phase 1 of Two-Phase Commit uninstall authorization.
+    /// Verifies password OR offline recovery key without rotating the password or deleting recovery.key.*
+    /// until <see cref="TryCommitUninstallAuthorization"/> succeeds, preventing bricked hosts on failed MSI uninstalls.
+    /// Blocks duplicate offline recovery key replay while a staged authorization is active.
+    /// </summary>
+    public bool TryStageUninstallAuthorization(
+        string secret,
+        out string authorizedVia,
+        out string? stageToken,
+        TimeSpan? stageTtl = null)
     {
         authorizedVia = string.Empty;
+        stageToken = null;
         if (string.IsNullOrWhiteSpace(secret))
             return false;
 
         lock (_lockoutGate)
         {
             var now = _clock();
+            if (_stagedUninstall is not null && now > _stagedUninstall.ExpiresUtc)
+                _stagedUninstall = null;
+
             var state = LoadLockoutState();
             if (state.LockoutUntilUtc > now)
             {
@@ -561,40 +585,50 @@ internal sealed class DpapiMachineSecretStore
                 passwordMatched = false;
             }
 
+            var ttl = stageTtl ?? TimeSpan.FromMinutes(2);
+            if (ttl <= TimeSpan.Zero) ttl = TimeSpan.FromSeconds(1);
+
             if (passwordMatched)
             {
                 if (state.FailedAttempts > 0 || state.LockoutUntilUtc > DateTimeOffset.MinValue)
                     SaveLockoutState(new LockoutState(0, DateTimeOffset.MinValue));
+                stageToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+                _stagedUninstall = new StagedUninstallAuth(stageToken, "password", now.Add(ttl));
                 authorizedVia = "password";
                 return true;
             }
 
             // 2. Check single-use offline recovery key under the exact same attempt slot.
+            // Block replay while an offline-recovery-key stage is already active.
             bool recoveryMatched = false;
+            var recoveryAlreadyStaged = _stagedUninstall is { AuthorizedVia: "offline recovery key" }
+                                        && now <= _stagedUninstall.ExpiresUtc;
             var recHashPath = Path.Combine(_dir, RecoveryKeyHashFileName);
             var recSaltPath = Path.Combine(_dir, RecoveryKeySaltFileName);
-            try
+            if (!recoveryAlreadyStaged)
             {
-                if (File.Exists(recHashPath) && File.Exists(recSaltPath))
+                try
                 {
-                    var recHash = _unprotect(File.ReadAllBytes(recHashPath), DataProtectionScope.LocalMachine);
-                    var recSalt = _unprotect(File.ReadAllBytes(recSaltPath), DataProtectionScope.LocalMachine);
-                    var normalizedKey = secret.Trim().ToUpperInvariant();
-                    recoveryMatched = UninstallVerifier.Verify(normalizedKey, recHash, recSalt, (d, _) => d);
+                    if (File.Exists(recHashPath) && File.Exists(recSaltPath))
+                    {
+                        var recHash = _unprotect(File.ReadAllBytes(recHashPath), DataProtectionScope.LocalMachine);
+                        var recSalt = _unprotect(File.ReadAllBytes(recSaltPath), DataProtectionScope.LocalMachine);
+                        var normalizedKey = secret.Trim().ToUpperInvariant();
+                        recoveryMatched = UninstallVerifier.Verify(normalizedKey, recHash, recSalt, (d, _) => d);
+                    }
                 }
-            }
-            catch (Exception ex) when (ex is IOException or CryptographicException or UnauthorizedAccessException)
-            {
-                recoveryMatched = false;
+                catch (Exception ex) when (ex is IOException or CryptographicException or UnauthorizedAccessException)
+                {
+                    recoveryMatched = false;
+                }
             }
 
             if (recoveryMatched)
             {
-                SavePassword(Guid.NewGuid().ToString("N"));
-                try { if (File.Exists(recHashPath)) File.Delete(recHashPath); } catch (IOException) { } catch (UnauthorizedAccessException) { }
-                try { if (File.Exists(recSaltPath)) File.Delete(recSaltPath); } catch (IOException) { } catch (UnauthorizedAccessException) { }
                 if (state.FailedAttempts > 0 || state.LockoutUntilUtc > DateTimeOffset.MinValue)
                     SaveLockoutState(new LockoutState(0, DateTimeOffset.MinValue));
+                stageToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+                _stagedUninstall = new StagedUninstallAuth(stageToken, "offline recovery key", now.Add(ttl));
                 authorizedVia = "offline recovery key";
                 return true;
             }
@@ -611,6 +645,69 @@ internal sealed class DpapiMachineSecretStore
 
             SaveLockoutState(new LockoutState(nextFailures, lockoutUntil));
             return false;
+        }
+    }
+
+    /// <summary>
+    /// HIGH-22 (SCR-20261221-01): Phase 2 Commit — finalizes offline recovery key consumption
+    /// (rotates password &amp; removes recovery.key.*) only after the uninstall action completes.
+    /// </summary>
+    public bool TryCommitUninstallAuthorization(string? stageToken)
+    {
+        if (string.IsNullOrWhiteSpace(stageToken))
+            return false;
+
+        lock (_lockoutGate)
+        {
+            var now = _clock();
+            if (_stagedUninstall is null || now > _stagedUninstall.ExpiresUtc)
+            {
+                _stagedUninstall = null;
+                return false;
+            }
+
+            var expected = Encoding.UTF8.GetBytes(_stagedUninstall.StageToken);
+            var actual = Encoding.UTF8.GetBytes(stageToken.Trim());
+            if (expected.Length != actual.Length || !CryptographicOperations.FixedTimeEquals(expected, actual))
+                return false;
+
+            var via = _stagedUninstall.AuthorizedVia;
+            _stagedUninstall = null;
+
+            if (string.Equals(via, "offline recovery key", StringComparison.Ordinal))
+            {
+                SavePassword(Guid.NewGuid().ToString("N"));
+                var recHashPath = Path.Combine(_dir, RecoveryKeyHashFileName);
+                var recSaltPath = Path.Combine(_dir, RecoveryKeySaltFileName);
+                try { if (File.Exists(recHashPath)) File.Delete(recHashPath); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+                try { if (File.Exists(recSaltPath)) File.Delete(recSaltPath); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            }
+
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// HIGH-22 (SCR-20261221-01): Phase 2 Rollback — aborts a staged uninstall without touching
+    /// the stored password or offline recovery key so the user can retry cleanly.
+    /// </summary>
+    public bool TryRollbackUninstallAuthorization(string? stageToken)
+    {
+        if (string.IsNullOrWhiteSpace(stageToken))
+            return false;
+
+        lock (_lockoutGate)
+        {
+            if (_stagedUninstall is null)
+                return false;
+
+            var expected = Encoding.UTF8.GetBytes(_stagedUninstall.StageToken);
+            var actual = Encoding.UTF8.GetBytes(stageToken.Trim());
+            if (expected.Length != actual.Length || !CryptographicOperations.FixedTimeEquals(expected, actual))
+                return false;
+
+            _stagedUninstall = null;
+            return true;
         }
     }
 

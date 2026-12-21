@@ -84,7 +84,8 @@ internal sealed class LoopbackConfigApi : BackgroundService
         IShardedVerdictStore? verdictStore = null,
         DpapiMachineSecretStore? secretStore = null,
         RsaRecoveryChallengeVerifier? rsaRecovery = null,
-        RuntimeUpdatePolicyGate? updateGate = null)
+        RuntimeUpdatePolicyGate? updateGate = null,
+        TamperEvidentAuditChain? auditChain = null)
         : this(
             opts,
             logger,
@@ -97,7 +98,8 @@ internal sealed class LoopbackConfigApi : BackgroundService
             secretStore: secretStore,
             rsaRecovery: rsaRecovery,
             updateGate: updateGate,
-            configEncryptionKey32: secretStore?.TryGetOrCreateConfigEncryptionKey32())
+            configEncryptionKey32: secretStore?.TryGetOrCreateConfigEncryptionKey32(),
+            auditChain: auditChain)
     {
     }
 
@@ -422,7 +424,7 @@ internal sealed class LoopbackConfigApi : BackgroundService
 
             var allowedCorsOrigin = isNullOrigin ? "null" : (isLoopbackOrigin ? expectedOrigin : null);
 
-            // 2b) Static UI assets served directly from http://127.0.0.1:{port}/ with strict CSP + CSRF meta injection [R07-P0-03].
+            // 2b) Static UI assets served directly from http://127.0.0.1:{port}/ with strict CSP and zero token injection (CRIT-01).
             if (req.Method == "GET" && TryResolveStaticUiAsset(req.Path, out var assetBytes, out var assetContentType))
             {
                 await WriteStaticAssetResponseAsync(stream, assetBytes, assetContentType, cts.Token).ConfigureAwait(false);
@@ -444,6 +446,32 @@ internal sealed class LoopbackConfigApi : BackgroundService
                 return;
             }
 
+            // 3b) CRIT-01 (SCR-20261221-01): Authenticated session-token bootstrap via password
+            // (replaces unauthenticated CSRF token scraping from GET /). Issues HttpOnly SameSite=Strict cookie + JSON token.
+            if (req.Path == "/api/auth/session-token")
+            {
+                if (req.Method != "POST")
+                {
+                    await WriteResponseAsync(stream, 405, """{"error":"method not allowed"}""",
+                        allowedCorsOrigin, isPreflight: false, cts.Token).ConfigureAwait(false);
+                    return;
+                }
+                if (isNullOrigin)
+                {
+                    await WriteResponseAsync(stream, 403, """{"error":"forbidden origin"}""",
+                        corsOrigin: null, isPreflight: false, cts.Token).ConfigureAwait(false);
+                    return;
+                }
+
+                var (stCode, stJson, issueCookie) = HandleSessionTokenBootstrap(req.Body);
+                var extraCookie = issueCookie
+                    ? $"Set-Cookie: magen_session={SessionToken}; HttpOnly; SameSite=Strict; Path=/"
+                    : null;
+                await WriteResponseAsync(stream, stCode, stJson,
+                    allowedCorsOrigin, isPreflight: false, cts.Token, extraHeader: extraCookie).ConfigureAwait(false);
+                return;
+            }
+
             // 4) Origin: null on data/mutation requests MUST carry a valid X-Magen-Token header.
             var hasValidXMagenToken = IsValidToken(req.XMagenToken);
             if (isNullOrigin && !hasValidXMagenToken)
@@ -453,12 +481,25 @@ internal sealed class LoopbackConfigApi : BackgroundService
                 return;
             }
 
-            // 5) Per-boot 256-bit Bearer token required on EVERY GET, PUT, and POST request.
+            // 5) Per-boot 256-bit Bearer token, X-Magen-Token, or HttpOnly magen_session Cookie required on EVERY API request.
             var bearerValid = TryExtractBearerToken(req.Authorization, out var bearer) && IsValidToken(bearer);
-            if (!bearerValid && !hasValidXMagenToken)
+            var cookieValid = !isNullOrigin && IsValidToken(req.SessionCookie);
+            if (!bearerValid && !hasValidXMagenToken && !cookieValid)
             {
                 await WriteResponseAsync(stream, 401, """{"error":"unauthorized"}""",
                     allowedCorsOrigin, isPreflight: false, cts.Token).ConfigureAwait(false);
+                return;
+            }
+            // Anti-CSRF defense-in-depth: SameSite=Strict cookies are shared across ports on 127.0.0.1 (same-site).
+            // For cookie-only mutations (PUT/POST without Bearer or X-Magen-Token), reject non-same-origin Sec-Fetch-Site.
+            if (!bearerValid && !hasValidXMagenToken && cookieValid &&
+                !string.Equals(req.Method, "GET", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(req.Method, "HEAD", StringComparison.OrdinalIgnoreCase) &&
+                !string.IsNullOrEmpty(req.SecFetchSite) &&
+                !string.Equals(req.SecFetchSite, "same-origin", StringComparison.OrdinalIgnoreCase))
+            {
+                await WriteResponseAsync(stream, 403, """{"error":"forbidden cross-port cookie mutation"}""",
+                    corsOrigin: null, isPreflight: false, cts.Token).ConfigureAwait(false);
                 return;
             }
 
@@ -690,6 +731,7 @@ internal sealed class LoopbackConfigApi : BackgroundService
         string? Authorization,
         string? XMagenToken,
         string? XMagenUnlock,
+        string? SessionCookie,
         string? Body);
 
     /// <summary>
@@ -734,12 +776,13 @@ internal sealed class LoopbackConfigApi : BackgroundService
 
         var host = string.Empty;
         bool seenHost = false, seenOrigin = false, seenSecFetchSite = false, seenAuth = false;
-        bool seenMagenToken = false, seenMagenUnlock = false, seenContentLength = false, seenContentType = false;
+        bool seenMagenToken = false, seenMagenUnlock = false, seenContentLength = false, seenContentType = false, seenCookie = false;
         string? origin = null;
         string? secFetchSite = null;
         string? authorization = null;
         string? xMagenToken = null;
         string? xMagenUnlock = null;
+        string? sessionCookie = null;
         var contentLength = 0;
         var contentType = string.Empty;
 
@@ -802,6 +845,12 @@ internal sealed class LoopbackConfigApi : BackgroundService
                 seenContentType = true;
                 contentType = value;
             }
+            else if (name.Equals("Cookie", StringComparison.OrdinalIgnoreCase))
+            {
+                if (seenCookie) return null;
+                seenCookie = true;
+                sessionCookie = ExtractCookieValue(value, "magen_session");
+            }
         }
 
         if (contentLength < 0 || contentLength > _opts.MaxBodyBytes) return null;
@@ -833,7 +882,7 @@ internal sealed class LoopbackConfigApi : BackgroundService
             body = Encoding.UTF8.GetString(bodyBuf);
         }
 
-        return new ParsedRequest(method, path, query, host, origin, secFetchSite, authorization, xMagenToken, xMagenUnlock, body);
+        return new ParsedRequest(method, path, query, host, origin, secFetchSite, authorization, xMagenToken, xMagenUnlock, sessionCookie, body);
     }
 
     // -- Config store (atomic swap with unique temp filename) --
@@ -890,7 +939,10 @@ internal sealed class LoopbackConfigApi : BackgroundService
                     return Encoding.UTF8.GetString(pt);
                 }
 
-                if (_configEncryptionKey32 is not null)
+                // HIGH-21a (SCR-20261221-01): Reject plaintext downgrade whenever encryption key exists OR
+                // machine is already initialized (_secretStore.HasPassword()), even if DPAPI failed to unwrap config.key.bin.
+                var encryptionRequired = _configEncryptionKey32 is not null || (_secretStore is not null && _secretStore.HasPassword());
+                if (encryptionRequired)
                 {
                     MagenTelemetry.Tamper("config-plaintext-downgrade-rejected");
                     _auditChain.Append("TAMPER", "plaintext-downgrade", "Rejected unencrypted dynamic-filtering.json; enforcing Intensity=100");
@@ -900,7 +952,7 @@ internal sealed class LoopbackConfigApi : BackgroundService
                 return Encoding.UTF8.GetString(raw);
             }
 
-            if (_configEncryptionKey32 is not null && _secretStore?.HasPassword() == true)
+            if (_secretStore?.HasPassword() == true)
             {
                 MagenTelemetry.Tamper("config-deleted-post-init");
                 _auditChain.Append("TAMPER", "config-deleted", "dynamic-filtering.json deleted after initialization; enforcing Intensity=100");
@@ -917,8 +969,7 @@ internal sealed class LoopbackConfigApi : BackgroundService
             }
 
             // Fail-closed when existing or post-init config cannot be read due to lock/ACL/I/O error.
-            if ((_configEncryptionKey32 is not null && _secretStore?.HasPassword() == true) ||
-                File.Exists(ResolveConfigPath()))
+            if (_secretStore?.HasPassword() == true || File.Exists(ResolveConfigPath()))
             {
                 MagenTelemetry.Tamper("config-read-io-fail-closed");
                 _auditChain.Append("TAMPER", "config-read-failed", "Failed reading persisted config; enforcing Intensity=100");
@@ -972,12 +1023,17 @@ internal sealed class LoopbackConfigApi : BackgroundService
                 u.RecoveryPortalUrl);
         }
 
-        // BUG-04: Sync live ResourceGovernor budgets and DynamicListStore immediately.
+        // BUG-04 + HIGH-14 (SCR-20261221-01): Sync live ResourceGovernor budgets while enforcing a dynamic
+        // minimum byte floor covering active PriorityAdmin entries so budget shrinking cannot silently evict admin lists.
+        long requestedWlBytes = (long)normalized.Resources.WhitelistKb * 1024L;
+        long requestedBlBytes = (long)normalized.Resources.BlacklistKb * 1024L;
+        long adminWlFloor = EstimateAdminListBytes(normalized.Whitelist, _dynamicLists, ListKind.Whitelist);
+        long adminBlFloor = EstimateAdminListBytes(normalized.Blacklist, _dynamicLists, ListKind.Blacklist);
         _governor?.UpdateBudgets(
             historyBytes: (long)normalized.Resources.HistoryMb * 1024L * 1024L,
             scoreCacheBytes: (long)normalized.Resources.ScoreCacheMb * 1024L * 1024L,
-            whitelistBytes: (long)normalized.Resources.WhitelistKb * 1024L,
-            blacklistBytes: (long)normalized.Resources.BlacklistKb * 1024L);
+            whitelistBytes: Math.Max(requestedWlBytes, adminWlFloor),
+            blacklistBytes: Math.Max(requestedBlBytes, adminBlFloor));
 
         if (_dynamicLists is not null)
         {
@@ -1042,6 +1098,9 @@ internal sealed class LoopbackConfigApi : BackgroundService
         if (cfg.Resources.DiskCacheMb is < 0 or > 4096)
             return (false, "diskCacheMb must be within 0..4096 (0 MB disabled up to 4 GB scientific saturation cap)");
 
+        if (cfg.Updates is not null && cfg.Updates.DnsRefreshIntervalHours is < 1 or > 8760)
+            return (false, "dnsRefreshIntervalHours must be within 1..8760");
+
         // CORE-13: Require valid https:// scheme when a custom recovery portal URL is specified.
         if (!string.IsNullOrWhiteSpace(cfg.Updates?.RecoveryPortalUrl))
         {
@@ -1090,6 +1149,12 @@ internal sealed class LoopbackConfigApi : BackgroundService
                 }
                 else
                 {
+                    if (_secretStore?.HasPassword() == true)
+                    {
+                        MagenTelemetry.Tamper("config-plaintext-write-blocked");
+                        _auditChain.Append("TAMPER", "plaintext-write-blocked", "Refused plaintext dynamic-filtering.json write while config key is unavailable");
+                        return (false, "config encryption key unavailable after initialization; refusing plaintext downgrade");
+                    }
                     File.WriteAllText(tmp, serialized, new UTF8Encoding(false));
                 }
                 if (File.Exists(path))
@@ -1118,7 +1183,8 @@ internal sealed class LoopbackConfigApi : BackgroundService
         string jsonBody,
         string? corsOrigin,
         bool isPreflight,
-        CancellationToken ct)
+        CancellationToken ct,
+        string? extraHeader = null)
     {
         var reason = status switch
         {
@@ -1159,6 +1225,8 @@ internal sealed class LoopbackConfigApi : BackgroundService
         }
 
         var payload = Encoding.UTF8.GetBytes(jsonBody);
+        if (!string.IsNullOrWhiteSpace(extraHeader))
+            sb.Append($"{extraHeader}\r\n");
         sb.Append("Content-Type: application/json; charset=utf-8\r\n");
         sb.Append($"Content-Length: {payload.Length}\r\n");
         sb.Append("Connection: close\r\n\r\n");
@@ -1174,7 +1242,7 @@ internal sealed class LoopbackConfigApi : BackgroundService
         "/" or "/index.html" or "/app.js" or "/styles.css" or "/magen-shield.svg" or
         "/api/status" or "/api/calibration-profile" or "/api/config" or
         "/api/audit/recent" or "/api/audit/chain" or "/api/diagnostics/dry-run" or
-        "/api/auth/status" or "/api/auth/unlock" or "/api/auth/setup" or "/api/auth/change-password" or
+        "/api/auth/status" or "/api/auth/session-token" or "/api/auth/unlock" or "/api/auth/setup" or "/api/auth/change-password" or
         "/api/auth/recovery/challenge" or "/api/auth/recovery/verify" or "/api/auth/recovery/offline-key";
 
     internal sealed record UnlockRequest(string Password);
@@ -1379,22 +1447,40 @@ internal sealed class LoopbackConfigApi : BackgroundService
                     return true;
             }
 
-            // SCR-20261213-01 (F-082): Protect Updates/RecoveryPortalUrl relaxation under password unlock even when current.Updates is null.
-            var curUpdates = current.Updates ?? new UpdatePreferences();
+            // HIGH-14 (SCR-20261221-01): Any shrink of ResourceLimits (or null Resources) requires password unlock
+            // to prevent silent eviction of PriorityAdmin blacklist/whitelist entries or cache starvation.
+            if (incoming.Resources is null)
+                return true;
+            var curRes = current.Resources ?? Defaults.Resources;
+            if (incoming.Resources.HistoryMb < curRes.HistoryMb ||
+                incoming.Resources.ScoreCacheMb < curRes.ScoreCacheMb ||
+                incoming.Resources.WhitelistKb < curRes.WhitelistKb ||
+                incoming.Resources.BlacklistKb < curRes.BlacklistKb ||
+                incoming.Resources.DiskCacheMb < curRes.DiskCacheMb)
+            {
+                return true;
+            }
+
+            // HIGH-15 (SCR-20261221-01): Any mutation of Updates policy (including toggling StrictZeroOutboundMode
+            // in EITHER direction, changing DnsRefreshIntervalHours, or dropping non-default Updates to null) requires unlock.
+            var defaultUpdates = new UpdatePreferences();
+            var curUpdates = current.Updates ?? defaultUpdates;
             if (incoming.Updates is null)
             {
-                if (curUpdates.StrictZeroOutboundMode || !string.IsNullOrEmpty(curUpdates.RecoveryPortalUrl))
+                if (curUpdates != defaultUpdates)
                     return true;
             }
             else
             {
-                if (curUpdates.StrictZeroOutboundMode && !incoming.Updates.StrictZeroOutboundMode)
+                if (curUpdates.StrictZeroOutboundMode != incoming.Updates.StrictZeroOutboundMode)
                     return true;
-                if (!curUpdates.AutoCheckVersionUpdates && incoming.Updates.AutoCheckVersionUpdates)
+                if (curUpdates.DnsRefreshIntervalHours != incoming.Updates.DnsRefreshIntervalHours)
                     return true;
-                if (!curUpdates.AutoUpdateDictionariesAndModels && incoming.Updates.AutoUpdateDictionariesAndModels)
+                if (curUpdates.AutoCheckVersionUpdates != incoming.Updates.AutoCheckVersionUpdates)
                     return true;
-                if (curUpdates.AutoUpdateDnsDatabases && !incoming.Updates.AutoUpdateDnsDatabases)
+                if (curUpdates.AutoUpdateDictionariesAndModels != incoming.Updates.AutoUpdateDictionariesAndModels)
+                    return true;
+                if (curUpdates.AutoUpdateDnsDatabases != incoming.Updates.AutoUpdateDnsDatabases)
                     return true;
                 if (!string.Equals(curUpdates.RecoveryPortalUrl ?? "", incoming.Updates.RecoveryPortalUrl ?? "", StringComparison.OrdinalIgnoreCase))
                     return true;
@@ -1432,6 +1518,81 @@ internal sealed class LoopbackConfigApi : BackgroundService
         return null;
     }
 
+    internal (int StatusCode, string Json, bool IssueCookie) HandleSessionTokenBootstrap(string? body)
+    {
+        if (_secretStore is null)
+            return (503, JsonSerializer.Serialize(new { error = "secret store unavailable" }, JsonOpts), false);
+        if (!_secretStore.HasPassword())
+            return (400, JsonSerializer.Serialize(new { error = "password not configured yet" }, JsonOpts), false);
+        if (_secretStore.IsLockedOut(out var lockRem))
+        {
+            _auditChain.Append("AUTH", "session-token-locked-out", $"Session token bootstrap blocked by lockout ({(int)Math.Ceiling(lockRem.TotalSeconds)}s remaining)");
+            return (429, JsonSerializer.Serialize(new { error = $"too many failed attempts; retry in {(int)Math.Ceiling(lockRem.TotalSeconds)}s" }, JsonOpts), false);
+        }
+
+        UnlockRequest? req;
+        try { req = JsonSerializer.Deserialize<UnlockRequest>(body ?? "{}", JsonOpts); }
+        catch (JsonException ex)
+        {
+            return (400, JsonSerializer.Serialize(new { error = $"invalid JSON: {ex.Message}" }, JsonOpts), false);
+        }
+
+        if (req is null || string.IsNullOrEmpty(req.Password))
+            return (400, """{"error":"password required"}""", false);
+
+        if (!_secretStore.VerifyPassword(req.Password))
+        {
+            _auditChain.Append("AUTH", "session-token-failed", "Invalid Magen password supplied to POST /api/auth/session-token");
+            return (403, """{"error":"invalid password"}""", false);
+        }
+
+        _auditChain.Append("AUTH", "session-token-issued", "Authenticated UI session token issued via POST /api/auth/session-token");
+        return (200, JsonSerializer.Serialize(new { ok = true, token = SessionToken }, JsonOpts), true);
+    }
+
+    internal static string? ExtractCookieValue(string? cookieHeader, string cookieName)
+    {
+        if (string.IsNullOrWhiteSpace(cookieHeader) || string.IsNullOrWhiteSpace(cookieName))
+            return null;
+        foreach (var part in cookieHeader.Split(';', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var eq = part.IndexOf('=');
+            if (eq <= 0) continue;
+            var name = part[..eq].Trim();
+            if (string.Equals(name, cookieName, StringComparison.Ordinal))
+                return part[(eq + 1)..].Trim();
+        }
+        return null;
+    }
+
+    internal static long EstimateAdminListBytes(string[]? configuredDomains, DynamicListStore? store, ListKind kind)
+    {
+        const long PerEntryOverheadBytes = 320L;
+        long total = 0;
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        if (configuredDomains is not null)
+        {
+            foreach (var d in configuredDomains)
+            {
+                if (!string.IsNullOrWhiteSpace(d) && seen.Add(d.Trim()))
+                    total += (long)d.Trim().Length * 2 + PerEntryOverheadBytes;
+            }
+        }
+
+        if (store is not null)
+        {
+            var nowTicks = DateTimeOffset.UtcNow.UtcTicks;
+            foreach (var e in store.Export(kind, nowTicks))
+            {
+                if (e.Priority >= DynamicListStore.PriorityAdmin && seen.Add(e.Domain))
+                    total += (long)e.Domain.Length * 2 + PerEntryOverheadBytes;
+            }
+        }
+
+        return total;
+    }
+
     internal bool TryResolveStaticUiAsset(string path, out byte[] content, out string contentType)
     {
         content = Array.Empty<byte>();
@@ -1453,19 +1614,9 @@ internal sealed class LoopbackConfigApi : BackgroundService
         var fullPath = Path.Combine(uiDir, fileName);
         if (!File.Exists(fullPath)) return false;
 
-        if (fileName == "index.html")
-        {
-            var html = File.ReadAllText(fullPath, Encoding.UTF8);
-            var csrfMeta = $"<meta name=\"magen-csrf\" content=\"{SessionToken}\">";
-            html = html.Contains("</head>", StringComparison.OrdinalIgnoreCase)
-                ? html.Replace("</head>", $"  {csrfMeta}\n</head>", StringComparison.OrdinalIgnoreCase)
-                : csrfMeta + html;
-            content = Encoding.UTF8.GetBytes(html);
-        }
-        else
-        {
-            content = File.ReadAllBytes(fullPath);
-        }
+        // CRIT-01 (SCR-20261221-01): Never embed SessionToken into unauthenticated static HTML.
+        // Clients obtain the session token via MagenCommandPipe (GET_UI_SESSION_TOKEN) or POST /api/auth/session-token.
+        content = File.ReadAllBytes(fullPath);
 
         contentType = mime;
         return true;

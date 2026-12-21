@@ -1,3 +1,4 @@
+using System.IO.Pipes;
 namespace Magen.AdminQA;
 
 using System.Buffers.Binary;
@@ -142,9 +143,8 @@ internal sealed class AdminQaEngine : IDisposable
     private const uint WmSettingChange = 0x001A;
     private const uint SmtoAbortIfHung = 0x0002;
 
-    private static readonly Regex CsrfRegex = new(
-        "name=\"magen-csrf\"\\s+content=\"([^\"]+)\"",
-        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private const string CommandPipeName = "MagenCommandPipe";
+    private static readonly byte[] GetUiSessionTokenFrame = BuildGetUiSessionTokenMsgPack();
 
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
@@ -217,24 +217,115 @@ internal sealed class AdminQaEngine : IDisposable
 
     // ── Loopback API (127.0.0.1:8099) with Transparent Auto-Unlock ──
 
+    private static byte[] BuildGetUiSessionTokenMsgPack()
+    {
+        const string op = "GET_UI_SESSION_TOKEN";
+        var opBytes = Encoding.ASCII.GetBytes(op);
+        var buf = new byte[1 + 1 + opBytes.Length + 1];
+        buf[0] = 0x92;
+        buf[1] = (byte)(0xA0 | opBytes.Length);
+        Buffer.BlockCopy(opBytes, 0, buf, 2, opBytes.Length);
+        buf[^1] = 0xA0;
+        return buf;
+    }
+
+    private static bool TryParseIpcResponseFrame(byte[] payload, out bool ok, out string detail)
+    {
+        ok = false;
+        detail = string.Empty;
+        if (payload.Length < 3 || payload[0] != 0x92) return false;
+        if (payload[1] == 0xC3) ok = true;
+        else if (payload[1] == 0xC2) ok = false;
+        else return false;
+
+        byte tag = payload[2];
+        int strOffset;
+        int strLen;
+        if ((tag & 0xE0) == 0xA0) { strLen = tag & 0x1F; strOffset = 3; }
+        else if (tag == 0xD9 && payload.Length >= 4) { strLen = payload[3]; strOffset = 4; }
+        else if (tag == 0xDA && payload.Length >= 5) { strLen = BinaryPrimitives.ReadUInt16BigEndian(payload.AsSpan(3, 2)); strOffset = 5; }
+        else return false;
+
+        if (strOffset + strLen > payload.Length) return false;
+        detail = Encoding.UTF8.GetString(payload, strOffset, strLen);
+        return true;
+    }
+
+    /// <summary>
+    /// CRIT-01 (SCR-20261221-01): Obtains the per-boot UI session token via MagenCommandPipe
+    /// (GET_UI_SESSION_TOKEN) with authenticated POST /api/auth/session-token fallback — never GET / HTML scraping.
+    /// </summary>
     private async Task<bool> RefreshCsrfAsync(CancellationToken ct = default)
     {
         try
         {
-            using var req = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{LoopbackApiPort}/");
-            req.Headers.ConnectionClose = true;
-            using var resp = await _loopbackHttp.SendAsync(req, ct).ConfigureAwait(false);
-            if (!resp.IsSuccessStatusCode) return false;
-            var html = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-            var m = CsrfRegex.Match(html);
-            if (!m.Success) return false;
-            _csrfToken = m.Groups[1].Value;
-            return true;
+            using var client = new NamedPipeClientStream(".", CommandPipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+            await client.ConnectAsync(2000, ct).ConfigureAwait(false);
+
+            var lenBuf = new byte[4];
+            BinaryPrimitives.WriteInt32BigEndian(lenBuf, GetUiSessionTokenFrame.Length);
+            await client.WriteAsync(lenBuf, ct).ConfigureAwait(false);
+            await client.WriteAsync(GetUiSessionTokenFrame, ct).ConfigureAwait(false);
+            await client.FlushAsync(ct).ConfigureAwait(false);
+
+            var respLenBuf = new byte[4];
+            int lenRead = 0;
+            while (lenRead < 4)
+            {
+                int r = await client.ReadAsync(respLenBuf.AsMemory(lenRead), ct).ConfigureAwait(false);
+                if (r <= 0) break;
+                lenRead += r;
+            }
+            if (lenRead == 4)
+            {
+                int respLen = BinaryPrimitives.ReadInt32BigEndian(respLenBuf);
+                if (respLen is >= 3 and <= 4096)
+                {
+                    var respBuf = new byte[respLen];
+                    int total = 0;
+                    while (total < respLen)
+                    {
+                        int n = await client.ReadAsync(respBuf.AsMemory(total), ct).ConfigureAwait(false);
+                        if (n <= 0) break;
+                        total += n;
+                    }
+                    if (total == respLen && TryParseIpcResponseFrame(respBuf, out var ok, out var tok) && ok && !string.IsNullOrWhiteSpace(tok))
+                    {
+                        _csrfToken = tok.Trim();
+                        return true;
+                    }
+                }
+            }
         }
-        catch
+        catch { }
+
+        if (!string.IsNullOrWhiteSpace(LabPassword))
         {
-            return false;
+            try
+            {
+                using var req = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{LoopbackApiPort}/api/auth/session-token");
+                req.Headers.ConnectionClose = true;
+                req.Content = new StringContent(JsonSerializer.Serialize(new { password = LabPassword }, JsonOpts), Encoding.UTF8, "application/json");
+                using var resp = await _loopbackHttp.SendAsync(req, ct).ConfigureAwait(false);
+                if (resp.IsSuccessStatusCode)
+                {
+                    var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                    using var doc = JsonDocument.Parse(body);
+                    if (doc.RootElement.TryGetProperty("token", out var tokEl))
+                    {
+                        var tok = tokEl.GetString();
+                        if (!string.IsNullOrWhiteSpace(tok))
+                        {
+                            _csrfToken = tok.Trim();
+                            return true;
+                        }
+                    }
+                }
+            }
+            catch { }
         }
+
+        return false;
     }
 
     public async Task<(bool Ok, int StatusCode, string Body, double LatencyMs)> CallLoopbackApiAsync(

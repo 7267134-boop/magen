@@ -99,8 +99,7 @@ internal static class Program
     /// </summary>
     internal static Task<int> SeedInstallCredentialsAsync(string[] args)
     {
-        if (args.Any(a => a.StartsWith("--password=", StringComparison.OrdinalIgnoreCase) ||
-                          a.Equals("--password", StringComparison.OrdinalIgnoreCase)))
+        if (args.Any(IsForbiddenPasswordCliArg))
         {
             Console.Error.WriteLine("SECURITY_ERROR: Passing passwords via CLI arguments is forbidden. Pipe via STDIN.");
             return Task.FromResult(4);
@@ -130,6 +129,14 @@ internal static class Program
         var store = OperatingSystem.IsWindows()
             ? new DpapiMachineSecretStore(dir: secretsDir)
             : new DpapiMachineSecretStore(dir: secretsDir, protect: (d, _) => (byte[])d.Clone(), unprotect: (d, _) => (byte[])d.Clone(), applyAcl: false);
+
+        // HIGH-19 (SCR-20261221-01): Never allow silent overwrite of an already-seeded uninstall password (even without trustee email).
+        if (store.HasPassword())
+        {
+            Console.Error.WriteLine("ERROR: uninstall password already configured; refusing overwrite.");
+            return Task.FromResult(1);
+        }
+
         if (!string.IsNullOrWhiteSpace(trusteeEmail) && trusteeEmail.Contains('@'))
         {
             var (ok, err, offlineKey) = store.SetupPassword(password, trusteeEmail);
@@ -270,18 +277,210 @@ internal static class Program
     /// Magen 3.2 safe uninstall verifier (--prepare-uninstall): accepts Magen password OR offline recovery key
     /// via StandardInput (or interactive prompt) so legitimate users are never bricked offline [R21-P0-02].
     /// </summary>
-    internal static Task<int> PrepareUninstallAsync(TextReader? reader = null, string? secretsDir = null)
+    /// <summary>
+    /// CRIT-02 (SCR-20261221-01): Sends a framed MessagePack command over the secured MagenCommandPipe
+    /// so elevated Admin CLI invocations never need direct read access to SYSTEM-only secrets\.
+    /// Returns null only if the pipe is unavailable (e.g., service stopped or unit-test local mode).
+    /// </summary>
+    internal static bool IsForbiddenPasswordCliArg(string arg)
     {
+        if (string.IsNullOrWhiteSpace(arg))
+            return false;
+        var a = arg.Trim();
+        return a.Equals("--password", StringComparison.OrdinalIgnoreCase) ||
+               a.StartsWith("--password=", StringComparison.OrdinalIgnoreCase) ||
+               a.StartsWith("--password:", StringComparison.OrdinalIgnoreCase) ||
+               a.Equals("-password", StringComparison.OrdinalIgnoreCase) ||
+               a.StartsWith("-password=", StringComparison.OrdinalIgnoreCase) ||
+               a.StartsWith("-password:", StringComparison.OrdinalIgnoreCase) ||
+               a.Equals("/password", StringComparison.OrdinalIgnoreCase) ||
+               a.StartsWith("/password=", StringComparison.OrdinalIgnoreCase) ||
+               a.StartsWith("/password:", StringComparison.OrdinalIgnoreCase) ||
+               a.Equals("--pwd", StringComparison.OrdinalIgnoreCase) ||
+               a.StartsWith("--pwd=", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static byte[] EncodeMsgPackString(string s)
+    {
+        var bytes = Encoding.UTF8.GetBytes(s ?? string.Empty);
+        if (bytes.Length <= 31)
+        {
+            var r = new byte[1 + bytes.Length];
+            r[0] = (byte)(0xA0 | bytes.Length);
+            Buffer.BlockCopy(bytes, 0, r, 1, bytes.Length);
+            return r;
+        }
+        if (bytes.Length <= 255)
+        {
+            var r = new byte[2 + bytes.Length];
+            r[0] = 0xD9;
+            r[1] = (byte)bytes.Length;
+            Buffer.BlockCopy(bytes, 0, r, 2, bytes.Length);
+            return r;
+        }
+        if (bytes.Length <= ushort.MaxValue)
+        {
+            var big = new byte[3 + bytes.Length];
+            big[0] = 0xDA;
+            BinaryPrimitives.WriteUInt16BigEndian(big.AsSpan(1, 2), (ushort)bytes.Length);
+            Buffer.BlockCopy(bytes, 0, big, 3, bytes.Length);
+            return big;
+        }
+        var huge = new byte[5 + bytes.Length];
+        huge[0] = 0xDB; // str32
+        BinaryPrimitives.WriteUInt32BigEndian(huge.AsSpan(1, 4), (uint)bytes.Length);
+        Buffer.BlockCopy(bytes, 0, huge, 5, bytes.Length);
+        return huge;
+    }
+
+    private static ResponseFrame? TryDecodeResponseFrame(byte[] payload)
+    {
+        if (payload.Length < 3 || payload[0] != 0x92) return null;
+        bool ok;
+        if (payload[1] == 0xC3) ok = true;
+        else if (payload[1] == 0xC2) ok = false;
+        else return null;
+
+        byte tag = payload[2];
+        int strOffset;
+        int strLen;
+        if ((tag & 0xE0) == 0xA0) { strLen = tag & 0x1F; strOffset = 3; }
+        else if (tag == 0xD9 && payload.Length >= 4) { strLen = payload[3]; strOffset = 4; }
+        else if (tag == 0xDA && payload.Length >= 5) { strLen = BinaryPrimitives.ReadUInt16BigEndian(payload.AsSpan(3, 2)); strOffset = 5; }
+        else return null;
+
+        if (strOffset + strLen > payload.Length) return null;
+        return new ResponseFrame { Ok = ok, Detail = Encoding.UTF8.GetString(payload, strOffset, strLen) };
+    }
+
+    internal static async Task<ResponseFrame?> TrySendCommandIpcAsync(
+        string op,
+        string password,
+        string? pipeName = null,
+        int connectTimeoutMs = 2500)
+    {
+        try
+        {
+            using var client = new NamedPipeClientStream(".", pipeName ?? Constants.CommandPipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+            await client.ConnectAsync(connectTimeoutMs).ConfigureAwait(false);
+
+            var opPart = EncodeMsgPackString(op);
+            var pwPart = EncodeMsgPackString(password);
+            var reqBytes = new byte[1 + opPart.Length + pwPart.Length];
+            reqBytes[0] = 0x92; // fixarray(2) matching CommandFrame [Key(0), Key(1)]
+            Buffer.BlockCopy(opPart, 0, reqBytes, 1, opPart.Length);
+            Buffer.BlockCopy(pwPart, 0, reqBytes, 1 + opPart.Length, pwPart.Length);
+
+            var lenBuf = new byte[4];
+            BinaryPrimitives.WriteInt32BigEndian(lenBuf, reqBytes.Length);
+            await client.WriteAsync(lenBuf).ConfigureAwait(false);
+            await client.WriteAsync(reqBytes).ConfigureAwait(false);
+            await client.FlushAsync().ConfigureAwait(false);
+
+            var respLenBuf = new byte[4];
+            int lenRead = 0;
+            while (lenRead < 4)
+            {
+                int r = await client.ReadAsync(respLenBuf.AsMemory(lenRead)).ConfigureAwait(false);
+                if (r <= 0) return null;
+                lenRead += r;
+            }
+
+            int respLen = BinaryPrimitives.ReadInt32BigEndian(respLenBuf);
+            if (respLen is < 1 or > 65536) return null;
+
+            var respBuf = new byte[respLen];
+            int total = 0;
+            while (total < respLen)
+            {
+                int n = await client.ReadAsync(respBuf.AsMemory(total)).ConfigureAwait(false);
+                if (n <= 0) break;
+                total += n;
+            }
+            if (total != respLen) return null;
+
+            return TryDecodeResponseFrame(respBuf);
+        }
+        catch (Exception ex) when (ex is IOException or TimeoutException or UnauthorizedAccessException or OperationCanceledException)
+        {
+            return null;
+        }
+    }
+
+    internal static async Task<int> PrepareUninstallAsync(
+        TextReader? reader = null,
+        string? secretsDir = null,
+        Func<string, string, Task<ResponseFrame?>>? ipcSender = null)
+    {
+        // When invoked against the live service (secretsDir is null), read credential and broker through MagenCommandPipe first (CRIT-02).
+        if (secretsDir is null)
+        {
+            if (reader is null && !Console.IsInputRedirected)
+                Console.Write("Enter Magen password or Offline Recovery Key: ");
+
+            var brokerSecret = reader is not null
+                ? (reader.ReadLine() ?? string.Empty)
+                : ReadMaskedPassword();
+            if (string.IsNullOrWhiteSpace(brokerSecret))
+            {
+                Console.Error.WriteLine("ABORTED: empty credential.");
+                return 2;
+            }
+
+            var sender = ipcSender ?? ((op, pwd) => TrySendCommandIpcAsync(op, pwd));
+            var ipcResp = await sender("PREPARE_UNINSTALL", brokerSecret).ConfigureAwait(false);
+            if (ipcResp is not null)
+            {
+                if (ipcResp.Ok)
+                {
+                    Console.WriteLine($"OK: {ipcResp.Detail}");
+                    return 0;
+                }
+                if ((ipcResp.Detail?.StartsWith("LOCKED_OUT", StringComparison.OrdinalIgnoreCase) ?? false))
+                {
+                    Console.Error.WriteLine(ipcResp.Detail);
+                    return 3;
+                }
+                Console.Error.WriteLine($"DENIED: {ipcResp.Detail}");
+                return 1;
+            }
+
+            // Fallback to local secret store only if service pipe is unreachable (fails closed if secrets\ is SYSTEM-only).
+            var liveStore = new DpapiMachineSecretStore(dir: null);
+            if (!liveStore.HasPassword())
+            {
+                Console.WriteLine("OK: No uninstall password was seeded; allowing clean uninstall.");
+                return 0;
+            }
+            if (liveStore.IsLockedOut(out var liveRem))
+            {
+                Console.Error.WriteLine($"LOCKED_OUT: retry in {(int)Math.Ceiling(liveRem.TotalSeconds)}s.");
+                return 3;
+            }
+            if (liveStore.TryStageUninstallAuthorization(brokerSecret, out var liveVia, out var liveStageToken))
+            {
+                Console.WriteLine($"OK: uninstall authorized via {liveVia} (stage={liveStageToken}).");
+                return 0;
+            }
+            if (liveStore.IsLockedOut(out var liveNewRem))
+            {
+                Console.Error.WriteLine($"LOCKED_OUT: invalid credential. Retry in {(int)Math.Ceiling(liveNewRem.TotalSeconds)}s.");
+                return 3;
+            }
+            Console.Error.WriteLine("DENIED: invalid uninstall credential.");
+            return 1;
+        }
+
         var store = new DpapiMachineSecretStore(dir: secretsDir);
         if (!store.HasPassword())
         {
             Console.WriteLine("OK: No uninstall password was seeded; allowing clean uninstall.");
-            return Task.FromResult(0);
+            return 0;
         }
         if (store.IsLockedOut(out var rem))
         {
             Console.Error.WriteLine($"LOCKED_OUT: retry in {(int)Math.Ceiling(rem.TotalSeconds)}s.");
-            return Task.FromResult(3);
+            return 3;
         }
 
         if (reader is null && !Console.IsInputRedirected)
@@ -293,23 +492,23 @@ internal static class Program
         if (string.IsNullOrWhiteSpace(secret))
         {
             Console.Error.WriteLine("ABORTED: empty credential.");
-            return Task.FromResult(2);
+            return 2;
         }
 
-        if (store.TryAuthorizeUninstallCredential(secret, out var via))
+        if (store.TryStageUninstallAuthorization(secret, out var via, out var stageToken))
         {
-            Console.WriteLine($"OK: uninstall authorized via {via}.");
-            return Task.FromResult(0);
+            Console.WriteLine($"OK: uninstall authorized via {via} (stage={stageToken}).");
+            return 0;
         }
 
         if (store.IsLockedOut(out var newRemaining))
         {
             Console.Error.WriteLine($"LOCKED_OUT: invalid credential. Retry in {(int)Math.Ceiling(newRemaining.TotalSeconds)}s.");
-            return Task.FromResult(3);
+            return 3;
         }
 
         Console.Error.WriteLine("DENIED: invalid uninstall credential.");
-        return Task.FromResult(1);
+        return 1;
     }
 
     internal static int InstallRootCa()
@@ -332,39 +531,78 @@ internal static class Program
         return 0;
     }
 
-    private static Task<int> SeedUninstallPasswordAsync()
+    internal static Task<int> SeedUninstallPasswordAsync(TextReader? reader = null, string? secretsDir = null)
     {
-        if (!Console.IsInputRedirected)
+        if (reader is null && !Console.IsInputRedirected)
             Console.Write("Enter the Magen uninstall password: ");
-        var password = ReadMaskedPassword();
-        if (string.IsNullOrWhiteSpace(password))
+        var password = reader is not null
+            ? (reader.ReadLine()?.Trim() ?? string.Empty)
+            : ReadMaskedPassword();
+        if (string.IsNullOrWhiteSpace(password) || password.Length < DpapiMachineSecretStore.MinPasswordLength)
         {
-            Console.Error.WriteLine("ABORTED: empty password.");
+            Console.Error.WriteLine($"ABORTED: password must be at least {DpapiMachineSecretStore.MinPasswordLength} characters.");
             return Task.FromResult(2);
         }
 
-        var store = new DpapiMachineSecretStore();
+        var store = OperatingSystem.IsWindows()
+            ? new DpapiMachineSecretStore(dir: secretsDir)
+            : new DpapiMachineSecretStore(dir: secretsDir, protect: (d, _) => (byte[])d.Clone(), unprotect: (d, _) => (byte[])d.Clone(), applyAcl: false);
+
+        // HIGH-19 (SCR-20261221-01): Refuse overwrite if an uninstall password already exists.
+        if (store.HasPassword())
+        {
+            Console.Error.WriteLine("ERROR: uninstall password already configured; refusing overwrite.");
+            return Task.FromResult(1);
+        }
+
         store.SavePassword(password);
         Console.WriteLine($"OK: uninstall credential saved (PBKDF2-SHA256/{Constants.Pbkdf2Iterations} + DPAPI LocalMachine).");
         return Task.FromResult(0);
     }
 
-    private static Task<int> VerifyUninstallPasswordAsync()
+    internal static async Task<int> VerifyUninstallPasswordAsync(
+        TextReader? reader = null,
+        string? secretsDir = null,
+        Func<string, string, Task<ResponseFrame?>>? ipcSender = null)
     {
-        var store = new DpapiMachineSecretStore();
-        if (store.IsLockedOut(out var remaining))
-        {
-            Console.Error.WriteLine($"LOCKED_OUT: too many failed attempts. Retry in {(int)Math.Ceiling(remaining.TotalSeconds)}s.");
-            return Task.FromResult(3);
-        }
-
-        if (!Console.IsInputRedirected)
+        if (reader is null && !Console.IsInputRedirected)
             Console.Write("Enter the Magen uninstall password to confirm removal: ");
-        var password = ReadMaskedPassword();
+        var password = reader is not null
+            ? (reader.ReadLine() ?? string.Empty)
+            : ReadMaskedPassword();
         if (string.IsNullOrWhiteSpace(password))
         {
             Console.Error.WriteLine("ABORTED: empty password.");
-            return Task.FromResult(2);
+            return 2;
+        }
+
+        // CRIT-02 (SCR-20261221-01): Broker through MagenCommandPipe when running against the live service.
+        if (secretsDir is null)
+        {
+            var sender = ipcSender ?? ((op, pwd) => TrySendCommandIpcAsync(op, pwd));
+            var ipcResp = await sender("VERIFY_UNINSTALL", password).ConfigureAwait(false);
+            if (ipcResp is not null)
+            {
+                if (ipcResp.Ok)
+                {
+                    Console.WriteLine($"OK: {ipcResp.Detail}");
+                    return 0;
+                }
+                if ((ipcResp.Detail?.StartsWith("LOCKED_OUT", StringComparison.OrdinalIgnoreCase) ?? false))
+                {
+                    Console.Error.WriteLine(ipcResp.Detail);
+                    return 3;
+                }
+                Console.Error.WriteLine($"DENIED: {ipcResp.Detail}");
+                return 1;
+            }
+        }
+
+        var store = new DpapiMachineSecretStore(dir: secretsDir);
+        if (store.IsLockedOut(out var remaining))
+        {
+            Console.Error.WriteLine($"LOCKED_OUT: too many failed attempts. Retry in {(int)Math.Ceiling(remaining.TotalSeconds)}s.");
+            return 3;
         }
 
         // SCR-20261213-01 (F-094 / T-004): Fail-closed when unseeded or inaccessible —
@@ -372,37 +610,59 @@ internal static class Program
         if (!store.HasPassword())
         {
             Console.Error.WriteLine("DENIED: no uninstall credential configured.");
-            return Task.FromResult(1);
+            return 1;
         }
 
         if (store.VerifyPassword(password))
         {
             Console.WriteLine("OK: uninstall credential verified.");
-            return Task.FromResult(0);
+            return 0;
         }
 
         if (store.IsLockedOut(out var newRemaining))
         {
             Console.Error.WriteLine($"LOCKED_OUT: invalid password. Retry in {(int)Math.Ceiling(newRemaining.TotalSeconds)}s.");
-            return Task.FromResult(3);
+            return 3;
         }
 
         Console.Error.WriteLine("DENIED: invalid uninstall password.");
-        return Task.FromResult(1);
+        return 1;
     }
 
     internal static string ReadMaskedPassword()
+        => ReadMaskedPassword(
+            readKey: () => Console.ReadKey(intercept: true),
+            readLine: Console.ReadLine,
+            isInputRedirected: Console.IsInputRedirected);
+
+    /// <summary>
+    /// HIGH-20 (SCR-20261221-01): Safely reads a masked password from interactive console,
+    /// falling back gracefully to ReadLine when no Win32 console handle is attached (e.g. MSI Custom Actions).
+    /// </summary>
+    internal static string ReadMaskedPassword(
+        Func<ConsoleKeyInfo> readKey,
+        Func<string?> readLine,
+        bool isInputRedirected)
     {
-        if (Console.IsInputRedirected)
-            return Console.ReadLine() ?? string.Empty;
+        if (isInputRedirected)
+            return readLine() ?? string.Empty;
 
         var buffer = new StringBuilder();
         while (true)
         {
-            var key = Console.ReadKey(intercept: true);
+            ConsoleKeyInfo key;
+            try
+            {
+                key = readKey();
+            }
+            catch (InvalidOperationException)
+            {
+                return readLine() ?? string.Empty;
+            }
+
             if (key.Key == ConsoleKey.Enter)
             {
-                Console.WriteLine();
+                try { Console.WriteLine(); } catch (IOException) { }
                 return buffer.ToString();
             }
 
@@ -411,7 +671,7 @@ internal static class Program
                 if (buffer.Length > 0)
                 {
                     buffer.Length--;
-                    Console.Write("\b \b");
+                    try { Console.Write("\b \b"); } catch (IOException) { }
                 }
                 continue;
             }
@@ -419,7 +679,7 @@ internal static class Program
             if (!char.IsControl(key.KeyChar))
             {
                 buffer.Append(key.KeyChar);
-                Console.Write('*');
+                try { Console.Write('*'); } catch (IOException) { }
             }
         }
     }

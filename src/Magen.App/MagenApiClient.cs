@@ -6,7 +6,8 @@ using System.Runtime.InteropServices;
 using System.ServiceProcess;
 using System.Text;
 using System.Text.Json;
-using System.Text.RegularExpressions;
+using System.Buffers.Binary;
+using System.IO.Pipes;
 using Microsoft.Win32;
 
 internal sealed record MagenStatusDto(
@@ -77,9 +78,8 @@ internal sealed class MagenApiClient : IDisposable
     private static readonly int InternetOptionSettingsChanged = 39;
     private static readonly int InternetOptionRefresh = 37;
 
-    private static readonly Regex CsrfRegex = new(
-        "name=\"magen-csrf\"\\s+content=\"([^\"]+)\"",
-        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private const string CommandPipeName = "MagenCommandPipe";
+    private static readonly byte[] GetUiSessionTokenFrame = BuildGetUiSessionTokenMsgPack();
 
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
@@ -117,28 +117,145 @@ internal sealed class MagenApiClient : IDisposable
         _unlockExpiresUtc = DateTimeOffset.MinValue;
     }
 
+    private static byte[] BuildGetUiSessionTokenMsgPack()
+    {
+        // MessagePack 2-element array: ["GET_UI_SESSION_TOKEN", ""] matching Magen.Core.CommandFrame
+        const string op = "GET_UI_SESSION_TOKEN";
+        var opBytes = Encoding.ASCII.GetBytes(op);
+        var buf = new byte[1 + 1 + opBytes.Length + 1];
+        buf[0] = 0x92; // fixarray(2)
+        buf[1] = (byte)(0xA0 | opBytes.Length); // fixstr(20)
+        Buffer.BlockCopy(opBytes, 0, buf, 2, opBytes.Length);
+        buf[^1] = 0xA0; // fixstr(0) empty password
+        return buf;
+    }
+
+    private static bool TryParseIpcResponseFrame(byte[] payload, out bool ok, out string detail)
+    {
+        ok = false;
+        detail = string.Empty;
+        if (payload.Length < 3 || payload[0] != 0x92)
+            return false;
+
+        if (payload[1] == 0xC3) ok = true;
+        else if (payload[1] == 0xC2) ok = false;
+        else return false;
+
+        byte tag = payload[2];
+        int strOffset;
+        int strLen;
+        if ((tag & 0xE0) == 0xA0) { strLen = tag & 0x1F; strOffset = 3; }
+        else if (tag == 0xD9 && payload.Length >= 4) { strLen = payload[3]; strOffset = 4; }
+        else if (tag == 0xDA && payload.Length >= 5) { strLen = BinaryPrimitives.ReadUInt16BigEndian(payload.AsSpan(3, 2)); strOffset = 5; }
+        else return false;
+
+        if (strOffset + strLen > payload.Length)
+            return false;
+        detail = Encoding.UTF8.GetString(payload, strOffset, strLen);
+        return true;
+    }
+
+    /// <summary>
+    /// CRIT-01 (SCR-20261221-01): Obtains the per-boot UI session token via the ACL-protected
+    /// MagenCommandPipe (GET_UI_SESSION_TOKEN), never by scraping unauthenticated GET / HTML.
+    /// </summary>
     public async Task<bool> RefreshCsrfTokenAsync(CancellationToken ct = default)
     {
         try
         {
-            using var req = new HttpRequestMessage(HttpMethod.Get, BaseUrl + "/");
-            req.Headers.ConnectionClose = true;
-            using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
-            if (!resp.IsSuccessStatusCode)
-                return false;
+            using var client = new NamedPipeClientStream(".", CommandPipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+            await client.ConnectAsync(2000, ct).ConfigureAwait(false);
 
-            var html = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-            var match = CsrfRegex.Match(html);
-            if (!match.Success)
-                return false;
+            var lenBuf = new byte[4];
+            BinaryPrimitives.WriteInt32BigEndian(lenBuf, GetUiSessionTokenFrame.Length);
+            await client.WriteAsync(lenBuf, ct).ConfigureAwait(false);
+            await client.WriteAsync(GetUiSessionTokenFrame, ct).ConfigureAwait(false);
+            await client.FlushAsync(ct).ConfigureAwait(false);
 
-            _csrfToken = match.Groups[1].Value;
-            return true;
+            var respLenBuf = new byte[4];
+            int lenRead = 0;
+            while (lenRead < 4)
+            {
+                int r = await client.ReadAsync(respLenBuf.AsMemory(lenRead), ct).ConfigureAwait(false);
+                if (r <= 0) return false;
+                lenRead += r;
+            }
+
+            int respLen = BinaryPrimitives.ReadInt32BigEndian(respLenBuf);
+            if (respLen is < 3 or > 4096) return false;
+
+            var respBuf = new byte[respLen];
+            int total = 0;
+            while (total < respLen)
+            {
+                int n = await client.ReadAsync(respBuf.AsMemory(total), ct).ConfigureAwait(false);
+                if (n <= 0) break;
+                total += n;
+            }
+
+            if (total == respLen && TryParseIpcResponseFrame(respBuf, out var ok, out var token) && ok && !string.IsNullOrWhiteSpace(token))
+            {
+                _csrfToken = token.Trim();
+                return true;
+            }
         }
         catch
         {
-            return false;
+            // Fall through to optional local token file check if elevated as SYSTEM.
         }
+
+        try
+        {
+            var tokenPath = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                "Magen", "state", "ui-session.token");
+            if (File.Exists(tokenPath))
+            {
+                var tok = (await File.ReadAllTextAsync(tokenPath, ct).ConfigureAwait(false)).Trim();
+                if (!string.IsNullOrEmpty(tok))
+                {
+                    _csrfToken = tok;
+                    return true;
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// CRIT-01 fallback: bootstraps a session token directly with the admin password via POST /api/auth/session-token.
+    /// </summary>
+    public async Task<bool> AuthenticateSessionWithPasswordAsync(string password, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(password)) return false;
+        try
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Post, BaseUrl + "/api/auth/session-token");
+            req.Headers.ConnectionClose = true;
+            req.Content = new StringContent(JsonSerializer.Serialize(new { password }, JsonOpts), Encoding.UTF8, "application/json");
+            using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode) return false;
+
+            var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            using var doc = JsonDocument.Parse(body);
+            if (doc.RootElement.TryGetProperty("token", out var tokEl))
+            {
+                var tok = tokEl.GetString();
+                if (!string.IsNullOrWhiteSpace(tok))
+                {
+                    _csrfToken = tok.Trim();
+                    return true;
+                }
+            }
+        }
+        catch
+        {
+        }
+        return false;
     }
 
     public async Task<ApiCallResult> SendJsonAsync(

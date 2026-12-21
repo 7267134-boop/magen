@@ -24,6 +24,16 @@ public static class DependencyInjection
         // Survivability, credential storage, and offline challenge-response seam.
         services.TryAddSingleton<WatchdogArbiter>();
         services.TryAddSingleton<DpapiMachineSecretStore>();
+        // What/How/Why (HIGH-16 / SCR-20261221-01): Register a single disk-persisted TamperEvidentAuditChain
+        // shared by LoopbackConfigApi and AdminAuditApi so tamper/auth/config audit logs survive restarts.
+        services.TryAddSingleton<TamperEvidentAuditChain>(sp =>
+        {
+            var secrets = sp.GetRequiredService<DpapiMachineSecretStore>();
+            var auditPath = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                "Magen", "state", "audit-chain.jsonl");
+            return new TamperEvidentAuditChain(secrets.TryGetOrCreateAuditHmacKey32(), auditPath);
+        });
         services.TryAddSingleton<OfflineChallengeResponseVerifier>();
         services.TryAddSingleton<RsaRecoveryChallengeVerifier>();
         services.TryAddSingleton<RuntimeUpdatePolicyGate>();

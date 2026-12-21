@@ -47,3 +47,9 @@ description: שער QA מחייב של אפס-Stubs בייצור, איסור מ�
 - **חתימות ו-SHA-256:** [רשימת קבצי ONNX/MDIC/DNS וגיבובים או `N/A`]
 - **מגבלות פתוחות (`Known Limits`):** `None` (או פירוט שקוף — אפס קיצורי-דרך שקטים!)
 ```
+
+## הרחבת Wave 0 — שער 1,000+ טסטים אמיתיים בכל גל ואימות Cross-Runtime ב-Linux + Windows CI
+- **רף 1,000+ טסטים אמיתיים בכל גל (`>= 1,000 Passed, 0 Failed, 0 Skipped`):** שילוב טסטי רגרסיה וארכיטקטורה קבועים (`ArchitectureTests`, `MegaSuites`, `ValidationLabs`, וכל טסטי הגלים הקודמים) + **300–450+ טסטים ייחודיים חדשים** בגל (שחזור באג ישיר, מטריצות תקיפה, `CsCheck` Fuzzing דטרמיניסטי, מקביליות/כאוס, ותפרי ABI/Plan-Builders ל-Windows מתוך Linux).
+- **חסימת טאוטולוגיות ב-C# וב-Python:** איסור מוחלט על `Assert.True(true)`, `Assert.True(x || !x)`, `assert True`, לולאות סרק חוזרות על אותו קלט, או `[Fact(Skip = ...)]`.
+- **אימות חי ב-Linux + גשר Windows CI:** הרצת `dotnet build/test` (`Release|x64`, `EnableWindowsTargeting=true`, `TreatWarningsAsErrors=true`, `-m:2 --disable-build-servers`), `libSkiaSharp.so` / `libonnxruntime.so`, `Node.js`, `pytest`, וייצוא `.patch` + `.sha256` מאומת ב-`git apply --check` לאימות Windows CI.
+- **לולאת התכנסות:** `Fix -> Build -> 1,000+ Tests -> Red-Team Audit` חוזרת עד 100% ירוק דטרמיניסטי.

@@ -66,27 +66,17 @@ internal sealed class AdminAuditApi : BackgroundService
         }
     }
 
-    /// <summary>Kernel ACL applied atomically at creation time (zero TOCTOU).</summary>
+    /// <summary>
+    /// What/How/Why (HIGH-17 / SCR-20261221-01): Creates MagenAuditPipe via SecuredNamedPipeFactory with
+    /// Win32 PIPE_REJECT_REMOTE_CLIENTS (0x00000008) + explicit Deny ACE for NetworkSid (S-1-5-2)
+    /// while preserving local BuiltinAdministrators access (never sets PipeOptions.CurrentUserOnly).
+    /// </summary>
     internal static NamedPipeServerStream CreateSecuredServer()
-    {
-        var sec = new PipeSecurity();
-        sec.AddAccessRule(new PipeAccessRule(
-            new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
-            PipeAccessRights.FullControl, AccessControlType.Allow));
-        sec.AddAccessRule(new PipeAccessRule(
-            new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
-            PipeAccessRights.ReadWrite, AccessControlType.Allow));
-
-        return NamedPipeServerStreamAcl.Create(
+        => SecuredNamedPipeFactory.CreateSecuredServer(
             pipeName: AuditPipeName,
             direction: PipeDirection.InOut,
-            maxNumberOfServerInstances: 1,
-            transmissionMode: PipeTransmissionMode.Byte,
-            options: PipeOptions.Asynchronous,
-            inBufferSize: 0,
-            outBufferSize: 0,
-            pipeSecurity: sec);
-    }
+            allowAdministrators: true,
+            maxNumberOfServerInstances: 1);
 
     /// <summary>
     /// Serves one bounded audit request over the named pipe.
@@ -120,7 +110,8 @@ internal sealed class AdminAuditApi : BackgroundService
         var request = line?.Trim().ToLowerInvariant();
         var n = 50; // default page size
         if (request is not null &&
-            request.StartsWith("recent", StringComparison.Ordinal))
+            (request.StartsWith("recent", StringComparison.Ordinal) ||
+             request.StartsWith("audit", StringComparison.Ordinal)))
         {
             foreach (var part in request.Split(' ', '?', '&'))
             {
@@ -133,8 +124,10 @@ internal sealed class AdminAuditApi : BackgroundService
             }
         }
 
-        var payload = BuildRecentJson(
-            _history.RecentBlocked(n, DateTime.UtcNow.Ticks));
+        // What/How/Why (HIGH-16 / SCR-20261221-01): Expose signed tamper-evident audit chain over MagenAuditPipe.
+        var payload = request is not null && request.StartsWith("audit", StringComparison.Ordinal)
+            ? BuildSignedAuditJson(n)
+            : BuildRecentJson(_history.RecentBlocked(n, DateTime.UtcNow.Ticks));
         await WriteUtf8Async(server, payload, ioCt).ConfigureAwait(false);
     }
 

@@ -158,7 +158,9 @@ public sealed class Wave29Division7SecurityAndPackagingTests : IDisposable
             Assert.Contains("200 OK", htmlResp);
             Assert.Contains("Content-Security-Policy: default-src 'self'", htmlResp);
             Assert.Contains("X-Frame-Options: DENY", htmlResp);
-            Assert.Contains($"<meta name=\"magen-csrf\" content=\"{api.SessionToken}\">", htmlResp);
+            // CRIT-01 (Wave 01): static HTML must NEVER embed session token or magen-csrf meta tag
+            Assert.DoesNotContain("magen-csrf", htmlResp, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain(api.SessionToken, htmlResp, StringComparison.Ordinal);
             Assert.Contains("/styles.css", htmlResp);
             Assert.Contains("/app.js", htmlResp);
 

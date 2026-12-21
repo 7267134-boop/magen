@@ -42,6 +42,9 @@ var builder = Host.CreateDefaultBuilder(args)
             }
         }
 
+        // What/How/Why (CRIT-04 / SCR-20261221-01): Share machine secret store in Watchdog host
+        // so MagenWatchdogService can verify HMAC-signed upgrade-window leases from Magen.Core.
+        services.AddSingleton<DpapiMachineSecretStore>();
         services.AddSingleton<WatchdogArbiter>();
         services.AddHostedService<MagenWatchdogService>();
     });

@@ -6,6 +6,7 @@ using System.IO.Pipes;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.ServiceProcess;
+using System.Text;
 using Magen.Shared;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -27,19 +28,24 @@ internal sealed class MagenWatchdogService : BackgroundService
     private readonly WatchdogArbiter _arbiter;
     private readonly ILogger<MagenWatchdogService> _logger;
     private readonly SecurityHardeningOptions _securityOptions;
+    private readonly DpapiMachineSecretStore? _secrets;
     private readonly string _expectedCoreExePath;
     private int _trackedCorePid;
     private DateTimeOffset _lastDaclAuditUtc = DateTimeOffset.MinValue;
+    private readonly object _replayLock = new();
+    private readonly HashSet<string> _seenLeaseNonces = new(StringComparer.Ordinal);
 
     public MagenWatchdogService(
         ILogger<MagenWatchdogService> logger,
         WatchdogArbiter? arbiter = null,
         string? expectedCoreExePath = null,
-        SecurityHardeningOptions? securityOptions = null)
+        SecurityHardeningOptions? securityOptions = null,
+        DpapiMachineSecretStore? secrets = null)
     {
         _logger = logger;
         _arbiter = arbiter ?? new WatchdogArbiter();
         _securityOptions = securityOptions ?? new SecurityHardeningOptions();
+        _secrets = secrets;
         _expectedCoreExePath = Path.GetFullPath(
             expectedCoreExePath ?? Path.Combine(AppContext.BaseDirectory, "Magen.Core.exe"));
     }
@@ -49,12 +55,54 @@ internal sealed class MagenWatchdogService : BackgroundService
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        // What/How/Why (CRIT-04 / SCR-20261221-01): Run the Watchdog control pipe listener concurrently
+        // with heartbeat supervision so Magen.Core can deliver authenticated ENTER_UPGRADE_WINDOW + ACK.
+        var controlLoop = RunControlPipeLoopAsync(stoppingToken);
+        try
+        {
+            while (!stoppingToken.IsCancellationRequested)
+            {
+                try
+                {
+                    MaybeAuditCoreDacl();
+                    await SuperviseOneConnectionAsync(stoppingToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+                {
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "watchdog cycle failed; retrying after backoff.");
+                    try { await Task.Delay(_arbiter.GetNextBackoffDelay(), stoppingToken).ConfigureAwait(false); }
+                    catch (OperationCanceledException) { return; }
+                }
+            }
+        }
+        finally
+        {
+            try { await controlLoop.ConfigureAwait(false); } catch { }
+        }
+    }
+
+    private async Task RunControlPipeLoopAsync(CancellationToken stoppingToken)
+    {
         while (!stoppingToken.IsCancellationRequested)
         {
+            NamedPipeServerStream? server = null;
             try
             {
-                MaybeAuditCoreDacl();
-                await SuperviseOneConnectionAsync(stoppingToken).ConfigureAwait(false);
+                server = CreateSecuredControlPipe();
+                await server.WaitForConnectionAsync(stoppingToken).ConfigureAwait(false);
+
+                using var ioCts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+                ioCts.CancelAfter(Constants.WatchdogUpgradeAckTimeoutMs);
+                using var reader = new StreamReader(server, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, leaveOpen: true);
+                var line = await reader.ReadLineAsync(ioCts.Token).ConfigureAwait(false);
+                var reply = HandleControlCommand(line, DateTimeOffset.UtcNow);
+                var replyBytes = Encoding.UTF8.GetBytes(reply + "\n");
+                await server.WriteAsync(replyBytes, ioCts.Token).ConfigureAwait(false);
+                await server.FlushAsync(ioCts.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
@@ -62,11 +110,76 @@ internal sealed class MagenWatchdogService : BackgroundService
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "watchdog cycle failed; retrying after backoff.");
-                try { await Task.Delay(_arbiter.GetNextBackoffDelay(), stoppingToken).ConfigureAwait(false); }
+                _logger.LogDebug(ex, "Watchdog control pipe cycle error; continuing.");
+                try { await Task.Delay(250, stoppingToken).ConfigureAwait(false); }
                 catch (OperationCanceledException) { return; }
             }
+            finally
+            {
+                if (server is not null)
+                    await server.DisposeAsync().ConfigureAwait(false);
+            }
         }
+    }
+
+    internal string HandleControlCommand(string? commandLine, DateTimeOffset nowUtc)
+    {
+        if (string.IsNullOrWhiteSpace(commandLine))
+            return "ERR|EMPTY_COMMAND";
+
+        var parts = commandLine.Trim().Split('|', 3);
+        if (parts.Length < 2 || !parts[0].Equals("ENTER_UPGRADE_WINDOW", StringComparison.Ordinal))
+            return "ERR|UNKNOWN_COMMAND";
+
+        if (!int.TryParse(parts[1], out var requestedSec) || requestedSec <= 0)
+            return "ERR|INVALID_WINDOW";
+
+        _ = Math.Min(requestedSec, Constants.UpgradeWindowSeconds);
+        var leaseToken = parts.Length >= 3 ? parts[2] : string.Empty;
+        var key = _secrets?.TryGetOrCreateAuditHmacKey32();
+        if (key is null)
+        {
+            MagenTelemetry.Tamper("watchdog-control-key-unavailable");
+            return "ERR|KEY_UNAVAILABLE";
+        }
+
+        if (!WatchdogUpgradeLease.TryVerifyLease(leaseToken, key, nowUtc, out var expiresUtc))
+        {
+            MagenTelemetry.Tamper("watchdog-control-invalid-upgrade-lease");
+            return "ERR|INVALID_LEASE";
+        }
+
+        // Anti-replay: extract nonce (parts[3] of v1|issued|expires|nonce|mac) and reject replayed tokens.
+        var leaseParts = leaseToken.Trim().Split('|');
+        if (leaseParts.Length == 5)
+        {
+            var nonce = leaseParts[3];
+            lock (_replayLock)
+            {
+                if (_seenLeaseNonces.Count >= 1024)
+                    _seenLeaseNonces.Clear();
+                if (!_seenLeaseNonces.Add(nonce))
+                {
+                    MagenTelemetry.Tamper("watchdog-control-replayed-upgrade-lease");
+                    return "ERR|REPLAYED_LEASE";
+                }
+            }
+        }
+
+        var remaining = expiresUtc - nowUtc;
+        _arbiter.EnterUpgradeWindow(nowUtc, remaining);
+        return $"ACK|UPGRADE_WINDOW|{(int)Math.Ceiling(remaining.TotalSeconds)}";
+    }
+
+    internal bool TryHydrateUpgradeLeaseFromDisk(DateTimeOffset nowUtc)
+    {
+        if (_secrets is null)
+            return false;
+        var key = _secrets.TryGetOrCreateAuditHmacKey32();
+        if (!WatchdogUpgradeLease.TryReadValidLeaseFromDisk(_secrets.SecretsDirectory, key, nowUtc, out var expiresUtc))
+            return false;
+        _arbiter.EnterUpgradeWindow(nowUtc, expiresUtc - nowUtc);
+        return true;
     }
 
     /// <summary>
@@ -79,7 +192,7 @@ internal sealed class MagenWatchdogService : BackgroundService
             return;
 
         var now = DateTimeOffset.UtcNow;
-        if (_arbiter.IsInUpgradeWindow(now))
+        if (_arbiter.IsInUpgradeWindow(now) || TryHydrateUpgradeLeaseFromDisk(now))
             return;
 
         if ((now - _lastDaclAuditUtc).TotalSeconds < Constants.WatchdogDaclAuditIntervalSeconds)
@@ -101,26 +214,24 @@ internal sealed class MagenWatchdogService : BackgroundService
         }
     }
 
-    /// <summary>Creates MagenHeartbeatPipe atomically with SYSTEM-only ACL + PIPE_REJECT_REMOTE_CLIENTS ([R06-P1-02]).</summary>
+    /// <summary>
+    /// What/How/Why (CRIT-03 / SCR-20261221-01): Creates MagenHeartbeatPipe via SecuredNamedPipeFactory with
+    /// Win32 PIPE_REJECT_REMOTE_CLIENTS (0x00000008) + SYSTEM-only ACL + Deny NetworkSid (S-1-5-2).
+    /// </summary>
     internal static NamedPipeServerStream CreateSecuredHeartbeatPipe()
-    {
-        var ps = new PipeSecurity();
-        var sidSystem = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
-        ps.AddAccessRule(new PipeAccessRule(
-            sidSystem,
-            PipeAccessRights.FullControl,
-            AccessControlType.Allow));
-
-        return NamedPipeServerStreamAcl.Create(
+        => SecuredNamedPipeFactory.CreateSecuredServer(
             pipeName: Constants.HeartbeatPipeName,
             direction: PipeDirection.In,
-            maxNumberOfServerInstances: 1,
-            transmissionMode: PipeTransmissionMode.Byte,
-            options: PipeOptions.Asynchronous | (PipeOptions)Constants.PipeRejectRemoteClientsFlag,
-            inBufferSize: 0,
-            outBufferSize: 0,
-            pipeSecurity: ps);
-    }
+            allowAdministrators: false,
+            maxNumberOfServerInstances: 1);
+
+    /// <summary>Creates MagenWatchdogControlPipe with SYSTEM-only ACL + PIPE_REJECT_REMOTE_CLIENTS (CRIT-04).</summary>
+    internal static NamedPipeServerStream CreateSecuredControlPipe()
+        => SecuredNamedPipeFactory.CreateSecuredServer(
+            pipeName: Constants.WatchdogControlPipeName,
+            direction: PipeDirection.InOut,
+            allowAdministrators: false,
+            maxNumberOfServerInstances: 1);
 
     internal async Task SuperviseOneConnectionAsync(CancellationToken ct)
     {
@@ -193,7 +304,7 @@ internal sealed class MagenWatchdogService : BackgroundService
     internal async Task OnSilenceAsync(string cause, CancellationToken ct)
     {
         var now = DateTimeOffset.UtcNow;
-        if (_arbiter.IsInUpgradeWindow(now))
+        if (_arbiter.IsInUpgradeWindow(now) || TryHydrateUpgradeLeaseFromDisk(now))
         {
             _logger.LogInformation("Watchdog silence ({Cause}) suppressed during authorized upgrade window.", cause);
             await Task.Delay(Constants.HeartbeatInterval * 2, ct).ConfigureAwait(false);

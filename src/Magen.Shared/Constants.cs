@@ -344,17 +344,34 @@ public static class Constants
     /// <summary>Per-install random salt length in bytes.</summary>
     public const int Pbkdf2SaltSizeBytes = 16;
 
-    // ── Watchdog / heartbeat / IPC hardening (Magen 3.2) ─────────────
+    // ── Watchdog / heartbeat / IPC hardening (Magen 3.2 / Wave01 SCR-20261221-01) ──
     public const string HeartbeatPipeName = "MagenHeartbeatPipe";
     public const string CommandPipeName = "MagenCommandPipe";
+    public const string AuditPipeName = "MagenAuditPipe";
+    public const string WatchdogControlPipeName = "MagenWatchdogControlPipe";
+    public const string WatchdogUpgradeLeaseFileName = "upgrade-window.lease";
     public static readonly TimeSpan HeartbeatInterval = TimeSpan.FromMilliseconds(500);
     public static readonly TimeSpan HeartbeatReadTimeout = TimeSpan.FromSeconds(2);
     /// <summary>Maximum permitted clock skew on signed heartbeat frames (anti-replay bound).</summary>
     public const int MaxHeartbeatSkewSeconds = 10;
     /// <summary>Consecutive missed or invalid heartbeats before Watchdog restarts the core service.</summary>
     public const int HeartbeatFailuresBeforeRestart = 4;
-    /// <summary>Win32 PipeOptions flag rejecting remote SMB named-pipe clients (PIPE_REJECT_REMOTE_CLIENTS).</summary>
-    public const int PipeRejectRemoteClientsFlag = 0x20000000;
+    /// <summary>
+    /// What/How/Why (CRIT-03 / SCR-20261221-01): True Win32 dwPipeMode flag PIPE_REJECT_REMOTE_CLIENTS (0x00000008).
+    /// Replaces legacy 0x20000000 which collided with .NET PipeOptions.CurrentUserOnly and broke Admin IPC.
+    /// </summary>
+    public const int PipeRejectRemoteClientsFlag = 0x00000008;
+    public const uint PipeRejectRemoteClientsNativeMode = 0x00000008u;
+    public const uint PipeAccessInbound = 0x00000001u;
+    public const uint PipeAccessOutbound = 0x00000002u;
+    public const uint PipeAccessDuplex = 0x00000003u;
+    public const uint FileFlagFirstPipeInstance = 0x00080000u;
+    public const uint FileFlagOverlapped = 0x40000000u;
+    public const uint PipeTypeByte = 0x00000000u;
+    public const uint PipeReadModeByte = 0x00000000u;
+    public const uint PipeWait = 0x00000000u;
+    public const int PipeDefaultBufferBytes = 65536;
+    public const int WatchdogUpgradeAckTimeoutMs = 3000;
     /// <summary>Maximum privileged IPC auth attempts (UNINSTALL / PREPARE_UPGRADE) per rolling minute.</summary>
     public const int IpcMaxAuthAttemptsPerMinute = 5;
     /// <summary>Rolling window duration in seconds for IPC auth rate limiting.</summary>

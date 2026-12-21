@@ -38,3 +38,8 @@ description: חוק הגזע הקנוני היחיד והפרדת 3 התיקיו
 - **קבצים שנוצרו/עודכנו/אורכבו (עם `file_id`):** [רשימת קבצים, `file_id`, ומיקום ארכוב קבצים ישנים ב-`02-Archive`]
 - **אימות YAML Frontmatter לסקילים:** `PASS (Raw text/markdown SKILL.md synced in both Global-Agent-Skills-And-Iron-Rules folders)`
 ```
+
+## הרחבת Wave 0 — סנכרון טבלת מעקב Playbook, העלאת `.patch` + `.sha256` ו-APPEND ליומן-העל
+- **עדכון טבלת המעקב בסיום כל גל:** חובה לעדכן את שורת הגל בטבלת המעקב (פרק 2 של `MAGEN-3.7.3-MASTER-BUG-FIX-PLAYBOOK-HE.md`) ל-`DONE ✅` בצירוף מזהה ה-`SCR-*` ומזהה ה-`Patch` ב-Drive.
+- **העלאת ארטיפקטי גל לתיקייה `03` (`1lzkh_1nwrt7ia1F_BZLGW86KG5IPvEqv`):** חובה להעלות `Magen-v3.7.3-Wave<NN>-Remediation.patch` + `.sha256` לאחר אימות `git apply --check` על בסיס נקי.
+- **חובת APPEND ליומן-העל (`1Alnwh0pOd59InD_JJ0gURyNafUhntdr6Q9Kue5-T8t4`):** הוספת רשומה מתוארכת ומדויקת (0 דריסה של היסטוריה קודמת) בסיום כל גל, וציון מפורש של ה-Workflows הנדרשים ב-GitHub Actions `windows-latest`.

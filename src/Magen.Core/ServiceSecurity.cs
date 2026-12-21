@@ -95,12 +95,33 @@ internal static class ServiceSecurity
     private static readonly string[] RequiredDenyRights = ["WP", "DT", "DC", "WD", "WO", "SD"];
     private static readonly string[] DangerousAllowRights = ["FA", "GA", "GW", "WP", "DT", "DC", "WD", "WO", "SD"];
 
+    private static readonly HashSet<string> ForbiddenPrivilegedOrBroadSids = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "WD", "S-1-1-0",       // Everyone
+        "AU", "S-1-5-11",      // Authenticated Users
+        "IU", "S-1-5-4",       // Interactive Users
+        "PU", "S-1-5-32-547",  // Power Users
+        "SO", "S-1-5-32-549",  // Server Operators
+        "AO", "S-1-5-32-548",  // Account Operators
+        "BO", "S-1-5-32-551",  // Backup Operators
+        "BG", "S-1-5-32-546",  // Builtin Guests
+        "AN", "S-1-5-7",       // Anonymous Logon
+        "NU", "S-1-5-2",       // Network
+        "SU", "S-1-5-6",       // Service
+        "LS", "S-1-5-19",      // Local Service
+        "NS", "S-1-5-20",      // Network Service
+        "DA", "DG", "DU", "EA", "PA", "CO", "CG", "OW", "RD", "AC", "WR", "PS", "S-1-5-18-0"
+    };
+
     /// <summary>
-    /// Wave43 G5: Parses SDDL DACL ACEs in order to verify protected DACL (D:P),
-    /// reject ACE-reordering bypasses where Allow precedes Deny for BA/BU, and verify
-    /// all 6 required service-tamper deny rights (WP, DT, DC, WD, WO, SD) regardless of ordering.
+    /// What/How/Why (HIGH-18 / SCR-20261221-01): Fail-closed SDDL DACL parser verifying:
+    /// 1) Protected DACL (D:P),
+    /// 2) Rejects dangerous Allow ACEs (A/XA/OA) for ANY non-SY SID (including custom S-1-5-21-* users,
+    ///    PU/SO/DA/AO/BO/WD/AU/IU) before BA+BU Deny ACEs, and rejects non-installer SIDs anywhere,
+    /// 3) Fails closed on malformed/odd-length rights tokens or broken ACE fields,
+    /// 4) Verifies all 6 required service-tamper deny rights (WP, DT, DC, WD, WO, SD) for BA and BU.
     /// </summary>
-    internal static bool IsHardenedSddl(string? sddl)
+    internal static bool IsHardenedSddl(string? sddl, string? allowedInstallerSid = null)
     {
         if (string.IsNullOrWhiteSpace(sddl))
             return false;
@@ -119,17 +140,23 @@ internal static class ServiceSecurity
 
         bool baDenied = false;
         bool buDenied = false;
+        int postDenyCustomInstallerAllowCount = 0;
 
         int pos = firstParen;
         while (pos < sddl.Length)
         {
             if (sddl[pos] != '(')
             {
-                // Stop if we reached another SDDL section (e.g. S: SACL)
+                // Stop if we reached another SDDL section (e.g. S: SACL, O: Owner, G: Group)
                 if (pos + 1 < sddl.Length && sddl[pos + 1] == ':')
                     break;
-                pos++;
-                continue;
+                if (char.IsWhiteSpace(sddl[pos]))
+                {
+                    pos++;
+                    continue;
+                }
+                // Fail-closed: reject unexpected non-whitespace garbage between ACEs.
+                return false;
             }
 
             int close = sddl.IndexOf(')', pos + 1);
@@ -141,36 +168,72 @@ internal static class ServiceSecurity
 
             string[] fields = ace.Split(';');
             if (fields.Length < 6)
-                continue;
+                return false;
 
             string aceType = fields[0].Trim();
             string aceFlags = fields[1].Trim();
             string rights = fields[2].Trim();
             string sid = fields[5].Trim();
 
-            bool isInheritOnly = aceFlags.Contains("IO", StringComparison.OrdinalIgnoreCase);
+            if (string.IsNullOrEmpty(sid))
+                return false;
+
+            bool isInheritOnly = HasAceFlagToken(aceFlags, "IO");
+            bool isSy = sid.Equals("SY", StringComparison.OrdinalIgnoreCase) ||
+                        sid.Equals(LocalSystemSid, StringComparison.OrdinalIgnoreCase);
             bool isBa = sid.Equals("BA", StringComparison.OrdinalIgnoreCase) ||
                         sid.Equals("S-1-5-32-544", StringComparison.OrdinalIgnoreCase);
             bool isBu = sid.Equals("BU", StringComparison.OrdinalIgnoreCase) ||
                         sid.Equals("S-1-5-32-545", StringComparison.OrdinalIgnoreCase);
-            bool isBroadNonAdmin = sid.Equals("WD", StringComparison.OrdinalIgnoreCase) ||
-                                   sid.Equals("S-1-1-0", StringComparison.OrdinalIgnoreCase) ||
-                                   sid.Equals("AU", StringComparison.OrdinalIgnoreCase) ||
-                                   sid.Equals("S-1-5-11", StringComparison.OrdinalIgnoreCase) ||
-                                   sid.Equals("IU", StringComparison.OrdinalIgnoreCase) ||
-                                   sid.Equals("S-1-5-4", StringComparison.OrdinalIgnoreCase);
 
             bool isAllowAce = aceType.Equals("A", StringComparison.OrdinalIgnoreCase) ||
-                              aceType.Equals("XA", StringComparison.OrdinalIgnoreCase);
+                              aceType.Equals("XA", StringComparison.OrdinalIgnoreCase) ||
+                              aceType.Equals("OA", StringComparison.OrdinalIgnoreCase);
             bool isDenyAce = aceType.Equals("D", StringComparison.OrdinalIgnoreCase) ||
-                             aceType.Equals("XD", StringComparison.OrdinalIgnoreCase);
+                             aceType.Equals("XD", StringComparison.OrdinalIgnoreCase) ||
+                             aceType.Equals("OD", StringComparison.OrdinalIgnoreCase);
 
             if (isAllowAce && !isInheritOnly)
             {
-                // Allow ACE granting dangerous rights BEFORE the matching Deny ACE (or to Everyone/AU/IU) bypasses hardening!
-                if ((isBa && !baDenied) || (isBu && !buDenied) || isBroadNonAdmin)
+                if (isSy)
+                    continue;
+
+                if (!ContainsAnyDangerousRight(rights))
+                    continue;
+
+                // Any Allow ACE with dangerous rights for BA/BU before their Deny ACE bypasses hardening.
+                if (isBa)
                 {
-                    if (ContainsAnyDangerousRight(rights))
+                    if (!baDenied) return false;
+                    continue;
+                }
+                if (isBu)
+                {
+                    if (!buDenied) return false;
+                    continue;
+                }
+
+                // Always reject known broad/privileged non-SY SIDs and domain admin/user well-known RIDs (-512/-513/-519).
+                if (ForbiddenPrivilegedOrBroadSids.Contains(sid) || IsForbiddenDomainRidSid(sid))
+                    return false;
+
+                // Custom SID (e.g. S-1-5-21-...): NEVER allowed before both BA and BU Deny ACEs are in place.
+                if (!baDenied || !buDenied)
+                    return false;
+
+                if (!string.IsNullOrWhiteSpace(allowedInstallerSid))
+                {
+                    if (!sid.Equals(allowedInstallerSid, StringComparison.OrdinalIgnoreCase))
+                        return false;
+                }
+                else
+                {
+                    // Without an explicit installerSid parameter, permit at most ONE valid numeric S-1-5-21-... installer ACE
+                    // after BA/BU denies (matches BuildHardenedSddl(installerSid)); reject any additional or malformed SID.
+                    if (!IsValidCustomDomainSid(sid))
+                        return false;
+                    postDenyCustomInstallerAllowCount++;
+                    if (postDenyCustomInstallerAllowCount > 1)
                         return false;
                 }
             }
@@ -187,6 +250,54 @@ internal static class ServiceSecurity
         return baDenied && buDenied;
     }
 
+    private static bool HasAceFlagToken(string aceFlags, string twoCharFlag)
+    {
+        if (string.IsNullOrEmpty(aceFlags) || (aceFlags.Length & 1) != 0)
+            return false;
+        for (int i = 0; i < aceFlags.Length; i += 2)
+        {
+            if (string.Compare(aceFlags, i, twoCharFlag, 0, 2, StringComparison.OrdinalIgnoreCase) == 0)
+                return true;
+        }
+        return false;
+    }
+
+    private static bool IsValidCustomDomainSid(string sid)
+    {
+        if (!sid.StartsWith("S-1-5-21-", StringComparison.OrdinalIgnoreCase))
+            return false;
+        var rest = sid.AsSpan("S-1-5-21-".Length);
+        int subAuthCount = 0;
+        while (!rest.IsEmpty)
+        {
+            int dash = rest.IndexOf('-');
+            var part = dash < 0 ? rest : rest.Slice(0, dash);
+            if (part.IsEmpty || !uint.TryParse(part, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out _))
+                return false;
+            subAuthCount++;
+            if (dash < 0)
+                break;
+            rest = rest.Slice(dash + 1);
+            if (rest.IsEmpty)
+                return false;
+        }
+        return subAuthCount == 4;
+    }
+
+    private static bool IsForbiddenDomainRidSid(string sid)
+    {
+        if (!sid.StartsWith("S-1-5-21-", StringComparison.OrdinalIgnoreCase))
+            return false;
+        return sid.EndsWith("-500", StringComparison.Ordinal) || // Built-in Domain Administrator
+               sid.EndsWith("-512", StringComparison.Ordinal) || // Domain Admins
+               sid.EndsWith("-513", StringComparison.Ordinal) || // Domain Users
+               sid.EndsWith("-514", StringComparison.Ordinal) || // Domain Guests
+               sid.EndsWith("-516", StringComparison.Ordinal) || // Domain Controllers
+               sid.EndsWith("-518", StringComparison.Ordinal) || // Schema Admins
+               sid.EndsWith("-519", StringComparison.Ordinal) || // Enterprise Admins
+               sid.EndsWith("-520", StringComparison.Ordinal);   // Group Policy Creator Owners
+    }
+
     private static readonly uint DangerousServiceMaskBits =
         0x10000000u | // GENERIC_ALL
         0x40000000u | // GENERIC_WRITE
@@ -197,18 +308,48 @@ internal static class ServiceSecurity
         0x00000020u | // SERVICE_STOP (DT)
         0x00000040u;  // SERVICE_PAUSE_CONTINUE (WP)
 
-    private static bool ContainsAnyDangerousRight(string rights)
+    private static readonly uint RequiredDenyMaskBits =
+        0x00010000u | // SD
+        0x00040000u | // WD
+        0x00080000u | // WO
+        0x00000002u | // DC
+        0x00000020u | // DT
+        0x00000040u;  // WP
+
+    internal static bool ContainsAnyDangerousRight(string rights)
     {
-        if (rights.StartsWith("0x", StringComparison.OrdinalIgnoreCase) &&
-            uint.TryParse(rights.AsSpan(2), System.Globalization.NumberStyles.HexNumber, null, out uint mask))
+        // Fail-closed: empty or malformed rights token in an Allow ACE is treated as dangerous.
+        if (string.IsNullOrWhiteSpace(rights))
+            return true;
+
+        if (rights.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
         {
+            if (!uint.TryParse(rights.AsSpan(2), System.Globalization.NumberStyles.HexNumber, null, out uint mask))
+                return true;
             return (mask & DangerousServiceMaskBits) != 0;
         }
+
+        if (rights.Length < 2 || (rights.Length & 1) != 0)
+            return true;
+
+        for (int i = 0; i < rights.Length; i++)
+        {
+            if (!char.IsAsciiLetter(rights[i]))
+                return true;
+        }
+
         return ContainsAnyRightToken(rights, DangerousAllowRights);
     }
 
     private static bool ContainsAllRightTokens(string rights, string[] required)
     {
+        if (string.IsNullOrWhiteSpace(rights))
+            return false;
+        if (rights.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+        {
+            return uint.TryParse(rights.AsSpan(2), System.Globalization.NumberStyles.HexNumber, null, out uint mask) &&
+                   (mask & RequiredDenyMaskBits) == RequiredDenyMaskBits;
+        }
         foreach (var req in required)
         {
             if (!ContainsRightToken(rights, req))

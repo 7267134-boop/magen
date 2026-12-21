@@ -205,6 +205,7 @@ internal sealed class TamperEvidentAuditChain
                 var actBytes = Encoding.ASCII.GetBytes(parts[2]);
                 if (expBytes.Length != actBytes.Length || !CryptographicOperations.FixedTimeEquals(expBytes, actBytes))
                 {
+                    _diskCorrupted = true;
                     _loadFailureReason = "Invalid HMAC on audit head anchor";
                     return;
                 }

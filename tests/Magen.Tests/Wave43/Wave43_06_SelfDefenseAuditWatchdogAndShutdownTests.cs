@@ -182,7 +182,8 @@ public sealed class Wave43_06_SelfDefenseAuditWatchdogAndShutdownTests
                 opts,
                 NullLogger<LoopbackConfigApi>.Instance,
                 tokenFilePath: Path.Combine(dir, "ui.token"),
-                secretStore: secretStore);
+                secretStore: secretStore,
+                configEncryptionKey32: secretStore.TryGetOrCreateConfigEncryptionKey32());
 
             // Issue 100 unlock tokens -> oldest must be evicted (cap = 64)
             string firstTok = api.IssueUnlockToken();
@@ -316,11 +317,14 @@ public sealed class Wave43_06_SelfDefenseAuditWatchdogAndShutdownTests
                 MaxBodyBytes = 64 * 1024
             });
 
+            byte[] cfgKey = secretStore.TryGetOrCreateConfigEncryptionKey32()
+                ?? RandomNumberGenerator.GetBytes(32);
             using var api = new LoopbackConfigApi(
                 opts,
                 NullLogger<LoopbackConfigApi>.Instance,
                 tokenFilePath: Path.Combine(dir, "ui.token"),
-                secretStore: secretStore);
+                secretStore: secretStore,
+                configEncryptionKey32: cfgKey);
 
             // 1) Locked persisted config file -> LoadConfigJson() must fail closed to TamperFallback (intensity=100)
             string baseCfg = """
