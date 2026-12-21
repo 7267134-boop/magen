@@ -139,15 +139,21 @@ internal static class WorkerMain
         using var _ = mmf;
         using var acc = mmf.CreateViewAccessor();
 
+        // HIGH-41: Refuse undersized mappings BEFORE reading header fields (OffMagic / OffSlotCount).
+        if (acc.Capacity < RingProtocol.HeaderSize)
+            return 3;
+
         // BUG-13: Wait cleanly for producer EnsureHeader to publish Magic before reading OffSlotCount.
         if (!WaitForHeaderMagic(acc, HeaderWaitMaxAttempts))
             return 3;
 
         var slotCount = acc.ReadInt32(RingProtocol.OffSlotCount);
-        if (slotCount <= 0 || slotCount > MaxSlotCount ||
+        // HIGH-41 / SCR-20261221-02: Verify acc.Capacity >= RingProtocol.TotalBytes(slotCount)
+        // BEFORE EnsureHeader or any NativeRingAtomics unmanaged pointer arithmetic.
+        if (!HasSufficientRingCapacity(acc.Capacity, slotCount) ||
             !RingProtocol.EnsureHeader(acc, slotCount))
         {
-            return 3; // schema or slot-count mismatch => refuse
+            return 3; // undersized mapping, schema or slot-count mismatch => refuse
         }
 
         // PRE-LOADING: both models load ONCE at startup and are disposed on exit.
@@ -205,6 +211,61 @@ internal static class WorkerMain
                 slotResultEvents[i] = null;
             }
         }
+    }
+
+    /// <summary>Validates slotCount bounds and mapped MMF capacity before raw pointer CAS (HIGH-41).</summary>
+    internal static bool HasSufficientRingCapacity(long capacity, int slotCount)
+    {
+        if (slotCount <= 0 || slotCount > MaxSlotCount || capacity <= 0)
+            return false;
+        return capacity >= RingProtocol.TotalBytes(slotCount);
+    }
+
+    /// <summary>Returns false for incompatible 4096-dim student text models passed to OnnxTextScorer (HIGH-39).</summary>
+    internal static bool IsCompatibleOnnxTextScorerCandidate(string candidateNameOrPath)
+    {
+        if (string.IsNullOrWhiteSpace(candidateNameOrPath))
+            return false;
+        var fileName = Path.GetFileName(candidateNameOrPath);
+        return !fileName.Contains("student_4096", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>Compares a calibration JSON file against its .sha256 sidecar (CRIT-08).</summary>
+    internal static bool ValidateCalibrationDigestParity(
+        string jsonPath,
+        string sha256Path,
+        out string actualSha256,
+        out string expectedSha256,
+        out string error)
+    {
+        actualSha256 = string.Empty;
+        expectedSha256 = string.Empty;
+        error = string.Empty;
+        if (!File.Exists(jsonPath))
+        {
+            error = $"Calibration file not found: {jsonPath}";
+            return false;
+        }
+        if (!File.Exists(sha256Path))
+        {
+            error = $"Calibration SHA-256 sidecar not found: {sha256Path}";
+            return false;
+        }
+        actualSha256 = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(jsonPath))).ToLowerInvariant();
+        var line = File.ReadLines(sha256Path).FirstOrDefault()?.Trim() ?? string.Empty;
+        var sp = line.IndexOfAny(new[] { ' ', '\t' });
+        expectedSha256 = (sp > 0 ? line[..sp] : line).ToLowerInvariant();
+        if (expectedSha256.Length != 64)
+        {
+            error = "Calibration SHA-256 sidecar malformed.";
+            return false;
+        }
+        if (!string.Equals(actualSha256, expectedSha256, StringComparison.OrdinalIgnoreCase))
+        {
+            error = $"Calibration SHA-256 mismatch (actual={actualSha256}, expected={expectedSha256}). Offline Ed25519 re-sign required.";
+            return false;
+        }
+        return true;
     }
 
     internal static bool WaitForHeaderMagic(MemoryMappedViewAccessor acc, int maxAttempts)
@@ -431,6 +492,12 @@ internal static class WorkerMain
         for (int i = 0; i < orderedPaths.Count; i++)
         {
             var candidatePath = orderedPaths[i];
+            if (!IsCompatibleOnnxTextScorerCandidate(candidatePath))
+            {
+                Console.Error.WriteLine(
+                    $"[magen-ai] Skipping incompatible 4096-dim text model '{Path.GetFileName(candidatePath)}' in OnnxTextScorer (HIGH-39).");
+                continue;
+            }
             byte[] modelBytes;
             if (i == 0)
             {
@@ -515,7 +582,18 @@ internal static class WorkerMain
 
             try
             {
-                var policyTable = LoadSignedCalibrationTable(candidatePath);
+                var policyTable = LoadSignedCalibrationTable(candidatePath, out var calibrationTampered);
+#if !DEBUG
+                // CRIT-08 / SCR-20261221-02: In Release builds, a present-but-invalid calibration table
+                // MUST Fail-Closed instead of silently downgrading to VisionTierPolicyTable.Default.
+                if (calibrationTampered)
+                {
+                    Console.Error.WriteLine("[magen-ai] CALIBRATION INTEGRITY FAILURE in Release — returning FailClosedVisionScorer.");
+                    return new FailClosedVisionScorer();
+                }
+#else
+                _ = calibrationTampered;
+#endif
                 var yoloEngine = TryCreateVerifiedYoloEngine(candidatePath);
                 var scorer = new OnnxVisionScorer(
                     modelBytes,
@@ -1013,8 +1091,9 @@ internal static class WorkerMain
     /// Loads and cryptographically verifies <c>modesty-calibration-0-100.json</c> via Ed25519 + SHA-256
     /// (INV-SEC-01). Relocated inside <see cref="WorkerMain"/> (fixes CS0103 from Round 1).
     /// </summary>
-    private static VisionTierPolicyTable LoadSignedCalibrationTable(string modelPath)
+    private static VisionTierPolicyTable LoadSignedCalibrationTable(string modelPath, out bool calibrationExistedButInvalid)
     {
+        calibrationExistedButInvalid = false;
         try
         {
             var modelDir = Path.GetDirectoryName(modelPath) ?? AppContext.BaseDirectory;
@@ -1030,13 +1109,16 @@ internal static class WorkerMain
                 if (ModelIntegrity.VerifyCalibrationFile(path, out var verifiedBytes, out var err) &&
                     VisionTierPolicyTable.TryParse(verifiedBytes, out var table, out err))
                 {
+                    calibrationExistedButInvalid = false;
                     return table;
                 }
+                calibrationExistedButInvalid = true;
                 Console.Error.WriteLine($"[magen-ai] CALIBRATION TABLE REJECTED '{path}': {err}.");
             }
         }
         catch (Exception ex)
         {
+            calibrationExistedButInvalid = true;
             Console.Error.WriteLine($"[magen-ai] CALIBRATION TABLE LOAD ERROR: {ex.Message}.");
         }
         return VisionTierPolicyTable.Default;

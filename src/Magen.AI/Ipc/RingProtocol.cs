@@ -63,6 +63,70 @@ internal static class RingProtocol
     public static string SlotResultEventName(string ringName, int slot)
         => $"{ringName}.Result.{slot}";
 
+    // -------------------------------------------------------------------------
+    // Wave 02 / SCR-20261221-02 (CRIT-05): AppContainer Kernel Object Namespace
+    // -------------------------------------------------------------------------
+    /// <summary>
+    /// Computes the canonical Windows kernel named-object prefix shared between Host
+    /// and AppContainer Worker for a given session ID and AppContainer SID.
+    /// What: Eliminates BaseNamedObjects vs. AppContainerNamedObjects namespace isolation.
+    /// How:  Formats Sessions\{sessionId}\AppContainerNamedObjects\{appContainerSid}\
+    ///       for host-created objects targeting an AppContainer process.
+    /// Why:  Fixes CRIT-05 where WorkerLoop OpenExisting failed 50 times with FileNotFoundException.
+    /// </summary>
+    public static string ResolveAppContainerNamespacePrefix(
+        int sessionId,
+        string? appContainerSid,
+        bool isAppContainerWorker)
+    {
+        if (isAppContainerWorker || string.IsNullOrWhiteSpace(appContainerSid))
+            return string.Empty;
+
+        var safeSessionId = Math.Max(0, sessionId);
+        var trimmedSid = appContainerSid.Trim();
+        if (!trimmedSid.StartsWith("S-1-15-2-", StringComparison.OrdinalIgnoreCase) ||
+            trimmedSid.Length <= "S-1-15-2-".Length)
+            return string.Empty;
+        for (int i = "S-1-15-2-".Length; i < trimmedSid.Length; i++)
+        {
+            char c = trimmedSid[i];
+            if (!((c >= '0' && c <= '9') || c == '-'))
+                return string.Empty;
+        }
+
+        return $@"Sessions\{safeSessionId}\AppContainerNamedObjects\{trimmedSid}\";
+    }
+
+    /// <summary>
+    /// Idempotently qualifies a kernel object name with a namespace prefix (e.g.
+    /// AppContainerNamedObjects\&lt;SID&gt;\). Never double-prefixes already qualified names.
+    /// </summary>
+    public static string QualifyObjectName(string objectName, string? namespacePrefix)
+    {
+        if (string.IsNullOrWhiteSpace(objectName) || string.IsNullOrWhiteSpace(namespacePrefix))
+            return objectName;
+
+        if (objectName.StartsWith(@"Global\", StringComparison.OrdinalIgnoreCase) ||
+            objectName.StartsWith(@"Local\", StringComparison.OrdinalIgnoreCase) ||
+            objectName.StartsWith(@"Sessions\", StringComparison.OrdinalIgnoreCase) ||
+            objectName.StartsWith(@"AppContainerNamedObjects\", StringComparison.OrdinalIgnoreCase))
+        {
+            return objectName;
+        }
+
+        var normalizedPrefix = namespacePrefix.EndsWith('\\') ? namespacePrefix : namespacePrefix + '\\';
+        return normalizedPrefix + objectName;
+    }
+
+    /// <summary>Generates a collision-resistant per-session ring name suffix.</summary>
+    public static string GenerateSessionUniqueRingName(string baseName, int processId, string? nonce = null)
+    {
+        var token = string.IsNullOrWhiteSpace(nonce)
+            ? Guid.NewGuid().ToString("N")[..12]
+            : nonce.Trim();
+        return $"{baseName}_{Math.Max(0, processId)}_{token}";
+    }
+
     // RingProtocol v2 binary identity ('M','G','N','2').
     public static readonly int Magic = ('M' << 24) | ('G' << 16) | ('N' << 8) | '2';
     public static readonly int SchemaVersion = 2;
@@ -139,14 +203,48 @@ internal static class RingProtocol
 
     /// <summary>Writes/validates the global header. Returns false on schema or slot-count mismatch.</summary>
     public static bool EnsureHeader(MemoryMappedViewAccessor acc, int slotCount)
+        => EnsureHeader(acc, slotCount, resetForHostStart: false);
+
+    /// <summary>
+    /// Writes/validates the global header and optionally resets OffShutdown and stale slots
+    /// when a Host Producer re-opens an existing named MMF after a rapid restart (HIGH-37).
+    /// What: Prevents a newly spawned worker from immediately observing OffShutdown=1 and exiting.
+    /// How:  When resetForHostStart is true on an existing valid header, bumps OffGeneration,
+    ///       clears OffShutdown=0, and resets every slot status to SlotStatus.Empty.
+    /// Why:  Fixes HIGH-37 / SCR-20261221-02 restart crash-loop into Lockdown.
+    /// </summary>
+    public static bool EnsureHeader(MemoryMappedViewAccessor acc, int slotCount, bool resetForHostStart)
     {
         Thread.MemoryBarrier();
         var magic = acc.ReadInt32(OffMagic);
         if (magic == Magic)
         {
-            return acc.ReadInt32(OffVersion) == SchemaVersion
+            var schemaOk = acc.ReadInt32(OffVersion) == SchemaVersion
                 && acc.ReadInt32(OffSlotCount) == slotCount
                 && acc.ReadInt32(OffSlotSize) == SlotSize;
+            if (!schemaOk)
+                return false;
+
+            if (resetForHostStart)
+            {
+                var nextGen = acc.ReadInt64(OffGeneration) + 1L;
+                acc.Write(OffGeneration, nextGen <= 0 ? 1L : nextGen);
+                for (var i = 0; i < slotCount; i++)
+                {
+                    var slotBase = StatusBase(i);
+                    acc.Write(slotBase + OffJobId, 0L);
+                    acc.Write(slotBase + OffJobId + 8, 0L);
+                    acc.Write(slotBase + OffResultJobTag, 0L);
+                    acc.Write(slotBase + OffCompleteTicks, 0L);
+                    WriteStatus(acc, i, (int)SlotStatus.Empty);
+                }
+                // Publish OffShutdown=0 LAST after full barrier so workers never observe cleared shutdown over stale slots.
+                Thread.MemoryBarrier();
+                acc.Write(OffShutdown, 0);
+                Thread.MemoryBarrier();
+            }
+
+            return true;
         }
 
         acc.Write(OffVersion, SchemaVersion);

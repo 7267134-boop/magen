@@ -159,18 +159,47 @@ internal sealed class SandboxLauncher : IDisposable
         if (!OperatingSystem.IsWindows())
             return null;
 
-        var hr = Native.CreateAppContainerProfile(
+        var isSessionZero = Process.GetCurrentProcess().SessionId == 0;
+        var createHr = Native.CreateAppContainerProfile(
             ContainerName, "Magen AI Sandbox", "AI inference isolation",
             IntPtr.Zero, 0, out var containerSid);
+        var hr = createHr;
 
-        if (hr == Native.HrAlreadyExists)
+        var deriveSucceeded = false;
+        if (createHr != 0 || containerSid == IntPtr.Zero)
         {
-            hr = Native.DeriveAppContainerSidFromAppContainerName(ContainerName, out containerSid);
+            // CRIT-06 / SCR-20261221-02: Always fall back to DeriveAppContainerSidFromAppContainerName on
+            // ANY CreateAppContainerProfile failure (not only HrAlreadyExists) because Session 0 (LocalSystem)
+            // frequently returns E_ACCESSDENIED (0x80070005) or ERROR_FILE_NOT_FOUND (0x80070002).
+            var deriveHr = Native.DeriveAppContainerSidFromAppContainerName(ContainerName, out containerSid);
+            deriveSucceeded = deriveHr == 0 && containerSid != IntPtr.Zero;
+            if (!deriveSucceeded)
+            {
+                _logger?.LogWarning(
+                    "CreateAppContainerProfile failed (0x{CreateHr:X8}) and DeriveAppContainerSid failed (0x{DeriveHr:X8}) [Session0={IsSession0}].",
+                    createHr, deriveHr, isSessionZero);
+            }
+            hr = deriveHr;
         }
 
-        if (hr != 0 || containerSid == IntPtr.Zero)
+        var effectiveCreateHr = (createHr == 0 && containerSid == IntPtr.Zero) ? Native.HrAccessDenied : createHr;
+        var plan = ResolveLaunchPlan(
+            isSessionZero,
+            createProfileHr: effectiveCreateHr,
+            deriveSidSucceeded: deriveSucceeded,
+            allowLowIlFallbackInSessionZero: isSessionZero);
+
+        if (plan.Mode == SandboxLaunchMode.Denied)
         {
-            _logger?.LogWarning("AppContainer SID acquisition failed: 0x{HR:X8}", hr);
+            _logger?.LogWarning("AppContainer SID acquisition failed ({Reason}); denying unisolated worker launch.", plan.DiagnosticReason);
+            return null;
+        }
+
+        if (plan.Mode == SandboxLaunchMode.LowIlRestrictedTokenJob)
+        {
+            _logger?.LogWarning(
+                "Session 0 AppContainer unavailable ({Reason}); refusing un-sandboxed launch until restricted token isolation is provisioned.",
+                plan.DiagnosticReason);
             return null;
         }
 
@@ -277,6 +306,72 @@ internal sealed class SandboxLauncher : IDisposable
         }
     }
 
+    /// <summary>
+    /// Pure cross-platform state machine resolving how SandboxLauncher isolates the AI Worker (CRIT-06).
+    /// Always preserves Job Object + Low-IL + Zero-Network invariants — never returns Fail-Open.
+    /// </summary>
+    internal enum SandboxLaunchMode
+    {
+        AppContainerProfile = 0,
+        AppContainerDerivedSid = 1,
+        LowIlRestrictedTokenJob = 2,
+        Denied = 3
+    }
+
+    internal readonly record struct SandboxLaunchPlan(
+        SandboxLaunchMode Mode,
+        bool UseJobObject,
+        bool EnforceLowIntegrity,
+        bool EnforceZeroNetwork,
+        string DiagnosticReason);
+
+    internal static SandboxLaunchPlan ResolveLaunchPlan(
+        bool isSessionZero,
+        int createProfileHr,
+        bool deriveSidSucceeded,
+        bool allowLowIlFallbackInSessionZero = true)
+    {
+        if (createProfileHr == 0)
+        {
+            return new SandboxLaunchPlan(
+                SandboxLaunchMode.AppContainerProfile,
+                UseJobObject: true,
+                EnforceLowIntegrity: true,
+                EnforceZeroNetwork: true,
+                DiagnosticReason: "AppContainer profile ready.");
+        }
+
+        if (deriveSidSucceeded)
+        {
+            var reason = isSessionZero
+                ? $"Session 0 CreateAppContainerProfile returned 0x{createProfileHr:X8}; recovered via DeriveAppContainerSid."
+                : $"CreateAppContainerProfile returned 0x{createProfileHr:X8}; recovered via DeriveAppContainerSid.";
+            return new SandboxLaunchPlan(
+                SandboxLaunchMode.AppContainerDerivedSid,
+                UseJobObject: true,
+                EnforceLowIntegrity: true,
+                EnforceZeroNetwork: true,
+                DiagnosticReason: reason);
+        }
+
+        if (isSessionZero && allowLowIlFallbackInSessionZero)
+        {
+            return new SandboxLaunchPlan(
+                SandboxLaunchMode.LowIlRestrictedTokenJob,
+                UseJobObject: true,
+                EnforceLowIntegrity: true,
+                EnforceZeroNetwork: true,
+                DiagnosticReason: $"Session 0 AppContainer unavailable (0x{createProfileHr:X8}); fallback requires hardened Low-IL Restricted-Token + Job Object.");
+        }
+
+        return new SandboxLaunchPlan(
+            SandboxLaunchMode.Denied,
+            UseJobObject: true,
+            EnforceLowIntegrity: true,
+            EnforceZeroNetwork: true,
+            DiagnosticReason: $"AppContainer SID unavailable (0x{createProfileHr:X8}) and fallback disallowed.");
+    }
+
     /// <summary>Explicit profile deletion invoked ONLY during authenticated UNINSTALL (BUG-17).</summary>
     internal static void DeleteProfileForUninstall()
     {
@@ -362,6 +457,8 @@ internal static class Native
     public const uint EXTENDED_STARTUPINFO_PRESENT = 0x00080000;
     public const int PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES = 0x20009;
     public const int HrAlreadyExists = unchecked((int)0x800700B7);
+    public const int HrAccessDenied = unchecked((int)0x80070005);
+    public const int HrFileNotFound = unchecked((int)0x80070002);
     public const int JobObjectExtendedLimitInformation = 9;
     public const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
 

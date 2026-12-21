@@ -48,6 +48,34 @@ internal static unsafe class MediaFoundationKeyframeDecoder
     private static readonly int MftProcessOutputStatusNewStreams = 0x00000100;
     private static readonly int MfETransformNeedMoreInput = unchecked((int)0xC00D6D72);
     private static readonly int MfETransformStreamChange = unchecked((int)0xC00D6D61);
+    private static readonly uint CoInitMultithreaded = 0x0u;
+    private static readonly int RpcEChangedMode = unchecked((int)0x80010106);
+
+    // Verified Windows SDK COM vtable indices (CRIT-07 / SCR-20261221-02; static readonly for Rule5).
+    internal static readonly int VtblAttributesGetUint32 = 7;
+    internal static readonly int VtblAttributesGetUint64 = 8;
+    internal static readonly int VtblAttributesGetGuid = 10;
+    internal static readonly int VtblAttributesSetUint32 = 21;
+    internal static readonly int VtblAttributesSetUint64 = 22;
+    internal static readonly int VtblAttributesSetGuid = 24;
+
+    internal static readonly int VtblImfTransformGetOutputStreamInfo = 7; // Fixed from 8 (GetAttributes)!
+    internal static readonly int VtblImfTransformGetOutputAvailableType = 14;
+    internal static readonly int VtblImfTransformSetInputType = 15;
+    internal static readonly int VtblImfTransformSetOutputType = 16;
+    internal static readonly int VtblImfTransformGetOutputCurrentType = 18;
+    internal static readonly int VtblImfTransformProcessMessage = 23;
+    internal static readonly int VtblImfTransformProcessInput = 24;
+    internal static readonly int VtblImfTransformProcessOutput = 25;
+
+    internal static readonly int VtblImfSampleSetSampleTime = 36;
+    internal static readonly int VtblImfSampleSetSampleDuration = 38;
+    internal static readonly int VtblImfSampleConvertToContiguousBuffer = 41;
+    internal static readonly int VtblImfSampleAddBuffer = 42;
+
+    internal static readonly int VtblImfMediaBufferLock = 3;
+    internal static readonly int VtblImfMediaBufferUnlock = 4;
+    internal static readonly int VtblImfMediaBufferSetCurrentLength = 6;
 
     // Well-known Windows Media Foundation GUIDs.
     private static readonly Guid ClsidCmsH264DecoderMft = new("62CE7E72-4C71-4D20-B15D-452831A87D9D");
@@ -58,6 +86,7 @@ internal static unsafe class MediaFoundationKeyframeDecoder
     private static readonly Guid MfMtMajorType = new("48EBA18E-F8C9-4687-BF11-0A74C9F96A8F");
     private static readonly Guid MfMtSubtype = new("F7E34C9A-42E8-4714-B74B-CB29D72C35E5");
     private static readonly Guid MfMtFrameSize = new("1652C33D-D6B2-4012-B834-72030849A37D");
+    private static readonly Guid MfMtDefaultStride = new("644B4E48-1E02-4516-B0EB-C01CA9D49AC6");
     private static readonly Guid MfMtInterlaceMode = new("E2724BB8-E676-4806-B4B2-A8D6EFB44CCD");
 
     private static readonly Guid MfMediaTypeVideo = new("73646976-0000-0010-8000-00AA00389B71");
@@ -72,6 +101,7 @@ internal static unsafe class MediaFoundationKeyframeDecoder
 
     private static readonly object InitLock = new();
     private static bool _mfInitialized;
+    [ThreadStatic] private static bool _comInitialized;
 
     /// <summary>
     /// Decodes an in-memory <c>[CodecExtradata][IDR NALU]</c> packet into a rented RGB24 buffer.
@@ -128,7 +158,11 @@ internal static unsafe class MediaFoundationKeyframeDecoder
         if (!EnsureMediaFoundationInitialized(out error))
             return false;
 
-        Guid clsid = ResolveDecoderClsid(codecTag);
+        if (!TryResolveDecoderClsid(codecTag, out Guid clsid))
+        {
+            error = $"Unsupported Media Foundation codec tag {codecTag} (VP8/AV1 inbox MFT not mapped).";
+            return false;
+        }
         Guid inputSubtype = ResolveInputSubtype(codecTag);
         IntPtr mftPtr = IntPtr.Zero;
         IntPtr inTypePtr = IntPtr.Zero;
@@ -293,32 +327,41 @@ internal static unsafe class MediaFoundationKeyframeDecoder
                     return false;
                 }
 
-                // Refresh actual decoded frame dimensions from current output media type.
-                if (MftGetOutputCurrentType(mftPtr, 0, out IntPtr currentType) >= 0 && currentType != IntPtr.Zero)
-                {
-                    try
-                    {
-                        if (TryGetFrameSize(currentType, out int cw, out int ch))
-                        {
-                            outW = cw;
-                            outH = ch;
-                        }
-                    }
-                    finally
-                    {
-                        ReleaseCom(ref currentType);
-                    }
-                }
-
-                if (outW <= 0 || outH <= 0 || outW > MaxDecodedWidth || outH > MaxDecodedHeight || (long)outW * outH > MaxDecodedPixels)
-                {
-                    error = $"Decoded video dimensions out of safe bounds: {outW}x{outH}.";
-                    return false;
-                }
-
+                // HIGH-42 / SCR-20261221-02: Track MFT-allocated IMFSample across ALL early exits.
+                IntPtr ownedDecodedSample = mftProvidesSamples && decodedSample != outSamplePtr
+                    ? decodedSample
+                    : IntPtr.Zero;
                 IntPtr contiguousBuf = IntPtr.Zero;
+                int rowStrideBytes = 0;
                 try
                 {
+                    // Refresh actual decoded frame dimensions and default stride from current output media type.
+                    if (MftGetOutputCurrentType(mftPtr, 0, out IntPtr currentType) >= 0 && currentType != IntPtr.Zero)
+                    {
+                        try
+                        {
+                            if (TryGetFrameSize(currentType, out int cw, out int ch))
+                            {
+                                outW = cw;
+                                outH = ch;
+                            }
+                            if (GetUint32(currentType, in MfMtDefaultStride, out uint rawStride) >= 0 && rawStride != 0)
+                            {
+                                rowStrideBytes = unchecked((int)rawStride);
+                            }
+                        }
+                        finally
+                        {
+                            ReleaseCom(ref currentType);
+                        }
+                    }
+
+                    if (outW <= 0 || outH <= 0 || outW > MaxDecodedWidth || outH > MaxDecodedHeight || (long)outW * outH > MaxDecodedPixels)
+                    {
+                        error = $"Decoded video dimensions out of safe bounds: {outW}x{outH}.";
+                        return false;
+                    }
+
                     hr = SampleConvertToContiguousBuffer(decodedSample, out contiguousBuf);
                     if (hr < 0 || contiguousBuf == IntPtr.Zero)
                     {
@@ -337,17 +380,20 @@ internal static unsafe class MediaFoundationKeyframeDecoder
                     {
                         int rgbBytes = checked(outW * outH * 3);
                         byte[] rented = ArrayPool<byte>.Shared.Rent(rgbBytes);
+                        int alignedH = AlignUp16(outH);
                         bool converted = ConvertDecodedSurfaceToRgb24(
                             new ReadOnlySpan<byte>(rawPtr, (int)curLen),
                             outW,
                             outH,
                             chosenOutSubtype,
-                            rented.AsSpan(0, rgbBytes));
+                            rented.AsSpan(0, rgbBytes),
+                            rowStrideBytes,
+                            alignedH);
 
                         if (!converted)
                         {
                             ArrayPool<byte>.Shared.Return(rented, clearArray: false);
-                            error = $"Decoded surface buffer length ({curLen}) insufficient for {outW}x{outH}.";
+                            error = $"Decoded surface buffer length ({curLen}) insufficient for {outW}x{outH} (stride={rowStrideBytes}).";
                             return false;
                         }
 
@@ -364,10 +410,7 @@ internal static unsafe class MediaFoundationKeyframeDecoder
                 finally
                 {
                     ReleaseCom(ref contiguousBuf);
-                    if (mftProvidesSamples && decodedSample != outSamplePtr)
-                    {
-                        ReleaseCom(ref decodedSample);
-                    }
+                    ReleaseCom(ref ownedDecodedSample);
                 }
             }
 
@@ -504,39 +547,96 @@ internal static unsafe class MediaFoundationKeyframeDecoder
     /// Converts a decoded NV12, IYUV (I420), or RGB24 surface into tightly packed RGB24 (BT.601 studio range).
     /// Pure managed math — also directly unit-testable on any OS without Media Foundation hardware.
     /// </summary>
+    /// <summary>Rounds a frame dimension up to the next 16-pixel macroblock boundary (HIGH-43).</summary>
+    internal static int AlignUp16(int value) => value <= 0 ? 0 : (value + 15) & ~15;
+
     internal static bool ConvertDecodedSurfaceToRgb24(
         ReadOnlySpan<byte> surface,
         int width,
         int height,
         Guid subtype,
         Span<byte> rgb24Out)
+        => ConvertDecodedSurfaceToRgb24(surface, width, height, subtype, rgb24Out, rowStrideBytes: 0, alignedHeight: 0);
+
+    /// <summary>
+    /// Stride- and macroblock-alignment-aware surface conversion (HIGH-43 / SCR-20261221-02).
+    /// Supports padded row strides, negative bottom-up RGB24 strides, and 16px-aligned NV12/IYUV plane heights
+    /// (e.g., 1920x1080 decoded inside a 1920x1088 surface).
+    /// </summary>
+    internal static bool ConvertDecodedSurfaceToRgb24(
+        ReadOnlySpan<byte> surface,
+        int width,
+        int height,
+        Guid subtype,
+        Span<byte> rgb24Out,
+        int rowStrideBytes,
+        int alignedHeight = 0)
     {
-        int pixelCount = width * height;
-        if (width <= 0 || height <= 0 || rgb24Out.Length < pixelCount * 3)
+        if (width <= 0 || height <= 0 || rowStrideBytes == int.MinValue)
+            return false;
+
+        long pixelCountLong = (long)width * height;
+        long outBytesLong = pixelCountLong * 3L;
+        if (outBytesLong <= 0 || outBytesLong > int.MaxValue || rgb24Out.Length < (int)outBytesLong)
             return false;
 
         if (subtype == MfVideoFormatRgb24)
         {
-            if (surface.Length < pixelCount * 3) return false;
-            surface.Slice(0, pixelCount * 3).CopyTo(rgb24Out);
+            int packedStride = width * 3;
+            int absStride = rowStrideBytes == 0 ? packedStride : Math.Abs(rowStrideBytes);
+            if (absStride < packedStride)
+                return false;
+
+            long requiredBytes = (long)absStride * height;
+            if (requiredBytes <= 0 || requiredBytes > surface.Length)
+                return false;
+
+            bool bottomUp = rowStrideBytes < 0;
+            for (int y = 0; y < height; y++)
+            {
+                int srcY = bottomUp ? (height - 1 - y) : y;
+                surface.Slice(srcY * absStride, packedStride).CopyTo(rgb24Out.Slice(y * packedStride, packedStride));
+            }
             return true;
         }
 
-        int uvWidth = (width + 1) >> 1;
-        int uvHeight = (height + 1) >> 1;
-        int requiredYuvBytes = pixelCount + (uvWidth * uvHeight * 2);
-        if (surface.Length < requiredYuvBytes)
+        int yStride = rowStrideBytes == 0 ? width : Math.Abs(rowStrideBytes);
+        if (yStride < width)
             return false;
+
+        int effectiveAlignedH = alignedHeight >= height ? alignedHeight : height;
+        int uvHeight = (height + 1) >> 1;
+        int uvAlignedHeight = (effectiveAlignedH + 1) >> 1;
 
         if (subtype == MfVideoFormatIyuv)
         {
-            int uPlaneOff = pixelCount;
-            int vPlaneOff = pixelCount + (uvWidth * uvHeight);
+            int uvStride = (yStride + 1) >> 1;
+            int uvWidth = (width + 1) >> 1;
+            if (uvStride < uvWidth)
+                return false;
+
+            long uPlaneOffLong = (long)yStride * effectiveAlignedH;
+            long vPlaneOffLong = uPlaneOffLong + ((long)uvStride * uvAlignedHeight);
+            long requiredBytes = vPlaneOffLong + ((long)uvStride * uvHeight);
+            if ((requiredBytes <= 0 || requiredBytes > surface.Length) && effectiveAlignedH > height)
+            {
+                // Fallback for tightly-packed IYUV frames (e.g. 1920x1080 without 1088 macroblock padding).
+                effectiveAlignedH = height;
+                uvAlignedHeight = uvHeight;
+                uPlaneOffLong = (long)yStride * effectiveAlignedH;
+                vPlaneOffLong = uPlaneOffLong + ((long)uvStride * uvAlignedHeight);
+                requiredBytes = vPlaneOffLong + ((long)uvStride * uvHeight);
+            }
+            if (requiredBytes <= 0 || requiredBytes > surface.Length)
+                return false;
+
+            int uPlaneOff = (int)uPlaneOffLong;
+            int vPlaneOff = (int)vPlaneOffLong;
             for (int y = 0; y < height; y++)
             {
-                int yRow = y * width;
-                int uvRow = (y >> 1) * uvWidth;
-                int dstRow = yRow * 3;
+                int yRow = y * yStride;
+                int uvRow = (y >> 1) * uvStride;
+                int dstRow = y * width * 3;
                 for (int x = 0; x < width; x++)
                 {
                     int yVal = surface[yRow + x];
@@ -548,14 +648,26 @@ internal static unsafe class MediaFoundationKeyframeDecoder
             return true;
         }
 
-        // Default: NV12 (Y plane followed by interleaved UV plane).
-        int uvPlaneOff = pixelCount;
-        int uvStride = uvWidth * 2;
+        // Default: NV12 (Y plane followed by interleaved UV plane at yStride * effectiveAlignedH).
+        int nv12UvStride = Math.Max(yStride, ((width + 1) >> 1) * 2);
+        long nv12UvOffLong = (long)yStride * effectiveAlignedH;
+        long nv12Required = nv12UvOffLong + ((long)nv12UvStride * uvHeight);
+        if ((nv12Required <= 0 || nv12Required > surface.Length) && effectiveAlignedH > height)
+        {
+            // Fallback for tightly-packed NV12 frames (e.g. 1920x1080 without 1088 macroblock padding).
+            effectiveAlignedH = height;
+            nv12UvOffLong = (long)yStride * effectiveAlignedH;
+            nv12Required = nv12UvOffLong + ((long)nv12UvStride * uvHeight);
+        }
+        if (nv12Required <= 0 || nv12Required > surface.Length)
+            return false;
+
+        int uvPlaneOff = (int)nv12UvOffLong;
         for (int y = 0; y < height; y++)
         {
-            int yRow = y * width;
-            int uvRow = uvPlaneOff + ((y >> 1) * uvStride);
-            int dstRow = yRow * 3;
+            int yRow = y * yStride;
+            int uvRow = uvPlaneOff + ((y >> 1) * nv12UvStride);
+            int dstRow = y * width * 3;
             for (int x = 0; x < width; x++)
             {
                 int yVal = surface[yRow + x];
@@ -602,6 +714,18 @@ internal static unsafe class MediaFoundationKeyframeDecoder
     private static bool EnsureMediaFoundationInitialized(out string error)
     {
         error = string.Empty;
+        // HIGH-42 / SCR-20261221-02: COM apartments are per-thread on Windows; initialize MTA once per calling thread.
+        if (!_comInitialized)
+        {
+            int coHr = CoInitializeEx(IntPtr.Zero, CoInitMultithreaded);
+            if (coHr < 0 && coHr != RpcEChangedMode)
+            {
+                error = $"CoInitializeEx(COINIT_MULTITHREADED) failed (HRESULT 0x{coHr:X8}).";
+                return false;
+            }
+            _comInitialized = true;
+        }
+
         if (_mfInitialized) return true;
         lock (InitLock)
         {
@@ -617,14 +741,21 @@ internal static unsafe class MediaFoundationKeyframeDecoder
         }
     }
 
-    internal static Guid ResolveDecoderClsid(ushort codecTag) => codecTag switch
+    /// <summary>Returns true only for codecs backed by an exact verified Windows inbox MFT CLSID (HIGH-42).</summary>
+    internal static bool IsDecoderSupported(ushort codecTag)
+        => codecTag == CodecTagH264 || codecTag == CodecTagHevc || codecTag == CodecTagVp9;
+
+    internal static bool TryResolveDecoderClsid(ushort codecTag, out Guid clsid)
     {
-        2 => ClsidCmsHevcDecoderMft,
-        3 => ClsidMsVp9DecoderMft,
-        4 => ClsidMsVp9DecoderMft,
-        5 => ClsidMsVp9DecoderMft,
-        _ => ClsidCmsH264DecoderMft
-    };
+        if (codecTag == CodecTagH264) { clsid = ClsidCmsH264DecoderMft; return true; }
+        if (codecTag == CodecTagHevc) { clsid = ClsidCmsHevcDecoderMft; return true; }
+        if (codecTag == CodecTagVp9) { clsid = ClsidMsVp9DecoderMft; return true; }
+        clsid = Guid.Empty;
+        return false;
+    }
+
+    internal static Guid ResolveDecoderClsid(ushort codecTag)
+        => TryResolveDecoderClsid(codecTag, out var clsid) ? clsid : Guid.Empty;
 
     internal static Guid ResolveInputSubtype(ushort codecTag) => codecTag switch
     {
@@ -703,7 +834,7 @@ internal static unsafe class MediaFoundationKeyframeDecoder
         // IMFAttributes::SetUINT32 is vtable slot 21
         var vtbl = *(void***)attrs;
         fixed (Guid* pKey = &key)
-            return ((delegate* unmanaged[Stdcall]<IntPtr, Guid*, uint, int>)vtbl[21])(attrs, pKey, value);
+            return ((delegate* unmanaged[Stdcall]<IntPtr, Guid*, uint, int>)vtbl[VtblAttributesSetUint32])(attrs, pKey, value);
     }
 
     private static int SetUint64(IntPtr attrs, in Guid key, ulong value)
@@ -711,7 +842,7 @@ internal static unsafe class MediaFoundationKeyframeDecoder
         // IMFAttributes::SetUINT64 is vtable slot 22
         var vtbl = *(void***)attrs;
         fixed (Guid* pKey = &key)
-            return ((delegate* unmanaged[Stdcall]<IntPtr, Guid*, ulong, int>)vtbl[22])(attrs, pKey, value);
+            return ((delegate* unmanaged[Stdcall]<IntPtr, Guid*, ulong, int>)vtbl[VtblAttributesSetUint64])(attrs, pKey, value);
     }
 
     private static int SetGuid(IntPtr attrs, in Guid key, in Guid value)
@@ -720,17 +851,28 @@ internal static unsafe class MediaFoundationKeyframeDecoder
         var vtbl = *(void***)attrs;
         fixed (Guid* pKey = &key)
         fixed (Guid* pVal = &value)
-            return ((delegate* unmanaged[Stdcall]<IntPtr, Guid*, Guid*, int>)vtbl[24])(attrs, pKey, pVal);
+            return ((delegate* unmanaged[Stdcall]<IntPtr, Guid*, Guid*, int>)vtbl[VtblAttributesSetGuid])(attrs, pKey, pVal);
+    }
+
+    private static int GetUint32(IntPtr attrs, in Guid key, out uint value)
+    {
+        var vtbl = *(void***)attrs;
+        uint v = 0;
+        fixed (Guid* pKey = &key)
+        {
+            int hr = ((delegate* unmanaged[Stdcall]<IntPtr, Guid*, uint*, int>)vtbl[VtblAttributesGetUint32])(attrs, pKey, &v);
+            value = v;
+            return hr;
+        }
     }
 
     private static int GetUint64(IntPtr attrs, in Guid key, out ulong value)
     {
-        // IMFAttributes::GetUINT64 is vtable slot 8
         var vtbl = *(void***)attrs;
         ulong v = 0;
         fixed (Guid* pKey = &key)
         {
-            int hr = ((delegate* unmanaged[Stdcall]<IntPtr, Guid*, ulong*, int>)vtbl[8])(attrs, pKey, &v);
+            int hr = ((delegate* unmanaged[Stdcall]<IntPtr, Guid*, ulong*, int>)vtbl[VtblAttributesGetUint64])(attrs, pKey, &v);
             value = v;
             return hr;
         }
@@ -743,7 +885,7 @@ internal static unsafe class MediaFoundationKeyframeDecoder
         Guid g = Guid.Empty;
         fixed (Guid* pKey = &key)
         {
-            int hr = ((delegate* unmanaged[Stdcall]<IntPtr, Guid*, Guid*, int>)vtbl[10])(attrs, pKey, &g);
+            int hr = ((delegate* unmanaged[Stdcall]<IntPtr, Guid*, Guid*, int>)vtbl[VtblAttributesGetGuid])(attrs, pKey, &g);
             value = g;
             return hr >= 0;
         }
@@ -751,10 +893,10 @@ internal static unsafe class MediaFoundationKeyframeDecoder
 
     private static int MftGetOutputStreamInfo(IntPtr mft, uint streamId, out MftOutputStreamInfo info)
     {
-        // IMFTransform::GetOutputStreamInfo is vtable slot 8
+        // CRIT-07 / SCR-20261221-02: IMFTransform::GetOutputStreamInfo is vtable slot 7 (8 is GetAttributes!).
         var vtbl = *(void***)mft;
         MftOutputStreamInfo local = default;
-        int hr = ((delegate* unmanaged[Stdcall]<IntPtr, uint, MftOutputStreamInfo*, int>)vtbl[8])(mft, streamId, &local);
+        int hr = ((delegate* unmanaged[Stdcall]<IntPtr, uint, MftOutputStreamInfo*, int>)vtbl[VtblImfTransformGetOutputStreamInfo])(mft, streamId, &local);
         info = local;
         return hr;
     }
@@ -764,7 +906,7 @@ internal static unsafe class MediaFoundationKeyframeDecoder
         // IMFTransform::GetOutputAvailableType is vtable slot 14
         var vtbl = *(void***)mft;
         IntPtr local = IntPtr.Zero;
-        int hr = ((delegate* unmanaged[Stdcall]<IntPtr, uint, uint, IntPtr*, int>)vtbl[14])(mft, streamId, typeIndex, &local);
+        int hr = ((delegate* unmanaged[Stdcall]<IntPtr, uint, uint, IntPtr*, int>)vtbl[VtblImfTransformGetOutputAvailableType])(mft, streamId, typeIndex, &local);
         mediaType = local;
         return hr;
     }
@@ -773,14 +915,14 @@ internal static unsafe class MediaFoundationKeyframeDecoder
     {
         // IMFTransform::SetInputType is vtable slot 15
         var vtbl = *(void***)mft;
-        return ((delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr, uint, int>)vtbl[15])(mft, streamId, mediaType, flags);
+        return ((delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr, uint, int>)vtbl[VtblImfTransformSetInputType])(mft, streamId, mediaType, flags);
     }
 
     private static int MftSetOutputType(IntPtr mft, uint streamId, IntPtr mediaType, uint flags)
     {
         // IMFTransform::SetOutputType is vtable slot 16
         var vtbl = *(void***)mft;
-        return ((delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr, uint, int>)vtbl[16])(mft, streamId, mediaType, flags);
+        return ((delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr, uint, int>)vtbl[VtblImfTransformSetOutputType])(mft, streamId, mediaType, flags);
     }
 
     private static int MftGetOutputCurrentType(IntPtr mft, uint streamId, out IntPtr mediaType)
@@ -788,7 +930,7 @@ internal static unsafe class MediaFoundationKeyframeDecoder
         // IMFTransform::GetOutputCurrentType is vtable slot 18
         var vtbl = *(void***)mft;
         IntPtr local = IntPtr.Zero;
-        int hr = ((delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr*, int>)vtbl[18])(mft, streamId, &local);
+        int hr = ((delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr*, int>)vtbl[VtblImfTransformGetOutputCurrentType])(mft, streamId, &local);
         mediaType = local;
         return hr;
     }
@@ -797,14 +939,14 @@ internal static unsafe class MediaFoundationKeyframeDecoder
     {
         // IMFTransform::ProcessMessage is vtable slot 23
         var vtbl = *(void***)mft;
-        return ((delegate* unmanaged[Stdcall]<IntPtr, int, IntPtr, int>)vtbl[23])(mft, message, param);
+        return ((delegate* unmanaged[Stdcall]<IntPtr, int, IntPtr, int>)vtbl[VtblImfTransformProcessMessage])(mft, message, param);
     }
 
     private static int MftProcessInput(IntPtr mft, uint streamId, IntPtr sample, uint flags)
     {
         // IMFTransform::ProcessInput is vtable slot 24
         var vtbl = *(void***)mft;
-        return ((delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr, uint, int>)vtbl[24])(mft, streamId, sample, flags);
+        return ((delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr, uint, int>)vtbl[VtblImfTransformProcessInput])(mft, streamId, sample, flags);
     }
 
     private static int MftProcessOutput(IntPtr mft, uint flags, uint outputBufferCount, ref MftOutputDataBuffer outputBuffer, out uint status)
@@ -814,7 +956,7 @@ internal static unsafe class MediaFoundationKeyframeDecoder
         uint localStatus = 0;
         fixed (MftOutputDataBuffer* pBuf = &outputBuffer)
         {
-            int hr = ((delegate* unmanaged[Stdcall]<IntPtr, uint, uint, MftOutputDataBuffer*, uint*, int>)vtbl[25])(mft, flags, outputBufferCount, pBuf, &localStatus);
+            int hr = ((delegate* unmanaged[Stdcall]<IntPtr, uint, uint, MftOutputDataBuffer*, uint*, int>)vtbl[VtblImfTransformProcessOutput])(mft, flags, outputBufferCount, pBuf, &localStatus);
             status = localStatus;
             return hr;
         }
@@ -824,21 +966,21 @@ internal static unsafe class MediaFoundationKeyframeDecoder
     {
         // IMFSample::SetSampleTime is vtable slot 36
         var vtbl = *(void***)sample;
-        return ((delegate* unmanaged[Stdcall]<IntPtr, long, int>)vtbl[36])(sample, hnsSampleTime);
+        return ((delegate* unmanaged[Stdcall]<IntPtr, long, int>)vtbl[VtblImfSampleSetSampleTime])(sample, hnsSampleTime);
     }
 
     private static int SampleSetSampleDuration(IntPtr sample, long hnsSampleDuration)
     {
         // IMFSample::SetSampleDuration is vtable slot 38
         var vtbl = *(void***)sample;
-        return ((delegate* unmanaged[Stdcall]<IntPtr, long, int>)vtbl[38])(sample, hnsSampleDuration);
+        return ((delegate* unmanaged[Stdcall]<IntPtr, long, int>)vtbl[VtblImfSampleSetSampleDuration])(sample, hnsSampleDuration);
     }
 
     private static int SampleAddBuffer(IntPtr sample, IntPtr buffer)
     {
         // IMFSample::AddBuffer is vtable slot 42
         var vtbl = *(void***)sample;
-        return ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, int>)vtbl[42])(sample, buffer);
+        return ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, int>)vtbl[VtblImfSampleAddBuffer])(sample, buffer);
     }
 
     private static int SampleConvertToContiguousBuffer(IntPtr sample, out IntPtr buffer)
@@ -846,7 +988,7 @@ internal static unsafe class MediaFoundationKeyframeDecoder
         // IMFSample::ConvertToContiguousBuffer is vtable slot 41
         var vtbl = *(void***)sample;
         IntPtr local = IntPtr.Zero;
-        int hr = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr*, int>)vtbl[41])(sample, &local);
+        int hr = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr*, int>)vtbl[VtblImfSampleConvertToContiguousBuffer])(sample, &local);
         buffer = local;
         return hr;
     }
@@ -858,7 +1000,7 @@ internal static unsafe class MediaFoundationKeyframeDecoder
         byte* localData = null;
         uint localMax = 0;
         uint localCur = 0;
-        int hr = ((delegate* unmanaged[Stdcall]<IntPtr, byte**, uint*, uint*, int>)vtbl[3])(buffer, &localData, &localMax, &localCur);
+        int hr = ((delegate* unmanaged[Stdcall]<IntPtr, byte**, uint*, uint*, int>)vtbl[VtblImfMediaBufferLock])(buffer, &localData, &localMax, &localCur);
         data = localData;
         maxLength = localMax;
         currentLength = localCur;
@@ -869,14 +1011,14 @@ internal static unsafe class MediaFoundationKeyframeDecoder
     {
         // IMFMediaBuffer::Unlock is vtable slot 4
         var vtbl = *(void***)buffer;
-        return ((delegate* unmanaged[Stdcall]<IntPtr, int>)vtbl[4])(buffer);
+        return ((delegate* unmanaged[Stdcall]<IntPtr, int>)vtbl[VtblImfMediaBufferUnlock])(buffer);
     }
 
     private static int MediaBufferSetCurrentLength(IntPtr buffer, uint currentLength)
     {
         // IMFMediaBuffer::SetCurrentLength is vtable slot 6
         var vtbl = *(void***)buffer;
-        return ((delegate* unmanaged[Stdcall]<IntPtr, uint, int>)vtbl[6])(buffer, currentLength);
+        return ((delegate* unmanaged[Stdcall]<IntPtr, uint, int>)vtbl[VtblImfMediaBufferSetCurrentLength])(buffer, currentLength);
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -907,6 +1049,9 @@ internal static unsafe class MediaFoundationKeyframeDecoder
 
     [DllImport("mfplat.dll", ExactSpelling = true)]
     private static extern int MFCreateSample(out IntPtr ppIMFSample);
+
+    [DllImport("ole32.dll", ExactSpelling = true)]
+    private static extern int CoInitializeEx(IntPtr pvReserved, uint dwCoInit);
 
     [DllImport("ole32.dll", ExactSpelling = true)]
     private static extern int CoCreateInstance(

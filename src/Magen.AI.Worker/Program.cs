@@ -72,8 +72,9 @@ internal enum OnnxModelContract
 internal sealed class OnnxTextScorer : IPayloadScorer, IDisposable
 {
     private const int TokenDim = 128;
-    public const int DefaultMaxSequenceLength = 128;
+    public const int DefaultMaxSequenceLength = 256; // CRIT-09: matches training/train_text_classifier.py max_length=256
     private const int MaxSupportedSequenceLength = 512;
+    internal static readonly int MaxSlidingWindows = 8;
     private static readonly char[] PunctuationTrimChars = ".,!?;:\"'()[]".ToCharArray();
 
     private readonly InferenceSession _session;
@@ -196,6 +197,12 @@ internal sealed class OnnxTextScorer : IPayloadScorer, IDisposable
                     $"got {kv.Value.ElementType.Name}.");
             }
 
+            if (kv.Value.Dimensions is { Length: >= 2 } singleDims && singleDims[1] > 0 && singleDims[1] != TokenDim)
+            {
+                throw new InvalidOperationException(
+                    $"OnnxTextScorer HashBagNet input '{kv.Key}' requires feature dimension {TokenDim}, " +
+                    $"got {singleDims[1]} (HIGH-39).");
+            }
             var dummy = new DenseTensor<float>(new[] { 1, TokenDim });
             using var _ = session.Run(new[] { NamedOnnxValue.CreateFromTensor(kv.Key, dummy) });
             return (OnnxModelContract.HashBagNet, kv.Key, TokenDim, false);
@@ -309,18 +316,73 @@ internal sealed class OnnxTextScorer : IPayloadScorer, IDisposable
         return string.Join(", ", metadata.Select(kv => $"{kv.Key}:{kv.Value.ElementType.Name}"));
     }
 
+    /// <summary>
+    /// Computes Head+Tail guaranteed overlapping sliding-window ranges so tail-paste content
+    /// at 200/400/800/2000+ words can never be silently truncated (CRIT-09 / SCR-20261221-02).
+    /// </summary>
+    internal static List<(int Start, int Length)> BuildSlidingWindowRanges(
+        int totalTokens,
+        int maxContentTokens,
+        int stride = 0,
+        int maxWindows = 8)
+    {
+        var ranges = new List<(int Start, int Length)>();
+        if (totalTokens <= 0 || maxContentTokens <= 0 || maxWindows <= 0)
+            return ranges;
+
+        if (totalTokens <= maxContentTokens)
+        {
+            ranges.Add((0, totalTokens));
+            return ranges;
+        }
+
+        var effectiveStride = stride > 0 ? stride : Math.Max(1, maxContentTokens - Math.Max(1, maxContentTokens / 4));
+        var tailStart = totalTokens - maxContentTokens;
+        for (int start = 0; start < tailStart && ranges.Count < maxWindows - 1; start += effectiveStride)
+        {
+            ranges.Add((start, maxContentTokens));
+        }
+
+        // Always anchor the final window at the end of the text so tail-paste never escapes inspection.
+        if (ranges.Count == 0 || ranges[^1].Start != tailStart)
+            ranges.Add((tailStart, maxContentTokens));
+
+        return ranges;
+    }
+
+    /// <summary>Max-pools block probabilities across sliding windows; Fail-Closed on NaN/Infinity (CRIT-09).</summary>
+    internal static float ComputeMaxPooledScore(ReadOnlySpan<float> windowProbs)
+    {
+        if (windowProbs.IsEmpty)
+            return float.NaN;
+
+        var maxProb = float.NegativeInfinity;
+        foreach (var p in windowProbs)
+        {
+            if (float.IsNaN(p) || float.IsInfinity(p))
+                return float.NaN;
+            if (p > maxProb)
+                maxProb = p;
+        }
+        return maxProb;
+    }
+
     public InferenceResult Score(string text)
     {
-        using var results = _contract == OnnxModelContract.TransformerWordPiece
-            ? RunTransformerInference(text)
-            : RunHashBagInference(text);
+        float prob;
+        if (_contract == OnnxModelContract.TransformerWordPiece)
+        {
+            prob = RunTransformerSlidingWindowMaxPool(text);
+        }
+        else
+        {
+            using var results = RunHashBagInference(text);
+            var outputValue = results.FirstOrDefault(r =>
+                r.Name.Equals("logits", StringComparison.OrdinalIgnoreCase) ||
+                r.Name.Equals("probabilities", StringComparison.OrdinalIgnoreCase)) ?? results.First();
+            prob = ExtractBlockProbability(outputValue.AsTensor<float>(), outputValue.Name);
+        }
 
-        var outputValue = results.FirstOrDefault(r =>
-            r.Name.Equals("logits", StringComparison.OrdinalIgnoreCase) ||
-            r.Name.Equals("probabilities", StringComparison.OrdinalIgnoreCase)) ?? results.First();
-
-        var outputTensor = outputValue.AsTensor<float>();
-        var prob = ExtractBlockProbability(outputTensor);
         if (float.IsNaN(prob) || float.IsInfinity(prob))
         {
             return new InferenceResult(1.0f, ActionDirective.BlockConnection,
@@ -331,6 +393,56 @@ internal sealed class OnnxTextScorer : IPayloadScorer, IDisposable
             ? new InferenceResult(prob, ActionDirective.BlockConnection,
                 ReasonCode.DecisiveBlock)
             : new InferenceResult(prob, ActionDirective.Allow, ReasonCode.None);
+    }
+
+    private float RunTransformerSlidingWindowMaxPool(string text)
+    {
+        // Fast path for normal-length text (single window).
+        // Use a conservative subword-safe budget (maxContent / 2 words, maxContent * 4 chars) so
+        // Hebrew/URL/spaceless payloads cannot silently truncate past the 256 WordPiece limit (CRIT-09).
+        var maxContent = Math.Max(1, _maxSequenceLength - 2);
+        var wordWindowBudget = Math.Max(1, maxContent / 2);
+        var charBudget = maxContent * 4;
+        var fullTokens = text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        if (fullTokens.Length <= wordWindowBudget && text.Length <= charBudget)
+        {
+            using var results = RunTransformerInference(text);
+            var outputValue = results.FirstOrDefault(r =>
+                r.Name.Equals("logits", StringComparison.OrdinalIgnoreCase) ||
+                r.Name.Equals("probabilities", StringComparison.OrdinalIgnoreCase)) ?? results.First();
+            return ExtractBlockProbability(outputValue.AsTensor<float>(), outputValue.Name);
+        }
+
+        // Handle spaceless / huge-token payloads by splitting by char chunks; otherwise word windows.
+        if (fullTokens.Length <= wordWindowBudget && text.Length > charBudget)
+        {
+            var charRanges = BuildSlidingWindowRanges(text.Length, charBudget, stride: 0, maxWindows: MaxSlidingWindows);
+            Span<float> charScores = stackalloc float[charRanges.Count];
+            for (int i = 0; i < charRanges.Count; i++)
+            {
+                var chunk = text.Substring(charRanges[i].Start, charRanges[i].Length);
+                using var results = RunTransformerInference(chunk);
+                var outputValue = results.FirstOrDefault(r =>
+                    r.Name.Equals("logits", StringComparison.OrdinalIgnoreCase) ||
+                    r.Name.Equals("probabilities", StringComparison.OrdinalIgnoreCase)) ?? results.First();
+                charScores[i] = ExtractBlockProbability(outputValue.AsTensor<float>(), outputValue.Name);
+            }
+            return ComputeMaxPooledScore(charScores);
+        }
+
+        // Long text: Head + Tail + overlapping sliding windows with Max-Pooling (CRIT-09).
+        var ranges = BuildSlidingWindowRanges(fullTokens.Length, wordWindowBudget, stride: 0, maxWindows: MaxSlidingWindows);
+        Span<float> scores = stackalloc float[ranges.Count];
+        for (int i = 0; i < ranges.Count; i++)
+        {
+            var chunkText = string.Join(' ', fullTokens, ranges[i].Start, ranges[i].Length);
+            using var results = RunTransformerInference(chunkText);
+            var outputValue = results.FirstOrDefault(r =>
+                r.Name.Equals("logits", StringComparison.OrdinalIgnoreCase) ||
+                r.Name.Equals("probabilities", StringComparison.OrdinalIgnoreCase)) ?? results.First();
+            scores[i] = ExtractBlockProbability(outputValue.AsTensor<float>(), outputValue.Name);
+        }
+        return ComputeMaxPooledScore(scores);
     }
 
     private IDisposableReadOnlyCollection<DisposableNamedOnnxValue> RunHashBagInference(string text)
@@ -403,17 +515,41 @@ internal sealed class OnnxTextScorer : IPayloadScorer, IDisposable
     /// - [1] / [1, 1] sigmoid output (or raw logit if outside [0, 1])
     /// - [1, 2] / [2] softmax probabilities or raw logits [allow, block]
     /// </summary>
+    /// <summary>Determines whether an ONNX output name explicitly represents raw logits (HIGH-40).</summary>
+    internal static bool IsLogitsOutputName(string? outputName)
+    {
+        if (string.IsNullOrWhiteSpace(outputName))
+            return true; // Fail-safe default when metadata is unnamed: treat as raw logits
+        if (outputName.Contains("prob", StringComparison.OrdinalIgnoreCase) ||
+            outputName.Contains("softmax", StringComparison.OrdinalIgnoreCase) ||
+            outputName.Contains("sigmoid", StringComparison.OrdinalIgnoreCase))
+            return false;
+        return true; // Fail-safe: unknown/ambiguous output names (e.g. 'raw_output', 'output') are treated as logits.
+    }
+
     internal static float ExtractBlockProbability(Tensor<float> output)
+        => ExtractBlockProbability(output, outputName: "logits");
+
+    /// <summary>
+    /// Extracts block probability using explicit ONNX output tensor semantics (logits vs probabilities)
+    /// rather than guessing from value ranges (HIGH-40 / SCR-20261221-02).
+    /// Prevents raw logit v=0.3f from being misread as p=0.30 Allow instead of sigmoid(0.3)=0.574 Block.
+    /// </summary>
+    internal static float ExtractBlockProbability(Tensor<float> output, string? outputName)
     {
         if (output.Length == 0)
             return float.NaN;
+
+        bool treatAsLogits = IsLogitsOutputName(outputName);
 
         if (output.Length == 1)
         {
             var v = output.GetValue(0);
             if (float.IsNaN(v) || float.IsInfinity(v))
                 return float.NaN;
-            return v is >= 0f and <= 1f ? v : 1f / (1f + MathF.Exp(-v));
+            if (!treatAsLogits && v is >= 0f and <= 1f)
+                return v;
+            return 1f / (1f + MathF.Exp(-v));
         }
 
         // [1, 2] or [2]: index 0 = allow, index 1 = block.
@@ -422,8 +558,7 @@ internal sealed class OnnxTextScorer : IPayloadScorer, IDisposable
         if (float.IsNaN(v0) || float.IsNaN(v1) || float.IsInfinity(v0) || float.IsInfinity(v1))
             return float.NaN;
 
-        // Already softmax probabilities in [0, 1] summing to ~1.
-        if (v0 is >= 0f and <= 1f && v1 is >= 0f and <= 1f && MathF.Abs((v0 + v1) - 1.0f) < 1e-3f)
+        if (!treatAsLogits && v0 is >= 0f and <= 1f && v1 is >= 0f and <= 1f && MathF.Abs((v0 + v1) - 1.0f) < 1e-3f)
             return v1;
 
         // Raw logits -> numerically stable 2-class softmax.

@@ -104,9 +104,11 @@ internal static class NativeRingAtomics
             return false;
 
         // Re-verify JobId immediately after acquiring Committing to eliminate ABA across slot reuse.
+        // HIGH-32 / SCR-20261221-02: Restore SlotStatus.Processing (NOT Empty) so a live job owned by
+        // another worker is never clobbered back to Empty for premature producer overwrite.
         if (ReadJobId(acc, slot) != expectedJobId)
         {
-            _ = TryCompareExchangeStatus(acc, slot, (int)SlotStatus.Committing, (int)SlotStatus.Empty);
+            _ = TryCompareExchangeStatus(acc, slot, (int)SlotStatus.Committing, (int)SlotStatus.Processing);
             return false;
         }
 

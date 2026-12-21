@@ -73,9 +73,21 @@ internal sealed class MmfRingBufferChannel : IAiInferenceChannel, IDisposable
         var appContainerSid = SandboxLauncher.TryGetAppContainerSid();
         var totalBytes = RingProtocol.TotalBytes(slotCount);
 
+        // CRIT-05 / SCR-20261221-02: Qualify host-created MMF and Events into the shared
+        // AppContainerNamedObjects namespace on Windows so host & worker resolve identical kernel objects.
+        var effectiveKernelName = name;
+        if (OperatingSystem.IsWindows() && appContainerSid is not null)
+        {
+            var nsPrefix = RingProtocol.ResolveAppContainerNamespacePrefix(
+                Process.GetCurrentProcess().SessionId,
+                appContainerSid.Value,
+                isAppContainerWorker: false);
+            effectiveKernelName = RingProtocol.QualifyObjectName(name, nsPrefix);
+        }
+
         if (OperatingSystem.IsWindows())
         {
-            _mmf = CreateHardenedMmfWindows(name, totalBytes, appContainerSid);
+            _mmf = CreateHardenedMmfWindows(effectiveKernelName, totalBytes, appContainerSid);
         }
         else
         {
@@ -102,7 +114,8 @@ internal sealed class MmfRingBufferChannel : IAiInferenceChannel, IDisposable
                 throw new InvalidOperationException(
                     $"Shared-memory ring '{name}' capacity ({_acc.Capacity} B) is smaller than required {totalBytes} B.");
             }
-            if (!RingProtocol.EnsureHeader(_acc, slotCount))
+            // HIGH-37 / SCR-20261221-02: Host Producer always clears stale OffShutdown & slots on restart.
+            if (!RingProtocol.EnsureHeader(_acc, slotCount, resetForHostStart: true))
             {
                 throw new InvalidOperationException(
                     $"Shared-memory ring '{name}' header schema/slot-count mismatch (expected schema v{RingProtocol.SchemaVersion}, slots={slotCount}).");
@@ -111,14 +124,14 @@ internal sealed class MmfRingBufferChannel : IAiInferenceChannel, IDisposable
             if (OperatingSystem.IsWindows())
             {
                 var eventSecurity = BuildEventSecurity(appContainerSid);
-                _jobReady = CreateHardenedEventWindows(RingProtocol.JobReadyEventName(name), eventSecurity);
-                _resultReady = CreateHardenedEventWindows(RingProtocol.ResultReadyEventName(name), eventSecurity);
-                _shutdown = CreateHardenedEventWindows(RingProtocol.ShutdownEventName(name), eventSecurity);
+                _jobReady = CreateHardenedEventWindows(RingProtocol.JobReadyEventName(effectiveKernelName), eventSecurity);
+                _resultReady = CreateHardenedEventWindows(RingProtocol.ResultReadyEventName(effectiveKernelName), eventSecurity);
+                _shutdown = CreateHardenedEventWindows(RingProtocol.ShutdownEventName(effectiveKernelName), eventSecurity);
 
                 _slotEvents = new EventWaitHandle[slotCount];
                 for (var i = 0; i < slotCount; i++)
                 {
-                    _slotEvents[i] = CreateHardenedEventWindows(RingProtocol.SlotResultEventName(name, i), eventSecurity);
+                    _slotEvents[i] = CreateHardenedEventWindows(RingProtocol.SlotResultEventName(effectiveKernelName, i), eventSecurity);
                 }
             }
             else
@@ -679,10 +692,10 @@ internal sealed class MmfRingBufferChannel : IAiInferenceChannel, IDisposable
             }
             else if (status == (int)SlotStatus.Committing)
             {
-                // SCR-20261213-01 (F-063): Never reclaim actively committing slots prematurely (prevents torn verdicts);
-                // only reclaim after an extended worker-crash horizon (>= 30s).
+                // HIGH-36 / SCR-20261221-02: Bound Committing reclaim horizon to [2s, 10s] instead of
+                // up to 30 minutes so a compromised worker cannot permanently DoS the MMF ring.
                 var submitted = _slotSubmittedTicks[i];
-                var committingCrashTicks = Math.Max(staleInFlightTicks * 3, TimeSpan.TicksPerSecond * 30);
+                var committingCrashTicks = ComputeCommittingReclaimTicks(_deadline);
                 if (submitted != 0 && now - submitted <= committingCrashTicks) continue;
 
                 if (NativeRingAtomics.TryCompareExchangeStatus(_acc, i, (int)SlotStatus.Committing, (int)SlotStatus.Empty))
@@ -691,7 +704,52 @@ internal sealed class MmfRingBufferChannel : IAiInferenceChannel, IDisposable
                     Interlocked.Increment(ref _droppedLateResults);
                 }
             }
+            else
+            {
+                // HIGH-36 / SCR-20261221-02: Unknown/corrupted status written by a compromised worker (e.g. 5, -1, 99)
+                // is immediately reclaimed to Empty via atomic CAS so slots can never be wedged permanently.
+                if (NativeRingAtomics.TryCompareExchangeStatus(_acc, i, status, (int)SlotStatus.Empty))
+                {
+                    _slotSubmittedTicks[i] = 0;
+                    Interlocked.Increment(ref _droppedLateResults);
+                }
+            }
         }
+    }
+
+    /// <summary>Computes a bounded Committing crash-reclaim horizon in ticks ([2s, 10s], HIGH-36).</summary>
+    internal static long ComputeCommittingReclaimTicks(TimeSpan deadline)
+    {
+        var minTicks = TimeSpan.TicksPerSecond * 2;
+        var maxTicks = TimeSpan.TicksPerSecond * 10;
+        if (deadline == Timeout.InfiniteTimeSpan)
+            return maxTicks;
+        if (deadline.Ticks <= 0)
+            return minTicks;
+        var clampedHalf = Math.Min(deadline.Ticks, maxTicks / 2);
+        return Math.Clamp(clampedHalf * 2, minTicks, maxTicks);
+    }
+
+    /// <summary>
+    /// Validates whether an existing kernel object's owner SID is trusted (HIGH-38 / SCR-20261221-02).
+    /// Returns true for newly created objects, or when owner SID matches LocalSystem or the current host user.
+    /// </summary>
+    internal static bool IsTrustedExistingObjectOwner(
+        string? ownerSid,
+        string? currentUserSid,
+        bool createdNew)
+    {
+        if (createdNew)
+            return true;
+        if (string.IsNullOrWhiteSpace(ownerSid))
+            return false;
+
+        var trimmed = ownerSid.Trim();
+        if (string.Equals(trimmed, "S-1-5-18", StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        return !string.IsNullOrWhiteSpace(currentUserSid) &&
+               string.Equals(trimmed, currentUserSid.Trim(), StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>
@@ -799,6 +857,7 @@ internal sealed class MmfRingBufferChannel : IAiInferenceChannel, IDisposable
     }
 
     private const int SeKernelObject = 6;
+    private const uint OwnerSecurityInformation = 0x00000001;
     private const uint DaclSecurityInformation = 0x00000004;
     private const uint ProtectedDaclSecurityInformation = 0x80000000;
     private const int FileMapAllAccess = 0x000F001F;
@@ -937,14 +996,68 @@ internal sealed class MmfRingBufferChannel : IAiInferenceChannel, IDisposable
         return dacl;
     }
 
+    private const uint ReadControl = 0x00020000;
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern uint GetSecurityInfo(
+        SafeHandle handle,
+        int objectType,
+        uint securityInfo,
+        out IntPtr ppsidOwner,
+        out IntPtr ppsidGroup,
+        out IntPtr ppDacl,
+        out IntPtr ppSacl,
+        out IntPtr ppSecurityDescriptor);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr LocalFree(IntPtr hMem);
+
+    private static void VerifyExistingMmfOwnerOrThrow(SafeHandle handle, string name)
+    {
+        var status = GetSecurityInfo(
+            handle,
+            SeKernelObject,
+            OwnerSecurityInformation,
+            out var ownerSidPtr,
+            out _,
+            out _,
+            out _,
+            out var sdPtr);
+        if (status != 0)
+        {
+            throw new Win32Exception(unchecked((int)status),
+                $"GetSecurityInfo(OWNER) failed with Win32 error {status} for existing ring '{name}'.");
+        }
+
+        try
+        {
+            var ownerSid = ownerSidPtr != IntPtr.Zero ? new SecurityIdentifier(ownerSidPtr).Value : null;
+            using var currentIdentity = WindowsIdentity.GetCurrent();
+            var currentUserSid = currentIdentity.User?.Value;
+            if (!IsTrustedExistingObjectOwner(ownerSid, currentUserSid, createdNew: false))
+            {
+                throw new UnauthorizedAccessException(
+                    $"Existing MMF ring '{name}' is owned by untrusted SID '{ownerSid ?? "<null>"}' (possible name-squatting attack).");
+            }
+        }
+        finally
+        {
+            if (sdPtr != IntPtr.Zero)
+                LocalFree(sdPtr);
+        }
+    }
+
     private static void ApplyMmfSecurityWithWriteDac(string name, DiscretionaryAcl dacl)
     {
-        using var dacHandle = OpenFileMappingW(FileMapWriteDacAccess, bInheritHandle: false, name);
+        using var dacHandle = OpenFileMappingW(FileMapWriteDacAccess | ReadControl, bInheritHandle: false, name);
         if (dacHandle.IsInvalid)
         {
             var openErr = Marshal.GetLastWin32Error();
             throw new Win32Exception(openErr, $"OpenFileMappingW(WRITE_DAC) failed for ring '{name}' (possible name squatting or insufficient privilege).");
         }
+
+        // HIGH-38 / SCR-20261221-02: Verify existing section owner SID before trusting or re-ACLing it.
+        VerifyExistingMmfOwnerOrThrow(dacHandle, name);
 
         var daclBytes = new byte[dacl.BinaryLength];
         dacl.GetBinaryForm(daclBytes, 0);
@@ -981,6 +1094,15 @@ internal sealed class MmfRingBufferChannel : IAiInferenceChannel, IDisposable
         {
             try
             {
+                var existingSec = ev.GetAccessControl();
+                var ownerSid = existingSec.GetOwner(typeof(SecurityIdentifier))?.Value;
+                using var currentIdentity = WindowsIdentity.GetCurrent();
+            var currentUserSid = currentIdentity.User?.Value;
+                if (!IsTrustedExistingObjectOwner(ownerSid, currentUserSid, createdNew: false))
+                {
+                    throw new UnauthorizedAccessException(
+                        $"Existing event '{eventName}' is owned by untrusted SID '{ownerSid ?? "<null>"}' (possible name-squatting attack).");
+                }
                 ev.SetAccessControl(eventSecurity);
             }
             catch
