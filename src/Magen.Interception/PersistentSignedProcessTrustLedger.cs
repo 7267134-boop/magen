@@ -493,12 +493,20 @@ internal sealed class PersistentSignedProcessTrustLedger : IPersistentProcessTru
             var di = new DirectoryInfo(dirPath);
             var security = new DirectorySecurity();
             security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
-            // SCR-20261221-03 (CRIT-20 / Red-Team v2): SYSTEM-only ACL on cache directory.
+            // SCR-20261221-03 (CRIT-20 / Red-Team v2): SYSTEM-only ACL on cache directory in LocalSystem service mode.
             var systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
             security.AddAccessRule(new FileSystemAccessRule(
                 systemSid, FileSystemRights.FullControl,
                 InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
                 PropagationFlags.None, AccessControlType.Allow));
+            using var currentId = WindowsIdentity.GetCurrent();
+            if (!currentId.IsSystem && currentId.User is not null && currentId.User != systemSid)
+            {
+                security.AddAccessRule(new FileSystemAccessRule(
+                    currentId.User, FileSystemRights.FullControl,
+                    InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                    PropagationFlags.None, AccessControlType.Allow));
+            }
             di.SetAccessControl(security);
         }
         catch
@@ -515,9 +523,14 @@ internal sealed class PersistentSignedProcessTrustLedger : IPersistentProcessTru
             var fi = new FileInfo(filePath);
             var security = new FileSecurity();
             security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
-            // SCR-20261221-03 (CRIT-20 / Red-Team v2): SYSTEM-only ACL on HMAC key & ledger files.
+            // SCR-20261221-03 (CRIT-20 / Red-Team v2): SYSTEM-only ACL on HMAC key & ledger files in LocalSystem service mode.
             var systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
             security.AddAccessRule(new FileSystemAccessRule(systemSid, FileSystemRights.FullControl, AccessControlType.Allow));
+            using var currentId = WindowsIdentity.GetCurrent();
+            if (!currentId.IsSystem && currentId.User is not null && currentId.User != systemSid)
+            {
+                security.AddAccessRule(new FileSystemAccessRule(currentId.User, FileSystemRights.FullControl, AccessControlType.Allow));
+            }
             fi.SetAccessControl(security);
         }
         catch

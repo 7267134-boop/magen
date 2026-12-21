@@ -251,9 +251,20 @@ public sealed class Wave02_AgentA_MmfRingAtomicsAndSecurityTests : IDisposable
         _tempFiles.Add(backingPath);
 
         using var ch = new MmfRingBufferChannel(slotCount: 4, slowPathBudgetMs: 25, ringName: ringName);
-        using var fs = new FileStream(backingPath, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite);
-        using var mmf = MemoryMappedFile.CreateFromFile(fs, null, RingProtocol.TotalBytes(4),
-            MemoryMappedFileAccess.ReadWrite, HandleInheritability.None, leaveOpen: false);
+        MemoryMappedFile mmf;
+        FileStream? fs = null;
+        if (OperatingSystem.IsWindows())
+        {
+            mmf = MemoryMappedFile.OpenExisting(ch.EffectiveKernelName, MemoryMappedFileRights.ReadWrite);
+        }
+        else
+        {
+            fs = new FileStream(backingPath, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite);
+            mmf = MemoryMappedFile.CreateFromFile(fs, null, RingProtocol.TotalBytes(4),
+                MemoryMappedFileAccess.ReadWrite, HandleInheritability.None, leaveOpen: false);
+        }
+        using var _mmfGuard = mmf;
+        using var _fsGuard = fs;
         using var view = mmf.CreateViewAccessor();
 
         // Simulate compromised worker poisoning ALL 4 slots with an invalid status value.

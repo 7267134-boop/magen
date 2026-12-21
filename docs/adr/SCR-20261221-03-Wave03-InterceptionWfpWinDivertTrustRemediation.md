@@ -28,3 +28,9 @@
 ## 2. הערות תפרים לגלים הבאים ואימות
 - חיווט `RegisterSelfOutboundSocket` מ-`Magen.Core`, ברירת-מחדל `isConsumerDevice`, ומאזין `:53` בצד Core/Proxy מתוכננים לגל 04+.
 - כיסוי מלא באמצעות 5 קובצי טסטים חדשים: `Wave03_AgentA..D_*.cs` ו-`Wave03_RedTeam_HardeningV2Tests.cs`.
+
+---
+
+## 3. תיקון תאימות Windows-Native (מאומת על Windows 11 x64 Release)
+- **`PersistentSignedProcessTrustLedger.cs`:** ב-`TryApplySystemOnlyDirectoryAcl` ו-`TryApplySystemOnlyFileAcl`, תחת `NT AUTHORITY\SYSTEM` נשמרת נעילת `LocalSystemSid`-ONLY מוחלטת, ובתהליך שאינו `SYSTEM` (כגון ריצת טסטים/CI) מצורף אך ורק ה-SID של הבעלים הנוכחי (`currentId.User`, ללא `Users`/`Everyone`/`Administrators`) למניעת נעילה-עצמית לפני `Flush()`.
+- תוצאה על Windows Release x64: `492/492` עברו (`0 Failed, 0 Skipped`).

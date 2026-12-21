@@ -34,3 +34,10 @@
 ## 2. למה נבחרה הדרך הזו (Why) ואימות
 - כל התיקונים שומרים על `Rule0`–`Rule12` (`Rule3` בידוד `unsafe`, `Rule10` חתימות מודלים, `Rule12` סנכרון פרוטוקול טבעת) ו-`Wave24AvComplianceTests`.
 - כיסוי מלא באמצעות 5 קובצי טסטים חדשים: `Wave02_AgentA..D_*.cs` ו-`Wave02_RedTeam_HardeningAndStressTests.cs`.
+
+---
+
+## 3. תיקוני תאימות Windows-Native (מאומתים על Windows 11 x64 Release)
+- **`MmfRingBufferChannel.cs`:** כאשר ספריית אובייקטי ה-AppContainer (`Sessions\<id>\AppContainerNamedObjects\<sid>`) אינה קיימת בסשן הנוכחי (`ERROR_PATH_NOT_FOUND=3` / `ERROR_ACCESS_DENIED=5`, למשל בסביבת טסטים/CI או Session 0 fallback), מתבצע fallback בטוח לשם הבסיס המוקשח תוך שימור מלא של `BuildProtectedMmfDacl` ואימות Owner SID (`EffectiveKernelName` חשוף פנימית לבדיקות).
+- **`Wave02_AgentA_MmfRingAtomicsAndSecurityTests.cs`:** בטסט `High36_InvalidSlotStatus_ReclaimedByChannelOnNextOperation`, פתיחת הטבעת על Windows מתבצעת דרך `MemoryMappedFile.OpenExisting(ch.EffectiveKernelName)` (מול הקובץ הזמני בלינוקס).
+- תוצאה על Windows Release x64: `499/499` עברו (`0 Failed, 0 Skipped`).

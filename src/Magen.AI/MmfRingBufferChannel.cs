@@ -34,6 +34,7 @@ internal sealed class MmfRingBufferChannel : IAiInferenceChannel, IDisposable
     private readonly int _slotCount;
     private readonly TimeSpan _deadline;
     private readonly string _ringName;
+    private readonly string _effectiveKernelName;
     private readonly IRgb384ImageDecoder? _rgb384Decoder;
     private readonly MemoryMappedFile _mmf;
     private readonly MemoryMappedViewAccessor _acc;
@@ -87,7 +88,17 @@ internal sealed class MmfRingBufferChannel : IAiInferenceChannel, IDisposable
 
         if (OperatingSystem.IsWindows())
         {
-            _mmf = CreateHardenedMmfWindows(effectiveKernelName, totalBytes, appContainerSid);
+            try
+            {
+                _mmf = CreateHardenedMmfWindows(effectiveKernelName, totalBytes, appContainerSid);
+            }
+            catch (Win32Exception ex) when (
+                !string.Equals(effectiveKernelName, name, StringComparison.Ordinal) &&
+                ex.NativeErrorCode is 3 or 5) // ERROR_PATH_NOT_FOUND / ERROR_ACCESS_DENIED when AppContainer object dir is absent in current session
+            {
+                effectiveKernelName = name;
+                _mmf = CreateHardenedMmfWindows(effectiveKernelName, totalBytes, appContainerSid);
+            }
         }
         else
         {
@@ -104,6 +115,7 @@ internal sealed class MmfRingBufferChannel : IAiInferenceChannel, IDisposable
                 HandleInheritability.None,
                 leaveOpen: false);
         }
+        _effectiveKernelName = effectiveKernelName;
 
         try
         {
@@ -1147,6 +1159,7 @@ internal sealed class MmfRingBufferChannel : IAiInferenceChannel, IDisposable
 
     /// <summary>Count of late or mismatched AI verdicts discarded unread.</summary>
     public long DroppedLateResults => Interlocked.Read(ref _droppedLateResults);
+    internal string EffectiveKernelName => _effectiveKernelName;
 
     public string RingName => _ringName;
 
