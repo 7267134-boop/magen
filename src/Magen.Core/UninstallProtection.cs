@@ -90,6 +90,7 @@ internal sealed class DpapiMachineSecretStore
     public const string HashFileName = "uninstall.hash.bin";
     public const string SaltFileName = "uninstall.salt.bin";
     public const string LockoutFileName = "uninstall.lockout.bin";
+    public const string StageFileName = "uninstall.stage.bin";
     public const string RecoveryEmailFileName = "recovery.email.bin";
     public const string RecoveryKeyHashFileName = "recovery.key.hash.bin";
     public const string RecoveryKeySaltFileName = "recovery.key.salt.bin";
@@ -556,8 +557,7 @@ internal sealed class DpapiMachineSecretStore
         lock (_lockoutGate)
         {
             var now = _clock();
-            if (_stagedUninstall is not null && now > _stagedUninstall.ExpiresUtc)
-                _stagedUninstall = null;
+            var activeStage = LoadActiveStagedUninstall(now);
 
             var state = LoadLockoutState();
             if (state.LockoutUntilUtc > now)
@@ -593,16 +593,16 @@ internal sealed class DpapiMachineSecretStore
                 if (state.FailedAttempts > 0 || state.LockoutUntilUtc > DateTimeOffset.MinValue)
                     SaveLockoutState(new LockoutState(0, DateTimeOffset.MinValue));
                 stageToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
-                _stagedUninstall = new StagedUninstallAuth(stageToken, "password", now.Add(ttl));
+                SaveStagedUninstall(new StagedUninstallAuth(stageToken, "password", now.Add(ttl)));
                 authorizedVia = "password";
                 return true;
             }
 
             // 2. Check single-use offline recovery key under the exact same attempt slot.
-            // Block replay while an offline-recovery-key stage is already active.
+            // Block replay across both in-process and cross-process CLI calls while an offline-recovery-key stage is active (CORE-11 + HIGH-22).
             bool recoveryMatched = false;
-            var recoveryAlreadyStaged = _stagedUninstall is { AuthorizedVia: "offline recovery key" }
-                                        && now <= _stagedUninstall.ExpiresUtc;
+            var recoveryAlreadyStaged = activeStage is { AuthorizedVia: "offline recovery key" }
+                                        && now <= activeStage.ExpiresUtc;
             var recHashPath = Path.Combine(_dir, RecoveryKeyHashFileName);
             var recSaltPath = Path.Combine(_dir, RecoveryKeySaltFileName);
             if (!recoveryAlreadyStaged)
@@ -628,7 +628,7 @@ internal sealed class DpapiMachineSecretStore
                 if (state.FailedAttempts > 0 || state.LockoutUntilUtc > DateTimeOffset.MinValue)
                     SaveLockoutState(new LockoutState(0, DateTimeOffset.MinValue));
                 stageToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
-                _stagedUninstall = new StagedUninstallAuth(stageToken, "offline recovery key", now.Add(ttl));
+                SaveStagedUninstall(new StagedUninstallAuth(stageToken, "offline recovery key", now.Add(ttl)));
                 authorizedVia = "offline recovery key";
                 return true;
             }
@@ -660,19 +660,20 @@ internal sealed class DpapiMachineSecretStore
         lock (_lockoutGate)
         {
             var now = _clock();
-            if (_stagedUninstall is null || now > _stagedUninstall.ExpiresUtc)
+            var activeStage = LoadActiveStagedUninstall(now);
+            if (activeStage is null || now > activeStage.ExpiresUtc)
             {
-                _stagedUninstall = null;
+                ClearStagedUninstall();
                 return false;
             }
 
-            var expected = Encoding.UTF8.GetBytes(_stagedUninstall.StageToken);
+            var expected = Encoding.UTF8.GetBytes(activeStage.StageToken);
             var actual = Encoding.UTF8.GetBytes(stageToken.Trim());
             if (expected.Length != actual.Length || !CryptographicOperations.FixedTimeEquals(expected, actual))
                 return false;
 
-            var via = _stagedUninstall.AuthorizedVia;
-            _stagedUninstall = null;
+            var via = activeStage.AuthorizedVia;
+            ClearStagedUninstall();
 
             if (string.Equals(via, "offline recovery key", StringComparison.Ordinal))
             {
@@ -698,17 +699,72 @@ internal sealed class DpapiMachineSecretStore
 
         lock (_lockoutGate)
         {
-            if (_stagedUninstall is null)
+            var activeStage = LoadActiveStagedUninstall(_clock());
+            if (activeStage is null)
                 return false;
 
-            var expected = Encoding.UTF8.GetBytes(_stagedUninstall.StageToken);
+            var expected = Encoding.UTF8.GetBytes(activeStage.StageToken);
             var actual = Encoding.UTF8.GetBytes(stageToken.Trim());
             if (expected.Length != actual.Length || !CryptographicOperations.FixedTimeEquals(expected, actual))
                 return false;
 
-            _stagedUninstall = null;
+            ClearStagedUninstall();
             return true;
         }
+    }
+
+    private StagedUninstallAuth? LoadActiveStagedUninstall(DateTimeOffset now)
+    {
+        var candidate = _stagedUninstall;
+        if (candidate is null)
+        {
+            var path = Path.Combine(_dir, StageFileName);
+            if (File.Exists(path))
+            {
+                try
+                {
+                    var raw = _unprotect(File.ReadAllBytes(path), DataProtectionScope.LocalMachine);
+                    candidate = JsonSerializer.Deserialize<StagedUninstallAuth>(raw);
+                }
+                catch (Exception ex) when (ex is IOException or CryptographicException or JsonException or UnauthorizedAccessException)
+                {
+                    candidate = null;
+                }
+            }
+        }
+
+        if (candidate is not null && now > candidate.ExpiresUtc)
+        {
+            ClearStagedUninstall();
+            return null;
+        }
+
+        _stagedUninstall = candidate;
+        return candidate;
+    }
+
+    private void SaveStagedUninstall(StagedUninstallAuth stage)
+    {
+        _stagedUninstall = stage;
+        try
+        {
+            Directory.CreateDirectory(_dir);
+            if (ApplyAcl) LockDownDirectory(_dir);
+            var raw = JsonSerializer.SerializeToUtf8Bytes(stage);
+            var protectedBytes = _protect(raw, DataProtectionScope.LocalMachine);
+            WriteAtomic(Path.Combine(_dir, StageFileName), protectedBytes);
+        }
+        catch (Exception ex) when (ex is IOException or CryptographicException or UnauthorizedAccessException)
+        {
+            MagenTelemetry.Tamper("uninstall-stage-persist-failed");
+        }
+    }
+
+    private void ClearStagedUninstall()
+    {
+        _stagedUninstall = null;
+        var path = Path.Combine(_dir, StageFileName);
+        try { if (File.Exists(path)) File.Delete(path); } catch (IOException) { } catch (UnauthorizedAccessException) { }
     }
 
     /// <summary>

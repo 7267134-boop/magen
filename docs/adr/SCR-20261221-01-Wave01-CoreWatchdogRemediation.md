@@ -83,3 +83,8 @@
 - **Builder (הבונה):** APPROVED
 - **Deep Optimizer (המשפר לעומק):** APPROVED
 - **Arbiter (יו"ר המועצה):** BINDING
+
+---
+
+## 5. הקשחת Windows-Native Smoke Test (`CORE-11` + `HIGH-22`)
+- **התמדת `StagedUninstallAuth` (`uninstall.stage.bin`, מוצפן DPAPI):** מבטיחה שחסימת Replay של מפתח השחזור החד-פעמי (`CORE-11`) נאכפת גם בין תהליכי CLI נפרדים (`--prepare-uninstall` כפול ב-`LiveSmoke_PrepareReplayKey`), תוך שמירה מלאה על Two-Phase Commit (`HIGH-22`: ללא מחיקת `recovery.key.*` או סיבוב סיסמה לפני Commit, כולל Rollback חוצה-תהליכים).

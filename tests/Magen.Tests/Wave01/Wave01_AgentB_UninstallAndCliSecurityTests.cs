@@ -544,4 +544,41 @@ public sealed class Wave01_AgentB_UninstallAndCliSecurityTests : IDisposable
         var actual = Program.ReadMaskedPassword(() => keys.Dequeue(), () => "NO", isInputRedirected: false);
         Assert.Equal(expected, actual);
     }
+
+    [Fact]
+    public void High22_And_Core11_StagedOfflineRecoveryKey_BlocksReplayAcrossSeparateStoreInstances()
+    {
+        var dir = Path.Combine(_tempRoot, $"stage-xproc-{Guid.NewGuid():N}");
+        var now = new DateTimeOffset(2026, 12, 21, 18, 0, 0, TimeSpan.Zero);
+        var store1 = new DpapiMachineSecretStore(
+            dir: dir,
+            protect: (d, _) => (byte[])d.Clone(),
+            unprotect: (d, _) => (byte[])d.Clone(),
+            clock: () => now,
+            applyAcl: false);
+        var (ok, _, offlineKey) = store1.SetupPassword("CrossProcPass!2026", "trustee@example.org");
+        Assert.True(ok);
+        Assert.False(string.IsNullOrWhiteSpace(offlineKey));
+
+        // Process 1 stages authorization with single-use offline recovery key
+        Assert.True(store1.TryStageUninstallAuthorization(offlineKey!, out var via1, out var stageToken));
+        Assert.Equal("offline recovery key", via1);
+        Assert.False(string.IsNullOrWhiteSpace(stageToken));
+
+        // Process 2 (fresh store instance on same directory) MUST reject duplicate replay (CORE-11)
+        var store2 = new DpapiMachineSecretStore(
+            dir: dir,
+            protect: (d, _) => (byte[])d.Clone(),
+            unprotect: (d, _) => (byte[])d.Clone(),
+            clock: () => now.AddSeconds(5),
+            applyAcl: false);
+        Assert.False(store2.TryStageUninstallAuthorization(offlineKey!, out _, out _));
+
+        // Password and recovery.key.* remain intact before commit (HIGH-22) and rollback works across processes
+        Assert.True(store2.VerifyPassword("CrossProcPass!2026"));
+        Assert.True(store2.TryRollbackUninstallAuthorization(stageToken));
+        Assert.True(store2.TryStageUninstallAuthorization(offlineKey!, out _, out var token2));
+        Assert.True(store2.TryCommitUninstallAuthorization(token2));
+        Assert.False(store2.VerifyPassword("CrossProcPass!2026"));
+    }
 }
