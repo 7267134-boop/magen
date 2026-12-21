@@ -245,11 +245,13 @@ public sealed class Wave01_AgentB_UninstallAndCliSecurityTests : IDisposable
         Assert.Equal(1, await Program.SeedInstallCredentialsFromStdinAsync(r2, secretsDir: secDir, configPath: cfgPath));
 
         // Original password must remain valid; attacker password must fail
-        var verifyStore = new DpapiMachineSecretStore(
-            dir: secDir,
-            protect: (d, _) => (byte[])d.Clone(),
-            unprotect: (d, _) => (byte[])d.Clone(),
-            applyAcl: false);
+        var verifyStore = OperatingSystem.IsWindows()
+            ? new DpapiMachineSecretStore(dir: secDir, applyAcl: false)
+            : new DpapiMachineSecretStore(
+                dir: secDir,
+                protect: (d, _) => (byte[])d.Clone(),
+                unprotect: (d, _) => (byte[])d.Clone(),
+                applyAcl: false);
         Assert.True(verifyStore.VerifyPassword("InitialPass!2026"));
         Assert.False(verifyStore.VerifyPassword("AttackerPass!999"));
     }
@@ -264,11 +266,13 @@ public sealed class Wave01_AgentB_UninstallAndCliSecurityTests : IDisposable
         using var r2 = new StringReader("SecondSecret!2026\n");
         Assert.Equal(1, await Program.SeedUninstallPasswordAsync(r2, secretsDir: secDir));
 
-        var store = new DpapiMachineSecretStore(
-            dir: secDir,
-            protect: (d, _) => (byte[])d.Clone(),
-            unprotect: (d, _) => (byte[])d.Clone(),
-            applyAcl: false);
+        var store = OperatingSystem.IsWindows()
+            ? new DpapiMachineSecretStore(dir: secDir, applyAcl: false)
+            : new DpapiMachineSecretStore(
+                dir: secDir,
+                protect: (d, _) => (byte[])d.Clone(),
+                unprotect: (d, _) => (byte[])d.Clone(),
+                applyAcl: false);
         Assert.True(store.VerifyPassword("FirstSecret!2026"));
         Assert.False(store.VerifyPassword("SecondSecret!2026"));
     }
