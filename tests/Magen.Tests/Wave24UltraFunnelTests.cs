@@ -463,11 +463,14 @@ public sealed class Wave24UltraFunnelTests
         Assert.False(decodedGif);
         Assert.True(skippedGif);
 
-        // ModestyGrayCutoff0To100 must NOT collapse to 4.00 at Strict=80 / Mehadrin=95
+        // SCR-20261225-14 (MED-43): Under canonical v2 curve (88.0..10.5), blockCutoff is 13.79 at I=80
+        // and 11.25 at I=95, so proportional grayCutoff (0.58 * blockCutoff) stays strictly positive,
+        // strictly decreasing (I=95 < I=80), and strictly below blockCutoff without collapsing to 4.00.
         var cal80 = ModestyCalibrationTable.Default.Lookup(80.0);
         var cal95 = ModestyCalibrationTable.Default.Lookup(95.0);
-        Assert.True(cal80.ModestyGrayCutoff0To100 >= 12.0, $"Expected grayCutoff >= 12 at I=80, got {cal80.ModestyGrayCutoff0To100}");
-        Assert.True(cal95.ModestyGrayCutoff0To100 >= 9.5, $"Expected grayCutoff >= 9.5 at I=95, got {cal95.ModestyGrayCutoff0To100}");
+        Assert.InRange(cal80.ModestyGrayCutoff0To100, 6.0, cal80.ModestyBlockCutoff0To100 - 0.1);
+        Assert.InRange(cal95.ModestyGrayCutoff0To100, 5.0, cal80.ModestyGrayCutoff0To100 - 0.1);
+        Assert.True(cal95.ModestyGrayCutoff0To100 < cal95.ModestyBlockCutoff0To100);
 
         // ImagePhashChannel skips DCT when empty
         var emptyPhash = new ImagePhashChannel();
