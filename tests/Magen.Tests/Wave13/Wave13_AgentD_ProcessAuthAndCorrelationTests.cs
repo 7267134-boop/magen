@@ -188,18 +188,19 @@ public sealed class Wave13_AgentD_ProcessAuthAndCorrelationTests : IDisposable
         using var table = new ProcessCorrelationTable(capacity: 10, sweepInterval: Timeout.InfiniteTimeSpan);
         long t0 = DateTimeOffset.UtcNow.UtcTicks;
 
-        // Register port 40000 as PID 111
+        // Register port 40000 as PID 111 (becomes oldest queue node)
         table.RegisterFull(111, 0xC0A8010Au, 40000, FlowInfo.ProtoTcp, false, false, t0);
-        // Immediately re-register SAME port 40000 as PID 999 (stale queue entry points to PID 111 CorrelationEntry)
-        table.RegisterFull(999, 0xC0A8010Au, 40000, FlowInfo.ProtoTcp, false, false, t0 + 1);
+        // Fill 9 more distinct ports so table is at capacity=10
+        for (ushort p = 40001; p <= 40009; p++)
+            table.RegisterFull(500, 0xC0A8010Au, p, FlowInfo.ProtoTcp, false, false, t0 + 1);
+        // Re-register port 40000 as PID 999 (queue is now [stale(40000,111), 40001..40009, fresh(40000,999)])
+        table.RegisterFull(999, 0xC0A8010Au, 40000, FlowInfo.ProtoTcp, false, false, t0 + 2);
+        // Trigger EnsureCapacity (targetRemove=1): stale(40000,111) MUST NOT evict fresh(40000,999); oldest live 40001 is evicted instead!
+        table.RegisterFull(500, 0xC0A8010Au, 40010, FlowInfo.ProtoTcp, false, false, t0 + 3);
 
-        // Insert 12 more distinct ports to trigger EnsureCapacity FIFO eviction over the stale PID 111 node
-        for (ushort p = 40001; p <= 40012; p++)
-            table.RegisterFull(500, 0xC0A8010Au, p, FlowInfo.ProtoTcp, false, false, t0 + 2);
-
-        // Fresh PID 999 entry on port 40000 MUST survive stale queue eviction of PID 111!
         Assert.True(table.TryGet(0xC0A8010Au, 40000, FlowInfo.ProtoTcp, t0 + 5, out uint pid, out _));
         Assert.Equal(999u, pid);
+        Assert.False(table.TryGet(0xC0A8010Au, 40001, FlowInfo.ProtoTcp, t0 + 5, out _, out _));
     }
 
     [Theory]

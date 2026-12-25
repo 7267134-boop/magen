@@ -42,9 +42,11 @@ public sealed class Wave32NetworkAndMitmSeamTests
         Assert.Contains(plan, r => r.Key == WfpFailClosedManager.PermitMagenCoreV4Key && r.Weight == 15 && r.RequiresAppIdCondition);
         Assert.Contains(plan, r => r.Key == WfpFailClosedManager.PermitMagenCoreV6Key && r.Weight == 15 && r.RequiresAppIdCondition);
 
-        // CRL/OCSP TCP/80 strictly scoped via ALE_APP_ID (never global TCP/80).
-        Assert.Contains(plan, r => r.Key == WfpFailClosedManager.PermitCrlOcspV4Key && r.RemotePort == 80 && r.RequiresAppIdCondition);
-        Assert.Contains(plan, r => r.Key == WfpFailClosedManager.PermitCrlOcspV6Key && r.RemotePort == 80 && r.RequiresAppIdCondition);
+        // CRL/OCSP TCP/80 strictly scoped via ALE_APP_ID to lsass.exe (MED-26 closes svchost BITS/WinHTTP TCP/80 bypass by default).
+        Assert.Contains(plan, r => r.Key == WfpFailClosedManager.PermitCrlOcspLsassV4Key && r.RemotePort == 80 && r.RequiresAppIdCondition);
+        Assert.Contains(plan, r => r.Key == WfpFailClosedManager.PermitCrlOcspLsassV6Key && r.RemotePort == 80 && r.RequiresAppIdCondition);
+        Assert.DoesNotContain(plan, r => r.Key == WfpFailClosedManager.PermitCrlOcspV4Key);
+        Assert.DoesNotContain(plan, r => r.Key == WfpFailClosedManager.PermitCrlOcspV6Key);
 
         // QUIC (UDP/443) and DoT/DoQ (TCP+UDP/853) blocked at weight 12 on V4 & V6.
         Assert.Contains(plan, r => r.Key == WfpFailClosedManager.BlockQuicUdp443V4Key && r.Action == WfpNative.FWP_ACTION_BLOCK && r.Protocol == 17 && r.RemotePort == 443 && r.Weight == 12);
