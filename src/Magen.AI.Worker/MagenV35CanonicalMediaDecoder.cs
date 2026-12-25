@@ -1,8 +1,10 @@
 using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
+using System.IO;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Xml;
 
 namespace Magen.AI.Worker;
 
@@ -35,9 +37,10 @@ public static class MagenV35CanonicalMediaDecoder
     public static readonly double MaxSafeCompressionRatio = 100.0;
     public static readonly int MaxPdfPages = 3;
     public static readonly int MaxSvgBase64Bytes = 2_000_000;
+    public static readonly int MaxSvgInspectBytes = 8 * 1024 * 1024;
 
     private static readonly Regex SvgUnsafeRe = new(@"(<!ENTITY|<!DOCTYPE|xlink:href\s*=\s*[""'](?:https?|file|ftp):|href\s*=\s*[""'](?:https?|file|ftp):)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-    private static readonly Regex SvgBase64Re = new(@"data:image/(?:png|jpeg|jpg|webp|gif);base64,([A-Za-z0-9+/=\s]+)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex SvgBase64Re = new(@"data:image/(?:png|jpeg|jpg|webp|gif|svg\+xml)(?:;charset=[A-Za-z0-9_-]+)?;base64,([A-Za-z0-9+/=\s]+)", RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromMilliseconds(250));
 
     public static MediaHeaderProbe ProbeHeader(ReadOnlySpan<byte> data)
     {
@@ -98,37 +101,300 @@ public static class MagenV35CanonicalMediaDecoder
         if (data[0] == '%' && data[1] == 'P' && data[2] == 'D' && data[3] == 'F' && data[4] == '-')
             return new MediaHeaderProbe(MagenMediaFormat.Pdf, false, 1, false, false, true, $"PDF_CAP_{MaxPdfPages}_PAGES");
 
-        // 7. SVG (<svg or <?xml ... <svg) — fast-reject non-XML binaries without allocating strings
+        // 7. [SCR-20261222-06 / HIGH-47] SVG (<svg or <?xml / <!-- padded --> ... <svg):
+        // Full-stream hardened XmlReader inspection (DtdProcessing.Prohibit, XmlResolver=null) past 8KB comment padding.
         int textStart = (data.Length >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF) ? 3 : 0;
         while (textStart < data.Length && data[textStart] <= (byte)' ') textStart++;
         if (textStart < data.Length && data[textStart] == (byte)'<')
         {
-            string svgHead = Encoding.UTF8.GetString(data.Slice(textStart, Math.Min(data.Length - textStart, 8192)));
-            if (svgHead.Contains("<svg", StringComparison.OrdinalIgnoreCase))
+            if (data.Length - textStart > MaxSvgInspectBytes)
+                return new MediaHeaderProbe(MagenMediaFormat.Svg, false, 1, false, false, false, "SVG_TOO_LARGE_FAIL_CLOSED");
+
+            string xmlText = Encoding.UTF8.GetString(data.Slice(textStart));
+            if (InspectSvgXmlHardened(xmlText, out bool isSvg, out bool safe, out string reason))
             {
-                bool safe = !SvgUnsafeRe.IsMatch(svgHead);
-                return new MediaHeaderProbe(MagenMediaFormat.Svg, false, 1, false, false, safe, safe ? "SVG_SANDBOX_OK" : "SVG_BLOCKED_XXE_OR_SSRF");
+                if (isSvg)
+                    return new MediaHeaderProbe(MagenMediaFormat.Svg, false, 1, false, false, safe, reason);
             }
         }
 
         return new MediaHeaderProbe(MagenMediaFormat.Unknown, false, 1, false, false, false, "UnsupportedFormat");
     }
 
-    /// <summary>Extracts embedded Base64 raster images from a sanitized SVG (blocks XXE & external HTTP/file URIs).</summary>
-    public static List<byte[]> ExtractSafeSvgBase64Images(string svgXml)
+    private static bool IsUnsafeSvgUri(string uri)
     {
-        var results = new List<byte[]>();
-        if (string.IsNullOrEmpty(svgXml) || SvgUnsafeRe.IsMatch(svgXml)) return results;
+        if (string.IsNullOrWhiteSpace(uri)) return false;
+        string trimmed = uri.Trim();
+        // Strip ASCII control chars browsers ignore in URIs (e.g. java\tscript: or ht\ntp:)
+        var sb = new StringBuilder(trimmed.Length);
+        for (int i = 0; i < trimmed.Length; i++)
+        {
+            char c = trimmed[i];
+            if (c >= 0x20 && c != 0x7F) sb.Append(c);
+        }
+        string clean = sb.ToString();
+        return clean.StartsWith("http:", StringComparison.OrdinalIgnoreCase) ||
+               clean.StartsWith("https:", StringComparison.OrdinalIgnoreCase) ||
+               clean.StartsWith("file:", StringComparison.OrdinalIgnoreCase) ||
+               clean.StartsWith("ftp:", StringComparison.OrdinalIgnoreCase) ||
+               clean.StartsWith("//", StringComparison.Ordinal) ||
+               clean.StartsWith("javascript:", StringComparison.OrdinalIgnoreCase) ||
+               clean.StartsWith("vbscript:", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool HasOversizedDataImagePayload(string text)
+    {
+        // Fast check before regex: only scan when base64 marker is present
+        if (text.IndexOf("base64,", StringComparison.OrdinalIgnoreCase) < 0)
+            return false;
+        foreach (Match m in SvgBase64Re.Matches(text))
+        {
+            string b64 = m.Groups[1].Value.Trim();
+            int nonWs = 0;
+            for (int i = 0; i < b64.Length; i++)
+                if (!char.IsWhiteSpace(b64[i])) nonWs++;
+            long estimatedBytes = ((long)nonWs * 3L) / 4L;
+            if (estimatedBytes > MaxSvgBase64Bytes)
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// [SCR-20261222-06 / HIGH-47] Hardened full-stream XML/SVG inspection via XmlReader
+    /// (DtdProcessing.Prohibit, XmlResolver=null) that detects &lt;svg&gt; past arbitrary comment padding,
+    /// decodes XML character references in href/xlink:href, and rejects XXE, SSRF, script/foreignObject,
+    /// and oversized embedded base64 images.
+    /// </summary>
+    internal static bool InspectSvgXmlHardened(string xmlText, out bool isSvg, out bool safe, out string reason)
+    {
+        isSvg = false;
+        safe = false;
+        reason = "UnsupportedFormat";
+
+        if (string.IsNullOrWhiteSpace(xmlText))
+            return false;
+
+        // Pre-check: if it contains <!DOCTYPE or <!ENTITY anywhere alongside <svg, fail closed immediately.
+        bool mentionsSvg = xmlText.Contains("<svg", StringComparison.OrdinalIgnoreCase);
+        if (mentionsSvg && (xmlText.Contains("<!DOCTYPE", StringComparison.OrdinalIgnoreCase) ||
+                            xmlText.Contains("<!ENTITY", StringComparison.OrdinalIgnoreCase)))
+        {
+            isSvg = true;
+            safe = false;
+            reason = "SVG_BLOCKED_XXE_OR_SSRF";
+            return true;
+        }
+
+        if (mentionsSvg && SvgUnsafeRe.IsMatch(xmlText))
+        {
+            isSvg = true;
+            safe = false;
+            reason = "SVG_BLOCKED_XXE_OR_SSRF";
+            return true;
+        }
+
+        var settings = new XmlReaderSettings
+        {
+            DtdProcessing = DtdProcessing.Prohibit,
+            XmlResolver = null,
+            IgnoreComments = true,
+            IgnoreProcessingInstructions = true,
+            IgnoreWhitespace = true,
+            MaxCharactersFromEntities = 1024,
+            MaxCharactersInDocument = MaxSvgInspectBytes,
+        };
+
+        try
+        {
+            using var sr = new StringReader(xmlText);
+            using var reader = XmlReader.Create(sr, settings);
+            bool sawRoot = false;
+            while (reader.Read())
+            {
+                if (reader.NodeType == XmlNodeType.Element)
+                {
+                    string localName = reader.LocalName;
+                    if (!sawRoot)
+                    {
+                        sawRoot = true;
+                        if (!localName.Equals("svg", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (!mentionsSvg) return false;
+                        }
+                        else
+                        {
+                            isSvg = true;
+                        }
+                    }
+
+                    if (localName.Equals("svg", StringComparison.OrdinalIgnoreCase))
+                        isSvg = true;
+
+                    if (isSvg && (localName.Equals("script", StringComparison.OrdinalIgnoreCase) ||
+                                  localName.Equals("foreignObject", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        safe = false;
+                        reason = "SVG_BLOCKED_ACTIVE_CONTENT";
+                        return true;
+                    }
+
+                    if (reader.HasAttributes)
+                    {
+                        while (reader.MoveToNextAttribute())
+                        {
+                            string attrLocal = reader.LocalName;
+                            string attrVal = reader.Value ?? string.Empty;
+                            if (attrLocal.Equals("href", StringComparison.OrdinalIgnoreCase) ||
+                                attrLocal.Equals("src", StringComparison.OrdinalIgnoreCase))
+                            {
+                                if (IsUnsafeSvgUri(attrVal))
+                                {
+                                    isSvg = isSvg || mentionsSvg;
+                                    safe = false;
+                                    reason = "SVG_BLOCKED_XXE_OR_SSRF";
+                                    return true;
+                                }
+                                if (HasOversizedDataImagePayload(attrVal))
+                                {
+                                    isSvg = isSvg || mentionsSvg;
+                                    safe = false;
+                                    reason = "SVG_EMBEDDED_BASE64_TOO_LARGE";
+                                    return true;
+                                }
+                            }
+                            else if (attrLocal.StartsWith("on", StringComparison.OrdinalIgnoreCase) && attrLocal.Length > 2)
+                            {
+                                if (isSvg || mentionsSvg)
+                                {
+                                    isSvg = true;
+                                    safe = false;
+                                    reason = "SVG_BLOCKED_ACTIVE_CONTENT";
+                                    return true;
+                                }
+                            }
+                        }
+                        reader.MoveToElement();
+                    }
+                }
+            }
+
+            if (isSvg)
+            {
+                if (HasOversizedDataImagePayload(xmlText))
+                {
+                    safe = false;
+                    reason = "SVG_EMBEDDED_BASE64_TOO_LARGE";
+                    return true;
+                }
+                safe = true;
+                reason = "SVG_SANDBOX_OK";
+                return true;
+            }
+            return false;
+        }
+        catch (XmlException)
+        {
+            if (mentionsSvg)
+            {
+                isSvg = true;
+                safe = false;
+                reason = "SVG_BLOCKED_XXE_OR_SSRF";
+                return true;
+            }
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// [SCR-20261222-06 / HIGH-47] Fail-closed SVG embedded Base64 raster extractor.
+    /// Returns false (fail-closed) on XXE, SSRF, active content, malformed XML, or embedded base64 > 2 MB.
+    /// </summary>
+    public static bool TryExtractSafeSvgBase64Images(string svgXml, out List<byte[]> images, out string failClosedReason)
+    {
+        images = new List<byte[]>();
+        failClosedReason = string.Empty;
+
+        if (string.IsNullOrEmpty(svgXml))
+        {
+            failClosedReason = "SVG_EMPTY";
+            return false;
+        }
+        if (svgXml.Length > MaxSvgInspectBytes)
+        {
+            failClosedReason = "SVG_TOO_LARGE_FAIL_CLOSED";
+            return false;
+        }
+
+        if (!InspectSvgXmlHardened(svgXml, out bool isSvg, out bool safe, out string reason) || !isSvg || !safe)
+        {
+            failClosedReason = string.IsNullOrEmpty(reason) ? "SVG_BLOCKED_XXE_OR_SSRF" : reason;
+            return false;
+        }
+
         foreach (Match m in SvgBase64Re.Matches(svgXml))
         {
             string b64 = m.Groups[1].Value.Trim();
-            if (b64.Length > MaxSvgBase64Bytes * 2) continue;
+            if (b64.Length > (MaxSvgBase64Bytes * 4L) / 3L + 64)
+            {
+                images.Clear();
+                failClosedReason = "SVG_EMBEDDED_BASE64_TOO_LARGE";
+                return false;
+            }
             try
             {
                 byte[] decoded = Convert.FromBase64String(b64);
-                if (decoded.Length <= MaxSvgBase64Bytes) results.Add(decoded);
+                if (decoded.Length > MaxSvgBase64Bytes)
+                {
+                    images.Clear();
+                    failClosedReason = "SVG_EMBEDDED_BASE64_TOO_LARGE";
+                    return false;
+                }
+                images.Add(decoded);
             }
-            catch { /* skip malformed base64 */ }
+            catch (FormatException)
+            {
+                images.Clear();
+                failClosedReason = "SVG_MALFORMED_BASE64";
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// <summary>Extracts embedded Base64 raster images from a sanitized SVG (blocks XXE &amp; external HTTP/file URIs; throws on oversized &gt;2MB fail-closed payload).</summary>
+    public static List<byte[]> ExtractSafeSvgBase64Images(string svgXml)
+    {
+        var results = new List<byte[]>();
+        if (string.IsNullOrEmpty(svgXml)) return results;
+
+        if (!InspectSvgXmlHardened(svgXml, out bool isSvg, out bool safe, out string reason))
+            return results;
+        if (!isSvg)
+            return results;
+        if (!safe)
+        {
+            if (reason == "SVG_EMBEDDED_BASE64_TOO_LARGE")
+                throw new InvalidDataException("SVG embedded base64 image exceeds MaxSvgBase64Bytes (fail-closed).");
+            return results;
+        }
+
+        foreach (Match m in SvgBase64Re.Matches(svgXml))
+        {
+            string b64 = m.Groups[1].Value.Trim();
+            if (b64.Length > (MaxSvgBase64Bytes * 4L) / 3L + 64)
+                throw new InvalidDataException("SVG embedded base64 image exceeds MaxSvgBase64Bytes (fail-closed).");
+            try
+            {
+                byte[] decoded = Convert.FromBase64String(b64);
+                if (decoded.Length > MaxSvgBase64Bytes)
+                    throw new InvalidDataException("SVG embedded base64 image exceeds MaxSvgBase64Bytes (fail-closed).");
+                results.Add(decoded);
+            }
+            catch (FormatException)
+            {
+                /* skip malformed base64 */
+            }
         }
         return results;
     }

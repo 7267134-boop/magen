@@ -137,7 +137,7 @@
 
                         <Border Background="#1E293B" BorderBrush="#334155" BorderThickness="1" CornerRadius="10" Padding="14">
                             <DockPanel LastChildFill="True">
-                                <Button DockPanel.Dock="Left" x:Name="BtnSaveConfig" Content="💾 שמור והחל שינויים (MGC2 מוצפן)" Click="BtnSaveConfig_Click" Background="#16A34A" Padding="18,10" FontSize="14" />
+                                <Button DockPanel.Dock="Left" x:Name="BtnSaveConfig" IsEnabled="False" Content="💾 שמור והחל שינויים (MGC2 מוצפן)" Click="BtnSaveConfig_Click" Background="#16A34A" Padding="18,10" FontSize="14" />
                                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="16,0,0,0">
                                     <TextBlock Text="מטמון דיסק מוצפן (MB):" VerticalAlignment="Center" Foreground="#CBD5E1" Margin="0,0,10,0" />
                                     <Slider x:Name="SliderDiskCache" Minimum="0" Maximum="4096" Value="1024" Width="180" VerticalAlignment="Center" ValueChanged="SliderDiskCache_ValueChanged" />
@@ -199,6 +199,7 @@
                                         <DataGridTextColumn Header="#" Binding="{Binding Sequence}" Width="45" />
                                         <DataGridTextColumn Header="זמן" Binding="{Binding Timestamp}" Width="110" />
                                         <DataGridTextColumn Header="קטגוריה" Binding="{Binding Category}" Width="80" />
+                                        <DataGridTextColumn Header="פעולה" Binding="{Binding EventName}" Width="120" />
                                         <DataGridTextColumn Header="פירוט" Binding="{Binding Detail}" Width="*" />
                                     </DataGrid.Columns>
                                 </DataGrid>

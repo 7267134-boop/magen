@@ -656,7 +656,7 @@ public sealed class Suite_R1_03_L2TextAndDomPrecisionThroughputTests
 
             case "malformed_unclosed_svg":
             case "malformed_unclosed_video":
-                Assert.True(res.ElementsBlurred > 0, $"[{caseId}] Unclosed media tag must be blurred.");
+                Assert.True((res.ElementsBlurred + res.ElementsReplaced + res.ElementsRemoved) > 0, $"[{caseId}] Unclosed media tag must be neutralized.");
                 break;
 
             case "malformed_unclosed_quote":
@@ -882,13 +882,13 @@ public sealed class Suite_R1_03_L2TextAndDomPrecisionThroughputTests
             long t0 = Stopwatch.GetTimestamp();
             var r1 = filter.FilterHtml(smallMalformed, snapshot);
             long t1 = Stopwatch.GetTimestamp();
-            Assert.True(r1.ElementsBlurred > 0);
+            Assert.True((r1.ElementsBlurred + r1.ElementsReplaced + r1.ElementsRemoved) > 0);
             smallUs[i] = (t1 - t0) * 1_000_000.0 / Stopwatch.Frequency;
 
             long t2 = Stopwatch.GetTimestamp();
             var r2 = filter.FilterHtml(largeMalformed, snapshot);
             long t3 = Stopwatch.GetTimestamp();
-            Assert.True(r2.ElementsBlurred > 0);
+            Assert.True((r2.ElementsBlurred + r2.ElementsReplaced + r2.ElementsRemoved) > 0);
             largeUs[i] = (t3 - t2) * 1_000_000.0 / Stopwatch.Frequency;
         }
 

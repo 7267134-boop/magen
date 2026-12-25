@@ -10,8 +10,20 @@ on:
       - 'build.ps1'
       - 'installer/**'
       - '.github/workflows/magen-nightly-soak-and-packaging.yml'
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - 'build.ps1'
+      - 'installer/**'
+      - '.github/workflows/magen-nightly-soak-and-packaging.yml'
   schedule:
     - cron: '0 2 * * 0'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read

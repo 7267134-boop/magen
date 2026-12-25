@@ -99,7 +99,7 @@
     <div class="btn-row">
       <button id="viewModeBtn" class="mode-pill" onclick="toggleViewMode()">🎯 תצוגה: ממוקדת ומבוקרת (לחץ לניתוח עומק)</button>
       <a href="http://127.0.0.1:8099/" target="_blank" class="btn" style="text-decoration:none;padding:4px 10px">לוח משתמש (:8099)</a>
-      <a href="/qa/export-report" class="btn btn-primary" style="text-decoration:none;padding:4px 10px">ייצוא דוח QA (JSON)</a>
+      <button class="btn btn-primary" style="padding:4px 10px" onclick="exportQaReport()">ייצוא דוח QA (JSON)</button>
     </div>
   </div>
 
@@ -193,7 +193,7 @@
           <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border)">
             <label class="muted">סיסמת מעבדה ל-Auto-Unlock (אם התקנת עם סיסמה מותאמת — הזן פעם אחת):</label>
             <div style="display:flex;gap:8px;margin-top:6px">
-              <input id="labPwdInput" type="password" placeholder="ברירת מחדל במעבדה: MagenLab!2026">
+              <input id="labPwdInput" type="password" placeholder="הזן סיסמת מעבדה (נוצרת אקראית ב-Quick-Start)">
               <button class="btn btn-blue" style="white-space:nowrap" onclick="saveLabPassword()">שמור ופתיחה</button>
             </div>
           </div>
@@ -206,13 +206,13 @@
       <div class="card">
         <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
           <div>
-            <h2>🌐 הרצת קבוצת DNSים בלייב (לבנה / שחורה / 793K / אקראי מול <code>127.0.0.1:53</code>)</h2>
+            <h2>🌐 הרצת קבוצת DNSים בלייב (לבנה / שחורה / 793K / אקראי מול <code>127.0.0.1:53353</code>)</h2>
             <p class="muted">שולח שאילתות DNS אמיתיות אחת-אחת לשרת מגן החי ובודק בפועל מה עובר ומה נחסם + זמן תגובה.</p>
           </div>
           <div class="btn-row">
             <button class="btn" onclick="loadPersonalListsToDnsBatch()">+ צרף לבנה/שחורה אישית</button>
             <button class="btn" onclick="addRandomDnsToBatch()">🎲 הוסף אקראיים</button>
-            <button class="btn btn-primary" onclick="runDnsBatchLive()">▶ הרץ את כולם בלייב (:53)</button>
+            <button class="btn btn-primary" onclick="runDnsBatchLive()">▶ הרץ את כולם בלייב (:53353)</button>
           </div>
         </div>
         <textarea id="dnsBatchBox" rows="4" style="margin-top:8px" dir="ltr">gov.il
@@ -225,7 +225,7 @@ dns.google</textarea>
         <div class="muted" id="dnsBatchSummary" style="margin-top:6px">ערוך את הרשימה ולחץ "הרץ את כולם בלייב".</div>
         <div class="table-wrap" style="margin-top:8px;max-height:280px">
           <table>
-            <thead><tr><th>דומיין</th><th>מקור מדיניות</th><th>תוצאה חיה (:53)</th><th>RCODE</th><th>כתובת IP</th><th>זמן (ms)</th></tr></thead>
+            <thead><tr><th>דומיין</th><th>מקור מדיניות</th><th>תוצאה חיה (:53353)</th><th>RCODE</th><th>כתובת IP</th><th>זמן (ms)</th></tr></thead>
             <tbody id="dnsBatchBody"><tr><td colspan="6" class="muted">טרם הורץ.</td></tr></tbody>
           </table>
         </div>
@@ -321,7 +321,7 @@ dns.google</textarea>
         </div>
 
         <div class="card">
-          <h2>📡 בדיקת מעבר חיה (`DNS :53` + `Proxy :8080`)</h2>
+          <h2>📡 בדיקת מעבר חיה (`DNS :53353` + `Proxy :8080`)</h2>
           <p class="muted">שולח בקשה אחת מבוקרת דרך שרת ה-DNS המקומי והפרוקסי ומציג תוצאה + זמן תגובה.</p>
           <div style="display:flex;gap:8px">
             <input id="probeTarget" type="text" value="https://www.gov.il">
@@ -379,7 +379,7 @@ dns.google</textarea>
         <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
           <div>
             <h2>🌐 מעבר, ניתוב ותקשורת רשת (שליטה וניתוח מלא)</h2>
-            <p class="muted">מציג את הגדרות ה-Proxy, פורטים מאזינים (`:53`, `:8080`, `:8099`), סשנים פעילים, שרתי DNS וכלי שליטה מיידיים ב-VM.</p>
+            <p class="muted">מציג את הגדרות ה-Proxy, פורטים מאזינים (`:53353`, `:8080`, `:8099`), סשנים פעילים, שרתי DNS וכלי שליטה מיידיים ב-VM.</p>
           </div>
           <button class="btn btn-primary" onclick="loadNetwork()">רענן מצב רשת</button>
         </div>
@@ -591,35 +591,82 @@ dns.google</textarea>
     async function runDnsBatchLive() {
       const domains = document.getElementById('dnsBatchBox').value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
       if (!domains.length) return;
-      document.getElementById('dnsBatchSummary').textContent = `שולח ${domains.length} שאילתות DNS חיות ל-127.0.0.1:53...`;
+      document.getElementById('dnsBatchSummary').textContent = `שולח ${domains.length} שאילתות DNS חיות ל-127.0.0.1:53353...`;
       const res = await api('/qa/probe/dns-batch', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ domains }) });
       const d = res.data || {};
       document.getElementById('dnsBatchSummary').innerHTML =
-        `עוצמה ${d.intensity ?? '-'}: נבדקו <strong>${d.total ?? 0}</strong> · <span class="tag tag-allow">עברו: ${d.allowed ?? 0}</span> <span class="tag tag-block">נחסמו: ${d.blocked ?? 0}</span>`;
+        `עוצמה ${esc(d.intensity ?? '-')}: נבדקו <strong>${esc(d.total ?? 0)}</strong> · <span class="tag tag-allow">עברו: ${esc(d.allowed ?? 0)}</span> <span class="tag tag-block">נחסמו: ${esc(d.blocked ?? 0)}</span>`;
       document.getElementById('dnsBatchBody').innerHTML = (d.results || []).map(r => {
         const cls = r.blocked ? 'tag-block' : (r.ok ? 'tag-allow' : 'tag-warn');
-        pushLiveFeed('DNS :53', r.domain, r.verdict, r.elapsedMs, r.blocked);
+        pushLiveFeed('DNS :53353', r.domain, r.verdict, r.elapsedMs, r.blocked);
         return `<tr><td dir="ltr"><strong>${esc(r.domain)}</strong></td><td>${esc(r.source)}</td><td><span class="tag ${cls}">${esc(r.verdict)}</span></td><td><code>${esc(r.rcode || '-')}</code></td><td dir="ltr"><code>${esc((r.answers || []).join(', ') || '-')}</code></td><td>${r.elapsedMs ?? '-'}</td></tr>`;
       }).join('');
       toast(`בדיקת ${d.total} DNSים הושלמה בלייב!`);
+    }
+
+    // SCR-20261222-09 (CRIT-24): Strict raster data URI validator + safe DOM construction (zero innerHTML XSS sink).
+    const SAFE_RASTER_DATA_URI_RE = /^data:image\/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+$/i;
+    function isSafeRasterDataUri(uri) {
+      return typeof uri === 'string' && SAFE_RASTER_DATA_URI_RE.test(uri);
     }
 
     function renderImageProbeResult(d, label) {
       const pa = d.pixelAnalysis;
       const blocked = !!d.blocked || (pa && String(pa.l3Verdict || '').includes('BLOCK'));
       const cls = blocked ? 'tag-block' : 'tag-allow';
-      const verdictTxt = d.verdict || pa?.l3Verdict || d.error || '-';
-      const imgTag = d.previewDataUri ? `<img src="${d.previewDataUri}" alt="preview" style="max-width:140px;max-height:140px;border-radius:8px;border:1px solid var(--border);margin-top:8px">` : '';
-      const paHtml = pa && pa.ok
-        ? `<div class="muted">גודל: ${pa.width}×${pa.height} · אחוז עור מזוהה (L3 YCbCr+HSV): <strong>${pa.skinRatioPct}%</strong> (סף בעוצמה ${pa.intensity}: <strong>${pa.thresholdPct}%</strong>) · הכרעת L3: <code>${esc(pa.l3Verdict)}</code> (${pa.elapsedMs}ms)</div>`
-        : '';
-      document.getElementById('imgResultBox').innerHTML = `
-        <div class="stage-box">
-          <strong>${esc(label)}:</strong> <span class="tag ${cls}">${esc(verdictTxt)}</span>
-          ${d.statusCode ? ` · HTTP <code>${d.statusCode}</code>` : ''} ${d.elapsedMs ? ` · <strong>${d.elapsedMs}ms</strong>` : ''}
-          ${paHtml}
-          <div>${imgTag}</div>
-        </div>`;
+      const verdictTxt = String(d.verdict || pa?.l3Verdict || d.error || '-');
+
+      const host = document.getElementById('imgResultBox');
+      host.replaceChildren();
+
+      const box = document.createElement('div');
+      box.className = 'stage-box';
+
+      const lblEl = document.createElement('strong');
+      lblEl.textContent = String(label ?? '') + ':';
+      box.appendChild(lblEl);
+      box.appendChild(document.createTextNode(' '));
+
+      const tagEl = document.createElement('span');
+      tagEl.className = 'tag ' + cls;
+      tagEl.textContent = verdictTxt;
+      box.appendChild(tagEl);
+
+      if (d.statusCode) {
+        box.appendChild(document.createTextNode(' · HTTP '));
+        const codeEl = document.createElement('code');
+        codeEl.textContent = String(d.statusCode);
+        box.appendChild(codeEl);
+      }
+      if (d.elapsedMs) {
+        box.appendChild(document.createTextNode(' · '));
+        const msEl = document.createElement('strong');
+        msEl.textContent = String(d.elapsedMs) + 'ms';
+        box.appendChild(msEl);
+      }
+
+      if (pa && pa.ok) {
+        const paDiv = document.createElement('div');
+        paDiv.className = 'muted';
+        paDiv.textContent = `גודל: ${pa.width}×${pa.height} · אחוז עור מזוהה (L3 YCbCr+HSV): ${pa.skinRatioPct}% (סף בעוצמה ${pa.intensity}: ${pa.thresholdPct}%) · הכרעת L3: ${pa.l3Verdict} (${pa.elapsedMs}ms)`;
+        box.appendChild(paDiv);
+      }
+
+      if (isSafeRasterDataUri(d.previewDataUri)) {
+        const imgWrap = document.createElement('div');
+        const img = document.createElement('img');
+        img.src = d.previewDataUri;
+        img.alt = 'preview';
+        img.style.maxWidth = '140px';
+        img.style.maxHeight = '140px';
+        img.style.borderRadius = '8px';
+        img.style.border = '1px solid var(--border)';
+        img.style.marginTop = '8px';
+        imgWrap.appendChild(img);
+        box.appendChild(imgWrap);
+      }
+
+      host.appendChild(box);
       document.getElementById('imgRawPre').textContent = JSON.stringify(d, null, 2);
       pushLiveFeed('IMAGE', label, verdictTxt, d.elapsedMs || pa?.elapsedMs || 0, blocked);
     }
@@ -686,7 +733,7 @@ dns.google</textarea>
     }
 
     function esc(s) {
-      return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+      return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
     }
 
     function toggleViewMode() {
@@ -706,10 +753,45 @@ dns.google</textarea>
       if (id === 'dns') loadDataInspector();
     }
 
+    // SCR-20261222-09 (CRIT-23, HIGH-84): Per-session CSRF header + configLoaded guard.
+    let configLoaded = false;
+    function getQaCsrfToken() {
+      return document.querySelector('meta[name="magen-qa-csrf"]')?.content || '';
+    }
+
     async function api(url, opts) {
-      const r = await fetch(url, opts);
+      const options = Object.assign({}, opts || {});
+      const headers = Object.assign({}, options.headers || {});
+      const token = getQaCsrfToken();
+      if (token) headers['X-Magen-QA-Token'] = token;
+      const method = String(options.method || 'GET').toUpperCase();
+      if (method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE') {
+        if (!headers['Content-Type'] && !headers['content-type']) {
+          headers['Content-Type'] = 'application/json';
+        }
+        if (options.body === undefined) {
+          options.body = '{}';
+        }
+      }
+      options.headers = headers;
+      const r = await fetch(url, options);
       const data = await r.json().catch(() => ({}));
       return { ok: r.ok, status: r.status, data };
+    }
+
+    async function exportQaReport() {
+      const token = getQaCsrfToken();
+      const r = await fetch('/qa/export-report', { headers: token ? { 'X-Magen-QA-Token': token } : {} });
+      if (!r.ok) { toast('שגיאה בייצוא הדוח: HTTP ' + r.status, true); return; }
+      const blob = await r.blob();
+      const dlUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = dlUrl;
+      a.download = 'magen-qa-report.json';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(dlUrl);
     }
 
     function onSliderMove(v) {
@@ -761,6 +843,7 @@ dns.google</textarea>
 
       const cfg = res.data.config;
       if (cfg && typeof cfg.intensity === 'number') {
+        configLoaded = true;
         document.getElementById('intSlider').value = cfg.intensity;
         onSliderMove(cfg.intensity);
         document.getElementById('wlBox').value = (cfg.whitelist || []).join('\n');
@@ -770,11 +853,18 @@ dns.google</textarea>
         document.getElementById('diskMbLbl').textContent = dm;
       }
 
-      document.getElementById('offlineKeyBox').value = res.data.labSession?.offlineRecoveryKey || '';
+      const keyBox = document.getElementById('offlineKeyBox');
+      if (keyBox) {
+        keyBox.value = res.data.labSession?.hasOfflineRecoveryKey ? '[שמור מוצפן ב-DPAPI מקומי]' : '';
+      }
     }
 
     async function applyPolicyNow() {
-      const prev = latestOverview?.config || {};
+      if (!configLoaded || !latestOverview?.config) {
+        toast('יש להמתין לטעינת ההגדרות לפני שמירת שינויים', true);
+        return;
+      }
+      const prev = latestOverview.config;
       const wl = document.getElementById('wlBox').value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
       const bl = document.getElementById('blBox').value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
       const payload = {
@@ -821,7 +911,7 @@ dns.google</textarea>
       const res = await api('/qa/tests/run-suite', { method: 'POST' });
       const d = res.data || {};
       document.getElementById('suiteSummary').innerHTML =
-        `תוצאות: <span class="tag tag-pass">עברו: ${d.passed ?? 0}</span> <span class="tag tag-warn">אזהרות: ${d.warned ?? 0}</span> <span class="tag tag-fail">נכשלו: ${d.failed ?? 0}</span> (מתוך ${d.total ?? 0})`;
+        `תוצאות: <span class="tag tag-pass">עברו: ${esc(d.passed ?? 0)}</span> <span class="tag tag-warn">אזהרות: ${esc(d.warned ?? 0)}</span> <span class="tag tag-fail">נכשלו: ${esc(d.failed ?? 0)}</span> (מתוך ${esc(d.total ?? 0)})`;
       document.getElementById('suiteBody').innerHTML = (d.checks || []).map(c => {
         const cls = c.status === 'PASS' ? 'tag-pass' : (c.status === 'WARN' ? 'tag-warn' : 'tag-fail');
         return `<tr><td><code>${esc(c.id)}</code></td><td><strong>${esc(c.name)}</strong></td><td><span class="tag ${cls}">${esc(c.status)}</span></td><td>${esc(c.detail)}</td><td>${c.elapsedMs}</td></tr>`;
@@ -848,7 +938,7 @@ dns.google</textarea>
         <div class="stage-box"><strong>L0 יירוט ו-SNI Bypass:</strong> מצב <code>${esc(st.l0_interception?.mode)}</code> · SNI Bypass: ${st.l0_interception?.sniBypass ? '✅ כן (ממשלה/בנקים)' : 'לא'}</div>
         <div class="stage-box"><strong>L0.5 רשימות אישיות:</strong> לבנה: ${st.l05_personal?.inWhitelist ? '✅ כן' : 'לא'} · שחורה: ${st.l05_personal?.inBlacklist ? '⛔ כן' : 'לא'}</div>
         <div class="stage-box"><strong>L1 מאגר 793K DNS:</strong> ${l1Cats}</div>
-        <div class="stage-box"><strong>L2–L4 מדיניות וכיול:</strong> ${tier ? `דרגה ${tier.tierIndex}/7 (${esc(tier.hebrewName)})` : '-'} ${curve ? `· סף ONNX: <code>${curve.onnxBlockProbabilityThreshold ?? curve.calibratedModelThreshold0To100}</code>` : ''}</div>
+        <div class="stage-box"><strong>L2–L4 מדיניות וכיול:</strong> ${tier ? `דרגה ${esc(tier.tierIndex)}/7 (${esc(tier.hebrewName)})` : '-'} ${curve ? `· סף ONNX: <code>${esc(curve.onnxBlockProbabilityThreshold ?? curve.calibratedModelThreshold0To100)}</code>` : ''}</div>
       `;
       document.getElementById('explainRaw').textContent = JSON.stringify(d, null, 2);
     }
@@ -857,13 +947,13 @@ dns.google</textarea>
 
     async function runLiveProbe() {
       const target = document.getElementById('probeTarget').value.trim();
-      document.getElementById('probeVisual').innerHTML = '<div class="muted">בודק DNS (:53) + Proxy (:8080) בזמן אמת...</div>';
+      document.getElementById('probeVisual').innerHTML = '<div class="muted">בודק DNS (:53353) + Proxy (:8080) בזמן אמת...</div>';
       const res = await api('/qa/probe/live', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ target }) });
       const d = res.data || {};
       const dp = d.dnsProbe || {};
       const pp = d.proxyProbe || {};
       document.getElementById('probeVisual').innerHTML = `
-        <div class="stage-box"><strong>DNS Sinkhole (127.0.0.1:53):</strong> <span class="tag ${dp.blocked ? 'tag-block' : 'tag-allow'}">${esc(dp.verdict || dp.error || '-')}</span> · זמן: <strong>${dp.elapsedMs ?? '-'}ms</strong> · RCODE: <code>${esc(dp.rcode || '-')}</code> · IP: <code>${esc((dp.answers || []).join(', ') || '-')}</code></div>
+        <div class="stage-box"><strong>DNS Sinkhole (127.0.0.1:53353):</strong> <span class="tag ${dp.blocked ? 'tag-block' : 'tag-allow'}">${esc(dp.verdict || dp.error || '-')}</span> · זמן: <strong>${dp.elapsedMs ?? '-'}ms</strong> · RCODE: <code>${esc(dp.rcode || '-')}</code> · IP: <code>${esc((dp.answers || []).join(', ') || '-')}</code></div>
         <div class="stage-box"><strong>MITM Proxy (127.0.0.1:8080):</strong> <span class="tag ${pp.blocked ? 'tag-block' : 'tag-allow'}">${esc(pp.verdict || pp.error || '-')}</span> · זמן: <strong>${pp.elapsedMs ?? '-'}ms</strong> · HTTP: <code>${esc(pp.statusCode ?? '-')}</code></div>
         <div class="stage-box"><strong>הסבר סינון:</strong> ${esc(d.filterExplain?.finalAction || '-')} — ${esc(d.filterExplain?.finalReason || '')}</div>
       `;
@@ -877,8 +967,8 @@ dns.google</textarea>
       const d = res.data || {};
       const rows = [
         ['API בקרה (127.0.0.1:8099)', d.apiStatus8099],
-        ['L1 DNS חסום (pornhub.com :53)', d.dnsBlocked53],
-        ['L1 DNS מותר (gov.il :53)', d.dnsAllowed53],
+        ['L1 DNS חסום (pornhub.com :53353)', d.dnsBlocked53353 || d.dnsBlocked53],
+        ['L1 DNS מותר (gov.il :53353)', d.dnsAllowed53353 || d.dnsAllowed53],
         ['L2 MITM Proxy (127.0.0.1:8080)', d.proxyLoop8080]
       ];
       document.getElementById('speedKpis').innerHTML = [

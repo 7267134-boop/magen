@@ -1,5 +1,6 @@
 namespace Magen.FastPath;
 
+using System.Buffers;
 using System.Numerics;
 using System.Security.Cryptography;
 
@@ -85,14 +86,18 @@ internal static class DnsEd25519Verifier
         if (s >= L)
             return false;
 
-        // h = SHA-512(R || A || M) mod L
-        byte[] hashInput = new byte[64 + message.Length];
-        signature64[..32].CopyTo(hashInput.AsSpan(0, 32));
-        publicKey32.CopyTo(hashInput.AsSpan(32, 32));
-        message.CopyTo(hashInput.AsSpan(64));
-
+        // SCR-20261222-08 / HIGH-52 (What/How/Why):
+        // - What: Compute h = SHA-512(R || A || M) mod L via IncrementalHash without duplicating message in RAM.
+        // - How: Appends R (32B), A (32B), and message span directly into IncrementalHash(SHA512).
+        // - Why: Eliminates 2x heap peak during signed DNS dataset verification.
         Span<byte> digest = stackalloc byte[64];
-        SHA512.HashData(hashInput, digest);
+        using (var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA512))
+        {
+            hasher.AppendData(signature64[..32]);
+            hasher.AppendData(publicKey32);
+            hasher.AppendData(message);
+            hasher.GetHashAndReset(digest);
+        }
         BigInteger h = DecodeLittleEndianUnsigned(digest) % L;
 
         // Check [8][S]B == [8](R + [h]A)
@@ -101,21 +106,109 @@ internal static class DnsEd25519Verifier
         return PointsEqual(lhs, rhs);
     }
 
-    /// <summary>Verifies a file on disk against its sidecar .sig file using the pinned or explicit public key.</summary>
-    public static bool VerifyFile(string filePath, string? sigPath = null, byte[]? publicKey32 = null)
+    /// <summary>Default hard cap (128 MiB) on compressed signed DNS archive size (SCR-20261222-08 / HIGH-52).</summary>
+    public static readonly long DefaultMaxSignedFileBytes = 128L * 1024 * 1024;
+
+    /// <summary>
+    /// SCR-20261222-08 / HIGH-52 (What/How/Why):
+    /// - What: Single-pass bounded atomic read + Ed25519 verification returning the exact verified byte buffer.
+    /// - How: Reads the target file ONCE with a hard byte cap (rejecting files exceeding maxBytes even if growing),
+    ///   verifies the 64-byte sidecar signature using IncrementalHash, and returns the verified buffer for direct
+    ///   in-memory decompression with zero TOCTOU window.
+    /// - Why: Closes HIGH-52 TOCTOU file-swap window and unbounded File.ReadAllBytes OOM risk.
+    /// </summary>
+    public static bool TryReadAndVerifyFile(
+        string filePath,
+        out byte[] verifiedBytes,
+        string? sigPath = null,
+        byte[]? publicKey32 = null,
+        long? maxBytes = null)
     {
+        verifiedBytes = Array.Empty<byte>();
         string effectiveSig = sigPath ?? (filePath + ".sig");
-        if (!File.Exists(filePath) || !File.Exists(effectiveSig))
+        long effectiveMaxBytes = maxBytes ?? DefaultMaxSignedFileBytes;
+        if (effectiveMaxBytes <= 0 || !File.Exists(filePath) || !File.Exists(effectiveSig))
+            return false;
+
+        if (!TryReadBoundedFile(effectiveSig, 64, out var sig) || sig.Length != 64)
+            return false;
+
+        if (!TryReadBoundedFile(filePath, effectiveMaxBytes, out var payload))
             return false;
 
         byte[] key = publicKey32 ?? PinnedDnsReleasePublicKey32;
-        byte[] sig = File.ReadAllBytes(effectiveSig);
-        if (sig.Length != 64)
+        if (!Verify(payload, sig, key))
             return false;
 
-        byte[] payload = File.ReadAllBytes(filePath);
-        return Verify(payload, sig, key);
+        verifiedBytes = payload;
+        return true;
     }
+
+    internal static bool TryReadBoundedFile(string filePath, long maxBytes, out byte[] bytes)
+    {
+        bytes = Array.Empty<byte>();
+        if (maxBytes <= 0 || !File.Exists(filePath))
+            return false;
+
+        try
+        {
+            using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, FileOptions.SequentialScan);
+            if (fs.CanSeek && fs.Length > maxBytes)
+                return false;
+
+            // SCR-20261222-08 / HIGH-52 Round-2 (P1): Rent 64 KiB scratch buffer from ArrayPool
+            // and avoid 2x full-file copy when MemoryStream capacity matches exact payload length.
+            int initialCap = fs.CanSeek && fs.Length > 0 ? (int)Math.Min(fs.Length, maxBytes) : 4096;
+            using var ms = new MemoryStream(initialCap);
+            int rentSize = Math.Min(65536, (int)Math.Min(maxBytes, 65536));
+            byte[] buf = ArrayPool<byte>.Shared.Rent(rentSize);
+            try
+            {
+                long total = 0;
+                int read;
+                while ((read = fs.Read(buf, 0, rentSize)) > 0)
+                {
+                    total += read;
+                    if (total > maxBytes)
+                        return false;
+                    ms.Write(buf, 0, read);
+                }
+
+                if (ms.Length == 0)
+                {
+                    bytes = Array.Empty<byte>();
+                }
+                else if (ms.TryGetBuffer(out ArraySegment<byte> seg) &&
+                         seg.Array is not null &&
+                         seg.Offset == 0 &&
+                         seg.Count == seg.Array.Length)
+                {
+                    bytes = seg.Array;
+                }
+                else
+                {
+                    bytes = ms.ToArray();
+                }
+                return true;
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buf);
+            }
+        }
+        catch (IOException)
+        {
+            return false;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Verifies a file on disk against its sidecar .sig file using the pinned or explicit public key.</summary>
+    public static bool VerifyFile(string filePath, string? sigPath = null, byte[]? publicKey32 = null) =>
+        TryReadAndVerifyFile(filePath, out _, sigPath, publicKey32, DefaultMaxSignedFileBytes);
 
     private static (BigInteger X, BigInteger Y, BigInteger Z, BigInteger T) BuildBasePoint()
     {

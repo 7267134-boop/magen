@@ -168,9 +168,9 @@ def main():
     init_map = {it.name: numpy_helper.to_array(it) for it in m47.graph.initializer}
     v47_c6, v47_c7 = float(init_map["class_bias"][6]), float(init_map["class_bias"][7])
 
-    d_corp = np.load(SHARDS / "corpus_45k.npz", allow_pickle=True)
-    d_coco = np.load(SHARDS / "coco_5k.npz", allow_pickle=True)
-    d_edge = np.load(SHARDS / "edge_aug_12k.npz", allow_pickle=True)
+    d_corp = np.load(SHARDS / "corpus_45k.npz", allow_pickle=False)
+    d_coco = np.load(SHARDS / "coco_5k.npz", allow_pickle=False)
+    d_edge = np.load(SHARDS / "edge_aug_12k.npz", allow_pickle=False)
 
     tr_c, ho_c = ~d_corp["is_holdout"], d_corp["is_holdout"]
     tr_k, ho_k = ~d_coco["is_holdout"], d_coco["is_holdout"]

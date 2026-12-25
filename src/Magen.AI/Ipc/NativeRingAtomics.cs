@@ -94,6 +94,20 @@ internal static class NativeRingAtomics
         int statusCode,
         long completeTicks)
     {
+        // CrossWave IPC-01: Reject Guid.Empty (matches zeroed slots) and sanitize non-finite/out-of-range floats.
+        if (expectedJobId == Guid.Empty)
+            return false;
+        if (!float.IsFinite(score))
+            score = 1.0f;
+        else
+            score = Math.Clamp(score, 0.0f, 1.0f);
+        if (!float.IsFinite(calibratedLogOddsDelta))
+            calibratedLogOddsDelta = 0.0f;
+        if (!float.IsFinite(maxSeverityScore))
+            maxSeverityScore = 100.0f;
+        else
+            maxSeverityScore = Math.Clamp(maxSeverityScore, 0.0f, 100.0f);
+
         var baseOffset = RingProtocol.StatusBase(slot);
 
         // Pre-check JobId before claiming exclusive Committing ownership.

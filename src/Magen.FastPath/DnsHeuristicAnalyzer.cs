@@ -224,8 +224,10 @@ internal static class DnsHeuristicAnalyzer
             }
         }
 
-        // 4. IDN / Punycode (xn--) mixed-script homograph spoofing detection.
-        if (canonical.Contains("xn--", StringComparison.Ordinal))
+        // 4. IDN / Punycode (xn--) & raw Unicode mixed-script homograph spoofing detection.
+        // SCR-20261222-08 / HIGH-55 Round-2: Use SIMD Ascii.IsValid so raw non-ASCII Unicode hosts
+        // (e.g. from HTTP Host/URL) cannot bypass CheckIdnHomograph while keeping ASCII hot path zero-alloc.
+        if (canonical.Contains("xn--", StringComparison.Ordinal) || !System.Text.Ascii.IsValid(canonical))
         {
             var homograph = CheckIdnHomograph(canonical);
             if (homograph.Verdict == VerdictKind.Block)
@@ -366,62 +368,124 @@ internal static class DnsHeuristicAnalyzer
         return false;
     }
 
+    /// <summary>
+    /// SCR-20261222-08 / HIGH-55 (What/How/Why):
+    /// - What: Per-label isolated IDN punycode decoding and expanded Unicode script homograph detection.
+    /// - How: Splits canonical on '.' first and decodes each label independently so an adjacent malformed
+    ///   xn-- label cannot throw and abort inspection of sibling labels; flags undecodable xn-- labels fail-closed
+    ///   and detects Cyrillic (including Supplement U+0500-U+052F &amp; Extended), Greek (+Extended), Armenian,
+    ///   Cherokee, and Latin Extended confusables.
+    /// - Why: Closes HIGH-55 IDN homograph bypasses via malformed neighbor labels and missing Unicode blocks.
+    /// </summary>
     private static DnsDecision CheckIdnHomograph(string canonical)
     {
-        try
+        // SCR-20261222-08 / HIGH-55 Round-2 (P3 + FINDING-R5):
+        // Zero-alloc ReadOnlySpan<char> label iteration for ASCII hot path; explicit bare "xn--" rejection;
+        // evaluate FoldConfusables even when lHeb is paired with lLatinExt to close Hebrew+LatinExt bypass.
+        ReadOnlySpan<char> remaining = canonical.AsSpan();
+        bool hasMalformedPunycode = false;
+
+        while (!remaining.IsEmpty)
         {
-            var unicode = Idn.GetUnicode(canonical);
-            var labels = unicode.Split('.');
-
-            // Magen 3.3 P0 fix: Evaluate BOTH mixed-script AND confusable-brand spoofing strictly PER-LABEL
-            // so a legitimate Hebrew label (e.g. "שלום.раураl.com") NEVER disables Cyrillic/Greek inspection!
-            foreach (var label in labels)
+            int dot = remaining.IndexOf('.');
+            ReadOnlySpan<char> rawLabel;
+            if (dot >= 0)
             {
-                var lLatin = false;
-                var lCyr = false;
-                var lGrk = false;
-                var lHeb = false;
-                foreach (var c in label)
-                {
-                    if (c is >= 'a' and <= 'z') lLatin = true;
-                    else if (c is >= '\u0400' and <= '\u04FF') lCyr = true;
-                    else if (c is >= '\u0370' and <= '\u03FF') lGrk = true;
-                    else if (c is >= '\u0590' and <= '\u05FF') lHeb = true;
-                }
+                rawLabel = remaining[..dot];
+                remaining = remaining[(dot + 1)..];
+            }
+            else
+            {
+                rawLabel = remaining;
+                remaining = ReadOnlySpan<char>.Empty;
+            }
 
-                bool hasHebrew = lHeb;
-                bool hasCyrillic = lCyr;
-                if ((lLatin && (lCyr || lGrk)) || (hasHebrew && hasCyrillic) || (hasHebrew && lGrk))
-                {
-                    return new DnsDecision(
-                        VerdictKind.Block,
-                        DnsCategory.MalwarePhishing,
-                        "idn:mixed-script-homograph",
-                        DnsDecisionSource.HeuristicAnalyzer,
-                        0.97);
-                }
+            if (rawLabel.IsEmpty)
+                continue;
 
-                if ((lCyr || lGrk) && !lHeb)
+            ReadOnlySpan<char> labelSpan = rawLabel;
+            string? decodedLabel = null;
+            if (rawLabel.StartsWith("xn--", StringComparison.OrdinalIgnoreCase))
+            {
+                if (rawLabel.Length == 4)
                 {
-                    var labelSkeleton = FoldConfusables(label);
-                    for (var i = 0; i < SensitiveBrands.Length; i++)
+                    hasMalformedPunycode = true;
+                    continue;
+                }
+                try
+                {
+                    decodedLabel = Idn.GetUnicode(rawLabel.ToString());
+                    labelSpan = decodedLabel.AsSpan();
+                }
+                catch (ArgumentException)
+                {
+                    hasMalformedPunycode = true;
+                    continue;
+                }
+            }
+
+            var lLatin = false;
+            var lLatinExt = false;
+            var lCyr = false;
+            var lGrk = false;
+            var lArm = false;
+            var lCher = false;
+            var lHeb = false;
+
+            for (int ci = 0; ci < labelSpan.Length; ci++)
+            {
+                char c = labelSpan[ci];
+                if (c is >= 'a' and <= 'z') lLatin = true;
+                else if (c is (>= '\u00C0' and <= '\u02AF') or (>= '\u1D00' and <= '\u1DBF') or (>= '\u1E00' and <= '\u1EFF')) lLatinExt = true;
+                else if (c is (>= '\u0400' and <= '\u052F') or (>= '\u1C80' and <= '\u1C8F') or (>= '\u2DE0' and <= '\u2DFF') or (>= '\uA640' and <= '\uA69F')) lCyr = true;
+                else if (c is (>= '\u0370' and <= '\u03FF') or (>= '\u1F00' and <= '\u1FFF')) lGrk = true;
+                else if (c is >= '\u0530' and <= '\u058F') lArm = true;
+                else if (c is (>= '\u13A0' and <= '\u13FF') or (>= '\uAB70' and <= '\uABBF')) lCher = true;
+                else if (c is >= '\u0590' and <= '\u05FF') lHeb = true;
+            }
+
+            int spoofScriptCount = (lCyr ? 1 : 0) + (lGrk ? 1 : 0) + (lArm ? 1 : 0) + (lCher ? 1 : 0);
+            bool hasSpoofScript = spoofScriptCount > 0;
+
+            if ((lLatin && hasSpoofScript) ||
+                (lLatinExt && hasSpoofScript) ||
+                (lHeb && hasSpoofScript) ||
+                spoofScriptCount >= 2)
+            {
+                return new DnsDecision(
+                    VerdictKind.Block,
+                    DnsCategory.MalwarePhishing,
+                    "idn:mixed-script-homograph",
+                    DnsDecisionSource.HeuristicAnalyzer,
+                    0.97);
+            }
+
+            if (hasSpoofScript || lLatinExt)
+            {
+                var labelSkeleton = FoldConfusables(decodedLabel ?? labelSpan.ToString());
+                for (var i = 0; i < SensitiveBrands.Length; i++)
+                {
+                    if (labelSkeleton.Contains(SensitiveBrands[i], StringComparison.Ordinal))
                     {
-                        if (labelSkeleton.Contains(SensitiveBrands[i], StringComparison.Ordinal))
-                        {
-                            return new DnsDecision(
-                                VerdictKind.Block,
-                                DnsCategory.MalwarePhishing,
-                                $"idn:confusable-brand:{SensitiveBrands[i]}",
-                                DnsDecisionSource.HeuristicAnalyzer,
-                                0.95);
-                        }
+                        return new DnsDecision(
+                            VerdictKind.Block,
+                            DnsCategory.MalwarePhishing,
+                            $"idn:confusable-brand:{SensitiveBrands[i]}",
+                            DnsDecisionSource.HeuristicAnalyzer,
+                            0.95);
                     }
                 }
             }
         }
-        catch
+
+        if (hasMalformedPunycode)
         {
-            // Invalid Punycode label -> ignore safely.
+            return new DnsDecision(
+                VerdictKind.Block,
+                DnsCategory.MalwarePhishing,
+                "idn:malformed-punycode",
+                DnsDecisionSource.HeuristicAnalyzer,
+                0.92);
         }
 
         return DnsDecision.Unclear;
@@ -434,30 +498,33 @@ internal static class DnsHeuristicAnalyzer
         {
             buf[i] = unicode[i] switch
             {
-                '\u0430' or '\u03B1' => 'a',
-                '\u0435' or '\u03B5' => 'e',
-                '\u043E' or '\u03BF' => 'o',
-                '\u0440' or '\u03C1' => 'p',
-                '\u0441' => 'c',
-                '\u0443' => 'y',
+                // Cyrillic, Greek, Armenian, Cherokee & Latin-Extended confusables (SCR-20261222-08 / HIGH-55)
+                '\u0430' or '\u03B1' or '\u0561' or '\u13AA' or '\u0251' or '\u00E0' or '\u00E1' or '\u00E2' or '\u00E3' or '\u00E4' or '\u00E5' => 'a',
+                '\u0432' or '\u13CF' or '\u13F4' => 'b',
+                '\u0441' or '\u03F2' or '\u13DF' or '\u00E7' => 'c',
+                '\u0501' or '\u13A0' => 'd',
+                '\u0435' or '\u0454' or '\u03B5' or '\u13AC' or '\u00E8' or '\u00E9' or '\u00EA' or '\u00EB' => 'e',
+                '\u0584' or '\u0192' => 'f',
+                '\u0573' or '\u0581' or '\u13BE' or '\u13C0' or '\u0261' => 'g',
+                '\u04BB' or '\u043D' or '\u0570' or '\u13BB' or '\u13C2' => 'h',
+                '\u0456' or '\u0457' or '\u03B9' or '\u0131' or '\u00EC' or '\u00ED' or '\u00EE' or '\u00EF' => 'i',
+                '\u0458' or '\u0575' or '\u13AB' => 'j',
+                '\u043A' or '\u03BA' or '\u13E6' => 'k',
+                '\u04CF' or '\u04C0' or '\u13DD' or '\u13DE' or '\u0142' => 'l',
+                '\u043C' or '\u13B7' or '\u026F' => 'm',
+                '\u043F' or '\u0578' or '\u057C' or '\u00F1' => 'n',
+                '\u043E' or '\u03BF' or '\u0585' or '\u00F2' or '\u00F3' or '\u00F4' or '\u00F5' or '\u00F6' or '\u014D' or '\u014F' => 'o',
+                '\u0440' or '\u03C1' or '\u13E2' => 'p',
+                '\u051B' or '\u0563' => 'q',
+                '\u0433' or '\u044F' or '\u13A1' => 'r',
+                '\u0455' or '\u13DA' or '\u13DC' => 's',
+                '\u0442' or '\u03C4' or '\u13A2' => 't',
+                '\u03C5' or '\u057D' or '\u057A' or '\u00F9' or '\u00FA' or '\u00FB' or '\u00FC' => 'u',
+                '\u03BD' or '\u13DB' => 'v',
+                '\u03C9' or '\u051D' or '\u13B3' => 'w',
                 '\u0445' or '\u03C7' => 'x',
-                '\u0456' or '\u03B9' => 'i',
-                '\u043A' or '\u03BA' => 'k',
-                '\u043C' => 'm',
-                '\u0442' or '\u03C4' => 't',
-                '\u0455' => 's',
-                '\u0458' => 'j',
-                '\u04BB' or '\u043D' => 'h',
-                '\u0501' => 'd',
-                '\u0432' => 'b',
-                '\u0433' or '\u044F' => 'r',
-                '\u0454' => 'e',
-                '\u0457' => 'i',
-                '\u04CF' or '\u04C0' => 'l',
-                '\u043F' => 'n',
-                '\u03BD' => 'v',
-                '\u03C5' => 'u',
-                '\u03C9' => 'w',
+                '\u0443' or '\u13A9' or '\u00FD' or '\u00FF' => 'y',
+                '\u13C3' => 'z',
                 var c => c
             };
         }

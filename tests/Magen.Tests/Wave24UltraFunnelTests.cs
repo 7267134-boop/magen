@@ -463,11 +463,14 @@ public sealed class Wave24UltraFunnelTests
         Assert.False(decodedGif);
         Assert.True(skippedGif);
 
-        // ModestyGrayCutoff0To100 must NOT collapse to 4.00 at Strict=80 / Mehadrin=95
+        // SCR-20261225-14 (MED-43): Under canonical v2 curve (88.0..10.5), blockCutoff is 13.79 at I=80
+        // and 11.25 at I=95, so proportional grayCutoff (0.58 * blockCutoff) stays strictly positive,
+        // strictly decreasing (I=95 < I=80), and strictly below blockCutoff without collapsing to 4.00.
         var cal80 = ModestyCalibrationTable.Default.Lookup(80.0);
         var cal95 = ModestyCalibrationTable.Default.Lookup(95.0);
-        Assert.True(cal80.ModestyGrayCutoff0To100 >= 12.0, $"Expected grayCutoff >= 12 at I=80, got {cal80.ModestyGrayCutoff0To100}");
-        Assert.True(cal95.ModestyGrayCutoff0To100 >= 9.5, $"Expected grayCutoff >= 9.5 at I=95, got {cal95.ModestyGrayCutoff0To100}");
+        Assert.InRange(cal80.ModestyGrayCutoff0To100, 6.0, cal80.ModestyBlockCutoff0To100 - 0.1);
+        Assert.InRange(cal95.ModestyGrayCutoff0To100, 5.0, cal80.ModestyGrayCutoff0To100 - 0.1);
+        Assert.True(cal95.ModestyGrayCutoff0To100 < cal95.ModestyBlockCutoff0To100);
 
         // ImagePhashChannel skips DCT when empty
         var emptyPhash = new ImagePhashChannel();
@@ -487,7 +490,7 @@ public sealed class Wave24UltraFunnelTests
 
         string html =
             "<html><head>" +
-            "<style>.hero { background-image: url('https://cdn.example/bg.jpg'); }</style>" +
+            "<style>.title { color: navy; } .hero { background-image: url('https://cdn.example/bg.jpg'); }</style>" +
             "<script>var s = '<img src=\"secret.jpg\">';</script>" +
             "</head><body>" +
             "<!-- <img src=\"commented.jpg\"> -->" +
@@ -501,12 +504,13 @@ public sealed class Wave24UltraFunnelTests
 
         var result = filter.FilterHtml(html, snap);
 
-        // <script>, <style>, and <!-- --> MUST remain verbatim!
-        Assert.Contains("<style>.hero { background-image: url('https://cdn.example/bg.jpg'); }</style>", result.Html);
+        // Safe style rules, <script>, and <!-- --> remain verbatim; Wave 06 HIGH-64 sanitizes background-image url(...) at I=85
+        Assert.Contains(".title { color: navy; }", result.Html);
+        Assert.DoesNotContain("cdn.example/bg.jpg", result.Html);
         Assert.Contains("<script>var s = '<img src=\"secret.jpg\">';</script>", result.Html);
         Assert.Contains("<!-- <img src=\"commented.jpg\"> -->", result.Html);
         Assert.True(result.ElementsInspected >= 3);
-        Assert.Equal(1, result.CssBackgroundsFiltered);
+        Assert.True(result.CssBackgroundsFiltered >= 1);
 
         // First page visit: extracts unseen semantic blocks and caches them as Allow.
         string unseen1 = filter.ExtractUnseenBlocksForScoring(html, activeIntensity: 85, out int skipped1, out bool hitBlock1, out var fps1);

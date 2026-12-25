@@ -687,11 +687,23 @@ public sealed class Wave01_RedTeam_HardeningAndAdversarialTests
             Assert.True(store.IsLockedOut(out var rem));
             Assert.InRange(rem.TotalSeconds, 3599, 3601);
 
-            // 4) Corrupt lockout file -> fail-closed with finite cooldown
+            // 4) Corrupt lockout file while 3600s lockout active -> Wave 12 MED-22 anti-downgrade preserves 1h lockout
             var lockoutFile = Path.Combine(dir, "uninstall.lockout.bin");
             File.WriteAllBytes(lockoutFile, [0xDE, 0xAD, 0xBE, 0xEF, 0x00]);
             Assert.True(store.IsLockedOut(out var corruptRem));
-            Assert.True(corruptRem.TotalSeconds > 0 && corruptRem.TotalSeconds <= 60);
+            Assert.InRange(corruptRem.TotalSeconds, 3599, 3601);
+
+            // 5) Corrupt lockout file in fresh directory (no prior .bak shadow) -> fail-closed finite cooldown
+            var freshDir = CreateTempDir("lockout_corrupt_fresh");
+            try
+            {
+                var freshStore = CreateTestStore(freshDir, clock: () => now);
+                freshStore.SavePassword("MasterPass!2026");
+                File.WriteAllBytes(Path.Combine(freshDir, "uninstall.lockout.bin"), [0xDE, 0xAD, 0xBE, 0xEF, 0x00]);
+                Assert.True(freshStore.IsLockedOut(out var freshCorruptRem));
+                Assert.True(freshCorruptRem.TotalSeconds > 0 && freshCorruptRem.TotalSeconds <= 60);
+            }
+            finally { Directory.Delete(freshDir, true); }
         }
         finally { Directory.Delete(dir, true); }
     }

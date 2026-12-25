@@ -38,7 +38,7 @@ from step4_pareto_sweep_v53 import run_pareto_cfg
 def main() -> int:
     t0 = time.perf_counter()
     data = load_all_shards()
-    wiki = np.load(SHARDS_DIR / "audit_wikimedia_hn.npz", allow_pickle=True)
+    wiki = np.load(SHARDS_DIR / "audit_wikimedia_hn.npz", allow_pickle=False)
     coco_has_person = np.load(SHARDS_DIR / "coco_val2017_has_person.npy")
 
     n_total = len(data["source_id"])

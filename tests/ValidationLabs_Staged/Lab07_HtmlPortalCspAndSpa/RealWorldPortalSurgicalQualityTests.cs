@@ -199,7 +199,7 @@ public sealed class RealWorldPortalSurgicalQualityTests
 
 
         DomFilterResult blurred = filter.FilterHtml(html, CreateBlurPolicy(), 60.0, HalachicTier.ReligiousNational);
-        DomFilterResult replaced = filter.FilterHtml(html, CreatePlaceholderPolicy(), 85.0, HalachicTier.Mehadrin);
+        DomFilterResult replaced = filter.FilterHtml(html, CreatePlaceholderPolicy(), 85.0, HalachicTier.ToraniStrict);
 
 
         Assert.Contains(expected, blurred.Html, StringComparison.Ordinal);
@@ -215,7 +215,7 @@ public sealed class RealWorldPortalSurgicalQualityTests
         string html = BuildShoppingCatalogHtml(out var cleanSkus, out var prohibitedSkus);
 
 
-        DomFilterResult res = filter.FilterHtml(html, CreateBlurPolicy(), 75.0, HalachicTier.Mehadrin);
+        DomFilterResult res = filter.FilterHtml(html, CreateBlurPolicy(), 75.0, HalachicTier.ToraniStrict);
 
 
         Assert.Equal(38, cleanSkus.Count);
@@ -245,7 +245,7 @@ public sealed class RealWorldPortalSurgicalQualityTests
         string sku = $"CLEAN_SKU_{skuIndex:D2}_LAPTOP_BOOK_HOME";
 
 
-        DomFilterResult res = filter.FilterHtml(html, CreatePlaceholderPolicy(), 75.0, HalachicTier.Mehadrin);
+        DomFilterResult res = filter.FilterHtml(html, CreatePlaceholderPolicy(), 75.0, HalachicTier.ToraniStrict);
 
 
         Assert.Contains($"<h3>{sku}</h3>", res.Html, StringComparison.Ordinal);
@@ -279,7 +279,7 @@ public sealed class RealWorldPortalSurgicalQualityTests
                       $"<p>Documentation paragraph preserved.</p></body></html>";
 
 
-        DomFilterResult res = filter.FilterHtml(html, CreateBlurPolicy(), 80.0, HalachicTier.Mehadrin);
+        DomFilterResult res = filter.FilterHtml(html, CreateBlurPolicy(), 80.0, HalachicTier.ToraniStrict);
 
 
         List<string> scripts = ExtractScriptBodies(res.Html);
@@ -331,13 +331,13 @@ public sealed class RealWorldPortalSurgicalQualityTests
 
     // 63-70: Layout, forms, HTML comments, empty/whitespace, and multi-tier telemetry checks
     [Theory]
-    [InlineData(0.0, HalachicTier.Base)]
-    [InlineData(20.0, HalachicTier.Traditional)]
-    [InlineData(40.0, HalachicTier.Religious)]
+    [InlineData(0.0, HalachicTier.BasicSafe)]
+    [InlineData(20.0, HalachicTier.FamilyProtected)]
+    [InlineData(40.0, HalachicTier.TraditionalAdvanced)]
     [InlineData(55.0, HalachicTier.ReligiousNational)]
-    [InlineData(75.0, HalachicTier.Mehadrin)]
-    [InlineData(90.0, HalachicTier.Haredi)]
-    [InlineData(100.0, HalachicTier.Strictest)]
+    [InlineData(75.0, HalachicTier.ToraniStrict)]
+    [InlineData(90.0, HalachicTier.HarediMehadrin)]
+    [InlineData(100.0, HalachicTier.MehadrinAbsolute)]
     public void FilterHtml_PreservesExactAppliedIntensityAndTierTelemetry(double intensity, HalachicTier tier)
     {
         var filter = new DomTreeSurgicalFilter();

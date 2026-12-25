@@ -289,14 +289,63 @@ internal sealed class SiteReputationStore : ISiteReputationStore
                         lock (hostState.Sync)
                         {
                             ApplyTimeDecayLocked(hostState, now);
+
+                            // SCR-20261222-08 / HIGH-57 (What/How/Why):
+                            // - What: Preserve Tier monotonicity, EWMA risk, and Safe/Unsafe PathSpread when
+                            //   propagating sub-path observations to the root host/ state.
+                            // - How: Updates HasTierObservation/MinEvaluatedTier (recalibrating on tier escalation),
+                            //   EwmaRisk, SeenSafePathWindowKeys/DistinctSafePathHashes/DistinctSafeTimeBuckets,
+                            //   and DistinctUnsafePathHashes under hostState.Sync.
+                            // - Why: Ensures intensity-monotonicity checks in GetReputationForIntensity apply to
+                            //   propagated roots and distinct blocked sub-paths contribute to FastBlock quorum.
+                            if (hostState.HasTierObservation && tier > hostState.MinEvaluatedTier)
+                            {
+                                hostState.AlphaSafe = Constants.ReputationPriorAlpha;
+                                hostState.SeenSafePathWindowKeys.Clear();
+                                hostState.DistinctSafePathHashes.Clear();
+                                hostState.DistinctSafeTimeBuckets.Clear();
+                                if (hostState.State == SiteReputationState.FastAllow)
+                                    hostState.State = SiteReputationState.Graylist;
+                                hostState.MinEvaluatedTier = tier;
+                            }
+                            else if (!hostState.HasTierObservation)
+                            {
+                                hostState.MinEvaluatedTier = tier;
+                                hostState.HasTierObservation = true;
+                            }
+                            else if (isSafe && tier < hostState.MinEvaluatedTier)
+                            {
+                                hostState.MinEvaluatedTier = tier;
+                            }
+
                             if (isSafe)
                             {
-                                if (isFreshSafeSample)
+                                if (hostState.SeenSafePathWindowKeys.Count >= MaxSeenSafePathWindowKeys)
+                                {
+                                    EvictOldestSafePathWindowKeysLocked(hostState, timeBucket);
+                                }
+                                bool hostFreshSafe = isFreshSafeSample &&
+                                                     hostState.SeenSafePathWindowKeys.Count < MaxSeenSafePathWindowKeys &&
+                                                     hostState.SeenSafePathWindowKeys.Add(dedupKey);
+                                if (hostState.DistinctSafePathHashes.Count < 64)
+                                    hostState.DistinctSafePathHashes.Add(pathHash);
+                                if (hostState.DistinctSafeTimeBuckets.Count < 32)
+                                    hostState.DistinctSafeTimeBuckets.Add(timeBucket);
+
+                                if (hostFreshSafe)
+                                {
                                     hostState.AlphaSafe += evidenceWeight * 0.5;
+                                    hostState.EwmaRisk = Constants.ReputationEwmaLambdaAllow * clampedRisk
+                                        + (1.0 - Constants.ReputationEwmaLambdaAllow) * hostState.EwmaRisk;
+                                }
                             }
                             else
                             {
+                                if (hostState.DistinctUnsafePathHashes.Count < 64)
+                                    hostState.DistinctUnsafePathHashes.Add(pathHash);
                                 hostState.BetaUnsafe += evidenceWeight;
+                                hostState.EwmaRisk = Constants.ReputationEwmaLambdaBlock * Math.Max(clampedRisk, 0.85)
+                                    + (1.0 - Constants.ReputationEwmaLambdaBlock) * hostState.EwmaRisk;
                             }
                             hostState.TotalVisits++;
                             Volatile.Write(ref hostState.LastUpdatedUnixSeconds, now);
@@ -412,8 +461,10 @@ internal sealed class SiteReputationStore : ISiteReputationStore
 
         // Multi-tenant CDNs and shared hosting platforms can NEVER attain domain-wide FastAllow.
         // Require either distinct path spread (>= 2 paths) OR time spread (>= 2 distinct 5-minute buckets).
+        // SCR-20261222-08 / HIGH-58: NEVER return FastAllow when lastObservationSafe is false (immediate demotion on block).
         bool hasSafeSpread = state.DistinctSafePathHashes.Count >= 2 || state.DistinctSafeTimeBuckets.Count >= 2;
-        if (!isMultiTenant &&
+        if (lastObservationSafe &&
+            !isMultiTenant &&
             hasSafeSpread &&
             l95 >= Constants.ReputationFastAllowLowerBound &&
             nEff >= Constants.ReputationMinEffectiveObservations &&

@@ -40,6 +40,11 @@ internal sealed class TamperEvidentAuditChain
     private string? _headMismatchReason;
     private bool _diskCorrupted;
 
+    internal bool IsDiskCorrupted
+    {
+        get { lock (_gate) return _diskCorrupted; }
+    }
+
     public TamperEvidentAuditChain(byte[]? hmacKey32 = null, string? persistPath = null)
     {
         _hmacKey32 = hmacKey32 is { Length: 32 }
@@ -220,6 +225,10 @@ internal sealed class TamperEvidentAuditChain
                 var tail = _entries[^1];
                 if (tail.Seq != headSeq || !string.Equals(tail.HmacSha256, parts[1], StringComparison.Ordinal))
                 {
+                    // What/How/Why (SCR-20261222-11, MED-18):
+                    // Set _diskCorrupted = true on head-to-tail mismatch so subsequent Append() calls
+                    // NEVER overwrite the on-disk tamper evidence with a freshly signed .head file.
+                    _diskCorrupted = true;
                     _headMismatchReason = $"Chain break: audit head anchor mismatch (expected seq={headSeq}, got seq={tail.Seq})";
                 }
             }
@@ -228,6 +237,24 @@ internal sealed class TamperEvidentAuditChain
                 _diskCorrupted = true;
                 _loadFailureReason = $"Unreadable audit head anchor: {ex.GetType().Name}";
             }
+        }
+        else if (hasMain && _entries.Count > 0)
+        {
+            // What/How/Why (SCR-20261222-11, MED-18):
+            // Deleting .head while the main log exists is a truncation-hiding attack; flag _diskCorrupted
+            // so the next Append() cannot silently mint a fresh .head anchor.
+            _diskCorrupted = true;
+            _loadFailureReason = "Missing audit head anchor for existing audit log";
+        }
+
+        // What/How/Why (SCR-20261222-11, MED-18):
+        // Verify loaded chain entries immediately on load; if any entry was modified or dropped on disk,
+        // latch _diskCorrupted = true so subsequent Append() calls preserve forensic evidence.
+        if (!_diskCorrupted && _entries.Count > 0)
+        {
+            var (valid, _, _) = VerifyChain();
+            if (!valid)
+                _diskCorrupted = true;
         }
     }
 
@@ -244,24 +271,34 @@ internal sealed class TamperEvidentAuditChain
             if (!string.IsNullOrWhiteSpace(dir))
                 SecureDirectoryAcl.EnsureSystemOnlyDirectory(dir);
 
+            // What/How/Why (SCR-20261222-11, MED-18):
+            // Stage and durability-flush BOTH temp files (main log + .head anchor) BEFORE committing either
+            // via atomic Replace/Move so partial-write crashes cannot corrupt either artifact.
+            var utf8NoBom = new UTF8Encoding(false);
             tmp = $"{_persistPath}.{Guid.NewGuid():N}.tmp";
             var sb = new StringBuilder(_entries.Count * 160);
             foreach (var e in _entries)
                 sb.AppendLine(JsonSerializer.Serialize(e, JsonOpts));
-            File.WriteAllText(tmp, sb.ToString(), new UTF8Encoding(false));
+            WriteAllTextDurable(tmp, sb.ToString(), utf8NoBom);
+
+            string? headPath = null;
+            if (_entries.Count > 0)
+            {
+                var tail = _entries[^1];
+                headPath = _persistPath + ".head";
+                headTmp = $"{headPath}.{Guid.NewGuid():N}.tmp";
+                var headContent = $"{tail.Seq}|{tail.HmacSha256}|{ComputeHeadAnchorMac(tail.Seq, tail.HmacSha256)}";
+                WriteAllTextDurable(headTmp, headContent, utf8NoBom);
+            }
+
             if (File.Exists(_persistPath))
                 File.Replace(tmp, _persistPath, null);
             else
                 File.Move(tmp, _persistPath, overwrite: true);
             SecureDirectoryAcl.EnsureSystemOnlyFile(_persistPath);
 
-            if (_entries.Count > 0)
+            if (headPath is not null && headTmp is not null)
             {
-                var tail = _entries[^1];
-                var headPath = _persistPath + ".head";
-                headTmp = $"{headPath}.{Guid.NewGuid():N}.tmp";
-                var headContent = $"{tail.Seq}|{tail.HmacSha256}|{ComputeHeadAnchorMac(tail.Seq, tail.HmacSha256)}";
-                File.WriteAllText(headTmp, headContent, new UTF8Encoding(false));
                 if (File.Exists(headPath))
                     File.Replace(headTmp, headPath, null);
                 else
@@ -278,5 +315,13 @@ internal sealed class TamperEvidentAuditChain
             if (tmp is not null) try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
             if (headTmp is not null) try { if (File.Exists(headTmp)) File.Delete(headTmp); } catch { }
         }
+    }
+
+    private static void WriteAllTextDurable(string path, string content, Encoding encoding)
+    {
+        var bytes = encoding.GetBytes(content);
+        using var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough);
+        fs.Write(bytes, 0, bytes.Length);
+        fs.Flush(flushToDisk: true);
     }
 }

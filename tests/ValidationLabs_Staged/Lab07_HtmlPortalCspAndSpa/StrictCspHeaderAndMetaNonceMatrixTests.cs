@@ -132,7 +132,8 @@ public sealed class StrictCspHeaderAndMetaNonceMatrixTests
 
         // style-src-attr must remain untouched and a style-src directive with nonce must be appended
         Assert.Contains("style-src-attr 'none'", patched, StringComparison.Ordinal);
-        Assert.Contains($"style-src 'self' 'nonce-{nonce}'", patched, StringComparison.Ordinal);
+        // CrossWave Lab07 triage fix: Wave 06 HIGH-62 preserves default-src 'none' by injecting style-src 'nonce-...' without relaxing to 'self'.
+        Assert.Contains($"style-src 'nonce-{nonce}'", patched, StringComparison.Ordinal);
     }
 
 

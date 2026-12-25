@@ -243,9 +243,11 @@ public sealed class Wave2BRegressionTests
             policySensitivity: 0.80);
 
         var videoEv = await router.AnalyzeAsync(Modality.Video, rawVideoFrame, riskySignal, CancellationToken.None);
-        Assert.Single(capturingChannel.Calls);
-        Assert.StartsWith("video://payload/", capturingChannel.Calls[0].Url);
-        Assert.True(capturingChannel.Calls[0].PriorProbability > 0.5, "Risky upstream prior must propagate to AI job.");
+        // SCR-20261225-14 (MED-50): Visual modalities route raw bytes via InferImageAsync, never dummy text InferAsync.
+        Assert.Empty(capturingChannel.Calls);
+        Assert.Single(capturingChannel.ImageCalls);
+        Assert.Equal(rawVideoFrame, capturingChannel.ImageCalls[0].Bytes);
+        Assert.True(capturingChannel.ImageCalls[0].PriorLogOdds > 0f, "Risky upstream prior must propagate to AI image job.");
         Assert.True(double.IsFinite(videoEv.LikelihoodRatio) && videoEv.LikelihoodRatio <= Math.Exp(4.5) + 1e-6);
         Assert.True(videoEv.IsDecisive, "Risky prior + 0.60 model prob should cross shifted effective threshold.");
     }
@@ -340,12 +342,26 @@ public sealed class Wave2BRegressionTests
     private sealed class CapturingAiChannel(double returnedProb) : IAiInferenceChannel
     {
         public List<FilteringContextObject> Calls { get; } = new();
+        public List<(Guid RequestId, byte[] Bytes, float PriorLogOdds, float BlockThreshold, int Intensity)> ImageCalls { get; } = new();
 
         public Task<UnifiedVerdict?> InferAsync(FilteringContextObject job, CancellationToken ct)
         {
             Calls.Add(job);
             return Task.FromResult<UnifiedVerdict?>(
                 UnifiedVerdict.CreateAllow(job.RequestId, SourceLayer.AiModel, returnedProb));
+        }
+
+        public Task<UnifiedVerdict?> InferImageAsync(
+            Guid requestId,
+            ReadOnlyMemory<byte> imageBytes,
+            CancellationToken ct,
+            float priorLogOdds = 0f,
+            float blockThreshold = 0.5f,
+            int intensity = 50)
+        {
+            ImageCalls.Add((requestId, imageBytes.ToArray(), priorLogOdds, blockThreshold, intensity));
+            return Task.FromResult<UnifiedVerdict?>(
+                UnifiedVerdict.CreateAllow(requestId, SourceLayer.AiModel, returnedProb));
         }
     }
 

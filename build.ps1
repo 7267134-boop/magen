@@ -192,6 +192,18 @@ try {
 
             # Merge repo-root models/ (dictionary_v2.mdic, magen-dict-signing.pub, .sha256, .manifest.json)
             # into publish-staging/models/ alongside ONNX models published by Magen.AI.Worker.csproj [R2-P1-01].
+                        # HIGH-90 (SCR-20261222-10): Ensure text_dictabert_int8.onnx is reassembled & SHA-256 verified before staging.
+            $dictaTarget = Join-Path $root 'src\Magen.AI.Worker\models\text_dictabert_int8.onnx'
+            $dictaReassemble = Join-Path $root 'src\Magen.AI.Worker\models\reassemble_model.ps1'
+            $expectedDictaSha = '0eeb90693c9e7d0719e60a35ae6e2a9fe51b38d06618c0110ecb18592e9bd85f'
+            if ((Test-Path $dictaReassemble) -and (
+                (-not (Test-Path $dictaTarget)) -or
+                ((Get-FileHash -LiteralPath $dictaTarget -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expectedDictaSha)
+            )) {
+                Write-Host "== Reassembling text_dictabert_int8.onnx from chunks (HIGH-90) ==" -ForegroundColor Cyan
+                & $dictaReassemble
+            }
+
             $srcRootModels = Join-Path $root 'models'
             $dstModels = Join-Path $stagingDir 'models'
             New-Item -ItemType Directory -Force -Path $dstModels | Out-Null
@@ -244,7 +256,43 @@ try {
                 Write-Error ("FATAL [Publish-Staging Integrity]: Missing required signed production assets in {0}:`n  - {1}" -f $stagingDir, ($missing -join "`n  - "))
                 $code = 6
             } else {
-                Write-Host "== Unified publish-staging populated & verified ($($requiredStagedAssets.Count)/$($requiredStagedAssets.Count) required assets present) at $stagingDir ==" -ForegroundColor Green
+                                # HIGH-92 (SCR-20261222-10):
+                # What: Explicitly stage and verify companion YOLO-1C person detector (yolo11n_person1c_roi_320_int8.onnx + .sha256 + .sig).
+                # How:  Checks models\yolo11n_person1c_roi_320_int8.onnx and models\v3.6-production\yolo11n_person1c_roi_320_int8.onnx,
+                #       validates SHA-256 and >=64-byte Ed25519 .sig, and enforces fail-fast when MAGEN_REQUIRE_SIGNED_YOLO=1.
+                # Why:  Prevents the YOLO non-human false-positive gate from being silently disabled in Release builds.
+                $yoloCandidates = @(
+                    (Join-Path $stagingDir 'models\yolo11n_person1c_roi_320_int8.onnx'),
+                    (Join-Path $stagingDir 'models\v3.6-production\yolo11n_person1c_roi_320_int8.onnx')
+                )
+                $yoloStaged = $yoloCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+                if ($yoloStaged) {
+                    $yoloShaFile = "$yoloStaged.sha256"
+                    $yoloSigFile = "$yoloStaged.sig"
+                    $hasSha = Test-Path -LiteralPath $yoloShaFile
+                    $hasSig = (Test-Path -LiteralPath $yoloSigFile) -and ((Get-Item -LiteralPath $yoloSigFile).Length -ge 64)
+                    if ($hasSha -and $hasSig) {
+                        $actualYoloSha = (Get-FileHash -LiteralPath $yoloStaged -Algorithm SHA256).Hash.ToLowerInvariant()
+                        $expectedYoloSha = ((Get-Content -LiteralPath $yoloShaFile -Raw).Trim() -split '\s+')[0].ToLowerInvariant()
+                        if ($actualYoloSha -ne $expectedYoloSha) {
+                            Write-Error "FATAL [HIGH-92]: YOLO-1C SHA-256 mismatch at $yoloStaged (expected $expectedYoloSha, got $actualYoloSha)."
+                            $code = 7
+                        } else {
+                            Write-Host "[OK] Verified signed YOLO-1C companion model ($yoloStaged, SHA-256: $actualYoloSha)" -ForegroundColor Green
+                        }
+                    } elseif ($env:MAGEN_REQUIRE_SIGNED_YOLO -eq '1') {
+                        Write-Error "FATAL [HIGH-92]: YOLO-1C model at '$yoloStaged' is missing .sha256 or Ed25519 .sig! Sign offline via tools\Sign-VisionV7-Offline.cmd / tools\sign_v7_offline.py."
+                        $code = 7
+                    } else {
+                        Write-Warning "[HIGH-92] YOLO-1C model at '$yoloStaged' is awaiting offline Ed25519 .sig (set MAGEN_REQUIRE_SIGNED_YOLO=1 to hard-fail). WorkerLoop will remain Fail-Closed."
+                    }
+                } elseif ($env:MAGEN_REQUIRE_SIGNED_YOLO -eq '1') {
+                    Write-Error "FATAL [HIGH-92]: yolo11n_person1c_roi_320_int8.onnx not found in publish-staging."
+                    $code = 7
+                }
+                if ($code -eq 0) {
+                    Write-Host "== Unified publish-staging populated & verified ($($requiredStagedAssets.Count)/$($requiredStagedAssets.Count) required assets present) at $stagingDir ==" -ForegroundColor Green
+                }
             }
         }
     } else {

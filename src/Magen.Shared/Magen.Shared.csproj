@@ -16,5 +16,6 @@
     <InternalsVisibleTo Include="Magen.AI.Worker" />
     <InternalsVisibleTo Include="Magen.Watchdog" />
     <InternalsVisibleTo Include="Magen.Tests" />
+    <InternalsVisibleTo Include="Magen.ValidationLabs" />
   </ItemGroup>
 </Project>

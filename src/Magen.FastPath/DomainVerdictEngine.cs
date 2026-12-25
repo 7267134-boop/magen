@@ -126,6 +126,22 @@ internal sealed class DomainVerdictEngine : IFastPathEngine, IDisposable
         if (d.Length == 0)
             return string.Empty;
 
+        // SCR-20261221-04 / CRIT-11: Strip [IPv6]:port brackets or host:port suffix before
+        // dot normalization so "blocked.com:80", "blocked.com.:80", and "[2606:...]:443"
+        // cannot bypass L1 domain/DoH/URL filters.
+        if (d[0] == '[')
+        {
+            int closeBracket = d.IndexOf(']');
+            if (closeBracket > 1)
+                d = d[1..closeBracket];
+        }
+        else if (!System.Net.IPAddress.TryParse(d, out _))
+        {
+            int firstColon = d.IndexOf(':');
+            if (firstColon > 0)
+                d = d[..firstColon];
+        }
+
         // UTS-46 dot-equivalent normalization before TrimEnd('.') so trailing '\u3002'/'\uFF0E'/'\uFF61' cannot bypass.
         if (d.AsSpan().IndexOfAny('\u3002', '\uFF0E', '\uFF61') >= 0)
             d = d.Replace('\u3002', '.').Replace('\uFF0E', '.').Replace('\uFF61', '.');
@@ -150,6 +166,9 @@ internal sealed class DomainVerdictEngine : IFastPathEngine, IDisposable
 
     /// <summary>Advances the cache epoch when underlying static lists or policies reload.</summary>
     public void AdvancePolicyEpoch() => Interlocked.Increment(ref _policyEpoch);
+
+    /// <summary>SCR-20261222-08 / HIGH-48: Exposes the live policy epoch so DnsSinkholeResponder invalidates _wireCache.</summary>
+    internal uint CurrentPolicyEpoch => Volatile.Read(ref _policyEpoch);
 
     /// <summary>Persists a learned domain verdict to the L0.5 disk store using 128-bit ComputeBlindKey (DNS-05).</summary>
     public void RecordLearnedVerdict(string domain, ActionDirective directive, byte intensityBucket = 50)
@@ -244,7 +263,15 @@ internal sealed class DomainVerdictEngine : IFastPathEngine, IDisposable
             : (_policyProvider?.Current.Intensity ?? 50.0);
         byte intensityBucket = (byte)Math.Clamp((int)Math.Round(activeIntensity), 0, 100);
         string cacheKey = IntensityCacheKeys[intensityBucket];
-        var dnsPolicy = _policyProvider?.Current.Dns ?? default;
+        // SCR-20261222-08 / HIGH-49 (What/How/Why):
+        // - What: Derive DnsFilteringPolicy from activeIntensity whenever activeIntensityOverride is supplied
+        //   or _policyProvider is null, rather than reusing a lower-tier provider's Dns flags or default(struct).
+        // - How: Uses DnsFilteringPolicy.FromHalachicProfile(HalachicModestyProfile.FromIntensity(activeIntensity)).
+        // - Why: Ensures Mehadrin (>= 90) and strict overrides enforce WhitelistOnlyMode, BlockShortFormVideoDomains,
+        //   and BlockUnverifiedMediaCdn consistently.
+        var dnsPolicy = (activeIntensityOverride.HasValue || _policyProvider is null)
+            ? DnsFilteringPolicy.FromHalachicProfile(HalachicModestyProfile.FromIntensity(activeIntensity))
+            : _policyProvider.Current.Dns;
 
         // 2. VerdictCache lookup for previously evaluated static verdicts (zero-alloc directive lookup).
         if (_cache.TryGetDirective(
@@ -371,8 +398,9 @@ internal sealed class DomainVerdictEngine : IFastPathEngine, IDisposable
             }
         }
 
-        // 9. Live UnifiedPolicySnapshot DNS enforcement.
-        if (_policyProvider is not null)
+        // 9. SCR-20261222-08 / HIGH-49: Live/derived DnsFilteringPolicy enforcement (active even when
+        //    _policyProvider is null if activeIntensityOverride or derived policy enables tier flags).
+        if (_policyProvider is not null || activeIntensityOverride.HasValue)
         {
             if (dnsPolicy.BlockShortFormVideoDomains && MatchesAnySuffix(canonical, ShortFormVideoSuffixes))
             {

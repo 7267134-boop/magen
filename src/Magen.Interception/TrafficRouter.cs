@@ -68,9 +68,15 @@ internal static partial class TrafficRouter
 /// </summary>
 internal sealed class ReverseNatTable : IReverseNatTable, IDisposable
 {
+    // What/How/Why (SCR-20261225-13, MED-36):
+    // Open TCP sockets registered via SOCKET_CONNECT remain pinned with an extended sliding TTL
+    // so long-lived keep-alive/WebSocket connections never lose Reverse-NAT state mid-stream.
+    internal static readonly TimeSpan LongLivedPinnedTtl = TimeSpan.FromHours(24);
+
     private readonly object _lock = new();
     private readonly Dictionary<NatKey, LinkedListNode<NatNode>> _map = new();
     private readonly LinkedList<NatNode> _lru = new();
+    private readonly HashSet<NatKey> _openSockets = new();
 
     private readonly TimeSpan _ttl;
     private readonly int _capacity;
@@ -120,6 +126,7 @@ internal sealed class ReverseNatTable : IReverseNatTable, IDisposable
         public long LastSeenTicks;
         public uint OriginalIfIdx;
         public uint OriginalSubIfIdx;
+        public bool IsSocketPinned;
 
         public NatNode(
             NatKey key,
@@ -127,7 +134,8 @@ internal sealed class ReverseNatTable : IReverseNatTable, IDisposable
             ushort originalDstPort,
             long lastSeenTicks,
             uint originalIfIdx,
-            uint originalSubIfIdx)
+            uint originalSubIfIdx,
+            bool isSocketPinned = false)
         {
             Key = key;
             OriginalDstIp = originalDstIp;
@@ -135,6 +143,54 @@ internal sealed class ReverseNatTable : IReverseNatTable, IDisposable
             LastSeenTicks = lastSeenTicks;
             OriginalIfIdx = originalIfIdx;
             OriginalSubIfIdx = originalSubIfIdx;
+            IsSocketPinned = isSocketPinned;
+        }
+    }
+
+    /// <summary>Marks a socket tuple as open/pinned so Reverse-NAT keeps it alive until socket close (MED-36).</summary>
+    public void MarkSocketOpen(uint srcAddr, ushort srcPort, byte proto, long nowTicks)
+    {
+        lock (_lock)
+        {
+            var key = new NatKey(srcAddr, srcPort, proto);
+            _openSockets.Add(key);
+            if (_map.TryGetValue(key, out var existing))
+            {
+                existing.Value.IsSocketPinned = true;
+                if (nowTicks > existing.Value.LastSeenTicks)
+                    existing.Value.LastSeenTicks = nowTicks;
+                if (!ReferenceEquals(_lru.First, existing))
+                {
+                    _lru.Remove(existing);
+                    _lru.AddFirst(existing);
+                }
+            }
+        }
+    }
+
+    /// <summary>Returns true when the given tuple is currently pinned by an open socket (MED-36).</summary>
+    public bool IsSocketPinned(uint srcAddr, ushort srcPort, byte proto)
+    {
+        lock (_lock)
+            return _openSockets.Contains(new NatKey(srcAddr, srcPort, proto));
+    }
+
+    /// <summary>Refreshes sliding TTL and promotes the entry to LRU head on outbound activity (MED-36).</summary>
+    public bool Touch(uint srcAddr, ushort srcPort, byte proto, long nowTicks)
+    {
+        lock (_lock)
+        {
+            var key = new NatKey(srcAddr, srcPort, proto);
+            if (!_map.TryGetValue(key, out var node))
+                return false;
+            if (nowTicks > node.Value.LastSeenTicks)
+                node.Value.LastSeenTicks = nowTicks;
+            if (!ReferenceEquals(_lru.First, node))
+            {
+                _lru.Remove(node);
+                _lru.AddFirst(node);
+            }
+            return true;
         }
     }
 
@@ -154,6 +210,7 @@ internal sealed class ReverseNatTable : IReverseNatTable, IDisposable
         lock (_lock)
         {
             var key = new NatKey(srcAddr, srcPort, proto);
+            bool pinned = _openSockets.Contains(key);
             if (_map.TryGetValue(key, out var existing))
             {
                 existing.Value.OriginalDstIp = origDstIp;
@@ -161,6 +218,7 @@ internal sealed class ReverseNatTable : IReverseNatTable, IDisposable
                 existing.Value.LastSeenTicks = nowTicks;
                 existing.Value.OriginalIfIdx = originalIfIdx;
                 existing.Value.OriginalSubIfIdx = originalSubIfIdx;
+                if (pinned) existing.Value.IsSocketPinned = true;
                 if (!ReferenceEquals(_lru.First, existing))
                 {
                     _lru.Remove(existing);
@@ -172,7 +230,7 @@ internal sealed class ReverseNatTable : IReverseNatTable, IDisposable
             if (_map.Count >= _capacity) EvictOldestLocked();
 
             var node = new LinkedListNode<NatNode>(
-                new NatNode(key, origDstIp, origDstPort, nowTicks, originalIfIdx, originalSubIfIdx));
+                new NatNode(key, origDstIp, origDstPort, nowTicks, originalIfIdx, originalSubIfIdx, pinned));
             _lru.AddFirst(node);
             _map[key] = node;
             return true;
@@ -185,8 +243,9 @@ internal sealed class ReverseNatTable : IReverseNatTable, IDisposable
         lock (_lock)
         {
             var key = new NatKey(srcAddr, srcPort, proto);
+            bool wasPinned = _openSockets.Remove(key);
             if (!_map.Remove(key, out var node))
-                return false;
+                return wasPinned;
             _lru.Remove(node);
             return true;
         }
@@ -218,10 +277,12 @@ internal sealed class ReverseNatTable : IReverseNatTable, IDisposable
                 return false;
             }
 
-            if (nowTicks - node.Value.LastSeenTicks > _ttl.Ticks)
+            long effectiveTtlTicks = node.Value.IsSocketPinned ? LongLivedPinnedTtl.Ticks : _ttl.Ticks;
+            if (nowTicks - node.Value.LastSeenTicks > effectiveTtlTicks)
             {
                 _map.Remove(key);
                 _lru.Remove(node);
+                _openSockets.Remove(key);
                 origDstIp = 0;
                 origDstPort = 0;
                 origIfIdx = 0;
@@ -244,32 +305,48 @@ internal sealed class ReverseNatTable : IReverseNatTable, IDisposable
         }
     }
 
-    /// <summary>Sweeper entry point (production timer; tests call directly). O(expired) from LRU tail.</summary>
+    /// <summary>Sweeper entry point (production timer; tests call directly). Respects pinned long-lived sockets (MED-36).</summary>
     public int EvictExpired(long nowTicks)
     {
         var removed = 0;
         lock (_lock)
         {
             var node = _lru.Last;
-            while (node != null && nowTicks - node.Value.LastSeenTicks > _ttl.Ticks)
+            while (node != null)
             {
                 var prev = node.Previous;
-                _map.Remove(node.Value.Key);
-                _lru.Remove(node);
-                removed++;
+                long effectiveTtlTicks = node.Value.IsSocketPinned ? LongLivedPinnedTtl.Ticks : _ttl.Ticks;
+                if (nowTicks - node.Value.LastSeenTicks > effectiveTtlTicks)
+                {
+                    _map.Remove(node.Value.Key);
+                    _openSockets.Remove(node.Value.Key);
+                    _lru.Remove(node);
+                    removed++;
+                }
+                else if (!node.Value.IsSocketPinned && nowTicks - node.Value.LastSeenTicks <= _ttl.Ticks)
+                {
+                    // Unpinned tail is fresh -> earlier entries are fresher too unless pinned.
+                    break;
+                }
                 node = prev;
             }
         }
         return removed;
     }
 
-    /// <summary>O(1) LRU tail eviction.</summary>
+    /// <summary>LRU eviction preferring oldest unpinned node before falling back to tail (MED-36).</summary>
     private void EvictOldestLocked()
     {
-        var oldest = _lru.Last;
-        if (oldest == null) return;
-        _map.Remove(oldest.Value.Key);
-        _lru.RemoveLast();
+        var candidate = _lru.Last;
+        if (candidate == null) return;
+
+        while (candidate != null && candidate.Value.IsSocketPinned)
+            candidate = candidate.Previous;
+
+        var victim = candidate ?? _lru.Last!;
+        _map.Remove(victim.Value.Key);
+        _openSockets.Remove(victim.Value.Key);
+        _lru.Remove(victim);
     }
 
     public void Dispose()

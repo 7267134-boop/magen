@@ -346,7 +346,7 @@ def main() -> int:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
 
     data = load_all_shards()
-    wiki = np.load(SHARDS_DIR / "audit_wikimedia_hn.npz", allow_pickle=True)
+    wiki = np.load(SHARDS_DIR / "audit_wikimedia_hn.npz", allow_pickle=False)
     n_total = len(data["source_id"])
     tr_idx, va_idx, te_idx = stratified_split(data["source_id"], seed=42)
     print(f"[STEP1-NP] Loaded {n_total} unique real photos ({n_total*2} views) + {len(wiki['categories'])}x7 Wikimedia HN in {time.perf_counter()-t0:.2f}s", flush=True)

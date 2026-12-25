@@ -206,17 +206,81 @@ internal static class Http11
                     syntaxError = "Empty HTTP start-line.";
                     break;
                 }
-                var startLineTrimmed = TrimOws(line);
                 if (isRequest)
                 {
-                    if (startLineTrimmed.Length >= 8 && EqualsIgnoreCase(startLineTrimmed[^8..], "http/1.0"u8))
+                    // SCR-20261221-04 / HIGH-13: Strict RFC 9112 §3.1.1 request-line validation
+                    // (METHOD SP request-target SP HTTP-version). Rejects leading/trailing OWS,
+                    // double-space smuggling (e.g., "GET  /dns-query HTTP/1.1"), HTAB/CTL in target,
+                    // and malformed HTTP versions without heap allocations.
+                    if (line[0] == (byte)' ' || line[0] == (byte)'\t' ||
+                        line[^1] == (byte)' ' || line[^1] == (byte)'\t')
+                    {
+                        syntaxInvalid = true;
+                        syntaxError = "Leading or trailing whitespace on HTTP request-line rejected.";
+                        break;
+                    }
+                    int sp1 = line.IndexOf((byte)' ');
+                    if (sp1 <= 0)
+                    {
+                        syntaxInvalid = true;
+                        syntaxError = "Malformed HTTP request-line (missing method delimiter).";
+                        break;
+                    }
+                    var methodSpan = line[..sp1];
+                    if (!IsValidHeaderFieldName(methodSpan))
+                    {
+                        syntaxInvalid = true;
+                        syntaxError = "Invalid HTTP method token on request-line.";
+                        break;
+                    }
+                    var afterMethod = line[(sp1 + 1)..];
+                    if (afterMethod.IsEmpty || afterMethod[0] == (byte)' ')
+                    {
+                        syntaxInvalid = true;
+                        syntaxError = "Malformed HTTP request-line (empty target or double space).";
+                        break;
+                    }
+                    int sp2 = afterMethod.IndexOf((byte)' ');
+                    if (sp2 <= 0)
+                    {
+                        syntaxInvalid = true;
+                        syntaxError = "Malformed HTTP request-line (missing HTTP version delimiter).";
+                        break;
+                    }
+                    var targetSpan = afterMethod[..sp2];
+                    bool targetHasCtlOrSpace = false;
+                    for (int ti = 0; ti < targetSpan.Length; ti++)
+                    {
+                        byte tb = targetSpan[ti];
+                        if (tb <= 0x20 || tb == 0x7F)
+                        {
+                            targetHasCtlOrSpace = true;
+                            break;
+                        }
+                    }
+                    if (targetHasCtlOrSpace)
+                    {
+                        syntaxInvalid = true;
+                        syntaxError = "Invalid whitespace or control byte in HTTP request-target.";
+                        break;
+                    }
+                    var versionSpan = afterMethod[(sp2 + 1)..];
+                    bool v11 = versionSpan.SequenceEqual("HTTP/1.1"u8);
+                    bool v10 = !v11 && versionSpan.SequenceEqual("HTTP/1.0"u8);
+                    if (!v11 && !v10)
+                    {
+                        syntaxInvalid = true;
+                        syntaxError = "Unsupported or malformed HTTP version on request-line.";
+                        break;
+                    }
+                    if (v10)
                         isHttp10 = true;
-                    if ((startLineTrimmed.Length >= 8 && EqualsIgnoreCase(startLineTrimmed[..8], "options "u8)) ||
-                        (startLineTrimmed.Length >= 6 && EqualsIgnoreCase(startLineTrimmed[..6], "trace "u8)))
+                    if (EqualsIgnoreCase(methodSpan, "options"u8) || EqualsIgnoreCase(methodSpan, "trace"u8))
                         isOptionsRequest = true;
                 }
                 else
                 {
+                    var startLineTrimmed = TrimOws(line);
                     if (startLineTrimmed.Length >= 8 && EqualsIgnoreCase(startLineTrimmed[..8], "http/1.0"u8))
                         isHttp10 = true;
                 }
@@ -636,7 +700,7 @@ internal static class Http11
                 duplicate = true;
                 return;
             }
-            result = Encoding.ASCII.GetString(value);
+            result = Encoding.Latin1.GetString(value);
         });
 
         if (duplicate)
@@ -649,7 +713,11 @@ internal static class Http11
         return !string.IsNullOrEmpty(result);
     }
 
-    /// <summary>Extracts HTTP method and request target from the first request line.</summary>
+    /// <summary>
+    /// Extracts HTTP method and request target from the first request line.
+    /// SCR-20261221-04 / HIGH-13: Rejects double-space smuggling, control bytes, or empty targets
+    /// instead of silently defaulting to "/".
+    /// </summary>
     public static bool TryGetRequestTarget(ReadOnlySpan<byte> headers, out string method, out string target)
     {
         method = string.Empty;
@@ -657,15 +725,30 @@ internal static class Http11
         var eol = headers.IndexOf((byte)10);
         var firstLine = TrimCrLf(eol < 0 ? headers : headers[..eol]);
         if (firstLine.IsEmpty) return false;
+        if (firstLine[0] == (byte)' ' || firstLine[0] == (byte)'\t' ||
+            firstLine[^1] == (byte)' ' || firstLine[^1] == (byte)'\t')
+            return false;
 
         var sp1 = firstLine.IndexOf((byte)' ');
         if (sp1 <= 0) return false;
+        if (!IsValidHeaderFieldName(firstLine[..sp1])) return false;
         var rest = firstLine[(sp1 + 1)..];
+        if (rest.IsEmpty || rest[0] == (byte)' ') return false;
         var sp2 = rest.IndexOf((byte)' ');
-        var targetSpan = sp2 < 0 ? rest : rest[..sp2];
+        if (sp2 <= 0) return false;
+        var targetSpan = rest[..sp2];
+        if (targetSpan.IsEmpty) return false;
+        for (int i = 0; i < targetSpan.Length; i++)
+        {
+            byte b = targetSpan[i];
+            if (b <= 0x20 || b == 0x7F) return false;
+        }
+        var ver = rest[(sp2 + 1)..];
+        if (!ver.SequenceEqual("HTTP/1.1"u8) && !ver.SequenceEqual("HTTP/1.0"u8))
+            return false;
 
         method = Encoding.ASCII.GetString(firstLine[..sp1]);
-        target = targetSpan.IsEmpty ? "/" : Encoding.ASCII.GetString(targetSpan);
+        target = Encoding.ASCII.GetString(targetSpan);
         return true;
     }
 
@@ -766,18 +849,29 @@ internal static class Http11
     /// `Accept-Encoding: identity` + `Connection: close`.
     /// Properly trims BOTH \r and \n so headers never receive double \r\n\r\n corruption.
     /// </summary>
-    /// <summary>Extracts HTTP response status code (e.g., 200, 204, 304, 101) from status line (BUG-03).</summary>
+    // What/How/Why (SCR-20261223-12, MED-15):
+    // - What: Hardens HTTP/1.x status-line parsing per RFC 9112 §4.
+    // - How: Requires exact case-sensitive "HTTP/1.0 " or "HTTP/1.1 " prefix, exactly 3 ASCII digits
+    //   (100..599), and either end-of-line or SP immediately after the 3rd digit.
+    // - Why: Blocks malformed/smuggled status lines like "HTTP/1.1 2040 OK" or "X 204" from triggering
+    //   bodyless-response shortcuts or response-splitting desyncs.
+    /// <summary>Extracts HTTP response status code (e.g., 200, 204, 304, 101) from status line (BUG-03, MED-15).</summary>
     public static bool TryGetStatusCode(ReadOnlySpan<byte> headPart, out int statusCode)
     {
         statusCode = 0;
         var eol = headPart.IndexOf((byte)'\n');
         var statusLine = TrimCrLf(eol < 0 ? headPart : headPart[..eol]);
-        var sp1 = statusLine.IndexOf((byte)' ');
-        if (sp1 <= 0 || sp1 + 4 > statusLine.Length) return false;
-        var codeSpan = statusLine.Slice(sp1 + 1, 3);
+        // Exact "HTTP/1.x NNN" is 12 bytes minimum.
+        if (statusLine.Length < 12) return false;
+        if (!statusLine.StartsWith("HTTP/1."u8)) return false;
+        if (statusLine[7] is not ((byte)'0' or (byte)'1')) return false;
+        if (statusLine[8] != (byte)' ') return false;
+        var codeSpan = statusLine.Slice(9, 3);
         if (codeSpan[0] is < (byte)'1' or > (byte)'5' ||
             codeSpan[1] is < (byte)'0' or > (byte)'9' ||
             codeSpan[2] is < (byte)'0' or > (byte)'9')
+            return false;
+        if (statusLine.Length > 12 && statusLine[12] != (byte)' ')
             return false;
         statusCode = (codeSpan[0] - '0') * 100 + (codeSpan[1] - '0') * 10 + (codeSpan[2] - '0');
         return true;
@@ -1059,26 +1153,76 @@ internal static class Http11
         };
     }
 
+    // What/How/Why (SCR-20261223-12, MED-07):
+    // - What: Eliminates double LOH allocation during HTTP body decompression.
+    // - How: Accumulates decompressed output in 64 KB ArrayPool<byte> chunks (below the 85 KB LOH
+    //   threshold), enforcing maxOutputBytes on every read, then allocates a SINGLE exact-sized
+    //   result array at completion and returns all pooled chunks in finally.
+    // - Why: Prevents MemoryStream 2x doubling + output.ToArray() from allocating >16 MB LOH per
+    //   decompressed response under concurrent load.
     private static byte[] DecompressWithStream(byte[] data, Func<Stream, Stream> factory, int maxOutputBytes)
     {
+        if (maxOutputBytes < 0)
+            throw new ArgumentOutOfRangeException(nameof(maxOutputBytes));
+
         using var input = new MemoryStream(data, writable: false);
         using var decompressor = factory(input);
-        using var output = new MemoryStream();
-        var buf = ArrayPool<byte>.Shared.Rent(8192);
+        const int ChunkSize = 64 * 1024;
+        var chunks = new List<(byte[] Buffer, int Length)>(4);
+        long total = 0;
+        byte[]? current = null;
+        int currentUsed = 0;
         try
         {
-            int read;
-            while ((read = decompressor.Read(buf, 0, buf.Length)) > 0)
+            while (true)
             {
-                if (output.Length + read > maxOutputBytes)
+                if (current is null)
+                {
+                    current = ArrayPool<byte>.Shared.Rent(ChunkSize);
+                    currentUsed = 0;
+                }
+
+                int space = current.Length - currentUsed;
+                int read = decompressor.Read(current, currentUsed, space);
+                if (read <= 0)
+                    break;
+
+                if (total + read > maxOutputBytes)
                     throw new InvalidDataException("Decompressed HTTP body exceeded safety cap.");
-                output.Write(buf, 0, read);
+
+                total += read;
+                currentUsed += read;
+                if (currentUsed == current.Length)
+                {
+                    chunks.Add((current, currentUsed));
+                    current = null;
+                    currentUsed = 0;
+                }
             }
-            return output.ToArray();
+
+            if (total == 0)
+                return Array.Empty<byte>();
+
+            var result = GC.AllocateUninitializedArray<byte>((int)total);
+            int offset = 0;
+            for (int i = 0; i < chunks.Count; i++)
+            {
+                var (buf, len) = chunks[i];
+                Buffer.BlockCopy(buf, 0, result, offset, len);
+                offset += len;
+            }
+            if (current is not null && currentUsed > 0)
+            {
+                Buffer.BlockCopy(current, 0, result, offset, currentUsed);
+            }
+            return result;
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(buf);
+            if (current is not null)
+                ArrayPool<byte>.Shared.Return(current);
+            for (int i = 0; i < chunks.Count; i++)
+                ArrayPool<byte>.Shared.Return(chunks[i].Buffer);
         }
     }
 
@@ -1119,14 +1263,402 @@ internal static class Http11
     /// length), adds Connection: close => close-delimited framing.
     /// Properly trims BOTH \r and \n so headers never receive double \r\n\r\n corruption.
     /// </summary>
+    private static readonly bool _codePagesRegistered = RegisterCodePages();
+
+    private static bool RegisterCodePages()
+    {
+        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+        return true;
+    }
+
+    private static void EnsureCodePagesRegistered()
+    {
+        _ = _codePagesRegistered;
+    }
+
+    // What/How/Why (SCR-20261223-12, MED-04):
+    // - What: Resolves HTTP charset names (including Hebrew windows-1255, iso-8859-8, iso-8859-8-i)
+    //   using CodePagesEncodingProvider.
+    // - How: Parses Content-Type charset= parameter first (RFC 9110), then inspects HTML <meta charset>
+    //   and <meta http-equiv="content-type"> in the first 2 KB of body bytes, with UTF-8 fallback.
+    // - Why: Legacy Israeli/Hebrew portals served in windows-1255 or iso-8859-8 were previously decoded
+    //   as UTF-8 replacement chars (U+FFFD), blinding TextScoringEngine and DomTreeSurgicalFilter.
+    internal static bool TryResolveCharsetEncoding(string? charsetName, out Encoding encoding)
+    {
+        encoding = Encoding.UTF8;
+        if (string.IsNullOrWhiteSpace(charsetName))
+            return false;
+
+        EnsureCodePagesRegistered();
+        var clean = charsetName.Trim().Trim('"', '\'', ' ', '\t').ToLowerInvariant();
+        if (clean.Length == 0) return false;
+
+        string mapped = clean switch
+        {
+            "utf8" or "utf-8" => "utf-8",
+            "windows-1255" or "cp1255" or "x-cp1255" or "hebrew" or "csisolatinhebrew" => "windows-1255",
+            "iso-8859-8" or "iso_8859-8" or "iso8859-8" or "iso-8859-8-i" or "iso-8859-8-e" or "logical" or "visual" => "iso-8859-8",
+            "latin1" or "iso-8859-1" or "iso8859-1" => "iso-8859-1",
+            "windows-1252" or "cp1252" => "windows-1252",
+            _ => clean
+        };
+
+        try
+        {
+            encoding = Encoding.GetEncoding(mapped);
+            return true;
+        }
+        catch (ArgumentException)
+        {
+            encoding = Encoding.UTF8;
+            return false;
+        }
+    }
+
+    /// <summary>Extracts the charset Encoding from HTTP Content-Type header parameters (MED-04).</summary>
+    public static bool TryGetContentTypeCharset(ReadOnlySpan<byte> headPart, out Encoding encoding)
+    {
+        encoding = Encoding.UTF8;
+        var e = new HeaderFieldEnumerator(headPart);
+        while (e.MoveNext())
+        {
+            if (!EqualsIgnoreCase(e.Name, "content-type"u8)) continue;
+            var valStr = Encoding.Latin1.GetString(e.Value);
+            if (TryResolveFirstCharsetParam(valStr, out var resolved))
+            {
+                encoding = resolved;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static List<string> SplitHeaderParametersQuoteAware(string headerValue)
+    {
+        var parts = new List<string>(4);
+        int start = 0;
+        bool inQuotes = false;
+        bool escaped = false;
+        for (int i = 0; i < headerValue.Length; i++)
+        {
+            char c = headerValue[i];
+            if (inQuotes)
+            {
+                if (escaped) { escaped = false; continue; }
+                if (c == '\\') { escaped = true; continue; }
+                if (c == '"') { inQuotes = false; }
+            }
+            else
+            {
+                if (c == '"') { inQuotes = true; }
+                else if (c == ';')
+                {
+                    parts.Add(headerValue[start..i]);
+                    start = i + 1;
+                }
+            }
+        }
+        parts.Add(headerValue[start..]);
+        return parts;
+    }
+
+    private static bool TryResolveFirstCharsetParam(string contentTypeValue, out Encoding encoding)
+    {
+        encoding = Encoding.UTF8;
+        var parts = SplitHeaderParametersQuoteAware(contentTypeValue);
+        for (int idx = 1; idx < parts.Count; idx++)
+        {
+            string segment = parts[idx].Trim();
+            int eq = segment.IndexOf('=');
+            if (eq > 0 && segment[..eq].Trim().Equals("charset", StringComparison.OrdinalIgnoreCase))
+            {
+                var rawVal = segment[(eq + 1)..].Trim().Trim('"', '\'');
+                if (rawVal.Length > 0 && TryResolveCharsetEncoding(rawVal, out var resolved))
+                {
+                    encoding = resolved;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static bool IsHtmlAsciiWhitespace(char c) => c is ' ' or '\t' or '\r' or '\n' or '\f';
+
+    private static int FindTagEndQuoteAware(string html, int startIdx)
+    {
+        char quote = '\0';
+        for (int i = startIdx; i < html.Length; i++)
+        {
+            char c = html[i];
+            if (quote != '\0')
+            {
+                if (c == quote) quote = '\0';
+            }
+            else if (c is '"' or '\'')
+            {
+                quote = c;
+            }
+            else if (c == '>')
+            {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static int FindRawTextEndTag(string html, int afterOpenGt, string closeTag)
+    {
+        int search = afterOpenGt;
+        while (search < html.Length)
+        {
+            int idx = html.IndexOf(closeTag, search, StringComparison.OrdinalIgnoreCase);
+            if (idx < 0) return html.Length;
+            int after = idx + closeTag.Length;
+            if (after >= html.Length || html[after] is '>' or '/' || IsHtmlAsciiWhitespace(html[after]))
+            {
+                int closeGt = html.IndexOf('>', after);
+                return closeGt >= 0 ? closeGt + 1 : html.Length;
+            }
+            search = after;
+        }
+        return html.Length;
+    }
+
+    /// <summary>
+    /// Detects HTML character encoding using BOM -> HTTP Content-Type charset -> HTML &lt;meta charset&gt;
+    /// -> UTF-8 fallback (SCR-20261223-12, MED-04).
+    /// </summary>
+    public static Encoding DetectHtmlEncoding(ReadOnlySpan<byte> headPart, ReadOnlySpan<byte> bodySample)
+    {
+        // 1. BOM sniff
+        if (bodySample.Length >= 3 && bodySample[0] == 0xEF && bodySample[1] == 0xBB && bodySample[2] == 0xBF)
+            return Encoding.UTF8;
+        if (bodySample.Length >= 2 && bodySample[0] == 0xFF && bodySample[1] == 0xFE)
+            return Encoding.Unicode;
+        if (bodySample.Length >= 2 && bodySample[0] == 0xFE && bodySample[1] == 0xFF)
+            return Encoding.BigEndianUnicode;
+
+        // 2. HTTP Content-Type charset (authoritative per RFC 9110 / WHATWG)
+        if (!headPart.IsEmpty && TryGetContentTypeCharset(headPart, out var headerEnc))
+            return headerEnc;
+
+        // 3. HTML <meta charset="..."> or <meta http-equiv="content-type" content="...charset=...">
+        if (!bodySample.IsEmpty)
+        {
+            int sniffLen = Math.Min(bodySample.Length, 2048);
+            var sniff = Encoding.Latin1.GetString(bodySample[..sniffLen]);
+            int pos = 0;
+            while (pos < sniff.Length)
+            {
+                int lt = sniff.IndexOf('<', pos);
+                if (lt < 0) break;
+
+                // Skip HTML5 comments <!-- ... --> (including abruptly-closed <!-->, <!--->, and --!>)
+                if (lt + 3 < sniff.Length && sniff.AsSpan(lt, 4).SequenceEqual("<!--"))
+                {
+                    if (lt + 4 < sniff.Length && sniff[lt + 4] == '>')
+                    {
+                        pos = lt + 5;
+                        continue;
+                    }
+                    if (lt + 5 < sniff.Length && sniff[lt + 4] == '-' && sniff[lt + 5] == '>')
+                    {
+                        pos = lt + 6;
+                        continue;
+                    }
+                    int endStd = sniff.IndexOf("-->", lt + 4, StringComparison.Ordinal);
+                    int endBang = sniff.IndexOf("--!>", lt + 4, StringComparison.Ordinal);
+                    if (endStd < 0 && endBang < 0) break;
+                    if (endStd >= 0 && (endBang < 0 || endStd < endBang))
+                        pos = endStd + 3;
+                    else
+                        pos = endBang + 4;
+                    continue;
+                }
+
+                // Skip <![CDATA[ ... ]]> sections
+                if (lt + 8 < sniff.Length && sniff.AsSpan(lt, 9).SequenceEqual("<![CDATA["))
+                {
+                    int cdataEnd = sniff.IndexOf("]]>", lt + 9, StringComparison.Ordinal);
+                    if (cdataEnd < 0) break;
+                    pos = cdataEnd + 3;
+                    continue;
+                }
+
+                // Stop completely on <plaintext> (everything following is raw text per HTML5)
+                if (lt + 10 < sniff.Length
+                    && sniff.AsSpan(lt, 10).Equals("<plaintext", StringComparison.OrdinalIgnoreCase)
+                    && (sniff[lt + 10] is '>' or '/' || IsHtmlAsciiWhitespace(sniff[lt + 10])))
+                {
+                    break;
+                }
+
+                // Skip HTML5 raw-text and RCDATA elements so decoy <meta> tags inside them cannot hijack decoding
+                if (TrySkipRawTextOrRcdataElement(sniff, lt, out int afterRawElement))
+                {
+                    pos = afterRawElement;
+                    continue;
+                }
+
+                if (lt + 5 < sniff.Length
+                    && sniff.AsSpan(lt, 5).Equals("<meta", StringComparison.OrdinalIgnoreCase)
+                    && (sniff[lt + 5] == '/' || IsHtmlAsciiWhitespace(sniff[lt + 5])))
+                {
+                    int gt = FindTagEndQuoteAware(sniff, lt + 5);
+                    if (gt < 0) break;
+                    var tag = sniff[lt..(gt + 1)];
+                    pos = gt + 1;
+
+                    if (TryExtractMetaCharset(tag, out var metaEnc))
+                        return metaEnc;
+                    continue;
+                }
+
+                pos = lt + 1;
+            }
+        }
+
+        return Encoding.UTF8;
+    }
+
+    private static readonly string[] RawTextAndRcdataTagNames =
+    [
+        "script", "style", "title", "textarea", "xmp", "noscript", "iframe", "noembed", "noframes"
+    ];
+
+    private static bool TrySkipRawTextOrRcdataElement(string html, int lt, out int nextPos)
+    {
+        nextPos = lt + 1;
+        foreach (var tagName in RawTextAndRcdataTagNames)
+        {
+            int endOfName = lt + 1 + tagName.Length;
+            if (endOfName < html.Length
+                && html.AsSpan(lt + 1, tagName.Length).Equals(tagName, StringComparison.OrdinalIgnoreCase)
+                && (html[endOfName] is '>' or '/' || IsHtmlAsciiWhitespace(html[endOfName])))
+            {
+                int openGt = FindTagEndQuoteAware(html, endOfName);
+                if (openGt < 0)
+                {
+                    nextPos = html.Length;
+                    return true;
+                }
+                nextPos = FindRawTextEndTag(html, openGt + 1, "</" + tagName);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool TryExtractMetaCharset(string tag, out Encoding encoding)
+    {
+        encoding = Encoding.UTF8;
+        bool isHttpEquivContentType = false;
+        string? contentValue = null;
+
+        int i = 5; // right after "<meta"
+        int end = tag.Length - 1; // exclude trailing '>'
+        while (i < end)
+        {
+            while (i < end && (IsHtmlAsciiWhitespace(tag[i]) || tag[i] == '/')) i++;
+            if (i >= end) break;
+
+            int nameStart = i;
+            while (i < end && tag[i] is not ('=' or '/' or '>') && !IsHtmlAsciiWhitespace(tag[i])) i++;
+            if (i == nameStart) { i++; continue; }
+            var attrName = tag.AsSpan(nameStart, i - nameStart);
+
+            while (i < end && IsHtmlAsciiWhitespace(tag[i])) i++;
+            string attrValue = string.Empty;
+            if (i < end && tag[i] == '=')
+            {
+                i++;
+                while (i < end && IsHtmlAsciiWhitespace(tag[i])) i++;
+                if (i < end && tag[i] is '"' or '\'')
+                {
+                    char q = tag[i++];
+                    int vStart = i;
+                    while (i < end && tag[i] != q) i++;
+                    attrValue = tag[vStart..i];
+                    if (i < end && tag[i] == q) i++;
+                }
+                else
+                {
+                    int vStart = i;
+                    while (i < end && tag[i] is not ('>' or '/') && !IsHtmlAsciiWhitespace(tag[i])) i++;
+                    attrValue = tag[vStart..i];
+                }
+            }
+
+            if (attrName.Equals("charset", StringComparison.OrdinalIgnoreCase))
+            {
+                var trimmed = attrValue.Trim();
+                if (trimmed.Length > 0 && TryResolveCharsetEncoding(trimmed, out encoding))
+                    return true;
+            }
+            else if (attrName.Equals("http-equiv", StringComparison.OrdinalIgnoreCase))
+            {
+                if (attrValue.Trim().Equals("content-type", StringComparison.OrdinalIgnoreCase))
+                    isHttpEquivContentType = true;
+            }
+            else if (attrName.Equals("content", StringComparison.OrdinalIgnoreCase))
+            {
+                contentValue ??= attrValue;
+            }
+        }
+
+        if (isHttpEquivContentType && !string.IsNullOrWhiteSpace(contentValue))
+        {
+            var parts = SplitHeaderParametersQuoteAware(contentValue);
+            for (int p = 0; p < parts.Count; p++)
+            {
+                string seg = parts[p].Trim();
+                int eq = seg.IndexOf('=');
+                if (eq > 0 && seg[..eq].Trim().Equals("charset", StringComparison.OrdinalIgnoreCase))
+                {
+                    var rawVal = seg[(eq + 1)..].Trim().Trim('"', '\'');
+                    if (rawVal.Length > 0 && TryResolveCharsetEncoding(rawVal, out encoding))
+                        return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    internal static string RewriteContentTypeCharsetToUtf8(string contentTypeValue)
+    {
+        var trimmed = contentTypeValue.Trim();
+        if (trimmed.Length == 0)
+            return "text/html; charset=utf-8";
+
+        var parts = SplitHeaderParametersQuoteAware(trimmed);
+        bool replaced = false;
+        for (int i = 1; i < parts.Count; i++)
+        {
+            var seg = parts[i].Trim();
+            int eq = seg.IndexOf('=');
+            if (eq > 0 && seg[..eq].Trim().Equals("charset", StringComparison.OrdinalIgnoreCase))
+            {
+                parts[i] = " charset=utf-8";
+                replaced = true;
+            }
+        }
+
+        if (replaced)
+            return string.Join(";", parts);
+        return trimmed + "; charset=utf-8";
+    }
+
     public static byte[] RewriteResponseHeadersForInspection(
         ReadOnlySpan<byte> headPart,
         bool stripContentEncoding = true,
         int? exactContentLength = null,
-        string? cspNonce = null)
+        string? cspNonce = null,
+        bool forceUtf8Charset = false)
     {
         bool rewriteCsp = !string.IsNullOrWhiteSpace(cspNonce);
-        using var ms = new MemoryStream(headPart.Length + (rewriteCsp ? 160 : 48));
+        using var ms = new MemoryStream(headPart.Length + (rewriteCsp ? 160 : 64));
         ForEachLine(headPart, line =>
         {
             var trimmed = TrimCrLf(line);
@@ -1142,20 +1674,32 @@ internal static class Http11
                 return;
             }
 
-            // [R2-P0-05] Rewrite Content-Security-Policy (and Report-Only) headers to authorize Magen's per-page nonce.
+            // What/How/Why (SCR-20261223-12, MED-04 + MED-12):
+            // Rewrite Content-Type charset to utf-8 when buffered HTML was re-encoded from windows-1255/iso-8859-8
+            // to UTF-8, using Encoding.Latin1 to preserve any non-ASCII header bytes 1:1.
+            if (forceUtf8Charset && LineIs(trimmed, "content-type:"u8))
+            {
+                var valStr = Encoding.Latin1.GetString(trimmed.Slice("content-type:".Length)).Trim();
+                var patchedCt = RewriteContentTypeCharsetToUtf8(valStr);
+                ms.Write(Encoding.Latin1.GetBytes($"Content-Type: {patchedCt}\r\n"));
+                return;
+            }
+
+            // [R2-P0-05 + MED-12] Rewrite Content-Security-Policy (and Report-Only) headers using Encoding.Latin1
+            // so any 0x80..0xFF bytes survive 1:1 without ASCII '?' corruption.
             if (rewriteCsp && LineIs(trimmed, "content-security-policy:"u8))
             {
-                var valStr = Encoding.ASCII.GetString(trimmed.Slice("content-security-policy:".Length)).Trim();
+                var valStr = Encoding.Latin1.GetString(trimmed.Slice("content-security-policy:".Length)).Trim();
                 var patched = DomTreeSurgicalFilter.RewriteCspHeaderForNonce(valStr, cspNonce!);
-                ms.Write(Encoding.ASCII.GetBytes($"Content-Security-Policy: {patched}\r\n"));
+                ms.Write(Encoding.Latin1.GetBytes($"Content-Security-Policy: {patched}\r\n"));
                 return;
             }
 
             if (rewriteCsp && LineIs(trimmed, "content-security-policy-report-only:"u8))
             {
-                var valStr = Encoding.ASCII.GetString(trimmed.Slice("content-security-policy-report-only:".Length)).Trim();
+                var valStr = Encoding.Latin1.GetString(trimmed.Slice("content-security-policy-report-only:".Length)).Trim();
                 var patched = DomTreeSurgicalFilter.RewriteCspHeaderForNonce(valStr, cspNonce!);
-                ms.Write(Encoding.ASCII.GetBytes($"Content-Security-Policy-Report-Only: {patched}\r\n"));
+                ms.Write(Encoding.Latin1.GetBytes($"Content-Security-Policy-Report-Only: {patched}\r\n"));
                 return;
             }
 
@@ -1164,7 +1708,7 @@ internal static class Http11
         });
         if (exactContentLength.HasValue)
         {
-            ms.Write(Encoding.ASCII.GetBytes($"Content-Length: {exactContentLength.Value}\r\nConnection: keep-alive\r\n\r\n"));
+            ms.Write(Encoding.Latin1.GetBytes($"Content-Length: {exactContentLength.Value}\r\nConnection: keep-alive\r\n\r\n"));
         }
         else
         {
@@ -1381,7 +1925,33 @@ internal static class Http11
             return false;
         }
 
+        // SCR-20261221-04 / CRIT-13: If a Host header is present on CONNECT, it must match
+        // the request-target authority host (and port when specified) to prevent proxy/tunnel confusion.
+        if (TryGetHostHeader(head, out var hostHeader) && !string.IsNullOrWhiteSpace(hostHeader))
+        {
+            if (!TrySplitHostPort(hostHeader, defaultPort: targetPort, out var hdrHost, out var hdrPort) ||
+                !string.Equals(hdrHost, targetHost, StringComparison.OrdinalIgnoreCase) ||
+                hdrPort != targetPort)
+            {
+                targetHost = string.Empty;
+                targetPort = 0;
+                error = "CONNECT Host header does not match request-target authority.";
+                return false;
+            }
+        }
+
         return true;
+    }
+
+    private static bool ContainsForbiddenAuthorityChar(string host)
+    {
+        for (int i = 0; i < host.Length; i++)
+        {
+            char c = host[i];
+            if (c <= 0x20 || c >= 0x7F || c == '@' || c == '/' || c == '\\' || c == '?' || c == '#')
+                return true;
+        }
+        return false;
     }
 
     /// <summary>Splits host[:port] or [ipv6]:port safely.</summary>
@@ -1398,6 +1968,7 @@ internal static class Http11
             int close = s.IndexOf(']');
             if (close <= 1) return false;
             host = s[1..close];
+            if (ContainsForbiddenAuthorityChar(host)) return false;
             if (close + 1 < s.Length)
             {
                 if (s[close + 1] != ':') return false;
@@ -1411,18 +1982,25 @@ internal static class Http11
         if (colon > 0 && s.IndexOf(':') == colon)
         {
             host = s[..colon].TrimEnd('.');
+            if (ContainsForbiddenAuthorityChar(host)) return false;
             if (!int.TryParse(s[(colon + 1)..], out port) || port is <= 0 or > 65535)
                 return false;
             return host.Length > 0;
         }
 
         host = s.TrimEnd('.');
+        if (ContainsForbiddenAuthorityChar(host)) return false;
         return host.Length > 0 && port is > 0 and <= 65535;
     }
 
     /// <summary>
     /// [R11-P0-01] Detects explicit-proxy plain HTTP absolute-form requests (<c>GET http://host/path HTTP/1.1</c>)
     /// and rewrites the start-line to RFC 9112 origin-form (<c>GET /path HTTP/1.1</c>).
+    /// </summary>
+    /// <summary>
+    /// SCR-20261221-04 / CRIT-13: Requires a complete header block (<c>\r\n\r\n</c>) before rewriting
+    /// so fragmented first TCP packets can never drop the canonical Host header or leak a spoofed Host
+    /// header from a subsequent segment. Handles IPv6 literals, query strings, and duplicate Host headers.
     /// </summary>
     public static bool TryRewriteAbsoluteFormRequest(
         ReadOnlySpan<byte> reqHead,
@@ -1434,37 +2012,87 @@ internal static class Http11
         targetHost = string.Empty;
         targetPort = 80;
 
+        // CRIT-13: Never rewrite a truncated/incomplete header block lacking \r\n\r\n.
+        int headerEnd = FindHeaderEnd(reqHead);
+        if (headerEnd <= 0) return false;
+
         var eol = reqHead.IndexOf((byte)'\n');
         if (eol <= 0) return false;
         var firstLine = TrimCrLf(reqHead[..eol]);
+        if (firstLine.IsEmpty ||
+            firstLine[0] == (byte)' ' || firstLine[0] == (byte)'\t' ||
+            firstLine[^1] == (byte)' ' || firstLine[^1] == (byte)'\t')
+            return false;
+
         var sp1 = firstLine.IndexOf((byte)' ');
         if (sp1 <= 0) return false;
+        var methodSpan = firstLine[..sp1];
+        if (!IsValidHeaderFieldName(methodSpan)) return false;
+
         var rest = firstLine[(sp1 + 1)..];
+        if (rest.IsEmpty || rest[0] == (byte)' ') return false;
         var sp2 = rest.IndexOf((byte)' ');
         if (sp2 <= 0) return false;
 
         var targetSpan = rest[..sp2];
+        var versionSpan = rest[(sp2 + 1)..];
+        if (!versionSpan.SequenceEqual("HTTP/1.1"u8) && !versionSpan.SequenceEqual("HTTP/1.0"u8))
+            return false;
+
         if (!StartsWithIgnoreCase(targetSpan, "http://"u8))
             return false;
+
+        for (int i = 0; i < targetSpan.Length; i++)
+        {
+            byte b = targetSpan[i];
+            if (b <= 0x20 || b == 0x7F || b == (byte)'#')
+                return false;
+        }
 
         var uriText = Encoding.ASCII.GetString(targetSpan);
         if (!Uri.TryCreate(uriText, UriKind.Absolute, out var uri) ||
             !string.Equals(uri.Scheme, "http", StringComparison.OrdinalIgnoreCase) ||
-            string.IsNullOrWhiteSpace(uri.Host))
+            string.IsNullOrWhiteSpace(uri.Host) ||
+            !string.IsNullOrEmpty(uri.UserInfo))
             return false;
 
-        targetHost = uri.IdnHost;
-        targetPort = uri.Port is > 0 and <= 65535 ? uri.Port : 80;
-        var originTarget = string.IsNullOrEmpty(uri.PathAndQuery) ? "/" : uri.PathAndQuery;
+        targetHost = uri.HostNameType == UriHostNameType.IPv6
+            ? uri.Host.Trim('[', ']')
+            : uri.IdnHost.TrimEnd('.');
+        if (string.IsNullOrWhiteSpace(targetHost))
+            return false;
 
-        string canonicalHostHeader = targetPort == 80 ? targetHost : $"{targetHost}:{targetPort}";
+        if (uri.Port is <= 0 or > 65535)
+            return false;
+        var afterScheme = uriText["http://".Length..];
+        int slashIdx = afterScheme.IndexOfAny(new[] { '/', '?', '#' });
+        var rawAuthority = slashIdx >= 0 ? afterScheme[..slashIdx] : afterScheme;
+        int portColon = rawAuthority.StartsWith('[')
+            ? (rawAuthority.IndexOf(']') is int closeIdx && closeIdx > 0 && closeIdx + 1 < rawAuthority.Length && rawAuthority[closeIdx + 1] == ':' ? closeIdx + 1 : -1)
+            : rawAuthority.LastIndexOf(':');
+        if (portColon >= 0)
+        {
+            var rawPortStr = rawAuthority[(portColon + 1)..];
+            if (rawPortStr.Length == 0 || rawPortStr[0] == '0' ||
+                !int.TryParse(rawPortStr, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var parsedRawPort) ||
+                parsedRawPort is <= 0 or > 65535)
+                return false;
+        }
+        targetPort = uri.Port;
+        var originTarget = string.IsNullOrEmpty(uri.PathAndQuery) ? "/" : uri.PathAndQuery;
+        if (!originTarget.StartsWith('/'))
+            originTarget = "/" + originTarget;
+
+        string formattedHost = uri.HostNameType == UriHostNameType.IPv6 ? $"[{targetHost}]" : targetHost;
+        string canonicalHostHeader = targetPort == 80 ? formattedHost : $"{formattedHost}:{targetPort}";
         byte[] hostHeaderBytes = Encoding.ASCII.GetBytes($"Host: {canonicalHostHeader}\r\n");
 
-        using var ms = new MemoryStream(reqHead.Length + hostHeaderBytes.Length);
-        ms.Write(firstLine[..sp1]);
+        using var ms = new MemoryStream(reqHead.Length + hostHeaderBytes.Length + 8);
+        ms.Write(methodSpan);
         ms.Write(" "u8);
         ms.Write(Encoding.ASCII.GetBytes(originTarget));
-        ms.Write(rest[sp2..]); // " HTTP/1.1"
+        ms.Write(" "u8);
+        ms.Write(versionSpan);
         ms.Write("\r\n"u8);
 
         // RFC 9112 §3.2.2: Rewrite/normalize Host header to match the absolute-form authority
@@ -1494,11 +2122,17 @@ internal static class Http11
             int colon = trimmed.IndexOf((byte)':');
             if (colon > 0 && EqualsIgnoreCase(trimmed[..colon], "host"u8))
             {
-                if (!replacedHost)
+                if (replacedHost)
                 {
-                    ms.Write(hostHeaderBytes);
-                    replacedHost = true;
+                    // Shabbat Council P1 (CRIT-13): Reject duplicate Host headers instead of
+                    // silently deduplicating them before ValidateRequestFraming runs.
+                    rewrittenHead = Array.Empty<byte>();
+                    targetHost = string.Empty;
+                    targetPort = 80;
+                    return false;
                 }
+                ms.Write(hostHeaderBytes);
+                replacedHost = true;
             }
             else
             {
@@ -1509,7 +2143,7 @@ internal static class Http11
             remainingHeaders = remainingHeaders[(nextLf + 1)..];
         }
         rewrittenHead = ms.ToArray();
-        return true;
+        return replacedHost;
     }
 
     /// <summary>True when an HTTP request is a DNS-over-HTTPS (DoH) query (/dns-query or application/dns-message).</summary>
@@ -1602,6 +2236,11 @@ internal sealed class ChunkedDecoder
     private int _sizeDigits;
     private int _sizeExtBytes;
     private int _trailerBytes;
+    private int _trailerLineLen;
+    private bool _trailerSeenColon;
+    private readonly byte[] _trailerNameBuf = new byte[32];
+    private int _trailerNameLen;
+    private bool _trailerNameOverflow;
     private byte[] _acc = new byte[4096];
     private int _accLen;
     private readonly byte[] _win = new byte[4];
@@ -1711,6 +2350,10 @@ internal sealed class ChunkedDecoder
                     {
                         _phase = Phase.Trailer;
                         _trailerBytes = 0;
+                        _trailerLineLen = 0;
+                        _trailerSeenColon = false;
+                        _trailerNameLen = 0;
+                        _trailerNameOverflow = false;
                         // The zero-line CRLF is the FIRST CRLF of the trailer
                         // terminator - pre-seed so a bare final CRLF closes.
                         _win[0] = 13; _win[1] = 10; _winLen = 2;
@@ -1742,6 +2385,12 @@ internal sealed class ChunkedDecoder
                     _sizeExtBytes = 0;
                     break;
 
+                // What/How/Why (SCR-20261223-12, MED-14):
+                // - What: Enforces strict RFC 9112 §7.1.2 trailer-section validation matching ValidateFramingCore.
+                // - How: Rejects all C0 control bytes (except HTAB/CR/LF) and DEL (0x7F), rejects obs-fold
+                //   (lines starting with SP/HTAB), requires valid RFC 9110 token chars before ':', and
+                //   requires every non-empty trailer line to contain ':'.
+                // - Why: Blocks chunked trailer smuggling, control-char injection, and obs-fold desyncs.
                 case Phase.Trailer:
                     if (++_trailerBytes > MaxTrailerBytes)
                         throw new InvalidDataException("Malformed chunked framing: trailer section exceeded maximum cap.");
@@ -1751,6 +2400,52 @@ internal sealed class ChunkedDecoder
                         throw new InvalidDataException("Malformed chunked framing: bare CR in trailer.");
                     if (b == 10 && (_winLen == 0 || _win[_winLen - 1] != 13))
                         throw new InvalidDataException("Malformed chunked framing: bare LF in trailer.");
+                    if ((b < 0x20 && b != 9 && b != 10 && b != 13) || b == 0x7F)
+                        throw new InvalidDataException($"Malformed chunked framing: control byte 0x{b:X2} in trailer.");
+
+                    if (b == 13)
+                    {
+                        if (_trailerLineLen > 0 && !_trailerSeenColon)
+                            throw new InvalidDataException("Malformed chunked framing: trailer line missing ':'.");
+                    }
+                    else if (b == 10)
+                    {
+                        _trailerLineLen = 0;
+                        _trailerSeenColon = false;
+                        _trailerNameLen = 0;
+                        _trailerNameOverflow = false;
+                    }
+                    else
+                    {
+                        if (_trailerLineLen == 0 && (b == (byte)' ' || b == (byte)'\t'))
+                            throw new InvalidDataException("Malformed chunked framing: obs-fold not allowed in trailer.");
+
+                        if (!_trailerSeenColon)
+                        {
+                            if (b == (byte)':')
+                            {
+                                if (_trailerLineLen == 0)
+                                    throw new InvalidDataException("Malformed chunked framing: empty trailer field name.");
+                                if (!_trailerNameOverflow && IsForbiddenTrailerFieldName(_trailerNameBuf.AsSpan(0, _trailerNameLen)))
+                                    throw new InvalidDataException("Malformed chunked framing: forbidden framing header in trailer section.");
+                                _trailerSeenColon = true;
+                            }
+                            else if (!IsHttpTokenChar(b))
+                            {
+                                throw new InvalidDataException($"Malformed chunked framing: invalid byte 0x{b:X2} in trailer field name.");
+                            }
+                            else if (_trailerNameLen < _trailerNameBuf.Length)
+                            {
+                                _trailerNameBuf[_trailerNameLen++] = (b >= (byte)'A' && b <= (byte)'Z') ? (byte)(b | 0x20) : b;
+                            }
+                            else
+                            {
+                                _trailerNameOverflow = true;
+                            }
+                        }
+                        _trailerLineLen++;
+                    }
+
                     Shift(b);
                     if (_winLen == 4 && _win[0] == 13 && _win[1] == 10 && _win[2] == 13 && _win[3] == 10)
                         Done = true;
@@ -1759,6 +2454,32 @@ internal sealed class ChunkedDecoder
         }
         Flush(emit);
         return Done;
+    }
+
+    private static bool IsForbiddenTrailerFieldName(ReadOnlySpan<byte> lowerName)
+    {
+        return lowerName.SequenceEqual("content-length"u8)
+            || lowerName.SequenceEqual("transfer-encoding"u8)
+            || lowerName.SequenceEqual("host"u8)
+            || lowerName.SequenceEqual("te"u8)
+            || lowerName.SequenceEqual("trailer"u8)
+            || lowerName.SequenceEqual("authorization"u8)
+            || lowerName.SequenceEqual("proxy-authorization"u8)
+            || lowerName.SequenceEqual("connection"u8)
+            || lowerName.SequenceEqual("keep-alive"u8)
+            || lowerName.SequenceEqual("upgrade"u8)
+            || lowerName.SequenceEqual("content-encoding"u8)
+            || lowerName.SequenceEqual("content-type"u8)
+            || lowerName.SequenceEqual("content-range"u8)
+            || lowerName.SequenceEqual("set-cookie"u8);
+    }
+
+    private static bool IsHttpTokenChar(byte b)
+    {
+        if (b is (>= (byte)'0' and <= (byte)'9') or (>= (byte)'A' and <= (byte)'Z') or (>= (byte)'a' and <= (byte)'z'))
+            return true;
+        return b is (byte)'!' or (byte)'#' or (byte)'$' or (byte)'%' or (byte)'&' or (byte)'\'' or (byte)'*'
+            or (byte)'+' or (byte)'-' or (byte)'.' or (byte)'^' or (byte)'_' or (byte)'`' or (byte)'|' or (byte)'~';
     }
 
     private static bool TryHexValue(byte b, out int value)
@@ -1815,19 +2536,25 @@ internal sealed class HtmlBodyInspector
     private readonly TextScoringEngine _scoring;
     private readonly StreamingRewriter _rewriter;
     private readonly bool _headless;
-    private readonly Decoder _utf8Decoder = Encoding.UTF8.GetDecoder();
+    private readonly Encoding _bodyEncoding;
+    private readonly Decoder _bodyDecoder;
     private string _carry = string.Empty;
     private int _carryScannedLen;
     private readonly HashSet<int> _seenPatterns = new();
     private long _bytesSeen;
     private int _hits;
 
+    // What/How/Why (SCR-20261223-12, MED-04):
+    // Supports arbitrary HTML encodings (windows-1255, iso-8859-8, UTF-8, etc.) via stateful Decoder
+    // so legacy Hebrew sites are accurately scored rather than decoded as U+FFFD replacement chars.
     public HtmlBodyInspector(TextScoringEngine scoring, StreamingRewriter rewriter,
-        bool headless = false)
+        bool headless = false, Encoding? bodyEncoding = null)
     {
         _scoring = scoring;
         _rewriter = rewriter;
         _headless = headless;
+        _bodyEncoding = bodyEncoding ?? Encoding.UTF8;
+        _bodyDecoder = _bodyEncoding.GetDecoder();
     }
 
     /// <summary>True once the intensity verdict demands fail-closed blocking.</summary>
@@ -1851,12 +2578,12 @@ internal sealed class HtmlBodyInspector
         _bytesSeen += utf8Chunk.Length;
 
         // Stateful UTF-8 decode: ALWAYS call GetChars so partial multi-byte lead bytes are buffered inside _utf8Decoder.
-        var maxChars = Encoding.UTF8.GetMaxCharCount(utf8Chunk.Length);
+        var maxChars = _bodyEncoding.GetMaxCharCount(utf8Chunk.Length);
         string? rewrittenText = null;
         var chars = ArrayPool<char>.Shared.Rent(Math.Max(maxChars, 1));
         try
         {
-            var written = _utf8Decoder.GetChars(utf8Chunk, chars, flush: false);
+            var written = _bodyDecoder.GetChars(utf8Chunk, chars, flush: false);
             if (written > 0)
             {
                 _hits += _scoring.CountFlaggedWordsStreaming(
@@ -1882,7 +2609,7 @@ internal sealed class HtmlBodyInspector
     /// <summary>Flushes any buffered partial UTF-8 bytes and pending rewriter tags at EOF.</summary>
     public byte[] Flush()
     {
-        var maxChars = _utf8Decoder.GetCharCount(ReadOnlySpan<byte>.Empty, flush: true);
+        var maxChars = _bodyDecoder.GetCharCount(ReadOnlySpan<byte>.Empty, flush: true);
         var tailText = string.Empty;
         bool scoredTail = false;
         if (maxChars > 0)
@@ -1890,7 +2617,7 @@ internal sealed class HtmlBodyInspector
             var chars = ArrayPool<char>.Shared.Rent(maxChars);
             try
             {
-                var written = _utf8Decoder.GetChars(ReadOnlySpan<byte>.Empty, chars, flush: true);
+                var written = _bodyDecoder.GetChars(ReadOnlySpan<byte>.Empty, chars, flush: true);
                 if (written > 0)
                 {
                     _hits += _scoring.CountFlaggedWordsStreaming(

@@ -43,8 +43,9 @@
 [CmdletBinding()]
 param(
     [switch]$Uninstall,
-    [string]$SubjectName   = "CN=Magen Local Inspection Root CA, O=Magen Security, C=IL",
-    [string]$FriendlyName  = "Magen 2.1 Local Inspection Root CA",
+    # HIGH-89 (SCR-20261222-10): Match CertificateAuthority.CaCommonName ("Magen Local Filtering CA") exactly.
+    [string]$SubjectName   = "CN=Magen Local Filtering CA",
+    [string]$FriendlyName  = "Magen Local Filtering CA",
     [int]$ValidityYears    = 10,
     [string]$CertExportDir = (Join-Path $env:ProgramData "Magen\certs")
 )
@@ -193,11 +194,18 @@ function Invoke-InstallRootCA {
     Write-Log "Starting Magen Root CA provisioning..."
 
     # Check for existing valid Magen Root CA in LocalMachine\My
+    # CrossWave F-09: Verify BasicConstraints (CA=true, pathlength=0) and RSA KeySize >= 4096 before reuse.
     $existingCert = Get-ChildItem -Path "Cert:\LocalMachine\My" |
         Where-Object {
-            $_.Subject -eq $SubjectName -and
-            $_.HasPrivateKey -and
-            $_.NotAfter -gt (Get-Date).AddDays(30)
+            if ($_.Subject -ne $SubjectName -or -not $_.HasPrivateKey -or $_.NotAfter -le (Get-Date).AddDays(30)) {
+                return $false
+            }
+            $bc = $_.Extensions | Where-Object { $_.Oid.Value -eq "2.5.29.19" } | Select-Object -First 1
+            $bcTyped = $bc -as [System.Security.Cryptography.X509Certificates.X509BasicConstraintsExtension]
+            $bcValid = ($null -ne $bcTyped) -and $bcTyped.CertificateAuthority -and $bcTyped.HasPathLengthConstraint -and ($bcTyped.PathLengthConstraint -eq 0)
+            $rsaKey = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPublicKey($_)
+            $keyValid = ($null -ne $rsaKey) -and ($rsaKey.KeySize -ge 4096)
+            return $bcValid -and $keyValid
         } |
         Sort-Object -Property NotAfter -Descending |
         Select-Object -First 1
@@ -207,6 +215,7 @@ function Invoke-InstallRootCA {
         $caCert = $existingCert
     } else {
         Write-Log "Generating new 4096-bit RSA SHA-256 Root CA in LocalMachine\My..."
+        # HIGH-89 (SCR-20261222-10): Enforce leaf-only BasicConstraints (pathlength=0), matching CertificateAuthority.cs.
         $caCert = New-SelfSignedCertificate `
             -CertStoreLocation "Cert:\LocalMachine\My" `
             -Subject $SubjectName `
@@ -217,7 +226,7 @@ function Invoke-InstallRootCA {
             -Provider "Microsoft Software Key Storage Provider" `
             -KeyUsage CertSign, CRLSign, DigitalSignature `
             -KeyExportPolicy NonExportable `
-            -TextExtension @("2.5.29.19={critical}{text}ca=1&pathlength=1") `
+            -TextExtension @("2.5.29.19={critical}{text}ca=1&pathlength=0") `
             -NotBefore (Get-Date).AddMinutes(-5) `
             -NotAfter (Get-Date).AddYears($ValidityYears)
 

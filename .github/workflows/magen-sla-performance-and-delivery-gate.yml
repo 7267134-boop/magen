@@ -1,0 +1,328 @@
+name: Magen 3.7.3 — 6-Pillar SLA Performance, Delivery & Accuracy Gate
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - 'src/**'
+      - 'tests/Magen.Tests/SlaGates/**'
+      - '.github/workflows/magen-sla-performance-and-delivery-gate.yml'
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'src/**'
+      - 'tests/Magen.Tests/SlaGates/**'
+      - '.github/workflows/magen-sla-performance-and-delivery-gate.yml'
+  schedule:
+    # Daily 05:00 UTC full 6-Pillar SLA verification
+    - cron: '0 5 * * *'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  MAGEN_VM_VERIFIED: '1'
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: '1'
+  DOTNET_NOLOGO: '1'
+
+jobs:
+  sla-fast-ubuntu:
+    name: SLA Fast Gate (ubuntu-latest | Delivery, Latency, Accuracy)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Restore solution packages (cross-platform targeting)
+        run: dotnet restore ./src/Magen.sln -p:EnableWindowsTargeting=true
+
+      - name: Build Magen.sln (Release | x64 | TreatWarningsAsErrors)
+        run: dotnet build ./src/Magen.sln -c Release -p:Platform=x64 -p:EnableWindowsTargeting=true -p:TreatWarningsAsErrors=true --no-restore
+
+      - name: Run Cross-Platform SLA Gates (xUnit v3)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p TestResults
+          dotnet exec tests/Magen.Tests/bin/x64/Release/net10.0-windows/Magen.Tests.dll \
+            -trait "Category=SlaGate" \
+            -trait- "Platform=WindowsOnly" \
+            -trait- "Category=SlaSoak" \
+            -result-junit TestResults/sla-ubuntu-junit.xml \
+            -result-xml TestResults/sla-ubuntu-xunit.xml \
+            -noLogo -noColor -failSkips -longRunning 60 2>&1 | tee TestResults/sla-ubuntu-console.log
+
+      - name: Validate counts & emit Ubuntu SLA Report
+        if: always()
+        shell: bash
+        run: |
+          python3 - << 'EOF'
+          import json, os, pathlib, sys, xml.etree.ElementTree as ET
+
+          xml_path = pathlib.Path("TestResults/sla-ubuntu-xunit.xml")
+          log_path = pathlib.Path("TestResults/sla-ubuntu-console.log")
+          report_path = pathlib.Path("TestResults/sla-ubuntu-report.json")
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+
+          total = passed = failed = skipped = 0
+          elapsed = "0"
+          metrics = []
+
+          if xml_path.exists():
+              root = ET.parse(xml_path).getroot()
+              asm = root.find("assembly")
+              if asm is not None:
+                  total = int(asm.attrib.get("total", "0"))
+                  passed = int(asm.attrib.get("passed", "0"))
+                  failed = int(asm.attrib.get("failed", "0"))
+                  skipped = int(asm.attrib.get("skipped", "0"))
+                  elapsed = asm.attrib.get("time", "0")
+              for out_el in root.findall(".//output"):
+                  if not out_el.text:
+                      continue
+                  for line in out_el.text.splitlines():
+                      if "SLA_METRIC|" in line:
+                          parts = line[line.index("SLA_METRIC|"):].split("|")
+                          if len(parts) >= 6:
+                              metrics.append({
+                                  "pillar": parts[1],
+                                  "metric": parts[2],
+                                  "value": parts[3],
+                                  "threshold": parts[4],
+                                  "status": parts[5],
+                              })
+
+          if not metrics and log_path.exists():
+              for line in log_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                  if "SLA_METRIC|" in line:
+                      parts = line[line.index("SLA_METRIC|"):].split("|")
+                      if len(parts) >= 6:
+                          metrics.append({
+                              "pillar": parts[1],
+                              "metric": parts[2],
+                              "value": parts[3],
+                              "threshold": parts[4],
+                              "status": parts[5],
+                          })
+
+          report = {
+              "runner": "ubuntu-latest",
+              "total": total,
+              "passed": passed,
+              "failed": failed,
+              "skipped": skipped,
+              "elapsed_seconds": elapsed,
+              "metrics": metrics,
+          }
+          report_path.parent.mkdir(parents=True, exist_ok=True)
+          report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+
+          if summary_path:
+              lines = [
+                  "## 6-Pillar SLA Fast Gate (`ubuntu-latest`)",
+                  f"- **Tests:** {passed}/{total} passed | {failed} failed | {skipped} skipped | Duration: {elapsed}s",
+                  "",
+                  "| Pillar | Metric | Measured | Threshold | Status |",
+                  "| :--- | :--- | :--- | :--- | :---: |",
+              ]
+              for m in metrics:
+                  lines.append(f"| {m['pillar']} | `{m['metric']}` | `{m['value']}` | `{m['threshold']}` | {m['status']} |")
+              with open(summary_path, "a", encoding="utf-8") as sf:
+                  sf.write("\n".join(lines) + "\n\n")
+
+          if total <= 0:
+              print("::error::ZERO SLA tests executed on ubuntu-latest!", file=sys.stderr)
+              sys.exit(1)
+          if failed > 0 or skipped > 0:
+              print(f"::error::SLA gate failures/skips on ubuntu-latest: failed={failed}, skipped={skipped}", file=sys.stderr)
+              sys.exit(1)
+          EOF
+
+      - name: Upload Ubuntu SLA Artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: sla-ubuntu-results
+          path: TestResults/
+          retention-days: 14
+
+  sla-full-windows:
+    name: SLA Full Gate (windows-latest | All 6 Pillars + Soak + Native)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Reassemble DictaBERT v2 INT8 ONNX & Verify SHA-256
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $target = Join-Path $env:GITHUB_WORKSPACE 'src\Magen.AI.Worker\models\text_dictabert_int8.onnx'
+          $expectedSha = '0eeb90693c9e7d0719e60a35ae6e2a9fe51b38d06618c0110ecb18592e9bd85f'
+          $chunksDir = Join-Path $env:GITHUB_WORKSPACE 'models-chunks\dictabert'
+          $parts = Get-ChildItem -LiteralPath $chunksDir -Filter 'text_dictabert_v2_int8.onnx.part*' | Sort-Object Name
+          if ($parts.Count -ne 24) {
+            throw "Expected 24 DictaBERT chunks in $chunksDir, found $($parts.Count)."
+          }
+          $out = [System.IO.File]::Create($target)
+          try {
+            foreach ($p in $parts) {
+              $bytes = [System.IO.File]::ReadAllBytes($p.FullName)
+              $out.Write($bytes, 0, $bytes.Length)
+            }
+          } finally {
+            $out.Close()
+          }
+          $len = (Get-Item -LiteralPath $target).Length
+          if ($len -ne 165346425) {
+            throw "DictaBERT size mismatch! Expected 165346425 bytes, got $len."
+          }
+          $actualSha = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualSha -ne $expectedSha) {
+            throw "DictaBERT SHA-256 mismatch! Expected $expectedSha, got $actualSha."
+          }
+          Write-Host "[OK] Reassembled text_dictabert_int8.onnx ($len B, SHA-256: $actualSha)" -ForegroundColor Green
+
+      - name: Restore solution packages
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          dotnet restore .\src\Magen.sln
+          if ($LASTEXITCODE -ne 0) { throw "dotnet restore failed ($LASTEXITCODE)" }
+
+      - name: Build Magen.sln (Release | x64 | TreatWarningsAsErrors)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          dotnet build .\src\Magen.sln -c Release -p:Platform=x64 -p:TreatWarningsAsErrors=true --no-restore
+          if ($LASTEXITCODE -ne 0) { throw "dotnet build failed ($LASTEXITCODE)" }
+
+      - name: Run Full 6-Pillar SLA Gate Suite (Sla01..Sla05 + Soak)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path TestResults | Out-Null
+          $exe = 'tests\Magen.Tests\bin\x64\Release\net10.0-windows\Magen.Tests.exe'
+          if (-not (Test-Path -LiteralPath $exe)) {
+            throw "Missing test executable: $exe"
+          }
+          $ErrorActionPreference = 'Continue'
+          & $exe -namespace "Magen.Tests.SlaGates" -result-junit TestResults/sla-windows-junit.xml -result-xml TestResults/sla-windows-xunit.xml -noLogo -noColor -failSkips -longRunning 60 2>&1 | Tee-Object -FilePath TestResults/sla-windows-console.log
+          $code = $LASTEXITCODE
+          if ($code -ne 0) { exit $code }
+
+      - name: Validate counts & emit Windows SLA Report
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $xmlPath = 'TestResults\sla-windows-xunit.xml'
+          $logPath = 'TestResults\sla-windows-console.log'
+          $reportPath = 'TestResults\sla-windows-report.json'
+
+          $total = 0; $passed = 0; $failed = 0; $skipped = 0; $elapsed = '0'
+          $metrics = @()
+
+          if (Test-Path -LiteralPath $xmlPath) {
+            [xml]$doc = [System.IO.File]::ReadAllText($xmlPath, [System.Text.Encoding]::UTF8)
+            $asm = $doc.assemblies.assembly
+            $total   = [int]$asm.total
+            $passed  = [int]$asm.passed
+            $failed  = [int]$asm.failed
+            $skipped = [int]$asm.skipped
+            $elapsed = [string]$asm.time
+
+            $outputNodes = $doc.SelectNodes('//output')
+            foreach ($on in $outputNodes) {
+              if ([string]::IsNullOrEmpty($on.InnerText)) { continue }
+              foreach ($line in ($on.InnerText -split "`r?`n")) {
+                $idx = $line.IndexOf('SLA_METRIC|', [System.StringComparison]::Ordinal)
+                if ($idx -ge 0) {
+                  $parts = $line.Substring($idx).Split('|')
+                  if ($parts.Length -ge 6) {
+                    $metrics += [pscustomobject]@{
+                      pillar    = $parts[1]
+                      metric    = $parts[2]
+                      value     = $parts[3]
+                      threshold = $parts[4]
+                      status    = $parts[5]
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          if ($metrics.Count -eq 0 -and (Test-Path -LiteralPath $logPath)) {
+            foreach ($line in (Get-Content -LiteralPath $logPath -Encoding UTF8)) {
+              $idx = $line.IndexOf('SLA_METRIC|', [System.StringComparison]::Ordinal)
+              if ($idx -ge 0) {
+                $parts = $line.Substring($idx).Split('|')
+                if ($parts.Length -ge 6) {
+                  $metrics += [pscustomobject]@{
+                    pillar    = $parts[1]
+                    metric    = $parts[2]
+                    value     = $parts[3]
+                    threshold = $parts[4]
+                    status    = $parts[5]
+                  }
+                }
+              }
+            }
+          }
+
+          $report = [pscustomobject]@{
+            runner          = 'windows-latest'
+            total           = $total
+            passed          = $passed
+            failed          = $failed
+            skipped         = $skipped
+            elapsed_seconds = $elapsed
+            metrics         = $metrics
+          }
+          New-Item -ItemType Directory -Force -Path 'TestResults' | Out-Null
+          $json = $report | ConvertTo-Json -Depth 5
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location).Path $reportPath), $json, [System.Text.UTF8Encoding]::new($false))
+
+          $lines = @(
+            '## 6-Pillar SLA Full Gate (`windows-latest`)',
+            "- **Tests:** $passed/$total passed | $failed failed | $skipped skipped | Duration: ${elapsed}s",
+            '',
+            '| Pillar | Metric | Measured | Threshold | Status |',
+            '| :--- | :--- | :--- | :--- | :---: |'
+          )
+          foreach ($m in $metrics) {
+            $lines += "| $($m.pillar) | ``$($m.metric)`` | ``$($m.value)`` | ``$($m.threshold)`` | $($m.status) |"
+          }
+          ($lines -join "`n") + "`n`n" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+          if ($total -le 0) { throw 'ZERO SLA tests executed on windows-latest!' }
+          if ($failed -gt 0 -or $skipped -gt 0) { throw "SLA gate failures/skips on windows-latest: failed=$failed, skipped=$skipped" }
+
+      - name: Upload Windows SLA Artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: sla-windows-results
+          path: TestResults/
+          retention-days: 14

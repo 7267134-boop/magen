@@ -25,7 +25,18 @@ public partial class MainWindow : Window
         {
             Interval = TimeSpan.FromSeconds(PollIntervalSeconds)
         };
-        _pollTimer.Tick += async (_, _) => await RefreshLiveStatusAsync();
+        // SCR-20261222-09 (HIGH-85): Guard async void timer tick so transient faults never terminate WPF Dispatcher.
+        _pollTimer.Tick += async (_, _) =>
+        {
+            try
+            {
+                await RefreshLiveStatusAsync();
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"[Magen.App] PollTimer fault: {ex.Message}");
+            }
+        };
 
         Loaded += MainWindow_Loaded;
         Closed += MainWindow_Closed;
@@ -147,6 +158,7 @@ public partial class MainWindow : Window
             return;
 
         _loadedConfig = cfg;
+        BtnSaveConfig.IsEnabled = true;
         _suppressSliderEvents = true;
         try
         {
@@ -288,19 +300,43 @@ public partial class MainWindow : Window
         return true;
     }
 
+    // SCR-20261222-09 (HIGH-84): Pure config payload builder that preserves existing Updates & Failsafe preferences.
+    internal static DashboardConfigDto BuildConfigSavePayload(
+        DashboardConfigDto loadedConfig,
+        int intensity,
+        int diskCacheMb,
+        string[] whitelist,
+        string[] blacklist)
+    {
+        ArgumentNullException.ThrowIfNull(loadedConfig);
+        var baseResources = loadedConfig.Resources ?? new ResourceLimitsDto(32, 64, 256, 1024, 1024);
+        return new DashboardConfigDto(
+            Intensity: Math.Clamp(intensity, 0, 100),
+            Resources: baseResources with { DiskCacheMb = Math.Clamp(diskCacheMb, 0, 4096) },
+            Failsafe: string.IsNullOrWhiteSpace(loadedConfig.Failsafe) ? "closed" : loadedConfig.Failsafe,
+            Whitelist: whitelist ?? Array.Empty<string>(),
+            Blacklist: blacklist ?? Array.Empty<string>(),
+            Updates: loadedConfig.Updates);
+    }
+
     private async void BtnSaveConfig_Click(object sender, RoutedEventArgs e)
     {
         try
         {
+            // SCR-20261222-09 (HIGH-84): Refuse to save before initial GET /api/config completes to prevent wiping Updates/preferences.
+            if (_loadedConfig is null)
+            {
+                ShowBanner("יש להמתין לטעינת ההגדרות מהשירות לפני שמירה.", isError: true);
+                return;
+            }
+
             BtnSaveConfig.IsEnabled = false;
-            var baseResources = _loadedConfig?.Resources ?? new ResourceLimitsDto(32, 64, 256, 1024, 1024);
-            var payload = new DashboardConfigDto(
-                Intensity: (int)Math.Round(SliderIntensity.Value),
-                Resources: baseResources with { DiskCacheMb = (int)Math.Round(SliderDiskCache.Value) },
-                Failsafe: "closed",
-                Whitelist: ParseDomainLines(TxtWhitelist.Text),
-                Blacklist: ParseDomainLines(TxtBlacklist.Text),
-                Updates: _loadedConfig?.Updates);
+            var payload = BuildConfigSavePayload(
+                _loadedConfig,
+                (int)Math.Round(SliderIntensity.Value),
+                (int)Math.Round(SliderDiskCache.Value),
+                ParseDomainLines(TxtWhitelist.Text),
+                ParseDomainLines(TxtBlacklist.Text));
 
             var res = await _api.SaveConfigAsync(payload);
             if (!res.Ok && res.RequiresUnlock)
@@ -334,7 +370,7 @@ public partial class MainWindow : Window
         }
         finally
         {
-            BtnSaveConfig.IsEnabled = true;
+            BtnSaveConfig.IsEnabled = _loadedConfig is not null;
         }
     }
 
@@ -442,8 +478,16 @@ public partial class MainWindow : Window
     {
         if (!string.IsNullOrWhiteSpace(TxtChallengeOut.Text))
         {
-            Clipboard.SetText(TxtChallengeOut.Text);
-            ShowBanner("קוד האתגר הועתק ללוח.", isError: false);
+            try
+            {
+                // SCR-20261222-09 (HIGH-85): Guard Clipboard.SetText against COMException (CLIPBRD_E_CANT_OPEN).
+                Clipboard.SetText(TxtChallengeOut.Text);
+                ShowBanner("קוד האתגר הועתק ללוח.", isError: false);
+            }
+            catch (Exception ex)
+            {
+                ShowBanner($"לא ניתן להעתיק ללוח כרגע ({ex.Message}) — העתק ידנית מהתיבה.", isError: true);
+            }
         }
     }
 

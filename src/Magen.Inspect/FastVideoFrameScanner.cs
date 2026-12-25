@@ -258,6 +258,12 @@ internal sealed class FastVideoFrameScanner
 {
     private const int HistogramBins = 16;
     private const int DctSize = 8;
+    // What/How/Why (SCR-20261222-07, HIGH-73 / HIGH-74):
+    // Exact 64x64 RGBA byte bound + anchor chroma drift thresholds + periodic fast-path cap (preserves >=95% skip on 50 static frames).
+    private static readonly int FrameByteLength = PixelHeuristicsEngine.TotalPixels * 4;
+    private static readonly double FlashChromaDeltaThreshold = 0.14;
+    private static readonly double AnchorChromaDeltaThreshold = 0.06;
+    private static readonly int MaxConsecutiveFastPathFrames = 64;
 
     // Precomputed 8x8 1D DCT-II cosine matrix: CosTable[u * 8 + x] = cos((2x + 1) * u * pi / 16)
     private static readonly float[] DctCosTable = BuildDctCosTable();
@@ -276,10 +282,14 @@ internal sealed class FastVideoFrameScanner
     private PixelVerdictAction _lastFinalAction = PixelVerdictAction.Allow;
     private bool _terminalBlocked;
     private readonly ulong[] _recentScenePhashes = new ulong[16];
+    private readonly double[] _recentSceneChromaRatios = new double[16];
     private readonly PixelHeuristicVerdict[] _recentSceneVerdicts = new PixelHeuristicVerdict[16];
     private int _recentSceneCount;
     private int _recentSceneCursor;
     private double _prevChromaRatio;
+    private double _anchorChromaRatio;
+    private bool _hasAnchorChroma;
+    private int _consecutiveFastPathFrames;
 
     public bool IsTerminated => _terminalBlocked;
 
@@ -308,10 +318,14 @@ internal sealed class FastVideoFrameScanner
         _lastFinalAction = PixelVerdictAction.Allow;
         _terminalBlocked = false;
         Array.Clear(_recentScenePhashes);
+        Array.Clear(_recentSceneChromaRatios);
         Array.Clear(_recentSceneVerdicts);
         _recentSceneCount = 0;
         _recentSceneCursor = 0;
         _prevChromaRatio = 0.0;
+        _anchorChromaRatio = 0.0;
+        _hasAnchorChroma = false;
+        _consecutiveFastPathFrames = 0;
         _accumulator.Reset();
     }
 
@@ -404,8 +418,11 @@ internal sealed class FastVideoFrameScanner
         IntensityProfile profile)
     {
         ArgumentNullException.ThrowIfNull(profile);
-        if (rgba64x64.Length < PixelHeuristicsEngine.TotalPixels * 4)
-            throw new ArgumentException($"Expected at least {PixelHeuristicsEngine.TotalPixels * 4} bytes for a 64x64 RGBA frame.", nameof(rgba64x64));
+        if (rgba64x64.Length < FrameByteLength)
+            throw new ArgumentException($"Expected at least {FrameByteLength} bytes for a 64x64 RGBA frame.", nameof(rgba64x64));
+        // What/How/Why (SCR-20261222-07, HIGH-74):
+        // Slice to exact 64x64 RGBA byte length so oversized/unaligned caller buffers never cause OOB or trailing-byte skew.
+        ReadOnlySpan<byte> frame = rgba64x64.Slice(0, FrameByteLength);
 
         var startTs = Stopwatch.GetTimestamp();
         var cal = _pixelEngine.Calibration.Lookup(profile);
@@ -436,7 +453,7 @@ internal sealed class FastVideoFrameScanner
         // Step 1: Ultra-fast single-pass 16-bin luma histogram + 8x8 downsampled luma block
         Span<float> currentHist = stackalloc float[HistogramBins];
         Span<float> block8x8 = stackalloc float[DctSize * DctSize];
-        ExtractLumaFingerprint(rgba64x64, currentHist, block8x8);
+        ExtractLumaFingerprint(frame, currentHist, block8x8);
 
         // Step 2: 64-bit AC-only perceptual hash (zero heap allocation)
         var currentPhash = ComputeAcPhash64(block8x8);
@@ -475,28 +492,37 @@ internal sealed class FastVideoFrameScanner
         PixelHeuristicVerdict frameHeuristics;
         bool usedStaticFastPath;
 
-        bool hasFlashSpike = HasFlashChromaSpike(rgba64x64, l1Diff);
-        bool staticDuplicate = isStaticFrame && !hasFlashSpike && _hasLastHeuristics;
+        // What/How/Why (SCR-20261222-07, HIGH-73):
+        // Check both frame-to-frame and anchor-to-current chroma drift (including Fitzpatrick V-VI tones),
+        // require chroma agreement on cached scene pHashes, and bound consecutive fast-path skips.
+        bool hasFlashSpike = HasFlashChromaSpike(frame, l1Diff, out double chromaRatio);
+        bool forceReeval = _consecutiveFastPathFrames >= MaxConsecutiveFastPathFrames;
+        bool staticDuplicate = isStaticFrame && !hasFlashSpike && !forceReeval && _hasLastHeuristics;
         if (staticDuplicate)
         {
             // StaticFrameDedup: reuse cached heuristic and never leak duplicate frames to Vision AI.
             frameHeuristics = _lastHeuristics;
             usedStaticFastPath = true;
+            _consecutiveFastPathFrames++;
         }
-        else if (!hasFlashSpike && TryFindRecentScenePhash(currentPhash, out var cachedSceneVerdict))
+        else if (!hasFlashSpike && !forceReeval && TryFindRecentScenePhash(currentPhash, chromaRatio, out var cachedSceneVerdict))
         {
             frameHeuristics = cachedSceneVerdict;
             _lastHeuristics = cachedSceneVerdict;
             _hasLastHeuristics = true;
             usedStaticFastPath = true;
+            _consecutiveFastPathFrames++;
         }
         else
         {
-            frameHeuristics = _pixelEngine.AnalyzeRgba64x64(rgba64x64, in cal);
+            frameHeuristics = _pixelEngine.AnalyzeRgba64x64(frame, in cal);
             _lastHeuristics = frameHeuristics;
             _hasLastHeuristics = true;
             usedStaticFastPath = false;
-            RecordRecentScenePhash(currentPhash, frameHeuristics);
+            _anchorChromaRatio = chromaRatio;
+            _hasAnchorChroma = true;
+            _consecutiveFastPathFrames = 0;
+            RecordRecentScenePhash(currentPhash, chromaRatio, frameHeuristics);
         }
 
         if (isSceneCut && _options.DecayHistoryOnSceneCut)
@@ -515,13 +541,12 @@ internal sealed class FastVideoFrameScanner
         {
             finalAction = PixelVerdictAction.Allow;
         }
+        // What/How/Why (SCR-20261222-07, HIGH-73):
+        // Sticky session-level block: once _terminalBlocked latches true, NEVER reset it on subsequent clean scene cuts
+        // (only explicit ResetStream() clears IsTerminated).
         if (finalAction == PixelVerdictAction.Block)
         {
             _terminalBlocked = true;
-        }
-        else if (isSceneCut && finalAction == PixelVerdictAction.Allow)
-        {
-            _terminalBlocked = false;
         }
         _lastFinalAction = finalAction;
 
@@ -660,6 +685,14 @@ internal sealed class FastVideoFrameScanner
         Span<float> histogram16,
         Span<float> block8x8)
     {
+        // What/How/Why (SCR-20261222-07, HIGH-74): explicit bounds checks for direct public static calls.
+        if (rgba64x64.Length < FrameByteLength)
+            throw new ArgumentException($"Expected at least {FrameByteLength} bytes for a 64x64 RGBA frame.", nameof(rgba64x64));
+        if (histogram16.Length < HistogramBins)
+            throw new ArgumentException($"Expected at least {HistogramBins} histogram bins.", nameof(histogram16));
+        if (block8x8.Length < DctSize * DctSize)
+            throw new ArgumentException($"Expected at least {DctSize * DctSize} elements for 8x8 luma block.", nameof(block8x8));
+
         Span<int> binCounts = stackalloc int[HistogramBins];
         Span<int> cellCounts = stackalloc int[64];
         binCounts.Clear();
@@ -703,6 +736,9 @@ internal sealed class FastVideoFrameScanner
     /// </summary>
     public static ulong ComputeAcPhash64(ReadOnlySpan<float> block8x8)
     {
+        if (block8x8.Length < DctSize * DctSize)
+            throw new ArgumentException($"Expected at least {DctSize * DctSize} elements for 8x8 luma block.", nameof(block8x8));
+
         // Subtract global DC mean so pure brightness shifts do not flip hash bits
         var dcMean = 0.0f;
         for (var i = 0; i < 64; i++)
@@ -761,6 +797,11 @@ internal sealed class FastVideoFrameScanner
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static double ComputeL1HistogramDiff(ReadOnlySpan<float> histA, ReadOnlySpan<float> histB)
     {
+        if (histA.Length < HistogramBins)
+            throw new ArgumentException($"Expected at least {HistogramBins} histogram bins.", nameof(histA));
+        if (histB.Length < HistogramBins)
+            throw new ArgumentException($"Expected at least {HistogramBins} histogram bins.", nameof(histB));
+
         var sum = 0.0;
         for (var i = 0; i < HistogramBins; i++)
             sum += Math.Abs(histA[i] - histB[i]);
@@ -788,11 +829,12 @@ internal sealed class FastVideoFrameScanner
         return table;
     }
 
-    private bool TryFindRecentScenePhash(ulong phash, out PixelHeuristicVerdict verdict)
+    private bool TryFindRecentScenePhash(ulong phash, double chromaRatio, out PixelHeuristicVerdict verdict)
     {
         for (int i = 0; i < _recentSceneCount; i++)
         {
-            if (ComputeHammingDistance(_recentScenePhashes[i], phash) <= _options.PhashStaticThreshold)
+            if (ComputeHammingDistance(_recentScenePhashes[i], phash) <= _options.PhashStaticThreshold &&
+                Math.Abs(chromaRatio - _recentSceneChromaRatios[i]) < AnchorChromaDeltaThreshold)
             {
                 verdict = _recentSceneVerdicts[i];
                 return true;
@@ -802,31 +844,45 @@ internal sealed class FastVideoFrameScanner
         return false;
     }
 
-    private void RecordRecentScenePhash(ulong phash, PixelHeuristicVerdict verdict)
+    private void RecordRecentScenePhash(ulong phash, double chromaRatio, PixelHeuristicVerdict verdict)
     {
         _recentScenePhashes[_recentSceneCursor] = phash;
+        _recentSceneChromaRatios[_recentSceneCursor] = chromaRatio;
         _recentSceneVerdicts[_recentSceneCursor] = verdict;
         _recentSceneCursor = (_recentSceneCursor + 1) & 15;
         if (_recentSceneCount < 16) _recentSceneCount++;
     }
 
-    /// <summary>FlashPreGate: detects 1-frame flash &amp; chroma-swap anomalies bypassing static-frame dedup.</summary>
-    private bool HasFlashChromaSpike(ReadOnlySpan<byte> rgba64x64, double l1Diff)
+    /// <summary>
+    /// FlashPreGate (SCR-20261222-07, HIGH-73 / HIGH-74): detects 1-frame flash, gradual chroma ramps
+    /// relative to the last full-analysis anchor, and Fitzpatrick V-VI dark skin shifts without OOB reads.
+    /// </summary>
+    private bool HasFlashChromaSpike(ReadOnlySpan<byte> rgba64x64, double l1Diff, out double chromaRatio)
     {
+        int limit = Math.Min(rgba64x64.Length, FrameByteLength);
         int warmPixels = 0;
         int sampled = 0;
-        for (int p = 0; p < rgba64x64.Length; p += 16) // stride 4 pixels
+        for (int p = 0; p + 2 < limit; p += 4) // full 64x64 pixel scan (4,096 pixels): eliminates x%4!=0 stripe evasion
         {
             byte r = rgba64x64[p];
             byte g = rgba64x64[p + 1];
             byte b = rgba64x64[p + 2];
-            if (r > 95 && g > 40 && b > 20 && r > g && r > b && (r - b) > 25)
-                warmPixels++;
+            // Align with PixelHeuristicsEngine.IsSkinCalibratedFromYCbCr (Fitzpatrick I-VI):
+            // exclude pure blacks / neutral dark grays (y < 20 or neutral chroma) while catching dark/medium-dark skin (incl. y in 75..94).
+            int y = (77 * r + 150 * g + 29 * b) >> 8;
+            if (y >= 20 && r > g && g >= b && (r - b) >= 8)
+            {
+                if (y < 95 || (r > 95 && g > 40 && b > 15 && (r - b) > 22))
+                    warmPixels++;
+            }
             sampled++;
         }
-        double chromaRatio = sampled > 0 ? (double)warmPixels / sampled : 0.0;
-        double delta = Math.Abs(chromaRatio - _prevChromaRatio);
+        chromaRatio = sampled > 0 ? (double)warmPixels / sampled : 0.0;
+        double frameDelta = Math.Abs(chromaRatio - _prevChromaRatio);
+        double anchorDelta = _hasAnchorChroma ? Math.Abs(chromaRatio - _anchorChromaRatio) : 0.0;
         _prevChromaRatio = chromaRatio;
-        return delta >= 0.14 || (l1Diff >= 0.12 && chromaRatio >= 0.20);
+        return frameDelta >= FlashChromaDeltaThreshold ||
+               anchorDelta >= AnchorChromaDeltaThreshold ||
+               (l1Diff >= 0.12 && chromaRatio >= 0.20);
     }
 }

@@ -147,7 +147,11 @@ internal sealed class SandboxLauncher : IDisposable
     /// </remarks>
     public Process? Launch(string workerExePath, string? ringName = null)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        // SCR-20261225-14 (MED-51): Check _disposed under _jobLock so Dispose() never races past launch entry.
+        lock (_jobLock)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+        }
 
         var effectiveRing = string.IsNullOrWhiteSpace(ringName) ? _ringName : ringName;
         if (!IsValidRingName(effectiveRing))
@@ -254,6 +258,9 @@ internal sealed class SandboxLauncher : IDisposable
             si.lpAttributeList = attrList;
 
             var commandLine = new StringBuilder($"\"{workerExePath}\" --ring \"{effectiveRing}\"");
+            // SCR-20261225-14 (MED-51): Set lpCurrentDirectory explicitly to the worker binary directory
+            // so a Session-0 service never inherits C:\Windows\System32 as its CWD.
+            var workerWorkingDir = ResolveWorkerWorkingDirectory(workerExePath);
 
             if (!Native.CreateProcess(
                 workerExePath,
@@ -263,7 +270,7 @@ internal sealed class SandboxLauncher : IDisposable
                 inherit: false,
                 Native.EXTENDED_STARTUPINFO_PRESENT,
                 IntPtr.Zero,
-                null,
+                workerWorkingDir,
                 ref si,
                 out pi))
             {
@@ -271,12 +278,36 @@ internal sealed class SandboxLauncher : IDisposable
                 return null;
             }
 
-            // AI-04: Attach launched AppContainer worker to kill-on-close Job Object immediately post-create.
-            TryAssignWorkerToJobObject(pi.hProcess);
+            // AI-04 / SCR-20261225-14 (MED-51): Attach launched AppContainer worker to kill-on-close Job Object
+            // atomically under _jobLock; terminate immediately if assignment fails or Dispose() raced.
+            if (!TryAssignWorkerToJobObject(pi.hProcess))
+            {
+                _logger?.LogError("Terminating AI worker because kill-on-close Job Object assignment failed or launcher was disposed.");
+                Native.TerminateProcess(pi.hProcess, 1);
+                return null;
+            }
 
             try
             {
-                return Process.GetProcessById((int)pi.dwProcessId);
+                // SCR-20261225-14 (MED-51): Verify pi.hProcess liveness and creation time before returning
+                // Process.GetProcessById to defeat PID recycling races.
+                var isAlive = Native.GetExitCodeProcess(pi.hProcess, out var exitCode) && exitCode == Native.StillActiveExitCode;
+                var haveTimes = Native.GetProcessTimes(pi.hProcess, out var expectedCreateTime, out _, out _, out _);
+                if (!isAlive || !haveTimes)
+                {
+                    Native.TerminateProcess(pi.hProcess, 1);
+                    return null;
+                }
+
+                var proc = Process.GetProcessById((int)pi.dwProcessId);
+                var haveObservedTimes = Native.GetProcessTimes(proc.Handle, out var observedCreateTime, out _, out _, out _);
+                if (!VerifyProcessIdentity(haveObservedTimes, expectedCreateTime, observedCreateTime))
+                {
+                    proc.Dispose();
+                    Native.TerminateProcess(pi.hProcess, 1);
+                    return null;
+                }
+                return proc;
             }
             catch
             {
@@ -379,15 +410,103 @@ internal sealed class SandboxLauncher : IDisposable
             Native.DeleteAppContainerProfile(ContainerName);
     }
 
-    private void TryAssignWorkerToJobObject(IntPtr processHandle)
+    /// <summary>
+    /// Resolves the explicit working directory for the AI worker executable so Session-0 launches
+    /// never inherit <c>C:\Windows\System32</c> (SCR-20261225-14, MED-51).
+    /// </summary>
+    internal static string? ResolveWorkerWorkingDirectory(string? workerExePath)
     {
+        if (string.IsNullOrWhiteSpace(workerExePath))
+            return null;
+        try
+        {
+            var fullPath = Path.GetFullPath(workerExePath);
+            var dir = Path.GetDirectoryName(fullPath);
+            return string.IsNullOrWhiteSpace(dir) ? null : dir;
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Verifies that a looked-up <see cref="Process"/> matches the launched <c>pi.hProcess</c> identity
+    /// to prevent PID-recycling mix-ups (SCR-20261225-14, MED-51).
+    /// </summary>
+    internal static bool VerifyProcessIdentity(
+        bool handleStillActive,
+        long expectedCreationTime,
+        long observedCreationTime)
+        => handleStillActive && expectedCreationTime > 0 && expectedCreationTime == observedCreationTime;
+
+    /// <summary>
+    /// Testable cross-platform seam verifying atomic <c>_jobLock</c> disposal guard and fail-closed
+    /// termination when Job Object creation, configuration, or assignment fails (SCR-20261225-14, MED-51).
+    /// </summary>
+    internal bool AssignProcessToJobWithBackend(
+        IntPtr processHandle,
+        Func<IntPtr> createJob,
+        Func<IntPtr, bool> configureJob,
+        Func<IntPtr, IntPtr, bool> assignToJob,
+        Action<IntPtr> closeHandle,
+        Action<IntPtr> terminateProcess)
+    {
+        ArgumentNullException.ThrowIfNull(createJob);
+        ArgumentNullException.ThrowIfNull(configureJob);
+        ArgumentNullException.ThrowIfNull(assignToJob);
+        ArgumentNullException.ThrowIfNull(closeHandle);
+        ArgumentNullException.ThrowIfNull(terminateProcess);
+
         if (processHandle == IntPtr.Zero)
-            return;
+            return false;
 
         lock (_jobLock)
         {
             if (_disposed)
-                return;
+            {
+                terminateProcess(processHandle);
+                return false;
+            }
+
+            if (_jobHandle == IntPtr.Zero)
+            {
+                var job = createJob();
+                if (job == IntPtr.Zero)
+                {
+                    terminateProcess(processHandle);
+                    return false;
+                }
+
+                if (!configureJob(job))
+                {
+                    closeHandle(job);
+                    terminateProcess(processHandle);
+                    return false;
+                }
+
+                _jobHandle = job;
+            }
+
+            if (!assignToJob(_jobHandle, processHandle))
+            {
+                terminateProcess(processHandle);
+                return false;
+            }
+
+            return true;
+        }
+    }
+
+    internal bool TryAssignWorkerToJobObject(IntPtr processHandle)
+    {
+        if (processHandle == IntPtr.Zero)
+            return false;
+
+        lock (_jobLock)
+        {
+            if (_disposed)
+                return false;
 
             if (_jobHandle == IntPtr.Zero)
             {
@@ -395,7 +514,7 @@ internal sealed class SandboxLauncher : IDisposable
                 if (job == IntPtr.Zero)
                 {
                     _logger?.LogWarning("CreateJobObjectW failed: {Err}", Marshal.GetLastWin32Error());
-                    return;
+                    return false;
                 }
 
                 var info = new Native.JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
@@ -413,7 +532,7 @@ internal sealed class SandboxLauncher : IDisposable
                     {
                         _logger?.LogWarning("SetInformationJobObject failed: {Err}", Marshal.GetLastWin32Error());
                         Native.CloseHandle(job);
-                        return;
+                        return false;
                     }
                 }
                 finally
@@ -427,7 +546,10 @@ internal sealed class SandboxLauncher : IDisposable
             if (!Native.AssignProcessToJobObject(_jobHandle, processHandle))
             {
                 _logger?.LogWarning("AssignProcessToJobObject failed: {Err}", Marshal.GetLastWin32Error());
+                return false;
             }
+
+            return true;
         }
     }
 
@@ -461,6 +583,7 @@ internal static class Native
     public const int HrFileNotFound = unchecked((int)0x80070002);
     public const int JobObjectExtendedLimitInformation = 9;
     public const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
+    public const uint StillActiveExitCode = 259u;
 
     [DllImport(UserEnv, SetLastError = true)]
     internal static extern int CreateAppContainerProfile(
@@ -513,6 +636,17 @@ internal static class Native
 
     [DllImport(Kernel32, SetLastError = true)]
     internal static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
+
+    [DllImport(Kernel32, SetLastError = true)]
+    internal static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
+
+    [DllImport(Kernel32, SetLastError = true)]
+    internal static extern bool GetProcessTimes(
+        IntPtr hProcess,
+        out long lpCreationTime,
+        out long lpExitTime,
+        out long lpKernelTime,
+        out long lpUserTime);
 
     [DllImport(Advapi32)]
     internal static extern IntPtr FreeSid(IntPtr pSid);

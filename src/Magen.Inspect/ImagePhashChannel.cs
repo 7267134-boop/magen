@@ -607,11 +607,14 @@ internal sealed class ImagePhashChannel
         if (idx is null)
             return false;
 
+        // What/How/Why (SCR-20261222-07, HIGH-69):
+        // Query PerceptualHashSpace.PHash (DCT-pHash) explicitly instead of default DHash space
+        // so PHash verdicts are never missed (fail-open) and never collide with DHash bits.
         ActionDirective vMirror = ActionDirective.Allow;
         int dMirror = int.MaxValue;
-        bool hitOrig = idx.TryFindNearMatch(hash, activeIntensity, maxHammingDistance, out var vOrig, out int dOrig);
+        bool hitOrig = idx.TryFindNearMatchPHash(hash, activeIntensity, maxHammingDistance, out var vOrig, out int dOrig);
         bool hitMirror = mirrorHash != hash &&
-            idx.TryFindNearMatch(mirrorHash, activeIntensity, maxHammingDistance, out vMirror, out dMirror);
+            idx.TryFindNearMatchPHash(mirrorHash, activeIntensity, maxHammingDistance, out vMirror, out dMirror);
 
         if (!hitOrig && !hitMirror)
             return false;
@@ -648,8 +651,10 @@ internal sealed class ImagePhashChannel
     {
         var idx = indexOverride ?? _perceptualHashIndex;
         if (idx is null) return;
-        idx.Index(hash, directive, intensityBucket, ttl);
+        // What/How/Why (SCR-20261222-07, HIGH-69):
+        // Store DCT pHash pairs strictly in PerceptualHashSpace.PHash to isolate MIH tables and disk keys from DHash.
+        idx.IndexPHash(hash, directive, intensityBucket, ttl);
         if (mirrorHash != hash)
-            idx.Index(mirrorHash, directive, intensityBucket, ttl);
+            idx.IndexPHash(mirrorHash, directive, intensityBucket, ttl);
     }
 }

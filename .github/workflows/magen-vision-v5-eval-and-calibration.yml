@@ -17,10 +17,16 @@ on:
       - 'src/Magen.AI.Worker/**'
       - 'tools/benchmark_vision_adversarial_onnx.py'
       - 'artifacts/modesty-calibration-0-100.json'
+      - '.github/workflows/magen-vision-v5-eval-and-calibration.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   vision-onnx-and-calibration-gate:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7

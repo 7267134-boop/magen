@@ -522,6 +522,14 @@ internal sealed class IpcCommandListener : BackgroundService
             timeoutCts.CancelAfter(Constants.WatchdogUpgradeAckTimeoutMs);
             await client.ConnectAsync(timeoutCts.Token).ConfigureAwait(false);
 
+            // What/How/Why (SCR-20261222-11 v2, MED-17):
+            // Verify WatchdogControlPipe server process is NT AUTHORITY\SYSTEM before transmitting upgrade leaseToken.
+            if (OperatingSystem.IsWindows() && !NamedPipeServerIdentityVerifier.VerifyPipeServerIsLocalSystem(client))
+            {
+                MagenTelemetry.Tamper("watchdog-control-pipe-server-not-system");
+                return false;
+            }
+
             var payload = Encoding.UTF8.GetBytes($"ENTER_UPGRADE_WINDOW|{windowSeconds}|{leaseToken}\n");
             await client.WriteAsync(payload, timeoutCts.Token).ConfigureAwait(false);
             await client.FlushAsync(timeoutCts.Token).ConfigureAwait(false);

@@ -1,3 +1,4 @@
+using Magen.Tests;
 namespace Magen.Tests.ValidationLabs.Lab10_ControlStateMachineAndCryptoRecovery;
 
 using System.IO.Compression;

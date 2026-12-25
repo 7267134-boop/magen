@@ -9,6 +9,7 @@ public static class DependencyInjection
 {
     public static IServiceCollection AddMagenCore(this IServiceCollection services)
     {
+        services.TryAddSingleton(sp => sp.GetService<Microsoft.Extensions.Options.IOptions<ConfigApiOptions>>()?.Value ?? new ConfigApiOptions());
         // Magen 3.2 unified 7-tier 0..100 policy coordinator shared across DNS, DOM, Non-AI, AI, and Config API.
         services.TryAddSingleton<IUnifiedPolicyProvider>(sp =>
         {

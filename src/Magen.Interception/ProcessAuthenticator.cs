@@ -3,7 +3,10 @@ namespace Magen.Interception;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using System.Threading;
+using Microsoft.Win32.SafeHandles;
 using Magen.Shared;
 
 /// <summary>
@@ -60,11 +63,42 @@ internal static class ProcessAuthenticator
 
     private static readonly uint ProcessQueryLimitedInformation = 0x1000u;
     private static readonly int MaxVerifyCacheEntries = 4096;
+    private static readonly string CodeSigningEkuOid = "1.3.6.1.5.5.7.3.3";
+    private static readonly string WindowsSystemComponentEkuOid = "1.3.6.1.4.1.311.10.3.6";
+    private static readonly string SubjectCommonNameOid = "2.5.4.3";
 
-    private readonly record struct FileVerifyKey(string Path, long LastWriteUtcTicks);
-    private readonly record struct FileVerifyResult(bool IsValid, string? Publisher);
+    // Known Microsoft Root CA SHA-256 / SHA-1 thumbprints for anti-spoofing chain validation (SCR-20261225-13, MED-38).
+    private static readonly HashSet<string> TrustedMicrosoftRootThumbprints = new(StringComparer.OrdinalIgnoreCase)
+    {
+        // Microsoft Root Certificate Authority 2010 (SHA-256 / SHA-1)
+        "DF545BF919A2439C36983B54CDFC903DFA4F37D3996D8D84B4C31EEC6F3C163E",
+        "3B1EFD3A66EA28B16697394703A72CA340A05BD5",
+        // Microsoft Root Certificate Authority 2011 (SHA-256 / SHA-1)
+        "2796BAE63F1801E277261BA0D77770028F20EEE4",
+        "8F43288AD272F3103B6FB1428485EA3014C0BCFE",
+        // Microsoft Root Authority (legacy SHA-1)
+        "A43489159A520F0D93D032CCAF37E7FE20A8B419",
+        // Microsoft Code Verification Root (SHA-1)
+        "8FBE4D070EF8AB1BCCAF2A9D5CCAE7282A2C66B3",
+    };
+
+    // What/How/Why (SCR-20261225-13, MED-37):
+    // Key cache by (normalizedPath, fileLength, contentSha256Hex) instead of LastWriteTimeUtc so timestomping
+    // attacks cannot reuse a cached IsValid=true verdict, and evict bounded FIFO batches instead of Clear().
+    internal readonly record struct FileVerifyKey(string NormalizedPath, long FileLength, string ContentSha256Hex);
+    internal readonly record struct FileVerifyResult(bool IsValid, string? Publisher);
 
     private static readonly ConcurrentDictionary<FileVerifyKey, FileVerifyResult> VerifyCache = new();
+    private static readonly ConcurrentQueue<FileVerifyKey> VerifyCacheOrder = new();
+    private static int _verifyCacheEvicting;
+
+    internal static int VerifyCacheCount => VerifyCache.Count;
+
+    internal static void ClearVerifyCacheForTesting()
+    {
+        VerifyCache.Clear();
+        while (VerifyCacheOrder.TryDequeue(out _)) { }
+    }
 
     /// <summary>
     /// Returns the full executable image path for <paramref name="pid"/>, or null if exited / access denied.
@@ -169,6 +203,84 @@ internal static class ProcessAuthenticator
         return VerifyAndExtractCached(filePath).IsValid;
     }
 
+    internal static bool TryComputeFileVerifyKey(FileStream fs, string filePath, out FileVerifyKey key)
+    {
+        key = default;
+        try
+        {
+            long length = fs.Length;
+            fs.Position = 0;
+            byte[] hash = SHA256.HashData(fs);
+            fs.Position = 0;
+            key = new FileVerifyKey(filePath.ToLowerInvariant(), length, Convert.ToHexString(hash));
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static void StoreVerifyCacheBounded(in FileVerifyKey key, in FileVerifyResult result)
+    {
+        if (VerifyCache.Count >= MaxVerifyCacheEntries)
+            EvictVerifyCacheBatch();
+
+        if (VerifyCache.TryAdd(key, result))
+            VerifyCacheOrder.Enqueue(key);
+        else
+            VerifyCache[key] = result;
+    }
+
+    private static void EvictVerifyCacheBatch()
+    {
+        if (Interlocked.CompareExchange(ref _verifyCacheEvicting, 1, 0) != 0)
+            return;
+        try
+        {
+            int targetRemove = Math.Max(1, MaxVerifyCacheEntries / 10);
+            int removed = 0;
+            while (removed < targetRemove && VerifyCacheOrder.TryDequeue(out var oldKey))
+            {
+                if (VerifyCache.TryRemove(oldKey, out _))
+                    removed++;
+            }
+            if (VerifyCache.Count >= MaxVerifyCacheEntries)
+            {
+                foreach (var kv in VerifyCache)
+                {
+                    if (removed >= targetRemove) break;
+                    if (VerifyCache.TryRemove(new KeyValuePair<FileVerifyKey, FileVerifyResult>(kv.Key, kv.Value)))
+                        removed++;
+                }
+            }
+        }
+        finally
+        {
+            Volatile.Write(ref _verifyCacheEvicting, 0);
+        }
+    }
+
+    internal static (bool IsValid, string? Publisher) VerifyAndExtractForTesting(
+        string filePath,
+        Func<string, FileVerifyKey, (bool IsValid, string? Publisher)> customVerifier)
+    {
+        ArgumentNullException.ThrowIfNull(customVerifier);
+        if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
+            return (false, null);
+
+        using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        if (!TryComputeFileVerifyKey(fs, filePath, out var key))
+            return (false, null);
+
+        if (VerifyCache.TryGetValue(key, out var cached))
+            return (cached.IsValid, cached.Publisher);
+
+        var (valid, publisher) = customVerifier(filePath, key);
+        StoreVerifyCacheBounded(in key, new FileVerifyResult(valid, publisher));
+        return (valid, publisher);
+    }
+
     private static FileVerifyResult VerifyAndExtractCached(string filePath)
     {
         try
@@ -176,19 +288,20 @@ internal static class ProcessAuthenticator
             if (!File.Exists(filePath))
                 return new FileVerifyResult(false, null);
 
-            long mtime = File.GetLastWriteTimeUtc(filePath).Ticks;
-            // INT-16: Normalize cache key path case so Windows case variations share one cache entry.
-            var key = new FileVerifyKey(filePath.ToLowerInvariant(), mtime);
+            // SCR-20261225-13 (MED-37): Single FileStream open shared for SHA-256 identity key + WinVerifyTrust hFile (anti-TOCTOU).
+            using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            if (!TryComputeFileVerifyKey(fs, filePath, out var key))
+                return new FileVerifyResult(false, null);
+
             if (VerifyCache.TryGetValue(key, out var cached))
                 return cached;
 
-            bool valid = VerifyAuthenticodeRaw(filePath) == 0;
-            string? publisher = valid ? ExtractPublisherSafe(filePath) : null;
+            uint rawRc = VerifyAuthenticodeRawWithHandle(filePath, fs.SafeFileHandle, out bool viaCatalog, out string? catalogFilePath);
+            bool valid = rawRc == 0;
+            string? publisher = valid ? ExtractPublisherSafe(filePath, viaCatalog, catalogFilePath) : null;
             var result = new FileVerifyResult(valid, publisher);
 
-            if (VerifyCache.Count >= MaxVerifyCacheEntries)
-                VerifyCache.Clear();
-            VerifyCache[key] = result;
+            StoreVerifyCacheBounded(in key, in result);
             return result;
         }
         catch
@@ -197,28 +310,147 @@ internal static class ProcessAuthenticator
         }
     }
 
-    private static string? ExtractPublisherSafe(string filePath)
+    /// <summary>
+    /// Validates trust of Windows system directories: System32, SysWOW64, servicing, and WinSxS (SCR-20261225-13, MED-38).
+    /// Strictly enforces directory-separator boundaries and rejects path traversal ('..').
+    /// </summary>
+    internal static bool IsTrustedWindowsSystemDirectory(
+        string filePath,
+        string? windowsDir = null,
+        string? system32Dir = null,
+        string? sysWow64Dir = null)
     {
+        if (string.IsNullOrWhiteSpace(filePath))
+            return false;
+
+        var norm = filePath.Replace('/', '\\');
+        if (norm.Contains("\\..\\", StringComparison.Ordinal) || norm.EndsWith("\\..", StringComparison.Ordinal))
+            return false;
+
+        string sys32 = !string.IsNullOrWhiteSpace(system32Dir)
+            ? system32Dir
+            : Environment.SystemDirectory;
+        if (!string.IsNullOrWhiteSpace(sys32) && IsPathUnderPrefix(norm, sys32))
+            return true;
+
+        string winDir = !string.IsNullOrWhiteSpace(windowsDir)
+            ? windowsDir
+            : (OperatingSystem.IsWindows() ? Environment.GetFolderPath(Environment.SpecialFolder.Windows) : string.Empty);
+
+        string wow64 = !string.IsNullOrWhiteSpace(sysWow64Dir)
+            ? sysWow64Dir
+            : (!string.IsNullOrWhiteSpace(winDir) ? Path.Combine(winDir, "SysWOW64") : string.Empty);
+        if (!string.IsNullOrWhiteSpace(wow64) && IsPathUnderPrefix(norm, wow64))
+            return true;
+
+        if (!string.IsNullOrWhiteSpace(winDir))
+        {
+            if (IsPathUnderPrefix(norm, Path.Combine(winDir, "servicing")))
+                return true;
+            if (IsPathUnderPrefix(norm, Path.Combine(winDir, "WinSxS")))
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Validates the signing certificate chain &amp; EKU before trusting a publisher name (SCR-20261225-13, MED-38).
+    /// Rejects self-signed or rogue-CA certificates spoofing CN=Microsoft Windows unless anchored to a genuine
+    /// Microsoft Root CA (or explicit test root thumbprint in unit tests) with Code Signing / Windows System Component EKU.
+    /// </summary>
+    internal static bool ValidatePublisherCertificate(
+        X509Certificate2 cert,
+        X509Certificate2Collection? extraChainStore,
+        out string? publisher,
+        string? extraTrustedRootThumbprint = null)
+    {
+        publisher = null;
+        if (cert is null)
+            return false;
+
+        string? cn = TryExtractSingleSubjectCn(cert);
+        if (string.IsNullOrWhiteSpace(cn))
+            return false;
+
+        bool claimsMicrosoft = cn.StartsWith("Microsoft", StringComparison.OrdinalIgnoreCase);
+        if (claimsMicrosoft)
+        {
+            bool hasAllowedEku = cert.Extensions.OfType<X509EnhancedKeyUsageExtension>()
+                .SelectMany(e => e.EnhancedKeyUsages.Cast<Oid>())
+                .Any(oid => string.Equals(oid.Value, CodeSigningEkuOid, StringComparison.Ordinal) ||
+                            string.Equals(oid.Value, WindowsSystemComponentEkuOid, StringComparison.Ordinal));
+            if (!hasAllowedEku)
+                return false;
+
+            using var chain = new X509Chain();
+            chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+            chain.ChainPolicy.VerificationFlags = string.IsNullOrWhiteSpace(extraTrustedRootThumbprint)
+                ? X509VerificationFlags.NoFlag
+                : X509VerificationFlags.AllowUnknownCertificateAuthority;
+            if (extraChainStore is { Count: > 0 })
+                chain.ChainPolicy.ExtraStore.AddRange(extraChainStore);
+
+            bool chainBuilt = chain.Build(cert);
+            if (!chainBuilt || chain.ChainElements.Count < 2)
+                return false;
+
+            var rootCert = chain.ChainElements[^1].Certificate;
+            string rootSha1 = rootCert.GetCertHashString(HashAlgorithmName.SHA1);
+            string rootSha256 = rootCert.GetCertHashString(HashAlgorithmName.SHA256);
+            bool isTrustedMsRoot =
+                TrustedMicrosoftRootThumbprints.Contains(rootSha1) ||
+                TrustedMicrosoftRootThumbprints.Contains(rootSha256) ||
+                (!string.IsNullOrWhiteSpace(extraTrustedRootThumbprint) &&
+                 (string.Equals(rootSha1, extraTrustedRootThumbprint, StringComparison.OrdinalIgnoreCase) ||
+                  string.Equals(rootSha256, extraTrustedRootThumbprint, StringComparison.OrdinalIgnoreCase)));
+            if (!isTrustedMsRoot)
+                return false;
+        }
+
+        publisher = cn.Trim();
+        return true;
+    }
+
+    private static string? TryExtractSingleSubjectCn(X509Certificate2 cert)
+    {
+        string? found = null;
+        foreach (var rdn in cert.SubjectName.EnumerateRelativeDistinguishedNames())
+        {
+            if (rdn.HasMultipleElements)
+                return null;
+            if (string.Equals(rdn.GetSingleElementType().Value, SubjectCommonNameOid, StringComparison.Ordinal))
+            {
+                if (found is not null)
+                    return null;
+                found = rdn.GetSingleElementValue();
+            }
+        }
+        return found;
+    }
+
+    private static string? ExtractPublisherSafe(string filePath, bool viaCatalog = false, string? catalogFilePath = null)
+    {
+        string sourcePath = viaCatalog && !string.IsNullOrWhiteSpace(catalogFilePath) && File.Exists(catalogFilePath)
+            ? catalogFilePath
+            : filePath;
+
         try
         {
 #pragma warning disable SYSLIB0057
-            using var baseCert = X509Certificate2.CreateFromSignedFile(filePath);
+            using var baseCert = X509Certificate2.CreateFromSignedFile(sourcePath);
 #pragma warning restore SYSLIB0057
             using var cert = X509CertificateLoader.LoadCertificate(baseCert.GetRawCertData());
-
-            var simpleName = cert.GetNameInfo(X509NameType.SimpleName, forIssuer: false);
-            if (!string.IsNullOrWhiteSpace(simpleName))
-                return simpleName.Trim();
-
-            return string.IsNullOrWhiteSpace(cert.Subject) ? null : cert.Subject.Trim();
+            if (ValidatePublisherCertificate(cert, extraChainStore: null, out var validatedPublisher))
+                return validatedPublisher;
+            return null;
         }
         catch
         {
-            // Catalog-signed System32 binaries may not embed a PE signature;
-            // if catalog verification succeeded under Windows System32, return Microsoft Windows fallback.
-            // INT-08: Enforce directory-separator boundary so C:\Windows\System32_evil never matches System32.
+            // Catalog-signed Windows binaries under System32/SysWOW64/servicing/WinSxS may lack embedded PE certs.
             if (OperatingSystem.IsWindows() &&
-                IsPathUnderPrefix(filePath, Environment.SystemDirectory))
+                viaCatalog &&
+                IsTrustedWindowsSystemDirectory(filePath))
             {
                 return "Microsoft Windows";
             }
@@ -432,33 +664,56 @@ internal static class ProcessAuthenticator
 
     internal static uint VerifyAuthenticodeRaw(string filePath)
     {
+        if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
+            return TrustENoSignature;
+
+        using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        return VerifyAuthenticodeRawWithHandle(filePath, fs.SafeFileHandle, out _, out _);
+    }
+
+    private static uint VerifyAuthenticodeRawWithHandle(
+        string filePath,
+        SafeFileHandle safeHandle,
+        out bool viaCatalog,
+        out string? catalogFilePath)
+    {
+        viaCatalog = false;
+        catalogFilePath = null;
         if (string.IsNullOrWhiteSpace(filePath))
             return TrustENoSignature;
 
-        uint fileResult = VerifyEmbeddedFileRaw(filePath);
+        uint fileResult = VerifyEmbeddedFileRaw(filePath, safeHandle);
         if (fileResult == 0)
             return 0;
 
         // BUG-07 fix: fallback to Windows Catalog verification when embedded PE signature is absent.
         if (OperatingSystem.IsWindows() && fileResult == TrustENoSignature)
-            return VerifyCatalogSignedRaw(filePath);
+        {
+            uint catRc = VerifyCatalogSignedRaw(filePath, safeHandle, out catalogFilePath);
+            if (catRc == 0)
+                viaCatalog = true;
+            return catRc;
+        }
 
         return fileResult;
     }
 
-    private static uint VerifyEmbeddedFileRaw(string filePath)
+    private static uint VerifyEmbeddedFileRaw(string filePath, SafeFileHandle safeHandle)
     {
         IntPtr fiPtr = IntPtr.Zero;
         var fiMarshaled = false;
         var wtd = default(WINTRUST_DATA);
         var stateOpened = false;
+        var handleRefAdded = false;
 
         try
         {
+            safeHandle.DangerousAddRef(ref handleRefAdded);
             var fi = new WINTRUST_FILE_INFO
             {
                 cbStruct = (uint)Marshal.SizeOf<WINTRUST_FILE_INFO>(),
                 pcwszFilePath = filePath,
+                hFile = safeHandle.DangerousGetHandle(),
             };
 
             fiPtr = Marshal.AllocHGlobal(Marshal.SizeOf<WINTRUST_FILE_INFO>());
@@ -491,11 +746,13 @@ internal static class ProcessAuthenticator
             CloseWinVerifyTrustState(ref wtd, stateOpened);
             if (fiMarshaled) Marshal.DestroyStructure<WINTRUST_FILE_INFO>(fiPtr);
             if (fiPtr != IntPtr.Zero) Marshal.FreeHGlobal(fiPtr);
+            if (handleRefAdded) safeHandle.DangerousRelease();
         }
     }
 
-    private static uint VerifyCatalogSignedRaw(string filePath)
+    private static uint VerifyCatalogSignedRaw(string filePath, SafeFileHandle safeHandle, out string? catalogFilePath)
     {
+        catalogFilePath = null;
         IntPtr catAdmin = IntPtr.Zero;
         IntPtr catInfo = IntPtr.Zero;
         IntPtr ciPtr = IntPtr.Zero;
@@ -508,13 +765,12 @@ internal static class ProcessAuthenticator
             if (!CryptCATAdminAcquireContext2(out catAdmin, IntPtr.Zero, "SHA256", IntPtr.Zero, 0))
                 return TrustENoSignature;
 
-            using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            // INT-16: Pin SafeFileHandle refcount across native catalog hash & WinVerifyTrust P/Invoke calls.
+            // INT-16 + MED-37: Pin the caller's single SafeFileHandle refcount across catalog hash & WinVerifyTrust.
             var handleRefAdded = false;
             try
             {
-                fs.SafeFileHandle.DangerousAddRef(ref handleRefAdded);
-                IntPtr hFile = fs.SafeFileHandle.DangerousGetHandle();
+                safeHandle.DangerousAddRef(ref handleRefAdded);
+                IntPtr hFile = safeHandle.DangerousGetHandle();
 
                 uint hashLen = 0;
                 _ = CryptCATAdminCalcHashFromFileHandle2(catAdmin, hFile, ref hashLen, null, 0);
@@ -533,6 +789,7 @@ internal static class ProcessAuthenticator
                 if (!CryptCATCatalogInfoFromContext(catInfo, ref info, 0) || string.IsNullOrWhiteSpace(info.wszCatalogFile))
                     return TrustENoSignature;
 
+                catalogFilePath = info.wszCatalogFile;
                 var memberTag = Convert.ToHexString(hash, 0, (int)hashLen);
                 var wci = new WINTRUST_CATALOG_INFO
                 {
@@ -566,7 +823,7 @@ internal static class ProcessAuthenticator
             }
             finally
             {
-                if (handleRefAdded) fs.SafeFileHandle.DangerousRelease();
+                if (handleRefAdded) safeHandle.DangerousRelease();
             }
         }
         catch

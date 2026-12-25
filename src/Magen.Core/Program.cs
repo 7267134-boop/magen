@@ -97,15 +97,74 @@ internal static class Program
     /// Magen 3.2 ([R06-P2-02] + [R21-P0-02]): Atomic installer credential seeder rejecting CLI passwords
     /// and delegating strictly to STDIN seeding (MGC2-encrypted config + trustee email).
     /// </summary>
-    internal static Task<int> SeedInstallCredentialsAsync(string[] args)
+    internal static async Task<int> SeedInstallCredentialsAsync(string[] args, string? secretsDir = null, string? configPath = null)
     {
         if (args.Any(IsForbiddenPasswordCliArg))
         {
             Console.Error.WriteLine("SECURITY_ERROR: Passing passwords via CLI arguments is forbidden. Pipe via STDIN.");
-            return Task.FromResult(4);
+            return 4;
         }
 
-        return SeedInstallCredentialsFromStdinAsync();
+        // CRIT-21 (SCR-20261222-10): Support --seed-file <path> for deferred WiX JScript CustomAction.
+        // Reads UTF-8 BOM-free seed file from SYSTEM-only directory, zero-fills and deletes it in finally.
+        int seedFileIdx = Array.FindIndex(args, a => string.Equals(a, "--seed-file", StringComparison.OrdinalIgnoreCase));
+        if (seedFileIdx >= 0)
+        {
+            if (seedFileIdx + 1 >= args.Length || string.IsNullOrWhiteSpace(args[seedFileIdx + 1]))
+            {
+                Console.Error.WriteLine("ABORTED: --seed-file requires a valid path.");
+                return 2;
+            }
+            string seedPath = args[seedFileIdx + 1];
+            if (!File.Exists(seedPath))
+            {
+                Console.Error.WriteLine($"ABORTED: seed file not found: {seedPath}");
+                return 2;
+            }
+            // CrossWave F-01: Reject symlinks/reparse points and oversized files BEFORE reading or deleting.
+            var seedInfo = new FileInfo(seedPath);
+            if ((seedInfo.Attributes & FileAttributes.ReparsePoint) != 0)
+            {
+                Console.Error.WriteLine("ABORTED: --seed-file must not be a symlink or reparse point.");
+                return 2;
+            }
+            const long maxSeedFileBytes = 65_536;
+            if (seedInfo.Length <= 0 || seedInfo.Length > maxSeedFileBytes)
+            {
+                Console.Error.WriteLine("ABORTED: --seed-file size is out of allowed bounds (1..65536 bytes).");
+                return 2;
+            }
+            bool safeToWipe = true;
+            try
+            {
+                string content = await File.ReadAllTextAsync(seedPath, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true));
+                using var sr = new StringReader(content);
+                return await SeedInstallCredentialsFromStdinAsync(sr, secretsDir: secretsDir, configPath: configPath);
+            }
+            finally
+            {
+                if (safeToWipe)
+                {
+                    try
+                    {
+                        if (File.Exists(seedPath))
+                        {
+                            var wipeInfo = new FileInfo(seedPath);
+                            if ((wipeInfo.Attributes & FileAttributes.ReparsePoint) == 0)
+                            {
+                                var len = wipeInfo.Length;
+                                if (len > 0 && len <= maxSeedFileBytes)
+                                    File.WriteAllBytes(seedPath, new byte[len]);
+                                File.Delete(seedPath);
+                            }
+                        }
+                    }
+                    catch { /* best-effort wipe */ }
+                }
+            }
+        }
+
+        return await SeedInstallCredentialsFromStdinAsync(secretsDir: secretsDir, configPath: configPath);
     }
 
     /// <summary>
@@ -115,10 +174,22 @@ internal static class Program
     /// </summary>
     internal static Task<int> SeedInstallCredentialsFromStdinAsync(TextReader? reader = null, string? secretsDir = null, string? configPath = null)
     {
+        // HIGH-88 (SCR-20261222-10):
+        // What: Force UTF-8 Console.InputEncoding before reading STDIN credentials when no custom reader is injected.
+        // How:  Sets Console.InputEncoding = new UTF8Encoding(false) inside a guarded try/catch for redirected hosts.
+        // Why:  Matches Inno Setup Utf8Encode / WiX UTF-8 pipe so Hebrew and non-ASCII passwords survive round-trip.
+        if (reader is null)
+        {
+            try { Console.InputEncoding = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false); } catch { /* non-interactive host */ }
+        }
         var input = reader ?? Console.In;
-        var password = input.ReadLine()?.Trim() ?? string.Empty;
+        var rawPassword = input.ReadLine();
+        var password = rawPassword is null ? string.Empty : rawPassword.TrimEnd('\r', '\n');
+        // CrossWave F-02: Strip a single leading UTF-8 BOM (\uFEFF) so BOM-prefixed files/streams never corrupt the password.
+        if (password.Length > 0 && password[0] == '\uFEFF')
+            password = password[1..];
         var trusteeEmail = input.ReadLine()?.Trim() ?? string.Empty;
-        var intensityStr = input.ReadLine()?.Trim() ?? "50";
+        var intensityStr = input.ReadLine()?.Trim() ?? string.Empty;
 
         if (string.IsNullOrWhiteSpace(password) || password.Length < DpapiMachineSecretStore.MinPasswordLength)
         {
@@ -130,11 +201,36 @@ internal static class Program
             ? new DpapiMachineSecretStore(dir: secretsDir)
             : new DpapiMachineSecretStore(dir: secretsDir, protect: (d, _) => (byte[])d.Clone(), unprotect: (d, _) => (byte[])d.Clone(), applyAcl: false);
 
-        // HIGH-19 (SCR-20261221-01): Never allow silent overwrite of an already-seeded uninstall password (even without trustee email).
+        // HIGH-19 (SCR-20261221-01): Never allow silent overwrite of an already-seeded uninstall password (even with invalid/missing trustee email).
         if (store.HasPassword())
         {
             Console.Error.WriteLine("ERROR: uninstall password already configured; refusing overwrite.");
             return Task.FromResult(1);
+        }
+
+        if (!string.IsNullOrEmpty(trusteeEmail))
+        {
+            int atIdx = trusteeEmail.IndexOf('@');
+            int lastAtIdx = trusteeEmail.LastIndexOf('@');
+            int dotIdx = atIdx > 0 ? trusteeEmail.IndexOf('.', atIdx + 1) : -1;
+            int lastDotIdx = atIdx > 0 ? trusteeEmail.LastIndexOf('.') : -1;
+            bool hasConsecutiveDots = trusteeEmail.Contains("..", StringComparison.Ordinal);
+            if (atIdx <= 0 || lastAtIdx != atIdx || dotIdx <= atIdx + 1 ||
+                lastDotIdx >= trusteeEmail.Length - 2 || hasConsecutiveDots || trusteeEmail.Any(ch => char.IsWhiteSpace(ch) || char.IsControl(ch)))
+            {
+                Console.Error.WriteLine("ABORTED: trustee email format is invalid.");
+                return Task.FromResult(2);
+            }
+        }
+
+        int parsedIntensity = 50;
+        if (!string.IsNullOrEmpty(intensityStr))
+        {
+            if (!int.TryParse(intensityStr, out parsedIntensity) || parsedIntensity < 0 || parsedIntensity > 100)
+            {
+                Console.Error.WriteLine("ABORTED: intensity must be an integer between 0 and 100.");
+                return Task.FromResult(2);
+            }
         }
 
         if (!string.IsNullOrWhiteSpace(trusteeEmail) && trusteeEmail.Contains('@'))
@@ -153,7 +249,7 @@ internal static class Program
             store.SavePassword(password);
         }
 
-        var intensity = int.TryParse(intensityStr, out var parsed) ? Math.Clamp(parsed, 0, 100) : 50;
+        var intensity = parsedIntensity;
         var targetCfg = configPath ?? Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
             "Magen", "config", "dynamic-filtering.json");
@@ -221,6 +317,15 @@ internal static class Program
         {
             using var client = new NamedPipeClientStream(".", Constants.CommandPipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
             await client.ConnectAsync(5000).ConfigureAwait(false);
+
+            // What/How/Why (SCR-20261222-11, MED-17):
+            // Verify the MagenCommandPipe server runs as NT AUTHORITY\\SYSTEM before sending the Admin password.
+            if (OperatingSystem.IsWindows() && !NamedPipeServerIdentityVerifier.VerifyPipeServerIsLocalSystem(client))
+            {
+                MagenTelemetry.Tamper("command-pipe-server-not-system");
+                Console.Error.WriteLine("ABORTED: IPC pipe server identity is not NT AUTHORITY\\SYSTEM.");
+                return 1;
+            }
 
             var options = MessagePackSerializerOptions.Standard.WithSecurity(MessagePackSecurity.UntrustedData);
             var reqBytes = MessagePackSerializer.Serialize(
@@ -297,7 +402,21 @@ internal static class Program
                a.StartsWith("/password=", StringComparison.OrdinalIgnoreCase) ||
                a.StartsWith("/password:", StringComparison.OrdinalIgnoreCase) ||
                a.Equals("--pwd", StringComparison.OrdinalIgnoreCase) ||
-               a.StartsWith("--pwd=", StringComparison.OrdinalIgnoreCase);
+               a.StartsWith("--pwd=", StringComparison.OrdinalIgnoreCase) ||
+               a.Equals("--admin-password", StringComparison.OrdinalIgnoreCase) ||
+               a.StartsWith("--admin-password=", StringComparison.OrdinalIgnoreCase) ||
+               a.StartsWith("--admin-password:", StringComparison.OrdinalIgnoreCase) ||
+               a.StartsWith("--pwd:", StringComparison.OrdinalIgnoreCase) ||
+               a.Equals("/pwd", StringComparison.OrdinalIgnoreCase) ||
+               a.StartsWith("/pwd=", StringComparison.OrdinalIgnoreCase) ||
+               a.Equals("--passwd", StringComparison.OrdinalIgnoreCase) ||
+               a.StartsWith("--passwd=", StringComparison.OrdinalIgnoreCase) ||
+               a.Equals("--pw", StringComparison.OrdinalIgnoreCase) ||
+               a.StartsWith("--pw=", StringComparison.OrdinalIgnoreCase) ||
+               a.Equals("/pw", StringComparison.OrdinalIgnoreCase) ||
+               a.StartsWith("/pw=", StringComparison.OrdinalIgnoreCase) ||
+               a.Equals("--seed-password", StringComparison.OrdinalIgnoreCase) ||
+               a.StartsWith("--seed-password=", StringComparison.OrdinalIgnoreCase);
     }
 
     internal static byte[] EncodeMsgPackString(string s)
@@ -357,12 +476,21 @@ internal static class Program
         string op,
         string password,
         string? pipeName = null,
-        int connectTimeoutMs = 2500)
+        int connectTimeoutMs = 2500,
+        bool skipServerIdentityCheckForTest = false)
     {
         try
         {
             using var client = new NamedPipeClientStream(".", pipeName ?? Constants.CommandPipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
             await client.ConnectAsync(connectTimeoutMs).ConfigureAwait(false);
+
+            // What/How/Why (SCR-20261222-11 v2, MED-17):
+            // Always verify server process is NT AUTHORITY\SYSTEM regardless of pipeName unless explicit test seam is set.
+            if (OperatingSystem.IsWindows() && !skipServerIdentityCheckForTest && !NamedPipeServerIdentityVerifier.VerifyPipeServerIsLocalSystem(client))
+            {
+                MagenTelemetry.Tamper("command-pipe-server-not-system");
+                return new ResponseFrame { Ok = false, Detail = "IPC pipe server is not NT AUTHORITY\\SYSTEM." };
+            }
 
             var opPart = EncodeMsgPackString(op);
             var pwPart = EncodeMsgPackString(password);
@@ -452,63 +580,79 @@ internal static class Program
                 Console.WriteLine("OK: No uninstall password was seeded; allowing clean uninstall.");
                 return 0;
             }
-            if (liveStore.IsLockedOut(out var liveRem))
+            try
             {
-                Console.Error.WriteLine($"LOCKED_OUT: retry in {(int)Math.Ceiling(liveRem.TotalSeconds)}s.");
-                return 3;
+                if (liveStore.IsLockedOut(out var liveRem))
+                {
+                    Console.Error.WriteLine($"LOCKED_OUT: retry in {(int)Math.Ceiling(liveRem.TotalSeconds)}s.");
+                    return 3;
+                }
+                if (liveStore.TryStageUninstallAuthorization(brokerSecret, out var liveVia, out var liveStageToken))
+                {
+                    Console.WriteLine($"OK: uninstall authorized via {liveVia} (stage={liveStageToken}).");
+                    return 0;
+                }
+                if (liveStore.IsLockedOut(out var liveNewRem))
+                {
+                    Console.Error.WriteLine($"LOCKED_OUT: invalid credential. Retry in {(int)Math.Ceiling(liveNewRem.TotalSeconds)}s.");
+                    return 3;
+                }
+                Console.Error.WriteLine("DENIED: invalid uninstall credential.");
+                return 1;
             }
-            if (liveStore.TryStageUninstallAuthorization(brokerSecret, out var liveVia, out var liveStageToken))
+            catch (TimeoutException)
             {
-                Console.WriteLine($"OK: uninstall authorized via {liveVia} (stage={liveStageToken}).");
+                Console.Error.WriteLine("LOCK_CONTENTION: timed out waiting for lockout synchronization mutex; retry.");
+                return 4;
+            }
+        }
+
+        try
+        {
+            var store = new DpapiMachineSecretStore(dir: secretsDir);
+            if (!store.HasPassword())
+            {
+                Console.WriteLine("OK: No uninstall password was seeded; allowing clean uninstall.");
                 return 0;
             }
-            if (liveStore.IsLockedOut(out var liveNewRem))
+            if (store.IsLockedOut(out var rem))
             {
-                Console.Error.WriteLine($"LOCKED_OUT: invalid credential. Retry in {(int)Math.Ceiling(liveNewRem.TotalSeconds)}s.");
+                Console.Error.WriteLine($"LOCKED_OUT: retry in {(int)Math.Ceiling(rem.TotalSeconds)}s.");
                 return 3;
             }
+
+            if (reader is null && !Console.IsInputRedirected)
+                Console.Write("Enter Magen password or Offline Recovery Key: ");
+
+            var secret = reader is not null
+                ? (reader.ReadLine() ?? string.Empty)
+                : ReadMaskedPassword();
+            if (string.IsNullOrWhiteSpace(secret))
+            {
+                Console.Error.WriteLine("ABORTED: empty credential.");
+                return 2;
+            }
+
+            if (store.TryStageUninstallAuthorization(secret, out var via, out var stageToken))
+            {
+                Console.WriteLine($"OK: uninstall authorized via {via} (stage={stageToken}).");
+                return 0;
+            }
+
+            if (store.IsLockedOut(out var newRemaining))
+            {
+                Console.Error.WriteLine($"LOCKED_OUT: invalid credential. Retry in {(int)Math.Ceiling(newRemaining.TotalSeconds)}s.");
+                return 3;
+            }
+
             Console.Error.WriteLine("DENIED: invalid uninstall credential.");
             return 1;
         }
-
-        var store = new DpapiMachineSecretStore(dir: secretsDir);
-        if (!store.HasPassword())
+        catch (TimeoutException)
         {
-            Console.WriteLine("OK: No uninstall password was seeded; allowing clean uninstall.");
-            return 0;
+            Console.Error.WriteLine("LOCK_CONTENTION: timed out waiting for lockout synchronization mutex; retry.");
+            return 4;
         }
-        if (store.IsLockedOut(out var rem))
-        {
-            Console.Error.WriteLine($"LOCKED_OUT: retry in {(int)Math.Ceiling(rem.TotalSeconds)}s.");
-            return 3;
-        }
-
-        if (reader is null && !Console.IsInputRedirected)
-            Console.Write("Enter Magen password or Offline Recovery Key: ");
-
-        var secret = reader is not null
-            ? (reader.ReadLine() ?? string.Empty)
-            : ReadMaskedPassword();
-        if (string.IsNullOrWhiteSpace(secret))
-        {
-            Console.Error.WriteLine("ABORTED: empty credential.");
-            return 2;
-        }
-
-        if (store.TryStageUninstallAuthorization(secret, out var via, out var stageToken))
-        {
-            Console.WriteLine($"OK: uninstall authorized via {via} (stage={stageToken}).");
-            return 0;
-        }
-
-        if (store.IsLockedOut(out var newRemaining))
-        {
-            Console.Error.WriteLine($"LOCKED_OUT: invalid credential. Retry in {(int)Math.Ceiling(newRemaining.TotalSeconds)}s.");
-            return 3;
-        }
-
-        Console.Error.WriteLine("DENIED: invalid uninstall credential.");
-        return 1;
     }
 
     internal static int InstallRootCa()

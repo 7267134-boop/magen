@@ -397,24 +397,40 @@ internal sealed class MagenApiClient : IDisposable
 
     public async Task<(bool Valid, int Total, List<AuditChainRow> Rows)> GetAuditChainAsync(int limit = 100, CancellationToken ct = default)
     {
-        var rows = new List<AuditChainRow>();
         var r = await SendJsonAsync(HttpMethod.Get, $"/api/audit/chain?n={limit}", null, ct).ConfigureAwait(false);
-        if (!r.Ok) return (false, 0, rows);
+        if (!r.Ok) return (false, 0, new List<AuditChainRow>());
+        return ParseAuditChainJson(r.Body);
+    }
+
+    // SCR-20261222-09 (HIGH-83): Pure audit-chain JSON parser matching TamperEvidentAuditChain.AuditEntry ("seq" & "action")
+    // with backwards-compatible fallbacks ("sequence", "event", "eventType").
+    internal static (bool Valid, int Total, List<AuditChainRow> Rows) ParseAuditChainJson(string json)
+    {
+        var rows = new List<AuditChainRow>();
+        if (string.IsNullOrWhiteSpace(json)) return (false, 0, rows);
 
         try
         {
-            using var doc = JsonDocument.Parse(r.Body);
-            var valid = doc.RootElement.TryGetProperty("valid", out var v) && v.GetBoolean();
-            var total = doc.RootElement.TryGetProperty("totalCount", out var tc) ? tc.GetInt32() : 0;
+            using var doc = JsonDocument.Parse(json);
+            var valid = doc.RootElement.TryGetProperty("valid", out var v) && v.ValueKind == JsonValueKind.True;
+            var total = doc.RootElement.TryGetProperty("totalCount", out var tc) && tc.ValueKind == JsonValueKind.Number
+                ? tc.GetInt32()
+                : 0;
             if (doc.RootElement.TryGetProperty("entries", out var arr) && arr.ValueKind == JsonValueKind.Array)
             {
                 foreach (var item in arr.EnumerateArray())
                 {
-                    var seq = item.TryGetProperty("sequence", out var sq) ? sq.GetInt64() : 0;
+                    long seq = 0;
+                    if (item.TryGetProperty("seq", out var sqNew) && sqNew.ValueKind == JsonValueKind.Number)
+                        seq = sqNew.GetInt64();
+                    else if (item.TryGetProperty("sequence", out var sqOld) && sqOld.ValueKind == JsonValueKind.Number)
+                        seq = sqOld.GetInt64();
+
                     var ts = item.TryGetProperty("timestampUtc", out var t) ? t.GetString() ?? "" : "";
                     var cat = item.TryGetProperty("category", out var c) ? c.GetString() ?? "" : "";
-                    var ev = item.TryGetProperty("event", out var e) ? e.GetString() ?? "" :
-                             (item.TryGetProperty("eventType", out var et) ? et.GetString() ?? "" : "");
+                    var ev = item.TryGetProperty("action", out var act) ? act.GetString() ?? "" :
+                             (item.TryGetProperty("event", out var e) ? e.GetString() ?? "" :
+                             (item.TryGetProperty("eventType", out var et) ? et.GetString() ?? "" : ""));
                     var det = item.TryGetProperty("detail", out var d) ? d.GetString() ?? "" : "";
                     rows.Add(new AuditChainRow(seq, FormatShortTime(ts), cat, ev, det));
                 }

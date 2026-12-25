@@ -188,8 +188,22 @@ internal sealed class DualScoringEngine
         if (string.IsNullOrWhiteSpace(text))
             return new DualVerdict(Verdict.Gray, 0, 0, false);
 
+        // [SCR-20261222-06 / HIGH-65]
+        // What: Decode %XX / \uXXXX / BiDi RLO for negative scanning, deduplicate negative pattern hits,
+        //       and never early-exit to Verdict.Allow before completing the full severity-3 veto scan.
+        // How: Prepare decoded negative input (zero extra alloc on clean ASCII), track seen negative pattern
+        //      IDs in a bitset across both normal & BiDi-reversed spans, and defer kosher Allow until EOF.
+        // Why: Previously 3 severity-2 hits in a kosher context returned Allow early before later severity-3
+        //      HardExplicitVeto terms were scanned, and %XX/\uXXXX/BiDi obfuscation evaded DualScoringEngine.
+        string negInput = text;
+        if (negInput.IndexOf('%') >= 0)
+            negInput = TextScoringEngine.DecodeUrlPercent(negInput);
+        if (negInput.Contains("\\u", StringComparison.OrdinalIgnoreCase))
+            negInput = TextScoringEngine.DecodeJsonUnicode(negInput);
+
         int len = text.Length;
-        int negCap = len + Math.Max(32, len >> 2);
+        int negLenRaw = negInput.Length;
+        int negCap = negLenRaw + Math.Max(32, negLenRaw >> 2);
         char[]? rentedNeg = null;
         Span<char> normNegBuf = negCap <= StackAllocCharLimit
             ? stackalloc char[negCap]
@@ -197,14 +211,17 @@ internal sealed class DualScoringEngine
 
         char[]? rentedVisible = null;
         char[]? rentedPos = null;
+        char[]? rentedBidiRaw = null;
+        char[]? rentedBidiNorm = null;
+        ulong[]? rentedNegBits = null;
 
         try
         {
-            // 1) Normalize full text for NEGATIVE scan (includes hidden/commented text).
-            int normNegLen = TextScoringEngine.NormalizeForScan(text.AsSpan(), normNegBuf, out _, out _, out _);
+            // 1) Normalize full (decoded) text for NEGATIVE scan (includes hidden/commented text).
+            int normNegLen = TextScoringEngine.NormalizeForScan(negInput.AsSpan(), normNegBuf, out _, out _, out _);
             var negSpan = normNegBuf.Slice(0, normNegLen);
 
-            // 2) Prepare VISIBLE text (strictly stripping comments & hidden elements: [R14-P1-03]).
+            // 2) Prepare VISIBLE text (strictly stripping comments & hidden elements: [R14-P1-03] + [HIGH-66]).
             ReadOnlySpan<char> rawSpan = text.AsSpan();
             ReadOnlySpan<char> posScanSource = negSpan;
             bool hasVisibleText = true;
@@ -234,7 +251,7 @@ internal sealed class DualScoringEngine
             }
 
             // 3) Scan VISIBLE text for Multi-Word Context Allowlist & Positive anchors first
-            //    so verified Torah/Gemara/Niddah/Medical/Oncology context can safely override Veto.
+            //    so verified Torah/Gemara/Niddah/Medical/Oncology context can safely inform Veto handling.
             int allowlistHits = 0;
             int positive = 0;
 
@@ -246,59 +263,67 @@ internal sealed class DualScoringEngine
 
             bool verifiedKosherContext = allowlistHits >= 2 || (allowlistHits >= 1 && positive >= PositiveStep);
 
-            // 4) NEGATIVE SCAN across FULL text (including hidden/commented text), respecting ModeArabic & ModeUnspaced.
+            // 4) NEGATIVE SCAN across FULL text (including hidden/commented text), deduplicated & BiDi-aware.
             int negative = 0;
             int severeNonSuppressible = 0;
             bool hardExplicitVeto = false;
 
             if (_negative.PatternCount > 0)
             {
-                var e = _negative.Scan(negSpan);
-                while (e.MoveNext())
+                int wordCount = (_negative.PatternCount + 63) >> 6;
+                Span<ulong> seenNeg = wordCount <= 32
+                    ? stackalloc ulong[wordCount]
+                    : (rentedNegBits = ArrayPool<ulong>.Shared.Rent(wordCount)).AsSpan(0, wordCount);
+                seenNeg.Clear();
+
+                if (ScanNegativeSpan(negSpan, seenNeg, verifiedKosherContext, allowlistHits, positive,
+                        ref negative, ref severeNonSuppressible, ref hardExplicitVeto, out var blockVerdict))
                 {
-                    var m = e.Current;
-                    byte mode = _negScriptMode[m.PatternIndex];
-                    if (mode != TextScoringEngine.ModeUnspaced)
-                    {
-                        if (!TextScoringEngine.IsEndBoundaryValid(negSpan, m.StartIndex + m.Length, mode == TextScoringEngine.ModeHebrew, m.Length))
-                            continue;
+                    return blockVerdict;
+                }
 
-                        if (!TextScoringEngine.IsStartBoundaryValid(negSpan, m.StartIndex, m.Length, mode, out _))
-                            continue;
-                    }
-
-                    byte sev = _negSeverity[m.PatternIndex];
-                    if (sev >= SeverityExplicitVeto)
+                // CrossWave INSP-05: Decode HTML numeric entities (e.g. &#x202e; / &#8238;) before BiDi RLO/RLI/RLE/LRO scan.
+                char[]? rentedEntityDecoded = null;
+                ReadOnlySpan<char> negInputSpan = negInput.AsSpan();
+                if (negInputSpan.IndexOf('&') >= 0)
+                {
+                    rentedEntityDecoded = ArrayPool<char>.Shared.Rent(negInputSpan.Length);
+                    int entLen = TextScoringEngine.DecodeHtmlEntitiesInPlace(negInputSpan, rentedEntityDecoded.AsSpan(0, negInputSpan.Length));
+                    negInputSpan = rentedEntityDecoded.AsSpan(0, entLen);
+                }
+                try
+                {
+                if (negInputSpan.IndexOfAny("\u202E\u2067\u202B\u202D".AsSpan()) >= 0)
+                {
+                    Span<char> bidiRawBuf = negLenRaw <= StackAllocCharLimit
+                        ? stackalloc char[negLenRaw]
+                        : (rentedBidiRaw = ArrayPool<char>.Shared.Rent(negLenRaw)).AsSpan(0, negLenRaw);
+                    int bidiRawLen = TextScoringEngine.BuildBidiRloVisualOrder(negInputSpan, bidiRawBuf);
+                    if (bidiRawLen > 0)
                     {
-                        severeNonSuppressible++;
-                        // EarlyHaltGuard: Weak decoy or >=3 Sev3 hits cannot be suppressed by Torah/Medical stuffing;
-                        // genuine multi-anchor kosher/clinical texts (>=3 allowlist + PositiveAllowThreshold) may suppress up to 2 Sev3 hits.
-                        if (verifiedKosherContext &&
-                            negative + NegativeStep < NegativeBlockThreshold &&
-                            (severeNonSuppressible == 1 || (allowlistHits >= 3 && positive >= PositiveAllowThreshold)))
+                        int bidiNormCap = bidiRawLen + Math.Max(32, bidiRawLen >> 2);
+                        Span<char> bidiNormBuf = bidiNormCap <= StackAllocCharLimit
+                            ? stackalloc char[bidiNormCap]
+                            : (rentedBidiNorm = ArrayPool<char>.Shared.Rent(bidiNormCap)).AsSpan(0, bidiNormCap);
+                        int bidiNormLen = TextScoringEngine.NormalizeForScan(bidiRawBuf.Slice(0, bidiRawLen), bidiNormBuf, out _, out _, out _);
+                        if (bidiNormLen > 0 &&
+                            ScanNegativeSpan(bidiNormBuf.Slice(0, bidiNormLen), seenNeg, verifiedKosherContext, allowlistHits, positive,
+                                ref negative, ref severeNonSuppressible, ref hardExplicitVeto, out var bidiBlockVerdict))
                         {
-                            negative += NegativeStep;
-                            continue;
+                            return bidiBlockVerdict;
                         }
-
-                        hardExplicitVeto = true;
-                        negative = Math.Max(negative + NegativeStep, NegativeBlockThreshold);
-                        return new DualVerdict(Verdict.Block, Positive: 0, negative, EarlyHalt: true, HardExplicitVeto: true);
                     }
-
-                    negative += NegativeStep;
-                    if (negative >= NegativeBlockThreshold)
-                    {
-                        if (verifiedKosherContext)
-                            return new DualVerdict(Verdict.Allow, Math.Max(positive, PositiveAllowThreshold), Negative: 0, EarlyHalt: true, HardExplicitVeto: false);
-
-                        return new DualVerdict(Verdict.Block, Positive: 0, negative, EarlyHalt: true, HardExplicitVeto: false);
-                    }
+                }
+                }
+                finally
+                {
+                    if (rentedEntityDecoded is not null)
+                        ArrayPool<char>.Shared.Return(rentedEntityDecoded);
                 }
             }
 
             if (verifiedKosherContext && negative > 0)
-                return new DualVerdict(Verdict.Allow, Math.Max(positive, PositiveAllowThreshold), Negative: 0, EarlyHalt: true, HardExplicitVeto: false);
+                return new DualVerdict(Verdict.Allow, Math.Max(positive, PositiveAllowThreshold), Negative: 0, EarlyHalt: false, HardExplicitVeto: false);
 
             if (negative == 0 && positive >= PositiveAllowThreshold)
                 return new DualVerdict(Verdict.Allow, positive, negative, EarlyHalt: true, HardExplicitVeto: false);
@@ -310,7 +335,77 @@ internal sealed class DualScoringEngine
             if (rentedNeg is not null) ArrayPool<char>.Shared.Return(rentedNeg);
             if (rentedVisible is not null) ArrayPool<char>.Shared.Return(rentedVisible);
             if (rentedPos is not null) ArrayPool<char>.Shared.Return(rentedPos);
+            if (rentedBidiRaw is not null) ArrayPool<char>.Shared.Return(rentedBidiRaw);
+            if (rentedBidiNorm is not null) ArrayPool<char>.Shared.Return(rentedBidiNorm);
+            if (rentedNegBits is not null) ArrayPool<ulong>.Shared.Return(rentedNegBits);
         }
+    }
+
+    private bool ScanNegativeSpan(
+        ReadOnlySpan<char> span,
+        Span<ulong> seenNeg,
+        bool verifiedKosherContext,
+        int allowlistHits,
+        int positive,
+        ref int negative,
+        ref int severeNonSuppressible,
+        ref bool hardExplicitVeto,
+        out DualVerdict blockVerdict)
+    {
+        var e = _negative.Scan(span);
+        while (e.MoveNext())
+        {
+            var m = e.Current;
+            int patIdx = m.PatternIndex;
+            int word = patIdx >> 6;
+            ulong bit = 1UL << (patIdx & 63);
+            if ((seenNeg[word] & bit) != 0)
+                continue;
+
+            byte mode = _negScriptMode[patIdx];
+            if (mode != TextScoringEngine.ModeUnspaced)
+            {
+                if (!TextScoringEngine.IsEndBoundaryValid(span, m.StartIndex + m.Length, mode == TextScoringEngine.ModeHebrew, m.Length))
+                    continue;
+
+                if (!TextScoringEngine.IsStartBoundaryValid(span, m.StartIndex, m.Length, mode, out _))
+                    continue;
+            }
+
+            seenNeg[word] |= bit;
+
+            byte sev = _negSeverity[patIdx];
+            if (sev >= SeverityExplicitVeto)
+            {
+                severeNonSuppressible++;
+                // EarlyHaltGuard: Weak decoy or >=3 Sev3 hits cannot be suppressed by Torah/Medical stuffing;
+                // genuine multi-anchor kosher/clinical texts (>=3 allowlist + PositiveAllowThreshold) may suppress up to 2 Sev3 hits.
+                if (verifiedKosherContext &&
+                    negative + NegativeStep < NegativeBlockThreshold &&
+                    (severeNonSuppressible == 1 || (allowlistHits >= 3 && positive >= PositiveAllowThreshold)))
+                {
+                    negative += NegativeStep;
+                    continue;
+                }
+
+                hardExplicitVeto = true;
+                negative = Math.Max(negative + NegativeStep, NegativeBlockThreshold);
+                blockVerdict = new DualVerdict(Verdict.Block, Positive: 0, negative, EarlyHalt: true, HardExplicitVeto: true);
+                return true;
+            }
+
+            negative += NegativeStep;
+            // HIGH-65: Never early-exit to Allow inside this loop when verifiedKosherContext is true,
+            // because a Severity-3 HardExplicitVeto term may still appear later in the document!
+            if (negative >= NegativeBlockThreshold && !verifiedKosherContext)
+            {
+                blockVerdict = new DualVerdict(Verdict.Block, Positive: 0, negative, EarlyHalt: true, HardExplicitVeto: false);
+                return true;
+            }
+        }
+
+        blockVerdict = default;
+        return false;
     }
 
     private int CountPositiveScore(ReadOnlySpan<char> posScanSource)
@@ -472,197 +567,238 @@ internal sealed class DualScoringEngine
         return w;
     }
 
+    // [SCR-20261222-06 / HIGH-66]
+    // What: Parse HTML tag attributes with proper quote boundaries, decode HTML entities in attribute values,
+    //       and scope CSS hiding checks strictly to the decoded `style` attribute value.
+    // How: Single-pass TryNextAttribute iterator prevents title="hidden" / title="display:none" false matches;
+    //      HTML entities (display&#x3a;none, aria-hidden="&#x74;rue", class="&#x73;r-only") are decoded first.
+    // Why: Prevents SEO keyword stuffing via entity-encoded hidden attributes while eliminating visible-text false strips.
     private static bool IsHiddenElementTag(ReadOnlySpan<char> attrs)
     {
         if (attrs.IsEmpty) return false;
 
-        // Check standalone 'hidden' attribute
-        if (ContainsStandaloneAttr(attrs, "hidden"))
-            return true;
+        int pos = 0;
+        while (TryNextAttribute(attrs, ref pos, out ReadOnlySpan<char> name, out ReadOnlySpan<char> value, out bool hasValue))
+        {
+            if (name.Equals("hidden", StringComparison.OrdinalIgnoreCase))
+                return true;
 
-        // Check aria-hidden="true"
-        if (ContainsAttrWithValue(attrs, "aria-hidden", "true"))
-            return true;
+            if (!hasValue || value.IsEmpty)
+                continue;
 
-        // Check screen-reader-only / visually-hidden CSS classes (sr-only, visually-hidden, screen-reader-text)
-        if (ContainsHiddenClassToken(attrs))
-            return true;
+            if (name.Equals("aria-hidden", StringComparison.OrdinalIgnoreCase))
+            {
+                if (DecodedEquals(value, "true"))
+                    return true;
+            }
+            else if (name.Equals("class", StringComparison.OrdinalIgnoreCase))
+            {
+                if (HasHiddenClassInValue(value))
+                    return true;
+            }
+            else if (name.Equals("style", StringComparison.OrdinalIgnoreCase))
+            {
+                if (HasHiddenCssInStyleValue(value))
+                    return true;
+            }
+        }
 
-        // Check inline style hiding tricks (strip CSS comments /*...*/ first to block display/*x*/:none bypass)
-        ReadOnlySpan<char> cssAttrs = attrs;
-        char[]? rentedClean = null;
+        return false;
+    }
+
+    private static bool TryNextAttribute(
+        ReadOnlySpan<char> attrs,
+        ref int pos,
+        out ReadOnlySpan<char> name,
+        out ReadOnlySpan<char> value,
+        out bool hasValue)
+    {
+        int n = attrs.Length;
+        while (pos < n && (char.IsWhiteSpace(attrs[pos]) || attrs[pos] == '/'))
+            pos++;
+
+        if (pos >= n)
+        {
+            name = ReadOnlySpan<char>.Empty;
+            value = ReadOnlySpan<char>.Empty;
+            hasValue = false;
+            return false;
+        }
+
+        int nameStart = pos;
+        while (pos < n && !char.IsWhiteSpace(attrs[pos]) && attrs[pos] != '=' && attrs[pos] != '/' && attrs[pos] != '>')
+            pos++;
+        name = attrs.Slice(nameStart, pos - nameStart);
+
+        while (pos < n && char.IsWhiteSpace(attrs[pos]))
+            pos++;
+
+        if (pos < n && attrs[pos] == '=')
+        {
+            pos++;
+            while (pos < n && char.IsWhiteSpace(attrs[pos]))
+                pos++;
+            hasValue = true;
+            if (pos < n && attrs[pos] is '"' or '\'')
+            {
+                char q = attrs[pos++];
+                int valStart = pos;
+                int rel = attrs.Slice(pos).IndexOf(q);
+                if (rel < 0)
+                {
+                    value = attrs.Slice(valStart);
+                    pos = n;
+                }
+                else
+                {
+                    value = attrs.Slice(valStart, rel);
+                    pos = valStart + rel + 1;
+                }
+            }
+            else
+            {
+                int valStart = pos;
+                while (pos < n && !char.IsWhiteSpace(attrs[pos]) && attrs[pos] != '/' && attrs[pos] != '>')
+                    pos++;
+                value = attrs.Slice(valStart, pos - valStart);
+            }
+        }
+        else
+        {
+            value = ReadOnlySpan<char>.Empty;
+            hasValue = false;
+        }
+
+        return !name.IsEmpty;
+    }
+
+    private static bool DecodedEquals(ReadOnlySpan<char> raw, string expected)
+    {
+        if (raw.IndexOf('&') < 0)
+            return raw.Trim().Equals(expected, StringComparison.OrdinalIgnoreCase);
+
+        char[]? rented = null;
+        Span<char> buf = raw.Length <= 256
+            ? stackalloc char[raw.Length]
+            : (rented = ArrayPool<char>.Shared.Rent(raw.Length)).AsSpan(0, raw.Length);
         try
         {
-            if (attrs.Contains("/*", StringComparison.Ordinal))
-            {
-                rentedClean = System.Buffers.ArrayPool<char>.Shared.Rent(attrs.Length);
-                int cleanLen = StripCssComments(attrs, rentedClean);
-                cssAttrs = rentedClean.AsSpan(0, cleanLen);
-            }
-
-            if (ContainsCssDecl(cssAttrs, "display", "none") ||
-                ContainsCssDecl(cssAttrs, "visibility", "hidden") ||
-                ContainsCssDecl(cssAttrs, "opacity", "0") ||
-                ContainsCssDecl(cssAttrs, "font-size", "0"))
-            {
-                return true;
-            }
+            int decodedLen = TextScoringEngine.DecodeHtmlEntitiesInPlace(raw, buf);
+            return buf.Slice(0, decodedLen).Trim().Equals(expected, StringComparison.OrdinalIgnoreCase);
         }
         finally
         {
-            if (rentedClean is not null)
-                System.Buffers.ArrayPool<char>.Shared.Return(rentedClean);
+            if (rented is not null) ArrayPool<char>.Shared.Return(rented);
         }
-
-        return false;
     }
 
-    private static bool ContainsAttrWithValue(ReadOnlySpan<char> attrs, string attrName, string expectedVal)
+    private static bool HasHiddenClassInValue(ReadOnlySpan<char> raw)
     {
-        int idx = 0;
-        while (idx < attrs.Length)
+        char[]? rented = null;
+        try
         {
-            int rel = attrs.Slice(idx).IndexOf(attrName, StringComparison.OrdinalIgnoreCase);
-            if (rel < 0) return false;
-            int pos = idx + rel;
-            bool leftOk = pos == 0 || char.IsWhiteSpace(attrs[pos - 1]);
-            int after = pos + attrName.Length;
-            if (leftOk && after < attrs.Length)
+            ReadOnlySpan<char> val = raw;
+            if (raw.IndexOf('&') >= 0)
             {
-                int p = after;
-                while (p < attrs.Length && char.IsWhiteSpace(attrs[p])) p++;
-                if (p < attrs.Length && attrs[p] == '=')
-                {
-                    p++;
-                    while (p < attrs.Length && char.IsWhiteSpace(attrs[p])) p++;
-                    if (p < attrs.Length)
-                    {
-                        ReadOnlySpan<char> val;
-                        if (attrs[p] is '"' or '\'')
-                        {
-                            char q = attrs[p++];
-                            int endRel = attrs.Slice(p).IndexOf(q);
-                            val = endRel < 0 ? attrs.Slice(p) : attrs.Slice(p, endRel);
-                        }
-                        else
-                        {
-                            int s = p;
-                            while (p < attrs.Length && !char.IsWhiteSpace(attrs[p]) && attrs[p] != '/' && attrs[p] != '>')
-                                p++;
-                            val = attrs.Slice(s, p - s);
-                        }
-                        if (val.Trim().Equals(expectedVal, StringComparison.OrdinalIgnoreCase))
-                            return true;
-                    }
-                }
+                rented = ArrayPool<char>.Shared.Rent(raw.Length);
+                int decodedLen = TextScoringEngine.DecodeHtmlEntitiesInPlace(raw, rented.AsSpan(0, raw.Length));
+                val = rented.AsSpan(0, decodedLen);
             }
-            idx = after;
-        }
-        return false;
-    }
 
-    private static bool ContainsHiddenClassToken(ReadOnlySpan<char> attrs)
-    {
-        int idx = 0;
-        while (idx < attrs.Length)
-        {
-            int rel = attrs.Slice(idx).IndexOf("class", StringComparison.OrdinalIgnoreCase);
-            if (rel < 0) return false;
-            int pos = idx + rel;
-            bool leftOk = pos == 0 || char.IsWhiteSpace(attrs[pos - 1]);
-            int after = pos + 5;
-            if (leftOk && after < attrs.Length)
+            int k = 0;
+            while (k < val.Length)
             {
-                int p = after;
-                while (p < attrs.Length && char.IsWhiteSpace(attrs[p])) p++;
-                if (p < attrs.Length && attrs[p] == '=')
-                {
-                    p++;
-                    while (p < attrs.Length && char.IsWhiteSpace(attrs[p])) p++;
-                    if (p < attrs.Length)
-                    {
-                        ReadOnlySpan<char> val;
-                        if (attrs[p] is '"' or '\'')
-                        {
-                            char q = attrs[p++];
-                            int endRel = attrs.Slice(p).IndexOf(q);
-                            val = endRel < 0 ? attrs.Slice(p) : attrs.Slice(p, endRel);
-                        }
-                        else
-                        {
-                            int s = p;
-                            while (p < attrs.Length && !char.IsWhiteSpace(attrs[p]) && attrs[p] != '/' && attrs[p] != '>')
-                                p++;
-                            val = attrs.Slice(s, p - s);
-                        }
-
-                        // Inspect whitespace-separated class tokens
-                        int k = 0;
-                        while (k < val.Length)
-                        {
-                            while (k < val.Length && char.IsWhiteSpace(val[k])) k++;
-                            int ts = k;
-                            while (k < val.Length && !char.IsWhiteSpace(val[k])) k++;
-                            ReadOnlySpan<char> tok = val.Slice(ts, k - ts);
-                            if (tok.Equals("sr-only", StringComparison.OrdinalIgnoreCase) ||
-                                tok.Equals("visually-hidden", StringComparison.OrdinalIgnoreCase) ||
-                                tok.Equals("screen-reader-text", StringComparison.OrdinalIgnoreCase))
-                            {
-                                return true;
-                            }
-                        }
-                    }
-                }
-            }
-            idx = after;
-        }
-        return false;
-    }
-
-    private static bool ContainsStandaloneAttr(ReadOnlySpan<char> attrs, string attrName)
-    {
-        int idx = 0;
-        while (idx < attrs.Length)
-        {
-            int rel = attrs.Slice(idx).IndexOf(attrName, StringComparison.OrdinalIgnoreCase);
-            if (rel < 0) return false;
-            int pos = idx + rel;
-            bool leftOk = pos == 0 || char.IsWhiteSpace(attrs[pos - 1]);
-            int after = pos + attrName.Length;
-            bool rightOk = after >= attrs.Length || char.IsWhiteSpace(attrs[after]) || attrs[after] == '=' || attrs[after] == '/';
-            if (leftOk && rightOk)
-                return true;
-            idx = pos + attrName.Length;
-        }
-        return false;
-    }
-
-    private static bool ContainsCssDecl(ReadOnlySpan<char> attrs, string prop, string val)
-    {
-        int idx = 0;
-        while (idx < attrs.Length)
-        {
-            int rel = attrs.Slice(idx).IndexOf(prop, StringComparison.OrdinalIgnoreCase);
-            if (rel < 0) return false;
-            int pos = idx + rel + prop.Length;
-            while (pos < attrs.Length && char.IsWhiteSpace(attrs[pos])) pos++;
-            if (pos < attrs.Length && attrs[pos] == ':')
-            {
-                pos++;
-                while (pos < attrs.Length && char.IsWhiteSpace(attrs[pos])) pos++;
-                if (val == "0")
-                {
-                    if (IsCssZeroValue(attrs.Slice(pos)))
-                        return true;
-                }
-                else if (attrs.Slice(pos).StartsWith(val, StringComparison.OrdinalIgnoreCase))
+                while (k < val.Length && char.IsWhiteSpace(val[k])) k++;
+                int ts = k;
+                while (k < val.Length && !char.IsWhiteSpace(val[k])) k++;
+                ReadOnlySpan<char> tok = val.Slice(ts, k - ts);
+                if (tok.Equals("sr-only", StringComparison.OrdinalIgnoreCase) ||
+                    tok.Equals("visually-hidden", StringComparison.OrdinalIgnoreCase) ||
+                    tok.Equals("screen-reader-text", StringComparison.OrdinalIgnoreCase))
                 {
                     return true;
                 }
             }
-            idx = pos;
+            return false;
         }
-        return false;
+        finally
+        {
+            if (rented is not null) ArrayPool<char>.Shared.Return(rented);
+        }
+    }
+
+    private static bool HasHiddenCssInStyleValue(ReadOnlySpan<char> raw)
+    {
+        char[]? rentedDec = null;
+        char[]? rentedClean = null;
+        try
+        {
+            ReadOnlySpan<char> decoded = raw;
+            if (raw.IndexOf('&') >= 0)
+            {
+                rentedDec = ArrayPool<char>.Shared.Rent(raw.Length);
+                int decLen = TextScoringEngine.DecodeHtmlEntitiesInPlace(raw, rentedDec.AsSpan(0, raw.Length));
+                decoded = rentedDec.AsSpan(0, decLen);
+            }
+
+            ReadOnlySpan<char> css = decoded;
+            string? normCss = null;
+            if (decoded.IndexOf('\\') >= 0)
+            {
+                normCss = DomTreeSurgicalFilter.NormalizeCssForInspection(decoded, decodeHtmlEntities: false);
+                css = normCss.AsSpan();
+            }
+            else if (decoded.Contains("/*", StringComparison.Ordinal))
+            {
+                rentedClean = ArrayPool<char>.Shared.Rent(decoded.Length);
+                int cleanLen = StripCssComments(decoded, rentedClean.AsSpan(0, decoded.Length));
+                css = rentedClean.AsSpan(0, cleanLen);
+            }
+
+            int idx = 0;
+            while (idx < css.Length)
+            {
+                int semiRel = css.Slice(idx).IndexOf(';');
+                ReadOnlySpan<char> decl = semiRel < 0 ? css.Slice(idx) : css.Slice(idx, semiRel);
+                idx = semiRel < 0 ? css.Length : idx + semiRel + 1;
+
+                int colon = decl.IndexOf(':');
+                if (colon <= 0) continue;
+
+                ReadOnlySpan<char> prop = decl.Slice(0, colon).Trim();
+                ReadOnlySpan<char> val = decl.Slice(colon + 1).Trim();
+                if (val.IsEmpty) continue;
+
+                // Strip trailing !important if present
+                int bang = val.IndexOf('!');
+                if (bang >= 0)
+                    val = val.Slice(0, bang).Trim();
+
+                if (prop.Equals("display", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (val.Equals("none", StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+                else if (prop.Equals("visibility", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (val.Equals("hidden", StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+                else if (prop.Equals("opacity", StringComparison.OrdinalIgnoreCase) ||
+                         prop.Equals("font-size", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (IsCssZeroValue(val))
+                        return true;
+                }
+            }
+
+            return false;
+        }
+        finally
+        {
+            if (rentedDec is not null) ArrayPool<char>.Shared.Return(rentedDec);
+            if (rentedClean is not null) ArrayPool<char>.Shared.Return(rentedClean);
+        }
     }
 
     /// <summary>
@@ -794,7 +930,20 @@ internal sealed class DualScoringEngine
                 int ns = pos + 1;
                 int ne = ns;
                 while (ne < gt && (char.IsAsciiLetterOrDigit(src[ne]) || src[ne] == '-' || src[ne] == ':')) ne++;
-                if (src.Slice(ns, ne - ns).Equals(tagName, StringComparison.OrdinalIgnoreCase))
+                ReadOnlySpan<char> openName = src.Slice(ns, ne - ns);
+
+                // [SCR-20261222-06 / HIGH-66] Skip raw-text <script>/<style> inside hidden containers so
+                // string literals like <script>var x="</div>";</script> cannot terminate hiding early.
+                if (!tagName.Equals("script", StringComparison.OrdinalIgnoreCase) &&
+                    !tagName.Equals("style", StringComparison.OrdinalIgnoreCase) &&
+                    (openName.Equals("script", StringComparison.OrdinalIgnoreCase) ||
+                     openName.Equals("style", StringComparison.OrdinalIgnoreCase)))
+                {
+                    i = SkipRawTextElement(src, gt + 1, openName);
+                    continue;
+                }
+
+                if (openName.Equals(tagName, StringComparison.OrdinalIgnoreCase))
                 {
                     depth++;
                     if (depth > 64)
@@ -803,6 +952,32 @@ internal sealed class DualScoringEngine
             }
 
             i = gt + 1;
+        }
+        return n;
+    }
+
+    private static int SkipRawTextElement(ReadOnlySpan<char> src, int startIdx, ReadOnlySpan<char> rawTag)
+    {
+        int i = startIdx;
+        int n = src.Length;
+        while (i < n)
+        {
+            int rel = src.Slice(i).IndexOf("</", StringComparison.Ordinal);
+            if (rel < 0) return n;
+            int closePos = i + rel;
+            int nameStart = closePos + 2;
+            while (nameStart < n && char.IsWhiteSpace(src[nameStart])) nameStart++;
+            if (nameStart + rawTag.Length <= n &&
+                src.Slice(nameStart, rawTag.Length).Equals(rawTag, StringComparison.OrdinalIgnoreCase))
+            {
+                int after = nameStart + rawTag.Length;
+                if (after >= n || char.IsWhiteSpace(src[after]) || src[after] == '>' || src[after] == '/')
+                {
+                    int gtRel = src.Slice(after).IndexOf('>');
+                    return gtRel < 0 ? n : after + gtRel + 1;
+                }
+            }
+            i = closePos + 2;
         }
         return n;
     }

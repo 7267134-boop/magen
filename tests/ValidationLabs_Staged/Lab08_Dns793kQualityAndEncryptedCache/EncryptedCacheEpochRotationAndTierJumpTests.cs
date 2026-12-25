@@ -50,7 +50,7 @@ public sealed class EncryptedCacheEpochRotationAndTierJumpTests
                 string domain = $"tier20-site-{i:D5}.example.org";
                 var key = store.ComputeBlindKey(VerdictNamespace.Domain, domain);
                 keys[i] = key;
-                store.Put(VerdictNamespace.Domain, key.Lo, ActionDirective.Allow, intensityBucket: 20, TimeSpan.FromHours(6), secondaryHash64: key.Hi);
+                store.Put(VerdictNamespace.Domain, key.KeyLo, ActionDirective.Allow, intensityBucket: 20, TimeSpan.FromHours(6), secondaryHash64: key.KeyHi);
             }
 
             // Sanity: Tier 20 reads succeed
@@ -177,9 +177,9 @@ public sealed class EncryptedCacheEpochRotationAndTierJumpTests
     }
 
     [Theory]
-    [InlineData(VerdictNamespace.Domain, VerdictNamespace.UrlPath)]
+    [InlineData(VerdictNamespace.Domain, VerdictNamespace.UrlPrefix)]
     [InlineData(VerdictNamespace.Domain, VerdictNamespace.AssetHash)]
-    [InlineData(VerdictNamespace.UrlPath, VerdictNamespace.AssetHash)]
+    [InlineData(VerdictNamespace.UrlPrefix, VerdictNamespace.AssetHash)]
     public void CacheKeyHierarchy_BlindIndex_DomainSeparatesNamespaces(VerdictNamespace ns1, VerdictNamespace ns2)
     {
         byte[] master = new byte[32];
@@ -248,7 +248,7 @@ public sealed class EncryptedCacheEpochRotationAndTierJumpTests
             {
                 var k = store.ComputeBlindKey(VerdictNamespace.Domain, $"epoch-item-{i}.example");
                 keys.Add(k);
-                store.Put(VerdictNamespace.Domain, k.Lo, ActionDirective.Allow, 50, TimeSpan.FromHours(4), secondaryHash64: k.Hi);
+                store.Put(VerdictNamespace.Domain, k.KeyLo, ActionDirective.Allow, 50, TimeSpan.FromHours(4), secondaryHash64: k.KeyHi);
             }
 
             uint beforeEpoch = store.CurrentPolicyEpoch;

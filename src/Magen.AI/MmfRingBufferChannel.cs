@@ -50,6 +50,19 @@ internal sealed class MmfRingBufferChannel : IAiInferenceChannel, IDisposable
     private int _activeOps;
     private int _handlesReleased;
     private long _droppedLateResults;
+    private RingResultV2Metadata _lastReadV2Metadata;
+
+    /// <summary>
+    /// RingProtocol v2 response metadata captured during the most recent <see cref="ReadResult"/> call
+    /// (SCR-20261225-14, MED-42).
+    /// </summary>
+    internal readonly record struct RingResultV2Metadata(
+        int StatusCode,
+        float CalibratedLogOddsDelta,
+        uint PredictedClassBitmask,
+        float MaxSeverityScore);
+
+    internal RingResultV2Metadata LastReadV2Metadata => _lastReadV2Metadata;
 
     public MmfRingBufferChannel(
         int slotCount = 16,
@@ -460,8 +473,12 @@ internal sealed class MmfRingBufferChannel : IAiInferenceChannel, IDisposable
 
         // AI-09: Guard TryClaimSlot() inside try/catch(ObjectDisposedException) so concurrent Dispose() never throws unhandled.
         var slot = -1;
+        var slotConsumed = false;
         try
         {
+            // SCR-20261225-14 (MED-40): Propagate caller cancellation instead of returning null.
+            ct.ThrowIfCancellationRequested();
+
             // ── Atomically claim an Empty slot under lock (prevents slot-claim race) ──
             slot = TryClaimSlot();
             if (slot < 0)
@@ -478,6 +495,12 @@ internal sealed class MmfRingBufferChannel : IAiInferenceChannel, IDisposable
             _acc.Write(baseOffset + RingProtocol.OffBlockThreshold,
                 float.IsFinite(blockThreshold) ? Math.Clamp(blockThreshold, 0.05f, 0.95f) : 0.5f);
             _acc.Write(baseOffset + RingProtocol.OffResultJobTag, 0L);
+
+            // SCR-20261225-14 (MED-42): Clear stale RingProtocol v2 response fields before publishing Filled.
+            _acc.Write(baseOffset + RingProtocol.OffCalibratedLogOddsDelta, 0f);
+            _acc.Write(baseOffset + RingProtocol.OffPredictedClassBitmask, 0u);
+            _acc.Write(baseOffset + RingProtocol.OffMaxSeverityScore, 0f);
+            _acc.Write(baseOffset + RingProtocol.OffStatusCode, (int)RingStatusCode.Ok);
 
             var totalPayloadLen = textPayload.Length + mediaPayload.Length;
             _acc.Write(baseOffset + RingProtocol.OffPayloadLength, totalPayloadLen);
@@ -505,7 +528,10 @@ internal sealed class MmfRingBufferChannel : IAiInferenceChannel, IDisposable
             while (!ct.IsCancellationRequested && Volatile.Read(ref _disposed) == 0)
             {
                 if (RingProtocol.ReadStatus(_acc, slot) == (int)SlotStatus.Complete)
+                {
+                    slotConsumed = true;
                     return ReadResult(slot, requestId);
+                }
 
                 var remaining = _deadline - sw.Elapsed;
                 if (remaining <= TimeSpan.Zero)
@@ -517,16 +543,14 @@ internal sealed class MmfRingBufferChannel : IAiInferenceChannel, IDisposable
                     await WaitAnyAsync(_slotEvents[slot], _resultReady, wait, ct)
                         .ConfigureAwait(false);
                 }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested)
-                {
-                    return null;
-                }
                 catch (ObjectDisposedException) when (Volatile.Read(ref _disposed) != 0)
                 {
                     return null;
                 }
             }
 
+            // SCR-20261225-14 (MED-40): Re-throw OCE when cancellation occurred between wait slices.
+            ct.ThrowIfCancellationRequested();
             return null;
         }
         catch (ObjectDisposedException) when (Volatile.Read(ref _disposed) != 0)
@@ -536,7 +560,24 @@ internal sealed class MmfRingBufferChannel : IAiInferenceChannel, IDisposable
         finally
         {
             if (slot >= 0)
-                ReleaseSlotOwnership(slot);
+            {
+                // SCR-20261225-14 (MED-41): Immediately roll back an unclaimed Filled slot to Empty
+                // on timeout/cancellation via atomic CAS so 8 consecutive timeouts never wedge the ring for 5s.
+                var reclaimedUnclaimed = false;
+                if (!slotConsumed && Volatile.Read(ref _disposed) == 0)
+                {
+                    try
+                    {
+                        reclaimedUnclaimed = NativeRingAtomics.TryCompareExchangeStatus(
+                            _acc, slot, (int)SlotStatus.Filled, (int)SlotStatus.Empty);
+                    }
+                    catch (ObjectDisposedException) when (Volatile.Read(ref _disposed) != 0)
+                    {
+                        reclaimedUnclaimed = false;
+                    }
+                }
+                ReleaseSlotOwnership(slot, reclaimedUnclaimed);
+            }
             ReleaseActiveOp();
         }
     }
@@ -566,10 +607,12 @@ internal sealed class MmfRingBufferChannel : IAiInferenceChannel, IDisposable
         }
     }
 
-    private void ReleaseSlotOwnership(int slot)
+    private void ReleaseSlotOwnership(int slot, bool resetSubmittedTicks = false)
     {
         lock (_slotClaimLock)
         {
+            if (resetSubmittedTicks)
+                _slotSubmittedTicks[slot] = 0;
             _slotActive[slot] = false;
         }
     }
@@ -627,17 +670,35 @@ internal sealed class MmfRingBufferChannel : IAiInferenceChannel, IDisposable
         }
 
         var rawScore = _acc.ReadSingle(baseOffset + RingProtocol.OffScore);
+        var rawLogOddsDelta = _acc.ReadSingle(baseOffset + RingProtocol.OffCalibratedLogOddsDelta);
+        var rawClassBitmask = _acc.ReadUInt32(baseOffset + RingProtocol.OffPredictedClassBitmask);
+        var rawMaxSeverity = _acc.ReadSingle(baseOffset + RingProtocol.OffMaxSeverityScore);
         var rawDirective = _acc.ReadInt32(baseOffset + RingProtocol.OffDirective);
         var rawReason = _acc.ReadInt32(baseOffset + RingProtocol.OffReason);
+        var rawStatusCode = _acc.ReadInt32(baseOffset + RingProtocol.OffStatusCode);
+
+        _lastReadV2Metadata = new RingResultV2Metadata(
+            rawStatusCode,
+            rawLogOddsDelta,
+            rawClassBitmask,
+            rawMaxSeverity);
 
         RingProtocol.WriteStatus(_acc, slot, (int)SlotStatus.Empty);
 
-        // AI-08: Trust-boundary validation for byte-backed ActionDirective & ReasonCode (avoids Enum.IsDefined(typeof, int) ArgumentException).
-        if (!float.IsFinite(rawScore) ||
+        // SCR-20261225-14 (MED-42): Validate RingProtocol v2 status code, finite v2 floats, severity range,
+        // and trust-boundary enums; reject contradictory Allow + FailClosedError combinations fail-closed.
+        var enumInvalid =
             rawDirective is < byte.MinValue or > byte.MaxValue ||
             !Enum.IsDefined((ActionDirective)(byte)rawDirective) ||
             rawReason is < byte.MinValue or > byte.MaxValue ||
-            !Enum.IsDefined((ReasonCode)(byte)rawReason))
+            !Enum.IsDefined((ReasonCode)(byte)rawReason);
+
+        if (!float.IsFinite(rawScore) ||
+            !float.IsFinite(rawLogOddsDelta) ||
+            !float.IsFinite(rawMaxSeverity) ||
+            rawMaxSeverity < 0f || rawMaxSeverity > 100.01f ||
+            rawStatusCode != (int)RingStatusCode.Ok ||
+            enumInvalid)
         {
             return UnifiedVerdict.CreateBlock(
                 expectedRequestId,
@@ -651,14 +712,29 @@ internal sealed class MmfRingBufferChannel : IAiInferenceChannel, IDisposable
         var directive = (ActionDirective)(byte)rawDirective;
         var reason = (ReasonCode)(byte)rawReason;
 
-        return directive == ActionDirective.Allow
-            ? UnifiedVerdict.CreateAllow(expectedRequestId, SourceLayer.AiModel, score)
-            : UnifiedVerdict.CreateBlock(
+        if (directive == ActionDirective.Allow && reason == ReasonCode.FailClosedError)
+        {
+            return UnifiedVerdict.CreateBlock(
                 expectedRequestId,
                 SourceLayer.AiModel,
-                score,
-                Constants.VerdictSeverityThresholdBlock,
-                reason);
+                prob: 1.0,
+                severity: Constants.VerdictSeverityFailClosed,
+                reason: ReasonCode.FailClosedError);
+        }
+
+        if (directive == ActionDirective.Allow)
+            return UnifiedVerdict.CreateAllow(expectedRequestId, SourceLayer.AiModel, score);
+
+        var blockSeverity = reason == ReasonCode.FailClosedError
+            ? Constants.VerdictSeverityFailClosed
+            : Constants.VerdictSeverityThresholdBlock;
+
+        return UnifiedVerdict.CreateBlock(
+            expectedRequestId,
+            SourceLayer.AiModel,
+            score,
+            blockSeverity,
+            reason);
     }
 
     /// <summary>

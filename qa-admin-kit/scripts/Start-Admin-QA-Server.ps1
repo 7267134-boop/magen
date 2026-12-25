@@ -6,7 +6,7 @@
     Capabilities:
     - Auto-Unlock control over LoopbackConfigApi (127.0.0.1:8099) without weakening Production security.
     - Full Log Access: Windows Event Log (MagenCore/MagenWatchdog/.NET Runtime) + Disk logs + HMAC Audit Chain.
-    - Speed & Latency Benchmark Lab: min/p50/p95/max ms across DNS (:53), Proxy (:8080), API (:8099), 793K scan + RAM/CPU.
+    - Speed & Latency Benchmark Lab: min/p50/p95/max ms across DNS (:53353), Proxy (:8080), API (:8099), 793K scan + RAM/CPU.
     - Stage-by-Stage Filtering Decision Explainer (L0 SNI Bypass -> L0.5 Lists -> L1 793K DNS -> L2-L4 Calibration Curve).
     - Full Network & Traffic Visibility/Control: System Proxy, WinHTTP, Listening Sockets, WFP status, DNS Servers,
       Flush DNS, Proxy rescue toggle, Interception mode switcher, Clear Verdict Cache.
@@ -21,20 +21,107 @@ param(
 )
 
 $ErrorActionPreference = 'Continue'
+# SCR-20261222-09 (HIGH-79, HIGH-80, CRIT-23): Per-user DPAPI session storage, loopback CSRF token, and production DNS port 53353.
+Add-Type -AssemblyName System.Security -ErrorAction SilentlyContinue
 $kitRoot = Split-Path -Parent $PSScriptRoot
 $htmlPath = Join-Path $kitRoot 'web\admin-qa.html'
-$labDataDir = 'C:\ProgramData\Magen-QA-Lab'
-$labConfigPath = Join-Path $labDataDir 'lab-session.json'
+$localAppBase = if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) { $env:LOCALAPPDATA } else { $env:TEMP }
+$labDataDir = Join-Path $localAppBase 'Magen-QA-Lab'
+$labConfigPath = Join-Path $labDataDir 'lab-session.dpapi.json'
 New-Item -ItemType Directory -Force -Path $labDataDir | Out-Null
+if ($env:USERNAME) {
+    # SCR-20261222-09 (RED-9): Preserve SYSTEM + Administrators + CurrentUser parity with Quick-Start-Magen-QA.ps1.
+    try { & icacls $labDataDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" /grant:r "*S-1-5-32-544:(OI)(CI)F" /grant:r "$($env:USERNAME):(OI)(CI)F" /Q 2>$null | Out-Null } catch {}
+}
 
+$script:DnsSinkholePort = 53353
 $script:CachedCsrf = ''
 $script:CachedUnlockToken = ''
 $script:CachedUnlockExpiresUtc = [DateTime]::MinValue
 
+# SCR-20261222-09 (CRIT-23): Per-process 256-bit cryptographic CSRF token for Admin QA HTTP API.
+$script:QaTokenBytes = New-Object byte[] 32
+$rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+$rng.GetBytes($script:QaTokenBytes)
+$rng.Dispose()
+$script:QaSessionToken = ([BitConverter]::ToString($script:QaTokenBytes) -replace '-', '').ToLowerInvariant()
+
+function New-RandomLabPassword {
+    $alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*'
+    $bytes = New-Object byte[] 23
+    $r = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    $r.GetBytes($bytes)
+    $r.Dispose()
+    $chars = for ($i = 0; $i -lt $bytes.Length; $i++) { $alphabet[$bytes[$i] % $alphabet.Length] }
+    return ('Mg!' + (-join $chars))
+}
+
+# SCR-20261222-09 (ARCH-3 / RED-1): Unified DPAPI entropy matching Quick-Start-Magen-QA.ps1 and Quick-Uninstall-Magen-QA.ps1.
+$script:DpapiEntropy = [System.Text.Encoding]::UTF8.GetBytes('Magen-QA-Lab-Session-v3.7.3')
+
+function Protect-LabString([string]$Plain) {
+    if ([string]::IsNullOrEmpty($Plain)) { return '' }
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($Plain)
+    $enc = [System.Security.Cryptography.ProtectedData]::Protect($bytes, $script:DpapiEntropy, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
+    return [Convert]::ToBase64String($enc)
+}
+
+function Unprotect-LabString([string]$CipherB64) {
+    if ([string]::IsNullOrWhiteSpace($CipherB64)) { return '' }
+    try {
+        $enc = [Convert]::FromBase64String($CipherB64)
+        $dec = [System.Security.Cryptography.ProtectedData]::Unprotect($enc, $script:DpapiEntropy, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
+        return [System.Text.Encoding]::UTF8.GetString($dec)
+    } catch { return '' }
+}
+
+function Test-ConstantTimeEquals([string]$a, [string]$b) {
+    if ($null -eq $a -or $null -eq $b) { return $false }
+    $ba = [System.Text.Encoding]::UTF8.GetBytes($a)
+    $bb = [System.Text.Encoding]::UTF8.GetBytes($b)
+    if ($ba.Length -ne $bb.Length -or $ba.Length -eq 0) { return $false }
+    $diff = 0
+    for ($i = 0; $i -lt $ba.Length; $i++) { $diff = $diff -bor ($ba[$i] -bxor $bb[$i]) }
+    return ($diff -eq 0)
+}
+
+function Test-QaRequestSecurity($Request, [int]$ListenPort, [string]$ExpectedToken, [bool]$RequireToken) {
+    $hostHdr = ([string]$Request.Headers['Host']).Trim().ToLowerInvariant()
+    $allowedHosts = @("127.0.0.1:$ListenPort", "localhost:$ListenPort")
+    if ($hostHdr -notin $allowedHosts) {
+        return @{ ok = $false; status = 403; error = 'Forbidden Host header (DNS rebinding guard)' }
+    }
+    $originHdr = ([string]$Request.Headers['Origin']).Trim().ToLowerInvariant()
+    if (-not [string]::IsNullOrWhiteSpace($originHdr)) {
+        $allowedOrigins = @("http://127.0.0.1:$ListenPort", "http://localhost:$ListenPort")
+        if ($originHdr -notin $allowedOrigins) {
+            return @{ ok = $false; status = 403; error = 'Forbidden Origin header (CSRF guard)' }
+        }
+    }
+    $fetchSite = ([string]$Request.Headers['Sec-Fetch-Site']).Trim().ToLowerInvariant()
+    if (-not [string]::IsNullOrWhiteSpace($fetchSite) -and $fetchSite -notin @('same-origin', 'none')) {
+        return @{ ok = $false; status = 403; error = 'Forbidden Sec-Fetch-Site header (cross-site request blocked)' }
+    }
+    if ($RequireToken) {
+        $tok = [string]$Request.Headers['X-Magen-QA-Token']
+        if (-not (Test-ConstantTimeEquals $tok $ExpectedToken)) {
+            return @{ ok = $false; status = 403; error = 'Missing or invalid X-Magen-QA-Token' }
+        }
+        $methodUpper = $Request.HttpMethod.ToUpperInvariant()
+        if ($methodUpper -in @('POST', 'PUT', 'PATCH', 'DELETE')) {
+            $ctype = ([string]$Request.ContentType).ToLowerInvariant()
+            if (-not $ctype.StartsWith('application/json')) {
+                return @{ ok = $false; status = 415; error = 'Content-Type must be application/json' }
+            }
+        }
+    }
+    return @{ ok = $true; status = 200; error = '' }
+}
+
 function Get-LabSession {
     $sess = [ordered]@{
         installDir         = $InstallDir
-        labPassword        = 'MagenLab!2026'
+        labPassword        = ''
         labEmail           = 'qa-lab@magen.local'
         offlineRecoveryKey = ''
         magenApiUrl        = $MagenApiBase
@@ -43,26 +130,43 @@ function Get-LabSession {
         try {
             $raw = Get-Content -LiteralPath $labConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
             if ($raw.installDir) { $sess.installDir = [string]$raw.installDir }
-            if ($raw.labPassword) { $sess.labPassword = [string]$raw.labPassword }
+            if ($raw.labPasswordProtected) { $sess.labPassword = Unprotect-LabString ([string]$raw.labPasswordProtected) }
             if ($raw.labEmail) { $sess.labEmail = [string]$raw.labEmail }
-            if ($raw.offlineRecoveryKey) { $sess.offlineRecoveryKey = [string]$raw.offlineRecoveryKey }
+            if ($raw.offlineRecoveryKeyProtected) { $sess.offlineRecoveryKey = Unprotect-LabString ([string]$raw.offlineRecoveryKeyProtected) }
             if ($raw.magenApiUrl) { $sess.magenApiUrl = [string]$raw.magenApiUrl }
         } catch {}
+    }
+    if ([string]::IsNullOrWhiteSpace($sess.labPassword)) {
+        $sess.labPassword = New-RandomLabPassword
     }
     return $sess
 }
 
 function Save-LabSession($sess) {
-    $sess.updatedUtc = (Get-Date).ToUniversalTime().ToString('o')
-    $sess | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $labConfigPath -Encoding UTF8
+    $persisted = [ordered]@{
+        installDir                  = [string]$sess.installDir
+        labPasswordProtected        = Protect-LabString ([string]$sess.labPassword)
+        labEmail                    = [string]$sess.labEmail
+        offlineRecoveryKeyProtected = Protect-LabString ([string]$sess.offlineRecoveryKey)
+        magenApiUrl                 = [string]$sess.magenApiUrl
+        updatedUtc                  = (Get-Date).ToUniversalTime().ToString('o')
+    }
+    $persisted | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $labConfigPath -Encoding UTF8
+    if ($env:USERNAME) {
+        try { & icacls $labConfigPath /inheritance:r /grant:r "*S-1-5-18:F" /grant:r "*S-1-5-32-544:F" /grant:r "$($env:USERNAME):F" /Q 2>$null | Out-Null } catch {}
+    }
 }
 
 function Refresh-MagenCsrf {
+    # SCR-20261222-09 (ARCH-4): Bootstrap session token via authenticated POST /api/auth/session-token (CRIT-01 removed GET / meta token).
     try {
         $sess = Get-LabSession
-        $resp = Invoke-WebRequest -Uri "$($sess.magenApiUrl)/" -UseBasicParsing -TimeoutSec 3
-        if ($resp.Content -match 'name="magen-csrf"\s+content="([^"]+)"') {
-            $script:CachedCsrf = $Matches[1]
+        if ([string]::IsNullOrWhiteSpace($sess.labPassword)) { return $script:CachedCsrf }
+        $body = (@{ password = $sess.labPassword } | ConvertTo-Json -Compress)
+        $resp = Invoke-WebRequest -Uri "$($sess.magenApiUrl)/api/auth/session-token" -Method POST -Body $body -ContentType 'application/json' -UseBasicParsing -TimeoutSec 3
+        $parsed = $resp.Content | ConvertFrom-Json
+        if ($parsed -and $parsed.token) {
+            $script:CachedCsrf = [string]$parsed.token
             return $script:CachedCsrf
         }
     } catch {}
@@ -340,7 +444,7 @@ function Invoke-LiveDnsProbe([string]$Domain) {
         $udp = New-Object System.Net.Sockets.UdpClient
         $udp.Client.ReceiveTimeout = 2500
         try {
-            $null = $udp.Send($queryBytes, $queryBytes.Length, '127.0.0.1', 53)
+            $null = $udp.Send($queryBytes, $queryBytes.Length, '127.0.0.1', $script:DnsSinkholePort)
             $remote = New-Object System.Net.IPEndPoint([System.Net.IPAddress]::Any, 0)
             $resp = $udp.Receive([ref]$remote)
             $sw.Stop()
@@ -368,7 +472,7 @@ function Invoke-LiveDnsProbe([string]$Domain) {
             $isBlocked = ($rcode -eq 3) -or ($ips -contains '0.0.0.0') -or ($ips -contains '127.0.0.1')
             return [ordered]@{
                 ok        = $true
-                target    = '127.0.0.1:53'
+                target    = "127.0.0.1:$($script:DnsSinkholePort)"
                 domain    = $hostClean
                 rcode     = $rcodeName
                 answers   = $ips
@@ -383,7 +487,7 @@ function Invoke-LiveDnsProbe([string]$Domain) {
         $sw.Stop()
         return [ordered]@{
             ok        = $false
-            target    = '127.0.0.1:53'
+            target    = "127.0.0.1:$($script:DnsSinkholePort)"
             domain    = $hostClean
             blocked   = $false
             error     = $_.Exception.Message
@@ -511,17 +615,29 @@ function Invoke-LiveImageUrlProbe([string]$ImageUrl) {
             $resp = [System.Net.HttpWebResponse]$req.GetResponse()
             $code = [int]$resp.StatusCode
             $ctype = [string]$resp.ContentType
+            # SCR-20261222-09 (RED-7): Hard 2 MiB streaming read cap before buffering in memory.
+            $maxProbeBytes = 2097152
             $ms = New-Object System.IO.MemoryStream
-            $resp.GetResponseStream().CopyTo($ms)
+            $srcStream = $resp.GetResponseStream()
+            $chunk = New-Object byte[] 16384
+            while ($ms.Length -lt $maxProbeBytes) {
+                $toRead = [Math]::Min($chunk.Length, [int]($maxProbeBytes - $ms.Length))
+                $read = $srcStream.Read($chunk, 0, $toRead)
+                if ($read -le 0) { break }
+                $ms.Write($chunk, 0, $read)
+            }
             $bytes = $ms.ToArray()
+            $ms.Dispose()
             $resp.Close()
             $sw.Stop()
 
-            $isImage = $ctype -match '^image/'
+            $mimeClean = ($ctype -split ';')[0].Trim().ToLowerInvariant()
+            # SCR-20261222-09 (CRIT-24): Strict raster image MIME whitelist (blocks image/svg+xml and arbitrary content-type injection).
+            $allowedRasterMimes = @('image/png', 'image/jpeg', 'image/gif', 'image/webp')
+            $isImage = $mimeClean -in $allowedRasterMimes
             $isBlocked = ($code -in @(403, 451)) -or (-not $isImage -and $bytes.Length -lt 8192 -and ([System.Text.Encoding]::UTF8.GetString($bytes) -match 'Magen|מגן|נחסם'))
             $previewDataUri = ''
             if ($isImage -and $bytes.Length -gt 0 -and $bytes.Length -le 2097152) {
-                $mimeClean = ($ctype -split ';')[0].Trim()
                 $previewDataUri = "data:$mimeClean;base64," + [Convert]::ToBase64String($bytes)
             }
             $pixelAnalysis = if ($isImage -and $bytes.Length -gt 0) { Analyze-ImagePixelsAndCalibration $bytes } else { $null }
@@ -841,13 +957,13 @@ function Get-NetworkAndTrafficSnapshot {
     $winHttp = ''
     try { $winHttp = (& netsh.exe winhttp show proxy 2>&1) -join "`n" } catch {}
 
-    # 3. Listening sockets on Magen ports (53, 8080, 8099, 8199) & Magen PIDs
+    # 3. Listening sockets on Magen ports (53353, 8080, 8099, 8199) & Magen PIDs
     $magenPids = @(Get-Process -Name 'Magen.Core', 'Magen.Watchdog', 'Magen.AI.Worker' -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
     $tcpListeners = @()
     $estabCount = 0
     try {
         $conns = Get-NetTCPConnection -ErrorAction SilentlyContinue
-        foreach ($c in ($conns | Where-Object { $_.State -eq 'Listen' -and ($_.LocalPort -in @(53, 8080, 8099, 8199) -or $_.OwningProcess -in $magenPids) })) {
+        foreach ($c in ($conns | Where-Object { $_.State -eq 'Listen' -and ($_.LocalPort -in @($script:DnsSinkholePort, 8080, 8099, 8199) -or $_.OwningProcess -in $magenPids) })) {
             $pname = ''
             try { $pname = (Get-Process -Id $c.OwningProcess -ErrorAction SilentlyContinue).ProcessName } catch {}
             $tcpListeners += [ordered]@{ proto = 'TCP'; local = "$($c.LocalAddress):$($c.LocalPort)"; state = [string]$c.State; pid = $c.OwningProcess; process = $pname }
@@ -857,7 +973,7 @@ function Get-NetworkAndTrafficSnapshot {
 
     $udpListeners = @()
     try {
-        foreach ($u in (Get-NetUDPEndpoint -ErrorAction SilentlyContinue | Where-Object { $_.LocalPort -eq 53 -or $_.OwningProcess -in $magenPids })) {
+        foreach ($u in (Get-NetUDPEndpoint -ErrorAction SilentlyContinue | Where-Object { $_.LocalPort -eq $script:DnsSinkholePort -or $_.OwningProcess -in $magenPids })) {
             $pname = ''
             try { $pname = (Get-Process -Id $u.OwningProcess -ErrorAction SilentlyContinue).ProcessName } catch {}
             $udpListeners += [ordered]@{ proto = 'UDP'; local = "$($u.LocalAddress):$($u.LocalPort)"; state = 'Bound'; pid = $u.OwningProcess; process = $pname }
@@ -1002,6 +1118,8 @@ function Invoke-SpeedBenchmark([int]$Iterations = 5) {
         ok              = $true
         iterations      = $Iterations
         apiStatus8099   = Compute-LatencyStats $apiSamples
+        dnsBlocked53353 = Compute-LatencyStats $dnsBlockSamples
+        dnsAllowed53353 = Compute-LatencyStats $dnsAllowSamples
         dnsBlocked53    = Compute-LatencyStats $dnsBlockSamples
         dnsAllowed53    = Compute-LatencyStats $dnsAllowSamples
         proxyLoop8080   = Compute-LatencyStats $proxySamples
@@ -1089,17 +1207,17 @@ function Invoke-LiveVmTestSuite {
         if ($st.ok -and $st.data.auditChainValid) { @{ status = 'PASS'; detail = "תקינה ($($st.data.auditChainCount) רשומות)" } }
         else { @{ status = 'FAIL'; detail = "לא זמין או שבור: $($st.error)" } }
     }
-    Run-Check 'T10' 'בדיקת DNS Sinkhole חי (:53) — חסימת אתר מבוגרים' {
+    Run-Check 'T10' 'בדיקת DNS Sinkhole חי (:53353) — חסימת אתר מבוגרים' {
         $p = Invoke-LiveDnsProbe 'pornhub.com'
         if ($p.ok -and $p.blocked) { @{ status = 'PASS'; detail = "$($p.verdict) ב-$($p.elapsedMs)ms (RCODE=$($p.rcode))" } }
         elseif ($p.ok) { @{ status = 'FAIL'; detail = "לא נחסם! תשובה: $($p.answers -join ',')" } }
-        else { @{ status = 'WARN'; detail = "מאזין :53 לא הגיב: $($p.error)" } }
+        else { @{ status = 'WARN'; detail = "מאזין :53353 לא הגיב: $($p.error)" } }
     }
-    Run-Check 'T11' 'בדיקת DNS חי (:53) — התרת אתר חיוני (gov.il)' {
+    Run-Check 'T11' 'בדיקת DNS חי (:53353) — התרת אתר חיוני (gov.il)' {
         $p = Invoke-LiveDnsProbe 'gov.il'
         if ($p.ok -and -not $p.blocked) { @{ status = 'PASS'; detail = "מותר ב-$($p.elapsedMs)ms ($($p.answers -join ', '))" } }
         elseif ($p.ok) { @{ status = 'FAIL'; detail = "נחסם בטעות! $($p.verdict)" } }
-        else { @{ status = 'WARN'; detail = "מאזין :53 לא הגיב: $($p.error)" } }
+        else { @{ status = 'WARN'; detail = "מאזין :53353 לא הגיב: $($p.error)" } }
     }
     Run-Check 'T12' 'קובצי ייצור ומודלים חתומים קיימים בדיסק' {
         $req = @('Magen.Core.exe', 'Magen.Watchdog.exe', 'Magen.AI.Worker.exe', 'appsettings.json',
@@ -1212,13 +1330,24 @@ function Handle-ServiceAction([string]$Action) {
             $msg = 'הופעלו שירותי MagenCore ו-MagenWatchdog.'
         }
         'stop' {
-            if (Test-Path -LiteralPath $coreExe) { "$($sess.labPassword)`n" | & $coreExe --prepare-uninstall | Out-Null }
+            # SCR-20261222-09 (RED-2): Fail closed if --prepare-uninstall returns non-zero.
+            if (Test-Path -LiteralPath $coreExe) {
+                "$($sess.labPassword)`n" | & $coreExe --prepare-uninstall | Out-Null
+                if ($LASTEXITCODE -ne 0) {
+                    return [ordered]@{ ok = $false; message = "אימות --prepare-uninstall נכשל (exit=$LASTEXITCODE); עצירת השירותים בוטלה." }
+                }
+            }
             & sc.exe stop MagenWatchdog | Out-Null
             & sc.exe stop MagenCore | Out-Null
             $msg = 'נעצרו שירותי MagenWatchdog ו-MagenCore (אומת אוטומטית).'
         }
         'restart' {
-            if (Test-Path -LiteralPath $coreExe) { "$($sess.labPassword)`n" | & $coreExe --prepare-uninstall | Out-Null }
+            if (Test-Path -LiteralPath $coreExe) {
+                "$($sess.labPassword)`n" | & $coreExe --prepare-uninstall | Out-Null
+                if ($LASTEXITCODE -ne 0) {
+                    return [ordered]@{ ok = $false; message = "אימות --prepare-uninstall נכשל (exit=$LASTEXITCODE); אתחול השירותים בוטל." }
+                }
+            }
             & sc.exe stop MagenWatchdog | Out-Null
             & sc.exe stop MagenCore | Out-Null
             Start-Sleep -Seconds 2
@@ -1262,6 +1391,11 @@ function Send-HttpResponse($Response, [int]$StatusCode, [string]$Body, [string]$
     $Response.StatusCode = $StatusCode
     $Response.ContentType = $ContentType
     $Response.Headers.Add('Cache-Control', 'no-store')
+    # SCR-20261222-09 (CRIT-24): Hardened response security headers + strict CSP.
+    $Response.Headers.Add('X-Content-Type-Options', 'nosniff')
+    $Response.Headers.Add('X-Frame-Options', 'DENY')
+    $Response.Headers.Add('Referrer-Policy', 'no-referrer')
+    $Response.Headers.Add('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
     $bytes = [System.Text.Encoding]::UTF8.GetBytes($Body)
     $Response.ContentLength64 = $bytes.Length
     $Response.OutputStream.Write($bytes, 0, $bytes.Length)
@@ -1298,8 +1432,18 @@ try {
         $method = $req.HttpMethod.ToUpperInvariant()
 
         try {
-            if ($method -eq 'GET' -and ($path -eq '/' -or $path -eq '/index.html')) {
+            $isHtmlRoot = ($method -eq 'GET' -and ($path -eq '/' -or $path -eq '/index.html'))
+            $secCheck = Test-QaRequestSecurity -Request $req -ListenPort $Port -ExpectedToken $script:QaSessionToken -RequireToken (-not $isHtmlRoot)
+            if (-not $secCheck.ok) {
+                $secErr = (@{ ok = $false; error = $secCheck.error } | ConvertTo-Json -Compress)
+                Send-HttpResponse $res $secCheck.status $secErr
+                continue
+            }
+
+            if ($isHtmlRoot) {
                 $html = Get-Content -LiteralPath $htmlPath -Raw -Encoding UTF8
+                $metaTag = "<meta name=`"magen-qa-csrf`" content=`"$($script:QaSessionToken)`">"
+                $html = $html -replace '</head>', "  $metaTag`r`n</head>"
                 Send-HttpResponse $res 200 $html 'text/html; charset=utf-8'
                 continue
             }
@@ -1322,7 +1466,7 @@ try {
                     labSession   = [ordered]@{
                         labEmail           = $sess.labEmail
                         hasSavedPassword   = (-not [string]::IsNullOrWhiteSpace($sess.labPassword))
-                        offlineRecoveryKey = $sess.offlineRecoveryKey
+                        hasOfflineRecoveryKey = (-not [string]::IsNullOrWhiteSpace($sess.offlineRecoveryKey))
                         unlockCached       = (-not [string]::IsNullOrWhiteSpace($script:CachedUnlockToken) -and [DateTime]::UtcNow -lt $script:CachedUnlockExpiresUtc)
                         recoveryPortalFile = (Join-Path $kitRoot 'recovery-portal\index.html')
                     }
@@ -1487,8 +1631,25 @@ try {
                     $out = [ordered]@{ ok = $true; source = "synthetic:$($body.syntheticKind)"; sizeBytes = $imgBytes.Length; previewDataUri = $preview; pixelAnalysis = $analysis }
                     Send-HttpResponse $res 200 ($out | ConvertTo-Json -Depth 10 -Compress)
                 } elseif ($body.base64Data) {
-                    $cleanB64 = ([string]$body.base64Data) -replace '^data:[^;]+;base64,', ''
+                    # SCR-20261222-09 (RED-7): Enforce 2 MiB size cap and raster magic-byte header validation on uploaded base64Data.
+                    $cleanB64 = ([string]$body.base64Data) -replace '^data:image/(png|jpeg|gif|webp);base64,', ''
+                    if ($cleanB64.Length -gt 2800000) {
+                        Send-HttpResponse $res 413 '{"ok":false,"error":"Image payload exceeds 2 MiB limit"}'
+                        continue
+                    }
                     $imgBytes = [Convert]::FromBase64String($cleanB64)
+                    if ($imgBytes.Length -lt 4 -or $imgBytes.Length -gt 2097152) {
+                        Send-HttpResponse $res 400 '{"ok":false,"error":"Invalid image size"}'
+                        continue
+                    }
+                    $isPng = ($imgBytes[0] -eq 0x89 -and $imgBytes[1] -eq 0x50 -and $imgBytes[2] -eq 0x4E -and $imgBytes[3] -eq 0x47)
+                    $isJpg = ($imgBytes[0] -eq 0xFF -and $imgBytes[1] -eq 0xD8 -and $imgBytes[2] -eq 0xFF)
+                    $isGif = ($imgBytes[0] -eq 0x47 -and $imgBytes[1] -eq 0x49 -and $imgBytes[2] -eq 0x46)
+                    $isWebp = ($imgBytes.Length -ge 12 -and $imgBytes[0] -eq 0x52 -and $imgBytes[1] -eq 0x49 -and $imgBytes[2] -eq 0x46 -and $imgBytes[3] -eq 0x46)
+                    if (-not ($isPng -or $isJpg -or $isGif -or $isWebp)) {
+                        Send-HttpResponse $res 415 '{"ok":false,"error":"Unsupported image format; only PNG/JPEG/GIF/WebP allowed"}'
+                        continue
+                    }
                     $analysis = Analyze-ImagePixelsAndCalibration $imgBytes
                     $out = [ordered]@{ ok = $true; source = "upload:$($body.fileName)"; sizeBytes = $imgBytes.Length; pixelAnalysis = $analysis }
                     Send-HttpResponse $res 200 ($out | ConvertTo-Json -Depth 10 -Compress)

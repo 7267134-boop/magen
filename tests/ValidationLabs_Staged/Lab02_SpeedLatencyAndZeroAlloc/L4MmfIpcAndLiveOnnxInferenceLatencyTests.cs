@@ -10,8 +10,8 @@ using WorkerMain = aiworker::Magen.AI.Worker.WorkerMain;
 using WordPieceTokenizer = aiworker::Magen.AI.Worker.WordPieceTokenizer;
 using OnnxVisionScorer = aiworker::Magen.AI.Worker.OnnxVisionScorer;
 using VisionTierPolicyTable = aiworker::Magen.AI.Worker.VisionTierPolicyTable;
-using IPayloadScorer = aiworker::Magen.AI.Worker.IPayloadScorer;
-using InferenceResult = aiworker::Magen.AI.Worker.InferenceResult;
+using IPayloadScorer = aiworker::IPayloadScorer; // HIGH-97 (SCR-20261222-10)
+using InferenceResult = aiworker::InferenceResult; // HIGH-97 (SCR-20261222-10)
 using WorkerRingProtocol = aiworker::Magen.AI.Ipc.RingProtocol;
 using WorkerSlotStatus = aiworker::Magen.AI.Ipc.SlotStatus;
 
@@ -38,12 +38,12 @@ public sealed class L4MmfIpcAndLiveOnnxInferenceLatencyTests : IClassFixture<L4M
     public sealed class L4Fixture : IDisposable
     {
         public string ModelsDir { get; }
-        public WordPieceTokenizer Tokenizer { get; }
+        internal WordPieceTokenizer Tokenizer { get; }
         public double VocabLoadMs { get; }
 
         public byte[] VisionModelBytes { get; }
-        public OnnxVisionScorer VisionScorerSingleTile { get; }
-        public OnnxVisionScorer VisionScorerRoiTiling { get; }
+        internal OnnxVisionScorer VisionScorerSingleTile { get; }
+        internal OnnxVisionScorer VisionScorerRoiTiling { get; }
         public double VisionModelLoadMs { get; }
         public double VisionModelRamMb { get; }
 
@@ -160,7 +160,7 @@ public sealed class L4MmfIpcAndLiveOnnxInferenceLatencyTests : IClassFixture<L4M
             // Warmup
             for (int i = 0; i < 20; i++)
             {
-                var w = await channel.InferTextAsync("https://ipc-warmup.example", "warmup payload", 50, TestContext.Current.CancellationToken);
+                var w = await channel.InferAsync(new FilteringContextObject(Guid.NewGuid(), 0, "https://ipc-warmup.example", DateTimeOffset.UtcNow, 0.5, false) { TextSample = "warmup payload" }, TestContext.Current.CancellationToken);
                 Assert.NotNull(w);
             }
 
@@ -172,7 +172,7 @@ public sealed class L4MmfIpcAndLiveOnnxInferenceLatencyTests : IClassFixture<L4M
             for (int i = 0; i < measured; i++)
             {
                 long t0 = Stopwatch.GetTimestamp();
-                var verdict = await channel.InferTextAsync("https://ipc-bench.example", "fast ipc slot roundtrip test", 50, TestContext.Current.CancellationToken);
+                var verdict = await channel.InferAsync(new FilteringContextObject(Guid.NewGuid(), 0, "https://ipc-bench.example", DateTimeOffset.UtcNow, 0.5, false) { TextSample = "fast ipc slot roundtrip test" }, TestContext.Current.CancellationToken);
                 long t1 = Stopwatch.GetTimestamp();
                 Assert.NotNull(verdict);
                 samplesUs[i] = (t1 - t0) * ticksToUs;
@@ -235,7 +235,7 @@ public sealed class L4MmfIpcAndLiveOnnxInferenceLatencyTests : IClassFixture<L4M
             {
                 for (int i = 0; i < perProducer; i++)
                 {
-                    var v = await channel.InferTextAsync($"https://p{p}.example", $"msg {i}", 50, TestContext.Current.CancellationToken);
+                    var v = await channel.InferAsync(new FilteringContextObject(Guid.NewGuid(), 0, $"https://p{p}.example", DateTimeOffset.UtcNow, 0.5, false) { TextSample = $"msg {i}" }, TestContext.Current.CancellationToken);
                     Assert.NotNull(v);
                 }
             }).ToArray();
@@ -291,7 +291,7 @@ public sealed class L4MmfIpcAndLiveOnnxInferenceLatencyTests : IClassFixture<L4M
 
         long alloc = Lab02TelemetryHarness.MeasureExactAllocatedBytes(
             1_000, 50_000,
-            _ => Assert.Equal(2, _fx.Tokenizer.EncodeToIds("   ".AsSpan(), ids, mask, types)));
+            __i => Assert.Equal(2, _fx.Tokenizer.EncodeToIds("   ".AsSpan(), ids, mask, types)));
         Assert.Equal(0L, alloc);
     }
 
@@ -305,11 +305,11 @@ public sealed class L4MmfIpcAndLiveOnnxInferenceLatencyTests : IClassFixture<L4M
 
         long allocEncodeToIds = Lab02TelemetryHarness.MeasureExactAllocatedBytes(
             500, 10_000,
-            _ => Assert.True(_fx.Tokenizer.EncodeToIds(sample.AsSpan(), ids, mask, types) > 4));
+            __i => Assert.True(_fx.Tokenizer.EncodeToIds(sample.AsSpan(), ids, mask, types) > 4));
 
         long allocLegacyEncode = Lab02TelemetryHarness.MeasureExactAllocatedBytes(
             200, 2_000,
-            _ => _ = _fx.Tokenizer.Encode(sample, 128, true));
+            __i => _ = _fx.Tokenizer.Encode(sample, 128, true));
 
         double bytesPerCallNew = allocEncodeToIds / 10_000.0;
         double bytesPerCallLegacy = allocLegacyEncode / 2_000.0;
@@ -319,7 +319,7 @@ public sealed class L4MmfIpcAndLiveOnnxInferenceLatencyTests : IClassFixture<L4M
             "L4.WordPieceTokenizer.EncodeToIds.HebrewEnglish.10k",
             "WordPieceTokenizer.EncodeToIds(vocab.txt)",
             warmupOps: 500, measuredOps: 10_000,
-            _ => _ = _fx.Tokenizer.EncodeToIds(sample.AsSpan(), ids, mask, types),
+            __i => _ = _fx.Tokenizer.EncodeToIds(sample.AsSpan(), ids, mask, types),
             opsPerSample: 10,
             notes: $"P1_AUDIT: EncodeToIds_B_per_Op={bytesPerCallNew:F1} vs LegacyEncode_B_per_Op={bytesPerCallLegacy:F1} (see WordPieceTokenizer.cs lines 208 & 229)");
 
@@ -372,7 +372,7 @@ public sealed class L4MmfIpcAndLiveOnnxInferenceLatencyTests : IClassFixture<L4M
         var rec = Lab02TelemetryHarness.MeasureSingleThread(
             SuiteName, $"L4.WordPieceTokenizer.MaxLen{maxLen}", "WordPieceTokenizer.EncodeToIds",
             100, 2_000,
-            _ => Assert.InRange(_fx.Tokenizer.EncodeToIds(longText.AsSpan(), ids, mask, types), 2, maxLen),
+            __i => Assert.InRange(_fx.Tokenizer.EncodeToIds(longText.AsSpan(), ids, mask, types), 2, maxLen),
             opsPerSample: 10);
         Assert.True(rec.P50Us > 0);
     }
@@ -414,7 +414,7 @@ public sealed class L4MmfIpcAndLiveOnnxInferenceLatencyTests : IClassFixture<L4M
             "OnnxVisionScorer.ScoreRgb384(SingleTile)",
             warmupOps: 5,
             measuredOps: 40,
-            _ =>
+            __i =>
             {
                 var r = _fx.VisionScorerSingleTile.ScoreRgb384(_fx.Rgb384Clean, 0.50f, tierIndex: 0);
                 Assert.InRange(r.Probability, 0.0f, 1.0f);
@@ -430,12 +430,12 @@ public sealed class L4MmfIpcAndLiveOnnxInferenceLatencyTests : IClassFixture<L4M
         var singleRec = Lab02TelemetryHarness.MeasureSingleThread(
             SuiteName, "L4.OnnxVisionV41Int8.SingleTile.SkinHeavy", "OnnxVisionScorer(SingleTile)",
             warmupOps: 3, measuredOps: 25,
-            _ => _ = _fx.VisionScorerSingleTile.ScoreRgb384(_fx.Rgb384SkinHeavy, 0.50f, tierIndex: 0));
+            __i => _ = _fx.VisionScorerSingleTile.ScoreRgb384(_fx.Rgb384SkinHeavy, 0.50f, tierIndex: 0));
 
         var roiRec = Lab02TelemetryHarness.MeasureSingleThread(
             SuiteName, "L4.OnnxVisionV41Int8.RoiTiling3x3.SkinHeavy", "OnnxVisionScorer(3x3 ROI Tiling)",
             warmupOps: 3, measuredOps: 25,
-            _ =>
+            __i =>
             {
                 var r = _fx.VisionScorerRoiTiling.ScoreRgb384(_fx.Rgb384SkinHeavy, 0.50f, tierIndex: 6);
                 Assert.InRange(r.Probability, 0.0f, 1.0f);
@@ -467,7 +467,7 @@ public sealed class L4MmfIpcAndLiveOnnxInferenceLatencyTests : IClassFixture<L4M
         var rec = Lab02TelemetryHarness.MeasureSingleThread(
             SuiteName, "L4.OnnxVisionV41Int8.ScoreImage.Jpeg640x480", "OnnxVisionScorer.ScoreImage(JPEG)",
             warmupOps: 2, measuredOps: 15,
-            _ =>
+            __i =>
             {
                 var r = _fx.VisionScorerRoiTiling.ScoreImage(_fx.Jpeg640x480, _fx.Jpeg640x480.Length, 0.50f, tierIndex: 3);
                 Assert.InRange(r.Probability, 0.0f, 1.0f);
@@ -481,7 +481,7 @@ public sealed class L4MmfIpcAndLiveOnnxInferenceLatencyTests : IClassFixture<L4M
         var rec = Lab02TelemetryHarness.MeasureSingleThread(
             SuiteName, "L4.OnnxVisionV41Int8.ScoreImage.Png640x480", "OnnxVisionScorer.ScoreImage(PNG)",
             warmupOps: 2, measuredOps: 15,
-            _ =>
+            __i =>
             {
                 var r = _fx.VisionScorerRoiTiling.ScoreImage(_fx.Png640x480, _fx.Png640x480.Length, 0.50f, tierIndex: 3);
                 Assert.InRange(r.Probability, 0.0f, 1.0f);

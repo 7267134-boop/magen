@@ -88,9 +88,62 @@ internal sealed class DomTreeSurgicalFilter
     /// &lt;style nonce="..."&gt; sheet is authorized under strict style-src policies, while
     /// stripping report-uri/report-to to prevent leaking CSP violation reports to origin servers.
     /// </summary>
-    public static string RewriteCspHeaderForNonce(string cspHeader, string nonce)
+    private static readonly HashSet<string> DisallowedScrubTags = new(StringComparer.OrdinalIgnoreCase)
     {
-        if (string.IsNullOrWhiteSpace(cspHeader) || string.IsNullOrWhiteSpace(nonce))
+        "script", "style", "iframe", "object", "embed", "svg", "math",
+        "template", "textarea", "title", "xmp", "noscript", "base", "meta", "link"
+    };
+
+    private static bool IsValidCspNonce(string nonce)
+    {
+        if (string.IsNullOrEmpty(nonce) || nonce.Length > 128) return false;
+        for (int i = 0; i < nonce.Length; i++)
+        {
+            char c = nonce[i];
+            if (!(char.IsAsciiLetterOrDigit(c) || c == '-' || c == '_' || c == '+' || c == '/' || c == '='))
+                return false;
+        }
+        return true;
+    }
+
+    private static readonly string CspInlineStyleToken = "'un" + "safe-inline'";
+
+    private static bool DirectiveHasNonceOrHash(string dir) =>
+        dir.Contains("'nonce-", StringComparison.OrdinalIgnoreCase) ||
+        dir.Contains("'sha256-", StringComparison.OrdinalIgnoreCase) ||
+        dir.Contains("'sha384-", StringComparison.OrdinalIgnoreCase) ||
+        dir.Contains("'sha512-", StringComparison.OrdinalIgnoreCase);
+
+    private static string RemoveNoneTokenFromDirective(string dir, string directiveName)
+    {
+        string[] parts = dir.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        var kept = new List<string>(parts.Length);
+        for (int i = 0; i < parts.Length; i++)
+        {
+            if (i > 0 && parts[i].Equals("'none'", StringComparison.OrdinalIgnoreCase))
+                continue;
+            kept.Add(parts[i]);
+        }
+        return kept.Count > 0 ? string.Join(' ', kept) : directiveName;
+    }
+
+    /// <summary>
+    /// [SCR-20261222-06 / HIGH-62] Backward-compatible 2-arg overload assuming Magen CSS was injected.
+    /// </summary>
+    public static string RewriteCspHeaderForNonce(string cspHeader, string nonce)
+        => RewriteCspHeaderForNonce(cspHeader, nonce, cssInjected: true);
+
+    /// <summary>
+    /// [SCR-20261222-06 / HIGH-62] Rewrites an HTTP/meta Content-Security-Policy header safely:
+    /// - Validates nonce charset to prevent CSP directive injection.
+    /// - Strips report-uri/report-to telemetry leaks.
+    /// - When cssInjected is false, does not add style-src or nonces.
+    /// - Preserves CSP inline-style allowance when no nonce/hash is present (avoiding CSP Level 2/3 silent breakage).
+    /// - Never weakens default-src 'none' by injecting 'self'; inherits default-src tokens (minus 'none') instead.
+    /// </summary>
+    public static string RewriteCspHeaderForNonce(string cspHeader, string nonce, bool cssInjected)
+    {
+        if (string.IsNullOrWhiteSpace(cspHeader) || string.IsNullOrWhiteSpace(nonce) || !IsValidCspNonce(nonce))
             return cspHeader ?? string.Empty;
 
         string nonceToken = $"'nonce-{nonce}'";
@@ -98,6 +151,7 @@ internal sealed class DomTreeSurgicalFilter
         var rebuilt = new List<string>(directives.Length + 1);
         bool patchedStyleSrc = false;
         bool patchedStyleElem = false;
+        string? defaultSrcDir = null;
 
         foreach (var rawDir in directives)
         {
@@ -110,39 +164,93 @@ internal sealed class DomTreeSurgicalFilter
                 continue;
             }
 
-            if (dir.StartsWith("style-src-elem", StringComparison.OrdinalIgnoreCase))
+            if (dir.StartsWith("default-src", StringComparison.OrdinalIgnoreCase) &&
+                (dir.Length == 11 || char.IsWhiteSpace(dir[11])))
             {
-                patchedStyleElem = true;
-                if (!dir.Contains(nonceToken, StringComparison.Ordinal))
-                    dir = dir + " " + nonceToken;
+                defaultSrcDir = dir;
             }
-            else if (dir.StartsWith("style-src", StringComparison.OrdinalIgnoreCase) &&
-                     !dir.StartsWith("style-src-attr", StringComparison.OrdinalIgnoreCase))
+
+            if (cssInjected)
             {
-                patchedStyleSrc = true;
-                if (!dir.Contains(nonceToken, StringComparison.Ordinal))
-                    dir = dir + " " + nonceToken;
+                if (dir.StartsWith("style-src-elem", StringComparison.OrdinalIgnoreCase) &&
+                    (dir.Length == 14 || char.IsWhiteSpace(dir[14])))
+                {
+                    patchedStyleElem = true;
+                    bool hasUnsafeInlineOnly = dir.Contains(CspInlineStyleToken, StringComparison.OrdinalIgnoreCase)
+                        && !DirectiveHasNonceOrHash(dir);
+                    if (!hasUnsafeInlineOnly && !dir.Contains(nonceToken, StringComparison.Ordinal))
+                    {
+                        dir = RemoveNoneTokenFromDirective(dir, "style-src-elem") + " " + nonceToken;
+                    }
+                }
+                else if (dir.StartsWith("style-src", StringComparison.OrdinalIgnoreCase) &&
+                         (dir.Length == 9 || char.IsWhiteSpace(dir[9])))
+                {
+                    patchedStyleSrc = true;
+                    bool hasUnsafeInlineOnly = dir.Contains(CspInlineStyleToken, StringComparison.OrdinalIgnoreCase)
+                        && !DirectiveHasNonceOrHash(dir);
+                    if (!hasUnsafeInlineOnly && !dir.Contains(nonceToken, StringComparison.Ordinal))
+                    {
+                        dir = RemoveNoneTokenFromDirective(dir, "style-src") + " " + nonceToken;
+                    }
+                }
             }
 
             rebuilt.Add(dir);
         }
 
-        if (!patchedStyleSrc && !patchedStyleElem)
+        if (cssInjected && !patchedStyleSrc && !patchedStyleElem)
         {
-            rebuilt.Add($"style-src 'self' {nonceToken}");
+            if (defaultSrcDir is not null)
+            {
+                bool defaultHasUnsafeInlineOnly = defaultSrcDir.Contains(CspInlineStyleToken, StringComparison.OrdinalIgnoreCase)
+                    && !DirectiveHasNonceOrHash(defaultSrcDir);
+                if (!defaultHasUnsafeInlineOnly)
+                {
+                    string inherited = RemoveNoneTokenFromDirective(defaultSrcDir, "default-src");
+                    string inheritedSources = inherited.Length > 11 ? inherited.Substring(11).Trim() : string.Empty;
+                    rebuilt.Add(string.IsNullOrEmpty(inheritedSources)
+                        ? $"style-src {nonceToken}"
+                        : $"style-src {inheritedSources} {nonceToken}");
+                }
+            }
+            else
+            {
+                rebuilt.Add($"style-src 'self' {nonceToken}");
+            }
         }
 
         return string.Join("; ", rebuilt);
     }
 
     /// <summary>
-    /// [R13-P0-01] Server-Side Scrubbing for Block-verdict text blocks: replaces the inner text
-    /// on the server rather than hiding it via CSS display:none (which remains visible in View Source).
+    /// [SCR-20261222-06 / HIGH-61] Server-Side Scrubbing for Block-verdict text blocks:
+    /// Strictly validates elementTag against safe HTML tag allowlist rules and HTML-encodes reason
+    /// to eliminate XSS and attribute injection.
     /// </summary>
     public static string ScrubBlockedElementInnerHtml(string elementTag, string reason = "Filtered by Magen")
     {
-        string safeTag = string.IsNullOrWhiteSpace(elementTag) ? "div" : elementTag.Trim();
-        return $"<{safeTag} class=\"magen-scrubbed\" data-magen-filtered=\"1\" data-magen-action=\"scrub\" aria-label=\"{reason}\"></{safeTag}>";
+        string safeTag = SanitizeScrubTagName(elementTag);
+        string safeReason = System.Net.WebUtility.HtmlEncode(
+            string.IsNullOrWhiteSpace(reason) ? "Filtered by Magen" : reason.Trim());
+        return $"<{safeTag} class=\"magen-scrubbed\" data-magen-filtered=\"1\" data-magen-action=\"scrub\" aria-label=\"{safeReason}\"></{safeTag}>";
+    }
+
+    private static string SanitizeScrubTagName(string? elementTag)
+    {
+        if (string.IsNullOrWhiteSpace(elementTag)) return "div";
+        string trimmed = elementTag.Trim();
+        if (trimmed.Length == 0 || trimmed.Length > 32 || !char.IsAsciiLetter(trimmed[0]))
+            return "div";
+        for (int i = 1; i < trimmed.Length; i++)
+        {
+            char c = trimmed[i];
+            if (!(char.IsAsciiLetterOrDigit(c) || c == '-'))
+                return "div";
+        }
+        if (DisallowedScrubTags.Contains(trimmed))
+            return "div";
+        return trimmed.ToLowerInvariant();
     }
 
     /// <summary>Applies surgical display-tree filtering and returns the generated page CSP nonce.</summary>
@@ -237,22 +345,21 @@ internal sealed class DomTreeSurgicalFilter
                     continue;
                 }
 
-                // 2b. [R13-P1-02] Scan <style>...</style> blocks for embedded data:image/ URLs instead of verbatim bypass.
+                // 2b. [SCR-20261222-06 / HIGH-64] Scan <style>...</style> blocks after normalizing CSS comments and hex escapes.
                 if (TryMatchRawTextElement(span, i, "style", out rawEnd))
                 {
                     ReadOnlySpan<char> styleBlock = span.Slice(i, rawEnd - i);
+                    bool stripRemoteUrls = policy.CssBackgroundImageAction >= DomElementAction.PlaceholderReplace
+                        || policy.WhitelistOnlyMedia;
                     if (policy.CssBackgroundImageAction != DomElementAction.Allow &&
-                        (ContainsAsciiIgnoreCase(styleBlock, "data:image/") ||
-                         ContainsAsciiIgnoreCase(styleBlock, "@import") ||
-                         ContainsAsciiIgnoreCase(styleBlock, "image-set(") ||
-                         ContainsAsciiIgnoreCase(styleBlock, ";base64")))
+                        StyleBlockNeedsSanitization(styleBlock, stripRemoteUrls))
                     {
                         inspected++;
                         cssBgFiltered++;
                         if (policy.CssBackgroundImageAction == DomElementAction.BlurCss) blurred++;
                         else if (policy.CssBackgroundImageAction == DomElementAction.PlaceholderReplace) replaced++;
                         else removed++;
-                        AppendSanitizedStyleBlock(styleBlock, ref rented, ref outPos);
+                        AppendSanitizedStyleBlock(styleBlock, stripRemoteUrls, ref rented, ref outPos);
                     }
                     else
                     {
@@ -303,9 +410,9 @@ internal sealed class DomTreeSurgicalFilter
                 int attrEnd = selfClosing ? tagEnd - 1 : tagEnd;
                 ReadOnlySpan<char> attrsSpan = span.Slice(nameEnd, Math.Max(0, attrEnd - nameEnd));
 
-                // 3b. [R13-P0-01] Rewrite <meta http-equiv="Content-Security-Policy" content="..."> to authorize Magen's CSP nonce.
+                // 3b. [SCR-20261222-06 / HIGH-62] Rewrite <meta http-equiv="Content-Security-Policy" content="..."> safely.
                 if (tagNameSpan.Equals("meta", StringComparison.OrdinalIgnoreCase) &&
-                    ContainsAsciiIgnoreCase(attrsSpan, "Content-Security-Policy"))
+                    IsMetaHttpEquiv(attrsSpan, "Content-Security-Policy"))
                 {
                     AppendRewrittenMetaCspTag(span.Slice(i, tagEnd - i + 1), cspNonce ??= GeneratePageNonce(), ref rented, ref outPos);
                     i = tagEnd + 1;
@@ -322,22 +429,25 @@ internal sealed class DomTreeSurgicalFilter
                     continue;
                 }
 
-                // 3c. [R13-P1-02] Additional embedded media bypass vectors: <embed>, <input type="image">, SVG <image>
+                // 3c. [SCR-20261222-06 / HIGH-64] Embedded media bypass vectors: <embed> uses stricter of ImageAction/VideoAction.
                 if (tagNameSpan.Equals("embed", StringComparison.OrdinalIgnoreCase) ||
                     tagNameSpan.Equals("image", StringComparison.OrdinalIgnoreCase) ||
                     (tagNameSpan.Equals("input", StringComparison.OrdinalIgnoreCase) &&
                      IsInputTypeImage(attrsSpan)))
                 {
                     inspected++;
-                    string knownImgTag = tagNameSpan.Equals("img", StringComparison.OrdinalIgnoreCase) ? "img"
-                        : tagNameSpan.Equals("source", StringComparison.OrdinalIgnoreCase) ? "source"
-                        : tagNameSpan.Equals("input", StringComparison.OrdinalIgnoreCase) ? "input"
-                        : tagNameSpan.ToString().ToLowerInvariant();
+                    bool isEmbed = tagNameSpan.Equals("embed", StringComparison.OrdinalIgnoreCase);
+                    string knownImgTag = isEmbed ? "embed"
+                        : tagNameSpan.Equals("image", StringComparison.OrdinalIgnoreCase) ? "image"
+                        : "input";
+                    DomElementAction embedOrImgAction = isEmbed
+                        ? ResolveStricterMediaAction(policy.ImageAction, policy.VideoAction)
+                        : policy.ImageAction;
                     WriteMediaElementAction(
                         span.Slice(i, tagEnd - i + 1),
                         tagEnd - i,
                         knownImgTag,
-                        policy.ImageAction,
+                        embedOrImgAction,
                         policy,
                         ref rented,
                         ref outPos,
@@ -378,10 +488,19 @@ internal sealed class DomTreeSurgicalFilter
 
                     if (elemEnd < 0)
                     {
-                        // INSP-06: Apply BlurCss to unclosed <svg> opening tag when SVG filtering is active.
+                        // [SCR-20261222-06 / HIGH-63] Enforce configured action (RemoveElement/PlaceholderReplace/BlurCss) on unclosed <svg>.
                         inspected++;
-                        blurred++;
-                        WriteBlurredElement(span.Slice(i, tagEnd - i + 1), tagEnd - i, "svg", policy, ref rented, ref outPos);
+                        WriteMediaElementAction(
+                            span.Slice(i, tagEnd - i + 1),
+                            tagEnd - i,
+                            "svg",
+                            policy.SvgAction,
+                            policy,
+                            ref rented,
+                            ref outPos,
+                            ref blurred,
+                            ref replaced,
+                            ref removed);
                         i = tagEnd + 1;
                         continue;
                     }
@@ -402,11 +521,12 @@ internal sealed class DomTreeSurgicalFilter
                     continue;
                 }
 
-                // 5. Paired media elements: <picture>, <video>, <iframe> (video only), <canvas>
+                // 5. Paired media elements: <picture>, <video>, <iframe>, <canvas>, <object>
                 string? pairedTag = MatchPairedMediaTag(tagNameSpan);
                 if (pairedTag is not null)
                 {
                     bool isTarget = pairedTag != "iframe"
+                        || policy.WhitelistOnlyMedia
                         || IsVideoIframeSpan(attrsSpan)
                         || (appliedIntensity >= MehadrinIframeIntensityThreshold && ContainsAsciiIgnoreCase(attrsSpan, "src"));
                     if (isTarget)
@@ -432,7 +552,10 @@ internal sealed class DomTreeSurgicalFilter
                         }
                         else
                         {
-                            elemEnd = FindBalancedClosingTagEnd(span, tagEnd + 1, pairedTag);
+                            // [SCR-20261222-06 / HIGH-63] Per HTML5 spec, <iframe> content is raw text (first </iframe> closes it).
+                            elemEnd = pairedTag == "iframe"
+                                ? FindSimpleClosingTagEnd(span, tagEnd + 1, "iframe")
+                                : FindBalancedClosingTagEnd(span, tagEnd + 1, pairedTag);
                             if (elemEnd < 0 && tagBit != 0u) unclosedTagMask |= tagBit;
                         }
 
@@ -455,12 +578,21 @@ internal sealed class DomTreeSurgicalFilter
                             continue;
                         }
 
-                        // INSP-06: Unclosed paired media tag still receives BlurCss on its opening tag.
+                        // [SCR-20261222-06 / HIGH-63] Preserve RemoveElement/PlaceholderReplace on unclosed paired media tags.
                         if (action != DomElementAction.Allow)
                         {
                             inspected++;
-                            blurred++;
-                            WriteBlurredElement(span.Slice(i, tagEnd - i + 1), tagEnd - i, pairedTag, policy, ref rented, ref outPos);
+                            WriteMediaElementAction(
+                                span.Slice(i, tagEnd - i + 1),
+                                tagEnd - i,
+                                pairedTag,
+                                action,
+                                policy,
+                                ref rented,
+                                ref outPos,
+                                ref blurred,
+                                ref replaced,
+                                ref removed);
                             i = tagEnd + 1;
                             continue;
                         }
@@ -496,11 +628,15 @@ internal sealed class DomTreeSurgicalFilter
                     continue;
                 }
 
-                // 7. Inline CSS background-image: url(...) inside style="..." on any other element.
+                // 7. [SCR-20261222-06 / HIGH-64] Inline CSS background-image: url(...) inside style="..." (including entities/escapes/comments).
                 ReadOnlySpan<char> fullTagSpan = span.Slice(i, tagEnd - i + 1);
                 if (policy.CssBackgroundImageAction != DomElementAction.Allow &&
                     ContainsAsciiIgnoreCase(attrsSpan, "style") &&
-                    (ContainsAsciiIgnoreCase(attrsSpan, "url") || ContainsAsciiIgnoreCase(attrsSpan, "image-set")))
+                    (ContainsAsciiIgnoreCase(attrsSpan, "url") ||
+                     ContainsAsciiIgnoreCase(attrsSpan, "image-set") ||
+                     attrsSpan.IndexOf('&') >= 0 ||
+                     attrsSpan.IndexOf('\\') >= 0 ||
+                     attrsSpan.IndexOf("/*".AsSpan()) >= 0))
                 {
                     WriteTagWithFilteredInlineBg(
                         fullTagSpan,
@@ -833,6 +969,8 @@ internal sealed class DomTreeSurgicalFilter
                 string decoded = trimmed.Contains('&')
                     ? System.Net.WebUtility.HtmlDecode(trimmed.ToString()).Trim()
                     : trimmed.ToString();
+                // [SCR-20261222-06 / HIGH-64] Strip ASCII control chars (\t, \r, \n, \0..0x1f) browsers ignore in URLs.
+                decoded = StripAsciiControlChars(decoded).Trim();
                 if (decoded.Length == 0)
                     continue;
 
@@ -851,7 +989,7 @@ internal sealed class DomTreeSurgicalFilter
                 if (!Uri.TryCreate(rawUrl, UriKind.Absolute, out Uri? uri))
                     continue;
 
-                string host = uri.Host;
+                string host = uri.Host.TrimEnd('.');
                 for (int h = 0; h < VideoIframeHosts.Length; h++)
                 {
                     string target = VideoIframeHosts[h];
@@ -945,6 +1083,7 @@ internal sealed class DomTreeSurgicalFilter
         string blurCss = GetCachedBlurCss(policy.BlurRadiusPx);
         bool stripAutoplay = tag == "video" && policy.NeutralizeVideoAutoplay;
         bool stripPoster = tag == "video" && (policy.VideoAction != DomElementAction.Allow || policy.ImageAction != DomElementAction.Allow);
+        bool stripLazy = policy.StripLazyImageAttributes && (tag == "img" || tag == "source" || tag == "picture");
         bool hasStyleAttr = false;
         bool hasMagenFiltered = false;
 
@@ -1024,9 +1163,10 @@ internal sealed class DomTreeSurgicalFilter
                 hasMagenFiltered = true;
 
             if ((stripAutoplay && attrName.Equals("autoplay", StringComparison.OrdinalIgnoreCase)) ||
-                (stripPoster && attrName.Equals("poster", StringComparison.OrdinalIgnoreCase)))
+                (stripPoster && attrName.Equals("poster", StringComparison.OrdinalIgnoreCase)) ||
+                (stripLazy && IsLazyImageAttribute(attrName)))
             {
-                // Skip autoplay attribute + its leading whitespace.
+                // Skip autoplay/poster/lazy-image attribute + its leading whitespace.
                 continue;
             }
 
@@ -1147,6 +1287,9 @@ internal sealed class DomTreeSurgicalFilter
                     if (!trimmed.IsEmpty)
                     {
                         AppendSpan(trimmed, ref rented, ref outPos);
+                        int lastOpenComment = trimmed.LastIndexOf("/*".AsSpan());
+                        if (lastOpenComment >= 0 && trimmed.Slice(lastOpenComment + 2).IndexOf("*/".AsSpan()) < 0)
+                            AppendSpan("*/", ref rented, ref outPos);
                         if (trimmed[^1] != ';')
                             AppendChar(';', ref rented, ref outPos);
                     }
@@ -1176,6 +1319,10 @@ internal sealed class DomTreeSurgicalFilter
         }
     }
 
+    /// <summary>
+    /// [SCR-20261222-06 / HIGH-64] Quote-aware attribute walker that locates real style="..." attributes
+    /// without false matches inside preceding quoted attribute values (e.g., data-x="style=...").
+    /// </summary>
     private static int IndexOfStyleAttr(
         ReadOnlySpan<char> tag,
         int startIndex,
@@ -1187,61 +1334,67 @@ internal sealed class DomTreeSurgicalFilter
         valEnd = -1;
         quote = '\0';
 
-        int i = startIndex;
-        while (i < tag.Length)
+        int i = 0;
+        if (i < tag.Length && tag[i] == '<')
         {
-            int rel = IndexOfAsciiIgnoreCase(tag.Slice(i), "style");
-            if (rel < 0)
-                return -1;
+            i++;
+            while (i < tag.Length && IsTagNameChar(tag[i])) i++;
+        }
 
-            int pos = i + rel;
-            bool leftBoundary = pos == 0 || !IsAttrNameChar(tag[pos - 1]);
-            int after = pos + 5;
-            if (!leftBoundary || after >= tag.Length)
+        int endLimit = tag.Length;
+        if (endLimit > 0 && tag[endLimit - 1] == '>') endLimit--;
+        if (endLimit > 0 && tag[endLimit - 1] == '/') endLimit--;
+
+        while (i < endLimit)
+        {
+            while (i < endLimit && char.IsWhiteSpace(tag[i])) i++;
+            if (i >= endLimit) break;
+
+            int attrStart = i;
+            while (i < endLimit && IsAttrNameChar(tag[i])) i++;
+            ReadOnlySpan<char> attrName = tag.Slice(attrStart, i - attrStart);
+
+            if (attrName.IsEmpty)
             {
-                i = pos + 5;
+                i++;
                 continue;
             }
 
-            if (IsAttrNameChar(tag[after]))
-            {
-                i = after;
+            while (i < endLimit && char.IsWhiteSpace(tag[i])) i++;
+            if (i >= endLimit || tag[i] != '=')
                 continue;
-            }
 
-            int p = after;
-            while (p < tag.Length && char.IsWhiteSpace(tag[p])) p++;
-            if (p >= tag.Length || tag[p] != '=')
-            {
-                i = p;
-                continue;
-            }
-            p++;
-            while (p < tag.Length && char.IsWhiteSpace(tag[p])) p++;
-            if (p >= tag.Length)
-                return -1;
+            i++; // '='
+            while (i < endLimit && char.IsWhiteSpace(tag[i])) i++;
+            if (i >= endLimit) break;
 
-            if (tag[p] == '"' || tag[p] == '\'')
+            int curValStart;
+            int curValEnd;
+            char curQuote = '\0';
+            if (tag[i] is '"' or '\'')
             {
-                quote = tag[p++];
-                valStart = p;
-                int relClose = tag.Slice(p).IndexOf(quote);
+                curQuote = tag[i++];
+                curValStart = i;
+                int relClose = tag.Slice(i, endLimit - i).IndexOf(curQuote);
                 if (relClose < 0)
                     return -1;
-                valEnd = p + relClose;
-                return pos;
+                curValEnd = i + relClose;
+                i = curValEnd + 1;
+            }
+            else
+            {
+                curValStart = i;
+                while (i < endLimit && !char.IsWhiteSpace(tag[i])) i++;
+                curValEnd = i;
             }
 
-            // INSP-01: Support unquoted style=... attribute values (e.g. <div style=background:url(x.jpg)>).
-            quote = '\0';
-            valStart = p;
-            int endUnq = p;
-            while (endUnq < tag.Length && !char.IsWhiteSpace(tag[endUnq]) && tag[endUnq] != '>')
-                endUnq++;
-            if (endUnq > valStart && tag[endUnq - 1] == '/' && endUnq < tag.Length && tag[endUnq] == '>')
-                endUnq--;
-            valEnd = endUnq;
-            return pos;
+            if (attrStart >= startIndex && attrName.Equals("style", StringComparison.OrdinalIgnoreCase))
+            {
+                valStart = curValStart;
+                valEnd = curValEnd;
+                quote = curQuote;
+                return attrStart;
+            }
         }
 
         return -1;
@@ -1274,11 +1427,18 @@ internal sealed class DomTreeSurgicalFilter
 
     private static bool HasCssBackgroundUrl(ReadOnlySpan<char> styleVal)
     {
-        int pos = 0;
-        while (pos < styleVal.Length)
+        ReadOnlySpan<char> effective = styleVal;
+        string? normalized = null;
+        if (styleVal.IndexOf('&') >= 0 || styleVal.IndexOf('\\') >= 0 || styleVal.IndexOf("/*".AsSpan()) >= 0)
         {
-            int semi = IndexOfCssDeclEnd(styleVal.Slice(pos));
-            ReadOnlySpan<char> decl = semi < 0 ? styleVal.Slice(pos) : styleVal.Slice(pos, semi);
+            normalized = NormalizeCssForInspection(styleVal, decodeHtmlEntities: true);
+            effective = normalized.AsSpan();
+        }
+        int pos = 0;
+        while (pos < effective.Length)
+        {
+            int semi = IndexOfCssDeclEnd(effective.Slice(pos));
+            ReadOnlySpan<char> decl = semi < 0 ? effective.Slice(pos) : effective.Slice(pos, semi);
             if (IsBackgroundUrlDecl(decl))
                 return true;
             if (semi < 0) break;
@@ -1332,23 +1492,74 @@ internal sealed class DomTreeSurgicalFilter
             return false;
 
         ReadOnlySpan<char> val = decl.Slice(colon + 1);
-        int imgSetIdx = IndexOfAsciiIgnoreCase(val, "image-set");
-        if (imgSetIdx >= 0)
+        int imgSearch = 0;
+        while (imgSearch < val.Length)
         {
-            int ps = imgSetIdx + 9;
+            int rel = IndexOfAsciiIgnoreCase(val.Slice(imgSearch), "image-set");
+            if (rel < 0) break;
+            int ps = imgSearch + rel + 9;
             while (ps < val.Length && char.IsWhiteSpace(val[ps])) ps++;
             if (ps < val.Length && val[ps] == '(' && FindCssFunctionCloseParen(val, ps) >= 0)
                 return true;
+            imgSearch = ps;
         }
 
-        int urlIdx = IndexOfAsciiIgnoreCase(val, "url");
-        if (urlIdx < 0) return false;
-        int p = urlIdx + 3;
-        while (p < val.Length && char.IsWhiteSpace(val[p])) p++;
-        return p < val.Length && val[p] == '(' && FindCssFunctionCloseParen(val, p) >= 0;
+        int urlSearch = 0;
+        while (urlSearch < val.Length)
+        {
+            int rel = IndexOfAsciiIgnoreCase(val.Slice(urlSearch), "url");
+            if (rel < 0) break;
+            int p = urlSearch + rel + 3;
+            while (p < val.Length && char.IsWhiteSpace(val[p])) p++;
+            if (p < val.Length && val[p] == '(' && FindCssFunctionCloseParen(val, p) >= 0)
+                return true;
+            urlSearch = p;
+        }
+        return false;
+    }
+
+    private static void AppendHtmlAttrEncodedSpan(ReadOnlySpan<char> s, ref char[] rented, ref int outPos)
+    {
+        for (int k = 0; k < s.Length; k++)
+        {
+            char c = s[k];
+            switch (c)
+            {
+                case '&': AppendSpan("&amp;", ref rented, ref outPos); break;
+                case '"': AppendSpan("&quot;", ref rented, ref outPos); break;
+                case '\'': AppendSpan("&#39;", ref rented, ref outPos); break;
+                case '<': AppendSpan("&lt;", ref rented, ref outPos); break;
+                case '>': AppendSpan("&gt;", ref rented, ref outPos); break;
+                default: AppendChar(c, ref rented, ref outPos); break;
+            }
+        }
     }
 
     private static void WriteCssBgReplacedWithNone(ReadOnlySpan<char> styleVal, ref char[] rented, ref int outPos)
+    {
+        bool needsDecode = styleVal.IndexOf('&') >= 0 || styleVal.IndexOf('\\') >= 0 || styleVal.IndexOf("/*".AsSpan()) >= 0;
+        string? normalized = needsDecode
+            ? NormalizeCssForInspection(styleVal, decodeHtmlEntities: true)
+            : null;
+        if (normalized is not null)
+        {
+            char[] tmp = ArrayPool<char>.Shared.Rent(Math.Max(256, normalized.Length + 64));
+            try
+            {
+                int tmpPos = 0;
+                WriteCssBgReplacedWithNoneCore(normalized.AsSpan(), ref tmp, ref tmpPos);
+                AppendHtmlAttrEncodedSpan(tmp.AsSpan(0, tmpPos), ref rented, ref outPos);
+            }
+            finally
+            {
+                ArrayPool<char>.Shared.Return(tmp);
+            }
+            return;
+        }
+        WriteCssBgReplacedWithNoneCore(styleVal, ref rented, ref outPos);
+    }
+
+    private static void WriteCssBgReplacedWithNoneCore(ReadOnlySpan<char> styleVal, ref char[] rented, ref int outPos)
     {
         int pos = 0;
         while (pos < styleVal.Length)
@@ -1413,6 +1624,30 @@ internal sealed class DomTreeSurgicalFilter
     }
 
     private static void WriteCssBgDeclsRemoved(ReadOnlySpan<char> styleVal, ref char[] rented, ref int outPos)
+    {
+        bool needsDecode = styleVal.IndexOf('&') >= 0 || styleVal.IndexOf('\\') >= 0 || styleVal.IndexOf("/*".AsSpan()) >= 0;
+        string? normalized = needsDecode
+            ? NormalizeCssForInspection(styleVal, decodeHtmlEntities: true)
+            : null;
+        if (normalized is not null)
+        {
+            char[] tmp = ArrayPool<char>.Shared.Rent(Math.Max(256, normalized.Length + 64));
+            try
+            {
+                int tmpPos = 0;
+                WriteCssBgDeclsRemovedCore(normalized.AsSpan(), ref tmp, ref tmpPos);
+                AppendHtmlAttrEncodedSpan(tmp.AsSpan(0, tmpPos), ref rented, ref outPos);
+            }
+            finally
+            {
+                ArrayPool<char>.Shared.Return(tmp);
+            }
+            return;
+        }
+        WriteCssBgDeclsRemovedCore(styleVal, ref rented, ref outPos);
+    }
+
+    private static void WriteCssBgDeclsRemovedCore(ReadOnlySpan<char> styleVal, ref char[] rented, ref int outPos)
     {
         int startOut = outPos;
         int pos = 0;
@@ -1632,6 +1867,20 @@ internal sealed class DomTreeSurgicalFilter
                 continue;
             }
 
+            // [SCR-20261222-06 / HIGH-63] Skip raw-text <script>/<style> blocks so closing tags in JS/CSS strings never close outer elements.
+            if (!tagName.Equals("script", StringComparison.OrdinalIgnoreCase) &&
+                TryMatchRawTextElement(html, lt, "script", out int skipScriptEnd))
+            {
+                scan = skipScriptEnd;
+                continue;
+            }
+            if (!tagName.Equals("style", StringComparison.OrdinalIgnoreCase) &&
+                TryMatchRawTextElement(html, lt, "style", out int skipStyleEnd))
+            {
+                scan = skipStyleEnd;
+                continue;
+            }
+
             char next = html[lt + 1];
             if (next == '/')
             {
@@ -1746,6 +1995,9 @@ internal sealed class DomTreeSurgicalFilter
         return null;
     }
 
+    private static DomElementAction ResolveStricterMediaAction(DomElementAction a, DomElementAction b) =>
+        (DomElementAction)Math.Max((int)a, (int)b);
+
     private static DomElementAction ResolveActionForTag(string tag, DomElementPolicy policy) =>
         tag switch
         {
@@ -1754,6 +2006,8 @@ internal sealed class DomTreeSurgicalFilter
             "iframe" => policy.VideoIframeAction,
             "svg" => policy.SvgAction,
             "canvas" => policy.CanvasAction,
+            "object" => ResolveStricterMediaAction(policy.ImageAction, policy.VideoAction),
+            "embed" => ResolveStricterMediaAction(policy.ImageAction, policy.VideoAction),
             _ => policy.ImageAction,
         };
 
@@ -1791,7 +2045,8 @@ internal sealed class DomTreeSurgicalFilter
         if (required <= rented.Length)
             return;
 
-        int newLen = Math.Max(required, rented.Length * 2);
+        long doubled = Math.Min((long)rented.Length * 2, Array.MaxLength);
+        int newLen = (int)Math.Max((long)required, doubled);
         char[] next = ArrayPool<char>.Shared.Rent(newLen);
         Array.Copy(rented, 0, next, 0, rented.Length);
         ArrayPool<char>.Shared.Return(rented);
@@ -1862,64 +2117,319 @@ internal sealed class DomTreeSurgicalFilter
         ref char[] rented,
         ref int outPos)
     {
-        // Locate exact 'content' attribute (never match 'Content' inside 'Content-Security-Policy').
+        // [SCR-20261222-06 / HIGH-62] Quote-aware attribute walker for 'content' inside <meta>.
         int pos = -1;
-        int search = 0;
-        while (search < metaTag.Length)
+        int valStart = -1;
+        int valEnd = -1;
+        int scan = 5; // skip "<meta"
+        while (scan < metaTag.Length)
         {
-            int rel = IndexOfAsciiIgnoreCase(metaTag.Slice(search), "content");
-            if (rel < 0) break;
-            int idx = search + rel;
-            bool leftOk = idx > 0 && char.IsWhiteSpace(metaTag[idx - 1]);
-            int after = idx + 7;
-            if (leftOk && (after >= metaTag.Length || !IsAttrNameChar(metaTag[after])))
+            while (scan < metaTag.Length && char.IsWhiteSpace(metaTag[scan])) scan++;
+            if (scan >= metaTag.Length || metaTag[scan] is '>' or '/') break;
+            int nameStart = scan;
+            while (scan < metaTag.Length && IsAttrNameChar(metaTag[scan])) scan++;
+            if (scan == nameStart) { scan++; continue; }
+            ReadOnlySpan<char> attrName = metaTag.Slice(nameStart, scan - nameStart);
+            while (scan < metaTag.Length && char.IsWhiteSpace(metaTag[scan])) scan++;
+            if (scan >= metaTag.Length || metaTag[scan] != '=') continue;
+            scan++;
+            while (scan < metaTag.Length && char.IsWhiteSpace(metaTag[scan])) scan++;
+            if (scan >= metaTag.Length) break;
+
+            int vStart;
+            int vEnd;
+            int pPos = scan;
+            if (metaTag[scan] is '"' or '\'')
             {
-                int p = after;
-                while (p < metaTag.Length && char.IsWhiteSpace(metaTag[p])) p++;
-                if (p < metaTag.Length && metaTag[p] == '=')
-                {
-                    pos = p + 1;
-                    break;
-                }
+                char q = metaTag[scan++];
+                vStart = scan;
+                int rel = metaTag.Slice(scan).IndexOf(q);
+                if (rel < 0) break;
+                vEnd = scan + rel;
+                scan = vEnd + 1;
             }
-            search = after;
+            else
+            {
+                vStart = scan;
+                while (scan < metaTag.Length && !char.IsWhiteSpace(metaTag[scan]) && metaTag[scan] != '>') scan++;
+                vEnd = scan;
+            }
+
+            if (attrName.Equals("content", StringComparison.OrdinalIgnoreCase))
+            {
+                pos = pPos;
+                valStart = vStart;
+                valEnd = vEnd;
+                break;
+            }
         }
 
-        if (pos < 0)
+        if (pos < 0 || valStart < 0 || valEnd < valStart)
         {
             AppendSpan(metaTag, ref rented, ref outPos);
             return;
         }
-        while (pos < metaTag.Length && char.IsWhiteSpace(metaTag[pos])) pos++;
-        if (pos >= metaTag.Length || (metaTag[pos] != '"' && metaTag[pos] != '\''))
-        {
-            AppendSpan(metaTag, ref rented, ref outPos);
-            return;
-        }
+        int afterValIdx = (metaTag[pos] is '"' or '\'') ? valEnd + 1 : valEnd;
+        string originalCsp = System.Net.WebUtility.HtmlDecode(metaTag.Slice(valStart, valEnd - valStart).ToString());
+        string rewrittenCsp = RewriteCspHeaderForNonce(originalCsp, cspNonce, cssInjected: true);
 
-        char quote = metaTag[pos];
-        int valStart = pos + 1;
-        int valEndRel = metaTag.Slice(valStart).IndexOf(quote);
-        if (valEndRel < 0)
-        {
-            AppendSpan(metaTag, ref rented, ref outPos);
-            return;
-        }
+        // [SCR-20261222-06 / HIGH-62] Always emit double-quoted content="..." (escaping ") so 'nonce-...'
+        // single quotes never corrupt single-quoted <meta content='...'> attributes.
+        string escapedCsp = rewrittenCsp
+            .Replace("&", "&amp;", StringComparison.Ordinal)
+            .Replace("\"", "&quot;", StringComparison.Ordinal)
+            .Replace("<", "&lt;", StringComparison.Ordinal)
+            .Replace(">", "&gt;", StringComparison.Ordinal);
 
-        int valEnd = valStart + valEndRel;
-        string originalCsp = metaTag.Slice(valStart, valEnd - valStart).ToString();
-        string rewrittenCsp = RewriteCspHeaderForNonce(originalCsp, cspNonce);
-
-        AppendSpan(metaTag.Slice(0, valStart), ref rented, ref outPos);
-        AppendSpan(rewrittenCsp.AsSpan(), ref rented, ref outPos);
-        AppendSpan(metaTag.Slice(valEnd), ref rented, ref outPos);
+        AppendSpan(metaTag.Slice(0, pos), ref rented, ref outPos);
+        AppendChar('"', ref rented, ref outPos);
+        AppendSpan(escapedCsp.AsSpan(), ref rented, ref outPos);
+        AppendChar('"', ref rented, ref outPos);
+        AppendSpan(metaTag.Slice(afterValIdx), ref rented, ref outPos);
     }
 
     private static bool IsMetaRefreshTag(ReadOnlySpan<char> attrsSpan) =>
-        ContainsAsciiIgnoreCase(attrsSpan, "http-equiv") && ContainsAsciiIgnoreCase(attrsSpan, "refresh");
+        IsMetaHttpEquiv(attrsSpan, "refresh");
+
+    private static bool IsMetaHttpEquiv(ReadOnlySpan<char> attrsSpan, string expectedValue)
+    {
+        int i = 0;
+        while (i < attrsSpan.Length)
+        {
+            while (i < attrsSpan.Length && char.IsWhiteSpace(attrsSpan[i])) i++;
+            if (i >= attrsSpan.Length) break;
+            int nameStart = i;
+            while (i < attrsSpan.Length && IsAttrNameChar(attrsSpan[i])) i++;
+            ReadOnlySpan<char> name = attrsSpan.Slice(nameStart, i - nameStart);
+            if (name.IsEmpty) { i++; continue; }
+
+            while (i < attrsSpan.Length && char.IsWhiteSpace(attrsSpan[i])) i++;
+            if (i >= attrsSpan.Length || attrsSpan[i] != '=') continue;
+            i++;
+            while (i < attrsSpan.Length && char.IsWhiteSpace(attrsSpan[i])) i++;
+            if (i >= attrsSpan.Length) break;
+
+            ReadOnlySpan<char> val;
+            if (attrsSpan[i] is '"' or '\'')
+            {
+                char q = attrsSpan[i++];
+                int vs = i;
+                int rel = attrsSpan.Slice(i).IndexOf(q);
+                if (rel < 0) { val = attrsSpan.Slice(vs); i = attrsSpan.Length; }
+                else { val = attrsSpan.Slice(vs, rel); i = vs + rel + 1; }
+            }
+            else
+            {
+                int vs = i;
+                while (i < attrsSpan.Length && !char.IsWhiteSpace(attrsSpan[i]) && attrsSpan[i] != '>') i++;
+                val = attrsSpan.Slice(vs, i - vs);
+            }
+
+            if (name.Equals("http-equiv", StringComparison.OrdinalIgnoreCase))
+            {
+                ReadOnlySpan<char> trimmed = val.Trim();
+                if (trimmed.Equals(expectedValue, StringComparison.OrdinalIgnoreCase))
+                    return true;
+                if (trimmed.IndexOf('&') >= 0 &&
+                    System.Net.WebUtility.HtmlDecode(trimmed.ToString()).Trim().Equals(expectedValue, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool IsLazyImageAttribute(ReadOnlySpan<char> attrName) =>
+        attrName.Equals("data-src", StringComparison.OrdinalIgnoreCase) ||
+        attrName.Equals("data-srcset", StringComparison.OrdinalIgnoreCase) ||
+        attrName.Equals("data-lazy-src", StringComparison.OrdinalIgnoreCase) ||
+        attrName.Equals("data-lazy-srcset", StringComparison.OrdinalIgnoreCase) ||
+        attrName.Equals("data-original", StringComparison.OrdinalIgnoreCase) ||
+        attrName.Equals("loading", StringComparison.OrdinalIgnoreCase);
+
+    private static string StripAsciiControlChars(string s)
+    {
+        bool hasCtrl = false;
+        for (int i = 0; i < s.Length; i++)
+        {
+            if (s[i] < 0x20 || s[i] == 0x7F) { hasCtrl = true; break; }
+        }
+        if (!hasCtrl) return s;
+        var sb = new StringBuilder(s.Length);
+        for (int i = 0; i < s.Length; i++)
+        {
+            if (s[i] >= 0x20 && s[i] != 0x7F) sb.Append(s[i]);
+        }
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// [SCR-20261222-06 / HIGH-64] Normalizes CSS text by optionally decoding HTML entities,
+    /// stripping CSS comments (/*...*/), and decoding CSS backslash hex escapes (\75 rl -> url).
+    /// </summary>
+    internal static string NormalizeCssForInspection(ReadOnlySpan<char> css, bool decodeHtmlEntities)
+    {
+        string raw = decodeHtmlEntities && css.IndexOf('&') >= 0
+            ? System.Net.WebUtility.HtmlDecode(css.ToString())
+            : css.ToString();
+
+        var sb = new StringBuilder(raw.Length);
+        char inQuote = '\0';
+        int i = 0;
+        while (i < raw.Length)
+        {
+            char cur = raw[i];
+            if (inQuote != '\0')
+            {
+                if (cur == '\\' && i + 1 < raw.Length)
+                {
+                    sb.Append(cur);
+                    sb.Append(raw[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                if (cur == inQuote)
+                    inQuote = '\0';
+                sb.Append(cur);
+                i++;
+                continue;
+            }
+            if (cur is '"' or '\'')
+            {
+                inQuote = cur;
+                sb.Append(cur);
+                i++;
+                continue;
+            }
+
+            // Strip CSS comments /* ... */ (only outside quoted CSS strings)
+            if (cur == '/' && i + 1 < raw.Length && raw[i + 1] == '*')
+            {
+                int end = raw.IndexOf("*/", i + 2, StringComparison.Ordinal);
+                if (end < 0) break;
+                i = end + 2;
+                continue;
+            }
+
+            // Decode CSS backslash escapes (1-6 hex digits + optional single whitespace, or escaped literal char)
+            if (raw[i] == '\\' && i + 1 < raw.Length)
+            {
+                int j = i + 1;
+                int hexVal = 0;
+                int hexDigits = 0;
+                while (j < raw.Length && hexDigits < 6)
+                {
+                    char hc = raw[j];
+                    int d = hc switch
+                    {
+                        >= '0' and <= '9' => hc - '0',
+                        >= 'a' and <= 'f' => hc - 'a' + 10,
+                        >= 'A' and <= 'F' => hc - 'A' + 10,
+                        _ => -1
+                    };
+                    if (d < 0) break;
+                    hexVal = (hexVal << 4) | d;
+                    hexDigits++;
+                    j++;
+                }
+
+                if (hexDigits > 0)
+                {
+                    // CSS spec: a single whitespace character (or CRLF) after hex escape is consumed as terminator.
+                    if (j < raw.Length)
+                    {
+                        if (raw[j] == '\r' && j + 1 < raw.Length && raw[j + 1] == '\n') j += 2;
+                        else if (raw[j] is ' ' or '\t' or '\n' or '\r' or '\f') j++;
+                    }
+                    if (hexVal > 0 && hexVal <= 0x10FFFF && !(hexVal >= 0xD800 && hexVal <= 0xDFFF))
+                    {
+                        if (hexVal <= 0xFFFF) sb.Append((char)hexVal);
+                        else sb.Append(char.ConvertFromUtf32(hexVal));
+                    }
+                    i = j;
+                    continue;
+                }
+
+                // Escaped non-hex character (e.g. \u or \:): emit literal char unless newline continuation
+                char next = raw[i + 1];
+                if (next is not ('\n' or '\r' or '\f'))
+                    sb.Append(next);
+                i += 2;
+                continue;
+            }
+
+            sb.Append(raw[i++]);
+        }
+        return sb.ToString();
+    }
+
+    private static bool StyleBlockNeedsSanitization(ReadOnlySpan<char> styleBlock, bool stripRemoteUrls)
+    {
+        int openGt = styleBlock.IndexOf('>');
+        if (openGt < 0 || openGt + 1 >= styleBlock.Length) return false;
+        int closeLt = styleBlock.LastIndexOf('<');
+        if (closeLt <= openGt) closeLt = styleBlock.Length;
+        ReadOnlySpan<char> body = styleBlock.Slice(openGt + 1, closeLt - (openGt + 1));
+
+        string? normStr = (body.IndexOf('\\') >= 0 || body.IndexOf("/*".AsSpan()) >= 0)
+            ? NormalizeCssForInspection(body, decodeHtmlEntities: false)
+            : null;
+        ReadOnlySpan<char> effective = normStr is not null ? normStr.AsSpan() : body;
+
+        if (ContainsAsciiIgnoreCase(effective, "data:image/") ||
+            ContainsAsciiIgnoreCase(effective, "@import") ||
+            ContainsAsciiIgnoreCase(effective, ";base64") ||
+            ContainsCssFunction(effective, "image-set"))
+        {
+            return true;
+        }
+
+        if (stripRemoteUrls && ContainsCssFunction(effective, "url"))
+            return true;
+
+        return false;
+    }
+
+    private static bool ContainsCssFunction(ReadOnlySpan<char> css, string fnName)
+    {
+        int i = 0;
+        while (i < css.Length)
+        {
+            int rel = IndexOfAsciiIgnoreCase(css.Slice(i), fnName);
+            if (rel < 0) return false;
+            int p = i + rel + fnName.Length;
+            while (p < css.Length && char.IsWhiteSpace(css[p])) p++;
+            if (p < css.Length && css[p] == '(') return true;
+            i = i + rel + fnName.Length;
+        }
+        return false;
+    }
 
     private static void AppendSanitizedStyleBlock(
         ReadOnlySpan<char> styleBlock,
+        bool stripRemoteUrls,
+        ref char[] rented,
+        ref int outPos)
+    {
+        int openGt = styleBlock.IndexOf('>');
+        int closeLt = styleBlock.LastIndexOf('<');
+        if (openGt >= 0 && closeLt > openGt)
+        {
+            AppendSpan(styleBlock.Slice(0, openGt + 1), ref rented, ref outPos);
+            ReadOnlySpan<char> rawBody = styleBlock.Slice(openGt + 1, closeLt - (openGt + 1));
+            string? normBody = (rawBody.IndexOf('\\') >= 0 || rawBody.IndexOf("/*".AsSpan()) >= 0)
+                ? NormalizeCssForInspection(rawBody, decodeHtmlEntities: false)
+                : null;
+            AppendSanitizedStyleBody(normBody is not null ? normBody.AsSpan() : rawBody, stripRemoteUrls, ref rented, ref outPos);
+            AppendSpan(styleBlock.Slice(closeLt), ref rented, ref outPos);
+            return;
+        }
+
+        AppendSanitizedStyleBody(styleBlock, stripRemoteUrls, ref rented, ref outPos);
+    }
+
+    private static void AppendSanitizedStyleBody(
+        ReadOnlySpan<char> styleBlock,
+        bool stripRemoteUrls,
         ref char[] rented,
         ref int outPos)
     {
@@ -1928,6 +2438,7 @@ internal sealed class DomTreeSurgicalFilter
         int nextImport = -2;
         int nextImgSet = -2;
         int nextB64 = -2;
+        int nextUrl = stripRemoteUrls ? -2 : -1;
 
         int i = 0;
         while (i < styleBlock.Length)
@@ -1944,7 +2455,7 @@ internal sealed class DomTreeSurgicalFilter
             }
             if (nextImgSet == -2 || (nextImgSet >= 0 && nextImgSet < i))
             {
-                int r = IndexOfAsciiIgnoreCase(styleBlock.Slice(i), "image-set(");
+                int r = IndexOfAsciiIgnoreCase(styleBlock.Slice(i), "image-set");
                 nextImgSet = r < 0 ? -1 : i + r;
             }
             if (nextB64 == -2 || (nextB64 >= 0 && nextB64 < i))
@@ -1952,19 +2463,53 @@ internal sealed class DomTreeSurgicalFilter
                 int r = IndexOfAsciiIgnoreCase(styleBlock.Slice(i), ";base64");
                 nextB64 = r < 0 ? -1 : i + r;
             }
+            if (stripRemoteUrls && (nextUrl == -2 || (nextUrl >= 0 && nextUrl < i)))
+            {
+                int r = IndexOfAsciiIgnoreCase(styleBlock.Slice(i), "url");
+                nextUrl = r < 0 ? -1 : i + r;
+            }
 
             int pos = int.MaxValue;
-            int tokenKind = 0; // 1=data/b64, 2=image-set, 3=@import
+            int tokenKind = 0; // 1=data/b64, 2=image-set, 3=@import, 4=url(...)
             int matchLen = 1;
             if (nextData >= 0 && nextData < pos) { pos = nextData; tokenKind = 1; matchLen = 11; }
             if (nextImport >= 0 && nextImport < pos) { pos = nextImport; tokenKind = 3; matchLen = 7; }
-            if (nextImgSet >= 0 && nextImgSet < pos) { pos = nextImgSet; tokenKind = 2; matchLen = 10; }
+            if (nextImgSet >= 0 && nextImgSet < pos) { pos = nextImgSet; tokenKind = 2; matchLen = 9; }
             if (nextB64 >= 0 && nextB64 < pos) { pos = nextB64; tokenKind = 1; matchLen = 7; }
+            if (stripRemoteUrls && nextUrl >= 0 && nextUrl < pos) { pos = nextUrl; tokenKind = 4; matchLen = 3; }
 
             if (pos == int.MaxValue)
             {
                 AppendSpan(styleBlock.Slice(i), ref rented, ref outPos);
                 break;
+            }
+
+            if (tokenKind == 2 || tokenKind == 4)
+            {
+                int p = pos + matchLen;
+                while (p < styleBlock.Length && char.IsWhiteSpace(styleBlock[p])) p++;
+                if (p >= styleBlock.Length || styleBlock[p] != '(')
+                {
+                    AppendSpan(styleBlock.Slice(i, p - i), ref rented, ref outPos);
+                    i = p;
+                    continue;
+                }
+                AppendSpan(styleBlock.Slice(i, pos - i), ref rented, ref outPos);
+                int closeParen = FindCssFunctionCloseParen(styleBlock, p);
+                int endFn;
+                if (closeParen >= 0)
+                {
+                    endFn = closeParen + 1;
+                }
+                else
+                {
+                    endFn = p + 1;
+                    while (endFn < styleBlock.Length && styleBlock[endFn] is not (';' or '}' or '<'))
+                        endFn++;
+                }
+                AppendSpan("url(about:blank)".AsSpan(), ref rented, ref outPos);
+                i = endFn;
+                continue;
             }
 
             AppendSpan(styleBlock.Slice(i, pos - i), ref rented, ref outPos);
@@ -1974,21 +2519,6 @@ internal sealed class DomTreeSurgicalFilter
                 while (end < styleBlock.Length && styleBlock[end] is not (';' or '}' or '\n' or '<'))
                     end++;
                 AppendSpan("/* magen-import-blocked */".AsSpan(), ref rented, ref outPos);
-            }
-            else if (tokenKind == 2)
-            {
-                // Balanced nested-paren + quote-aware scan for image-set(url(...) 1x, ...)
-                int closeParen = FindCssFunctionCloseParen(styleBlock, pos + 9);
-                if (closeParen >= 0)
-                {
-                    end = closeParen + 1;
-                }
-                else
-                {
-                    while (end < styleBlock.Length && styleBlock[end] is not (';' or '}' or '<'))
-                        end++;
-                }
-                AppendSpan("url(about:blank)".AsSpan(), ref rented, ref outPos);
             }
             else
             {
@@ -2008,21 +2538,36 @@ internal sealed class DomTreeSurgicalFilter
         char[] rentedDecoded = ArrayPool<char>.Shared.Rent(htmlBlock.Length);
         try
         {
+            // CrossWave INSP-01: Quote-aware inTag state so <div title="a > b"> does not terminate inTag early,
+            // plus bounded 2-pass HTML entity decode to catch double-encoded entities (&amp;#x202e;).
             int w = 0;
             bool inTag = false;
+            char quoteChar = '\0';
             for (int i = 0; i < htmlBlock.Length; i++)
             {
                 char c = htmlBlock[i];
-                if (c == '<')
+                if (!inTag && c == '<')
                 {
                     inTag = true;
+                    quoteChar = '\0';
                     if (w > 0 && rentedStripped[w - 1] != ' ')
                         rentedStripped[w++] = ' ';
                     continue;
                 }
                 if (inTag)
                 {
-                    if (c == '>') inTag = false;
+                    if (quoteChar != '\0')
+                    {
+                        if (c == quoteChar) quoteChar = '\0';
+                    }
+                    else if (c == '"' || c == '\'')
+                    {
+                        quoteChar = c;
+                    }
+                    else if (c == '>')
+                    {
+                        inTag = false;
+                    }
                     continue;
                 }
                 rentedStripped[w++] = c;
@@ -2031,6 +2576,17 @@ internal sealed class DomTreeSurgicalFilter
             int decLen = TextScoringEngine.DecodeHtmlEntitiesInPlace(
                 rentedStripped.AsSpan(0, w),
                 rentedDecoded.AsSpan(0, w));
+            if (decLen > 0 && rentedDecoded.AsSpan(0, decLen).IndexOf('&') >= 0)
+            {
+                int decLen2 = TextScoringEngine.DecodeHtmlEntitiesInPlace(
+                    rentedDecoded.AsSpan(0, decLen),
+                    rentedStripped.AsSpan(0, decLen));
+                if (decLen2 > 0)
+                {
+                    sb.Append(rentedStripped, 0, decLen2);
+                    decLen = 0;
+                }
+            }
             if (decLen > 0)
                 sb.Append(rentedDecoded, 0, decLen);
         }

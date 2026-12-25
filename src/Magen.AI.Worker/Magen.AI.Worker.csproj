@@ -38,5 +38,6 @@
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="Magen.Tests" />
+    <InternalsVisibleTo Include="Magen.ValidationLabs" />
   </ItemGroup>
 </Project>

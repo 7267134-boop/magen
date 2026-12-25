@@ -101,7 +101,8 @@ public sealed class MagenV34CanonicalTextEngine
             if (dec == s) break;
             s = dec;
         }
-        s = s.Normalize(NormalizationForm.FormKC).ToLowerInvariant();
+        // [SCR-20261222-06 / HIGH-45] Sanitize unpaired UTF-16 surrogates so Normalize(FormKC) never throws ArgumentException.
+        s = SanitizeUnpairedSurrogates(s).Normalize(NormalizationForm.FormKC).ToLowerInvariant();
         s = ZeroWidthRe.Replace(s, "");
         s = DiacriticsRe.Replace(s, "");
         s = PunctRe.Replace(s, " ");
@@ -119,13 +120,22 @@ public sealed class MagenV34CanonicalTextEngine
                 if (_homoglyphs.ContainsKey(ch)) hasHomo = true;
                 if (_leet.ContainsKey(ch)) hasLeet = true;
             }
-            if (hasLatin && hasHomo)
+            // [SCR-20261222-06 / HIGH-45] Fold homoglyphs even for 100% Cyrillic/Greek tokens (not only mixed Latin+Homo).
+            if (hasHomo)
             {
                 var sb = new StringBuilder(w.Length);
                 foreach (char ch in w) sb.Append(_homoglyphs.TryGetValue(ch, out var rep) ? rep : ch.ToString());
                 var wf = sb.ToString();
-                normWords.Add(wf);
-                extraTokens.Add(wf);
+                if (hasLatin)
+                {
+                    normWords.Add(wf);
+                    extraTokens.Add(wf);
+                }
+                else
+                {
+                    normWords.Add(w);
+                    if (wf != w) extraTokens.Add(wf);
+                }
             }
             else
             {
@@ -219,17 +229,94 @@ public sealed class MagenV34CanonicalTextEngine
         return vec;
     }
 
+    /// <summary>
+    /// [SCR-20261222-06 / HIGH-45] Replaces unpaired UTF-16 high/low surrogates with U+FFFD
+    /// so NormalizationForm.FormKC never crashes on malformed input or split surrogate pairs.
+    /// </summary>
+    internal static string SanitizeUnpairedSurrogates(string input)
+    {
+        if (string.IsNullOrEmpty(input)) return string.Empty;
+        bool needsClean = false;
+        for (int i = 0; i < input.Length; i++)
+        {
+            char c = input[i];
+            if (char.IsHighSurrogate(c))
+            {
+                if (i + 1 < input.Length && char.IsLowSurrogate(input[i + 1]))
+                {
+                    i++;
+                    continue;
+                }
+                needsClean = true;
+                break;
+            }
+            if (char.IsLowSurrogate(c))
+            {
+                needsClean = true;
+                break;
+            }
+        }
+        if (!needsClean) return input;
+
+        var sb = new StringBuilder(input.Length);
+        for (int i = 0; i < input.Length; i++)
+        {
+            char c = input[i];
+            if (char.IsHighSurrogate(c))
+            {
+                if (i + 1 < input.Length && char.IsLowSurrogate(input[i + 1]))
+                {
+                    sb.Append(c);
+                    sb.Append(input[++i]);
+                }
+                else
+                {
+                    sb.Append('\uFFFD');
+                }
+            }
+            else if (char.IsLowSurrogate(c))
+            {
+                sb.Append('\uFFFD');
+            }
+            else
+            {
+                sb.Append(c);
+            }
+        }
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// [SCR-20261222-06 / HIGH-45] Slices a string without ever splitting a UTF-16 surrogate pair.
+    /// </summary>
+    internal static string SafeSliceSurrogateBoundary(string text, int start, int length)
+    {
+        if (string.IsNullOrEmpty(text) || length <= 0) return string.Empty;
+        int s = Math.Clamp(start, 0, text.Length);
+        int e = s + Math.Clamp(length, 0, text.Length - s);
+
+        if (s < text.Length && char.IsLowSurrogate(text[s]))
+            s++;
+        if (e > s && char.IsHighSurrogate(text[e - 1]))
+            e--;
+
+        return e > s ? text.Substring(s, e - s) : string.Empty;
+    }
+
     public List<float[]> ExtractMultiWindowBatch(string text, int buckets = 4096)
     {
+        if (string.IsNullOrEmpty(text))
+            return new List<float[]> { ExtractWindowFeatures(string.Empty, buckets) };
         if (text.Length <= 320)
             return new List<float[]> { ExtractWindowFeatures(text, buckets) };
         int mid = text.Length / 2;
+        int midStart = Math.Max(0, mid - 160);
         return new List<float[]>
         {
-            ExtractWindowFeatures(text.Substring(0, 320), buckets),
-            ExtractWindowFeatures(text.Substring(Math.Max(0, mid - 160), Math.Min(320, text.Length - Math.Max(0, mid - 160))), buckets),
-            ExtractWindowFeatures(text.Substring(text.Length - 320, 320), buckets),
-            ExtractWindowFeatures(text.Substring(text.Length - 120, 120), buckets),
+            ExtractWindowFeatures(SafeSliceSurrogateBoundary(text, 0, 320), buckets),
+            ExtractWindowFeatures(SafeSliceSurrogateBoundary(text, midStart, Math.Min(320, text.Length - midStart)), buckets),
+            ExtractWindowFeatures(SafeSliceSurrogateBoundary(text, text.Length - 320, 320), buckets),
+            ExtractWindowFeatures(SafeSliceSurrogateBoundary(text, text.Length - 120, 120), buckets),
         };
     }
 }

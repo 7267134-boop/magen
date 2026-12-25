@@ -755,8 +755,8 @@ public sealed class L3VisionImagesAndAnimationsTests
         byte[] orig = VisionGeoTestHelper.CreateAsymmetricPatternRgba(64, 64, false);
         bool computed = ImagePhashChannel.TryComputeHashAndMirrorFromRgba64x64(orig, out ulong hash, out ulong mirrorHash);
 
-        index.Index(hash, ActionDirective.Allow, intensityBucket: 80, ttl: TimeSpan.FromMinutes(10));
-        index.Index(mirrorHash, ActionDirective.BlockConnection, intensityBucket: 40, ttl: TimeSpan.FromMinutes(10));
+        index.IndexPHash(hash, ActionDirective.Allow, intensityBucket: 80, ttl: TimeSpan.FromMinutes(10));
+        index.IndexPHash(mirrorHash, ActionDirective.BlockConnection, intensityBucket: 40, ttl: TimeSpan.FromMinutes(10));
 
         bool found = channel.TryLookupMirrorInvariant(hash, mirrorHash, activeIntensity: 60, out var verdict, out int dist);
 

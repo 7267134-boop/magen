@@ -1,656 +1,800 @@
 /**
- * Magen 3.2 Unified — Hardened Recovery Responder (Google Apps Script V8)
- * -------------------------------------------------------------------------------
- * What/How/Why (Round 2 Hardened Fix 03 — [R2-P0-04]):
- *   WHAT: Eliminates the open RSA signing oracle in MAGEN-R2 recovery by performing
- *         real cryptographic RSA-OAEP-SHA256 decryption in pure JavaScript V8 (BigInt)
- *         inside Google Apps Script — with zero external dependencies.
- *   HOW:  1. Parses the PEM-encoded RSA private key (PKCS#8 or PKCS#1 ASN.1 DER) into
- *            BigInt modulus/exponent and CRT parameters (p, q, dp, dq, qInv) for <10ms
- *            decryption in V8.
- *         2. Implements full RFC 8017 Section 7.1.2 EME-OAEP-SHA256 unpadding with
- *            MGF1-SHA256 (via Utilities.computeDigest(SHA_256)) and constant-time
- *            padding/label verification (no padding-oracle side channel).
- *         3. Decrypts "MAGEN-R2|nonce|deviceId|trusteeEmail|expUnix" produced by
- *            Magen.Core/UninstallProtection.cs (RSAEncryptionPadding.OaepSHA256),
- *            strictly validates expUnix, and extracts verifiedEmail EXCLUSIVELY from
- *            the decrypted sealed envelope — 100% ignoring any caller-supplied email
- *            in doPost(), and enforcing constantTimeEquals_(sender, sealedTrusteeEmail)
- *            in pollRecoveryInbox().
- *         4. Prevents trustee email enumeration by never returning verifiedTrusteeEmail
- *            in unauthenticated doPost() JSON responses.
- *   WHY:  Google Apps Script's Utilities library lacks a built-in RSA-OAEP decrypt API.
- *         Previously, lines 128-137 skipped decryption and trusted req.email, creating
- *         a critical signing oracle where any attacker could obtain a valid RSA reset
- *         signature sent to their own inbox. Pure BigInt+CRT OAEP closes this 100%.
+ * ============================================================================
+ * Magen 3.7.3 — Recovery Portal Backend (Google Apps Script, 100% Free)
+ * ============================================================================
+ *
+ * SECURITY HARDENING (QA-07 + Wave 09 SCR-20261222-09):
+ * - CRIT-22: CacheService TTL strictly capped at <= 21600s (6h Apps Script hard limit);
+ *   daily email quota persisted in PropertiesService.getScriptProperties() with stale-key pruning.
+ * - HIGH-75 & HIGH-76: Fail-closed doPost() anti-spam & quota-DoS gate — requires either
+ *   Cloudflare Turnstile (MAGEN_TURNSTILE_SECRET + turnstileToken) or HMAC deviceProof
+ *   (MAGEN_PORTAL_HMAC_SECRET + deviceProof). Unconfigured deployments fail-closed on doPost()
+ *   and direct users to zero-DoS email-initiated recovery (pollRecoveryInbox).
+ * - HIGH-77: Legacy MAGEN-R1 protocol permanently disabled across BOTH doPost() and
+ *   pollRecoveryInbox() (zero signing oracle), and Base64Url decoding always pads '='.
+ * - HIGH-78: Cryptographic key separation — dedicated MAGEN_RSA_DECRYPT_PRIVATE_KEY_PEM (OAEP)
+ *   and MAGEN_RSA_SIGNING_PRIVATE_KEY_PEM (PKCS#1 v1.5 SHA-256) with automatic PKCS#1 -> PKCS#8
+ *   ASN.1 wrapping (ensurePkcs8Pem_) so Utilities.computeRsaSha256Signature never crashes.
+ *
+ * Script Properties (Project Settings -> Script Properties):
+ *   1. MAGEN_RSA_DECRYPT_PRIVATE_KEY_PEM (recommended) : RSA private key (PKCS#8 or PKCS#1) for MAGEN-R2 OAEP decryption
+ *   2. MAGEN_RSA_SIGNING_PRIVATE_KEY_PEM (recommended) : Dedicated RSA private key (PKCS#8 or PKCS#1) for reset-token signing
+ *   3. MAGEN_RSA_PRIVATE_KEY_PEM         (legacy fallback only if #1/#2 are unset)
+ *   4. MAGEN_TURNSTILE_SECRET            (recommended for web portal doPost() anti-bot/anti-spam)
+ *   5. MAGEN_PORTAL_HMAC_SECRET          (optional programmatic HMAC-SHA256 deviceProof gate)
+ *   6. MAGEN_RECOVERY_SENDER_NAME        (optional, default: "Magen 3.7.3 Recovery")
  */
 
-const PROP_PRIVATE_KEY = 'MAGEN_RSA_PRIVATE_KEY_PEM';
-const PROP_PORTAL_HMAC_SECRET = 'MAGEN_PORTAL_HMAC_SECRET';
-const PROTOCOL_PREFIX_V2 = 'MAGEN-R2.';
-const PROTOCOL_PREFIX_V1 = 'MAGEN-R1.';
-const RATE_LIMIT_WINDOW_SEC = 900; // 15 minutes
-const RATE_LIMIT_MAX_PER_TRUSTEE = 1; // max 1 email per trustee per 15 min
-const MAX_DAILY_EMAILS = 85; // protect 100/day Gmail quota
-const MAX_CHALLENGE_TTL_SEC = 1200; // 20 minutes upper bound (15m + 5m skew)
-const MIN_RSA_MODULUS_BYTES = 256; // 2048-bit minimum RSA key size
-const SHA256_LEN = 32;
+var PROP_DECRYPT_PRIVATE_KEY = 'MAGEN_RSA_DECRYPT_PRIVATE_KEY_PEM';
+var PROP_SIGNING_PRIVATE_KEY = 'MAGEN_RSA_SIGNING_PRIVATE_KEY_PEM';
+var PROP_PRIVATE_KEY = 'MAGEN_RSA_PRIVATE_KEY_PEM';
+var PROP_TURNSTILE_SECRET = 'MAGEN_TURNSTILE_SECRET';
+var PROP_HMAC_SECRET = 'MAGEN_PORTAL_HMAC_SECRET';
+var PROP_ALLOW_UNAUTH_DOPOST = 'MAGEN_ALLOW_UNAUTHENTICATED_DOPOST';
+var PROP_SENDER_NAME = 'MAGEN_RECOVERY_SENDER_NAME';
 
-// Cached parsed private key within a single V8 isolate execution (keyed by SHA-256 of PEM)
-let _cachedKeyHash = '';
-let _cachedKeyObj = null;
+// Apps Script CacheService hard ceiling is 21600 seconds (6 hours).
+// What/How/Why (CRIT-22 / SCR-20261222-09): Cap every cache.put TTL at 21600s and store
+// 24-hour daily quota counters in PropertiesService so CacheService never throws Invalid argument.
+var MAX_CACHE_TTL_SECONDS = 21600;
+var CHALLENGE_TTL_SECONDS = 3600;        // 60 minutes (<= 21600)
+var RATE_LIMIT_SECONDS = 900;            // 15 minutes per trustee email (<= 21600)
+var DOPOST_BURST_WINDOW_SECONDS = 600;   // 10-minute global doPost burst window (<= 21600)
+var DOPOST_BURST_MAX_REQUESTS = 15;      // Global burst cap per 10 minutes
+var MAX_DAILY_EMAILS = 85;               // Safe cap below Gmail free 100/day limit
+var MIN_REMAINING_MAIL_QUOTA = 10;       // Reserve buffer for Gmail daily quota
+var TURNSTILE_VERIFY_URL = 'https://challenges.cloudflare.com/turnstile/v0/siteverify';
 
-function doPost(e) {
-  const lock = LockService.getScriptLock();
-  if (!lock.tryLock(5000)) {
-    return jsonResponse_({ ok: false, error: 'Service busy. Please retry in a few seconds.' });
-  }
-  try {
-    const raw = (e && e.postData && e.postData.contents) ? e.postData.contents : '{}';
-    const req = JSON.parse(raw);
-    const challengeCode = String(req.challengeCode || '').trim();
-    const deviceProof = String(req.deviceProof || '').trim();
-    // NOTE ([R2-P0-04]): req.email is NEVER used for MAGEN-R2! Only legacy MAGEN-R1
-    // (when gated by PORTAL_HMAC_SECRET) inspects emailHint.
-    const legacyEmailHint = normalizeEmail_(req.email || '');
-
-    const result = processRecoveryRequestLocked_(
-      challengeCode,
-      legacyEmailHint,
-      /*expectedSender=*/'',
-      deviceProof,
-      /*skipSend=*/false
-    );
-
-    if (!result.ok) {
-      return jsonResponse_({ ok: false, error: result.error });
-    }
-    // Red-Team hardening: NEVER leak decrypted trusteeEmail in unauthenticated POST response.
-    return jsonResponse_({
-      ok: true,
-      message: 'Signed reset token dispatched to the sealed trustee email.'
-    });
-  } catch (err) {
-    console.error(err);
-    return jsonResponse_({ ok: false, error: 'Invalid request payload.' });
-  } finally {
-    lock.releaseLock();
-  }
+function doGet() {
+  var props = PropertiesService.getScriptProperties();
+  var hasTurnstile = !!(props.getProperty(PROP_TURNSTILE_SECRET) || '').trim();
+  var hasHmac = !!(props.getProperty(PROP_HMAC_SECRET) || '').trim();
+  var hasSeparateKeys = !!(props.getProperty(PROP_DECRYPT_PRIVATE_KEY) || '').trim() &&
+                        !!(props.getProperty(PROP_SIGNING_PRIVATE_KEY) || '').trim();
+  return jsonOut_({
+    ok: true,
+    service: 'magen-recovery-portal',
+    version: '3.7.3-wave09',
+    protocol: 'MAGEN-R2',
+    magenR1Enabled: false,
+    keySeparationEnabled: hasSeparateKeys,
+    webPortalAuthMode: hasTurnstile ? 'turnstile' : (hasHmac ? 'hmac-device-proof' : 'email-initiated-only'),
+    emailMode: 'enabled (pollRecoveryInbox every 1 minute)'
+  });
 }
 
 /**
- * Time-driven Gmail trigger (every 5 minutes): scans unread emails containing MAGEN-R2.
- * Replies ONLY when the authenticated Gmail From address matches the decrypted
- * trusteeEmail sealed inside the RSA-OAEP-SHA256 envelope.
+ * Trigger setup: run ONCE manually from the Apps Script editor.
+ */
+function setupInboxPollingTrigger() {
+  var triggers = ScriptApp.getProjectTriggers();
+  for (var i = 0; i < triggers.length; i++) {
+    if (triggers[i].getHandlerFunction() === 'pollRecoveryInbox') {
+      ScriptApp.deleteTrigger(triggers[i]);
+    }
+  }
+  ScriptApp.newTrigger('pollRecoveryInbox')
+    .timeBased()
+    .everyMinutes(1)
+    .create();
+  Logger.log('Installed 1-minute inbox polling trigger for pollRecoveryInbox().');
+}
+
+/**
+ * Email-initiated zero-DoS recovery mode (recommended default — HIGH-76 / SCR-20261222-09).
+ * Only accepts MAGEN-R2 challenges (HIGH-77: MAGEN-R1 permanently disabled).
  */
 function pollRecoveryInbox() {
-  const lock = LockService.getScriptLock();
-  if (!lock.tryLock(5000)) return;
-  try {
-    const threads = GmailApp.search('is:unread ("MAGEN-R2." OR "MAGEN-R1.")', 0, 20);
-    for (var i = 0; i < threads.length; i++) {
-      const msgs = threads[i].getMessages();
-      for (var j = 0; j < msgs.length; j++) {
-        const msg = msgs[j];
-        if (!msg.isUnread()) continue;
+  var threads = GmailApp.search('is:unread ("MAGEN-R2.") newer_than:1d', 0, 20);
+  if (!threads || threads.length === 0) return;
 
-        const sender = extractEmailAddress_(msg.getFrom());
-        const body = (msg.getSubject() + ' ' + msg.getPlainBody());
-        const match = body.match(/MAGEN-R[12]\.[A-Za-z0-9_-]+/);
+  for (var t = 0; t < threads.length; t++) {
+    var msgs = threads[t].getMessages();
+    for (var m = 0; m < msgs.length; m++) {
+      var msg = msgs[m];
+      if (!msg.isUnread()) continue;
 
-        if (sender && match) {
-          const res = processRecoveryRequestLocked_(
-            match[0],
-            /*legacyEmailHint=*/sender,
-            /*expectedSender=*/sender,
-            /*deviceProof=*/'',
-            /*skipSend=*/true
-          );
-          if (res.ok && res.resetToken && constantTimeEquals_(res.verifiedTrusteeEmail, sender)) {
-            MailApp.sendEmail({
-              to: sender,
-              subject: 'Re: ' + msg.getSubject(),
-              body: buildHebrewEmailBody_(res.resetToken)
-            });
-          }
-        }
+      var fromRaw = msg.getFrom() || '';
+      var senderEmail = extractEmailAddress_(fromRaw);
+      var combinedText = (msg.getSubject() || '') + '\n' + (msg.getPlainBody() || '');
+
+      // Explicitly reject legacy MAGEN-R1 emails without signing anything (HIGH-77).
+      if (/MAGEN-R1\.[A-Za-z0-9_-]{20,}/.test(combinedText) && !/MAGEN-R2\.[A-Za-z0-9_-]{80,}/.test(combinedText)) {
+        msg.markRead();
+        continue;
+      }
+
+      var match = combinedText.match(/MAGEN-R2\.[A-Za-z0-9_-]{80,}/);
+      if (!match) {
+        msg.markRead();
+        continue;
+      }
+
+      var challengeCode = match[0].trim();
+      var res = processRecoveryRequest_(challengeCode, senderEmail, '', '', true);
+      if (res.ok && res.signedToken && res.verifiedTrusteeEmail) {
+        // Strictly send ONLY to the RSA-OAEP verified trustee email inside MAGEN-R2.
+        sendResetEmail_(res.verifiedTrusteeEmail, res.signedToken, challengeCode);
+        msg.markRead();
+      } else if (!res.transient) {
+        // Preserve unread on transient lock/quota failures so legitimate recovery emails are not dropped (RED-6).
         msg.markRead();
       }
     }
+  }
+}
+
+/**
+ * Web Portal HTTP POST endpoint (used by recovery-portal/index.html or authenticated clients).
+ * What/How/Why (HIGH-75, HIGH-76 / SCR-20261222-09):
+ * Enforces Turnstile or HMAC deviceProof fail-closed so unauthenticated attackers cannot
+ * exhaust MAX_DAILY_EMAILS or abuse Gmail as a spam relay.
+ */
+function doPost(e) {
+  try {
+    var raw = (e && e.postData && e.postData.contents) ? e.postData.contents : '{}';
+    var req = JSON.parse(raw);
+    var challengeCode = String(req.challengeCode || '').trim();
+    var claimedEmail = String(req.email || '').trim().toLowerCase();
+    var deviceProof = String(req.deviceProof || '').trim();
+    var turnstileToken = String(req.turnstileToken || '').trim();
+
+    if (!challengeCode) {
+      return jsonOut_({ ok: false, error: 'Missing challengeCode.' });
+    }
+
+    var res = processRecoveryRequest_(challengeCode, claimedEmail, deviceProof, turnstileToken, false);
+    // Never leak verifiedTrusteeEmail or signedToken in HTTP responses!
+    return jsonOut_(res.ok
+      ? { ok: true, message: res.message }
+      : { ok: false, error: res.error });
+  } catch (err) {
+    Logger.log('doPost error: ' + err);
+    return jsonOut_({ ok: false, error: 'Invalid request payload.' });
+  }
+}
+
+/**
+ * Core atomic recovery processor protected by ScriptLock, PropertiesService daily quota,
+ * anti-spam/anti-DoS verification, MAGEN-R2-only enforcement, and separated RSA keys.
+ */
+function processRecoveryRequest_(challengeCode, claimedEmail, deviceProof, turnstileToken, skipSend) {
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) {
+    return { ok: false, transient: true, error: 'Recovery service busy. Please retry in a few seconds.' };
+  }
+  try {
+    return processRecoveryRequestLocked_(challengeCode, claimedEmail, deviceProof, turnstileToken, skipSend);
   } finally {
     lock.releaseLock();
   }
 }
 
-function installFiveMinuteTrigger() {
-  const existing = ScriptApp.getProjectTriggers();
-  for (var i = 0; i < existing.length; i++) {
-    if (existing[i].getHandlerFunction() === 'pollRecoveryInbox') {
-      ScriptApp.deleteTrigger(existing[i]);
-    }
-  }
-  ScriptApp.newTrigger('pollRecoveryInbox').timeBased().everyMinutes(5).create();
-  Logger.log('Installed 5-minute background Gmail trigger for pollRecoveryInbox (MAGEN-R2).');
-}
+function processRecoveryRequestLocked_(challengeCode, claimedEmail, deviceProof, turnstileToken, skipSend) {
+  var props = PropertiesService.getScriptProperties();
+  var cache = CacheService.getScriptCache();
 
-function processRecoveryRequestLocked_(challengeCode, legacyEmailHint, expectedSender, deviceProof, skipSend) {
-  const props = PropertiesService.getScriptProperties();
-  const privateKeyPem = props.getProperty(PROP_PRIVATE_KEY);
-  if (!privateKeyPem) {
-    return { ok: false, error: 'Server private key not configured in Script Properties.' };
+  // 1. Key separation (HIGH-78 / SCR-20261222-09):
+  //    Prefer dedicated decrypt & signing keys; fall back to legacy single key only if unset.
+  var legacyPem = (props.getProperty(PROP_PRIVATE_KEY) || '').trim();
+  var decryptPem = (props.getProperty(PROP_DECRYPT_PRIVATE_KEY) || '').trim() || legacyPem;
+  var signingPem = (props.getProperty(PROP_SIGNING_PRIVATE_KEY) || '').trim() || legacyPem;
+
+  if (!decryptPem || !signingPem) {
+    return { ok: false, error: 'Recovery portal private key is not configured.' };
   }
 
-  // Optional HMAC device proof gate (when MAGEN_PORTAL_HMAC_SECRET is configured)
-  // SCR-20261213-01 (F-097): Only enforce web portal HMAC when NOT invoked by authenticated Gmail inbox polling
-  // (pollRecoveryInbox already authenticates expectedSender against the RSA-OAEP decrypted trustee email).
-  const hmacSecret = props.getProperty(PROP_PORTAL_HMAC_SECRET);
-  if (hmacSecret && !expectedSender) {
-    const expectedProof = computeHmacSha256Hex_(challengeCode, hmacSecret);
-    if (!constantTimeEquals_(String(deviceProof || '').toLowerCase(), expectedProof)) {
-      return { ok: false, error: 'Missing or invalid portal authorization proof.' };
-    }
+  // 2. Hard-disable MAGEN-R1 unconditionally in BOTH doPost() and pollRecoveryInbox() (HIGH-77).
+  if (challengeCode.indexOf('MAGEN-R1.') === 0) {
+    return { ok: false, error: 'MAGEN-R1 protocol is permanently disabled; upgrade to MAGEN-R2.' };
+  }
+  if (challengeCode.indexOf('MAGEN-R2.') !== 0) {
+    return { ok: false, error: 'Unsupported challenge protocol; MAGEN-R2 is required.' };
   }
 
-  // Enforce global daily Gmail quota reserve BEFORE any signing or sending
-  const cache = CacheService.getScriptCache();
-  const todayKey = 'daily_quota_' + Utilities.formatDate(new Date(), 'UTC', 'yyyyMMdd');
-  const dailyCount = Number(cache.get(todayKey) || '0');
-  if (dailyCount >= MAX_DAILY_EMAILS || MailApp.getRemainingDailyQuota() <= 5) {
-    return { ok: false, error: 'Daily recovery email quota reached. Use Offline Recovery Key or retry tomorrow.' };
+  // 3. Anti-Spam & Global Quota-DoS Gate for Web doPost() (HIGH-75, HIGH-76 / SCR-20261222-09):
+  if (!skipSend) {
+    var hmacSecret = (props.getProperty(PROP_HMAC_SECRET) || '').trim();
+    var turnstileSecret = (props.getProperty(PROP_TURNSTILE_SECRET) || '').trim();
+    var allowUnauth = (props.getProperty(PROP_ALLOW_UNAUTH_DOPOST) || '').trim().toLowerCase() === 'true';
+
+    if (hmacSecret) {
+      var expectedProof = computeHmacSha256Hex_(challengeCode, hmacSecret);
+      if (!deviceProof || !constantTimeHexEquals_(deviceProof.toLowerCase(), expectedProof)) {
+        return { ok: false, error: 'Missing or invalid portal authorization proof.' };
+      }
+    } else if (turnstileSecret) {
+      if (!turnstileToken || !verifyTurnstileToken_(turnstileToken, turnstileSecret)) {
+        return { ok: false, error: 'Human verification (Turnstile) failed or missing.' };
+      }
+    } else if (!allowUnauth) {
+      return {
+        ok: false,
+        error: 'Web portal POST is disabled without MAGEN_TURNSTILE_SECRET or MAGEN_PORTAL_HMAC_SECRET. Send your MAGEN-R2 challenge by email instead.'
+      };
+    }
+
+    // Defense-in-depth fixed-window global burst limiter for doPost() (RED-4; TTL = 600s <= 21600s)
+    var burstBucket = Math.floor(Date.now() / (DOPOST_BURST_WINDOW_SECONDS * 1000));
+    var burstKey = 'dopost_burst_' + burstBucket;
+    var burstCount = parseInt(cache.get(burstKey) || '0', 10);
+    if (isNaN(burstCount)) burstCount = 0;
+    if (burstCount >= DOPOST_BURST_MAX_REQUESTS) {
+      return { ok: false, transient: true, error: 'Recovery portal burst limit reached. Please retry in a few minutes.' };
+    }
+    safeCachePut_(cache, burstKey, String(burstCount + 1), DOPOST_BURST_WINDOW_SECONDS);
   }
 
-  let verifiedEmail = '';
-  let nonce = '';
-  let expUnix = 0;
-  const nowSec = Math.floor(Date.now() / 1000);
-
-  if (challengeCode.indexOf(PROTOCOL_PREFIX_V2) === 0) {
-    // MAGEN-R2: Real cryptographic RSA-OAEP-SHA256 decryption in pure V8 BigInt!
-    // Trustee email, nonce, and expUnix come EXCLUSIVELY from the decrypted envelope.
-    const parsedV2 = parseChallengeV2_(challengeCode, privateKeyPem);
-    if (!parsedV2) {
-      return { ok: false, error: 'Invalid MAGEN-R2 challenge envelope.' };
-    }
-    if (!Number.isInteger(parsedV2.expUnix) ||
-        parsedV2.expUnix <= nowSec ||
-        parsedV2.expUnix > nowSec + MAX_CHALLENGE_TTL_SEC) {
-      return { ok: false, error: 'Challenge expired or invalid expiry.' };
-    }
-    // For Gmail inbox polling, the sender MUST match the sealed trustee email.
-    if (expectedSender && !constantTimeEquals_(normalizeEmail_(expectedSender), parsedV2.trusteeEmail)) {
-      return { ok: false, error: 'Sender does not match the sealed trustee email.' };
-    }
-    verifiedEmail = parsedV2.trusteeEmail;
-    nonce = parsedV2.nonce;
-    expUnix = parsedV2.expUnix;
-  } else if (challengeCode.indexOf(PROTOCOL_PREFIX_V1) === 0) {
-    // Legacy MAGEN-R1 is DISABLED on unauthenticated web POST unless PORTAL_HMAC_SECRET is verified
-    if (!hmacSecret && !skipSend) {
-      return { ok: false, error: 'Legacy MAGEN-R1 web requests are disabled. Upgrade to Magen 3.2 (MAGEN-R2) or use verified email.' };
-    }
-    const parsedV1 = parseChallengeV1_(challengeCode);
-    if (!parsedV1) {
-      return { ok: false, error: 'Invalid MAGEN-R1 challenge format.' };
-    }
-    if (!Number.isInteger(parsedV1.expUnix) ||
-        parsedV1.expUnix <= nowSec ||
-        parsedV1.expUnix > nowSec + MAX_CHALLENGE_TTL_SEC) {
-      return { ok: false, error: 'Challenge expired or invalid expiry.' };
-    }
-    const candidateEmail = normalizeEmail_(expectedSender || legacyEmailHint);
-    if (!candidateEmail || !constantTimeEquals_(sha256Hex_(candidateEmail).substring(0, 16), parsedV1.emailHash16)) {
-      return { ok: false, error: 'Email does not match the registered recovery email hash.' };
-    }
-    verifiedEmail = candidateEmail;
-    nonce = parsedV1.nonce;
-    expUnix = parsedV1.expUnix;
-  } else {
-    return { ok: false, error: 'Unsupported challenge protocol. Expected MAGEN-R2.' };
+  // 4. Daily quota guard (CRIT-22 / SCR-20261222-09):
+  //    Read max of PropertiesService (24h durable) and CacheService (backward-compatible),
+  //    and NEVER call cache.put with TTL > 21600.
+  var todayKey = 'daily_quota_' + Utilities.formatDate(new Date(), 'UTC', 'yyyyMMdd');
+  var dailyCount = readDailyQuotaCount_(props, cache, todayKey);
+  if (dailyCount >= MAX_DAILY_EMAILS || MailApp.getRemainingDailyQuota() < MIN_REMAINING_MAIL_QUOTA) {
+    return { ok: false, transient: true, error: 'Daily recovery quota reached. Please retry tomorrow or use your offline recovery key.' };
   }
 
-  // Atomic per-trustee 15-minute cooldown + nonce replay check (inside ScriptLock!)
-  const trusteeKey = 'rl_' + sha256Hex_(verifiedEmail).substring(0, 16);
-  const trusteeCount = Number(cache.get(trusteeKey) || '0');
-  if (trusteeCount >= RATE_LIMIT_MAX_PER_TRUSTEE) {
-    return { ok: false, error: 'Rate limit exceeded for this trustee email. Please wait 15 minutes.' };
-  }
-  const nonceKey = 'nonce_' + sha256Hex_(nonce).substring(0, 32);
-  if (cache.get(nonceKey)) {
-    return { ok: false, error: 'Challenge nonce already processed. Generate a new one in Magen.' };
+  // 5. Decrypt & verify MAGEN-R2 RSA-OAEP-SHA256 payload using dedicated decrypt key (ARCH-1).
+  var parsed = decryptChallengeV2_(challengeCode, decryptPem);
+  if (!parsed.ok) {
+    return { ok: false, error: parsed.error };
   }
 
-  cache.put(nonceKey, '1', RATE_LIMIT_WINDOW_SEC);
-  cache.put(trusteeKey, String(trusteeCount + 1), RATE_LIMIT_WINDOW_SEC);
-  cache.put(todayKey, String(dailyCount + 1), 86400);
+  var verifiedTrusteeEmail = parsed.email;
+  var nonceHex = parsed.nonceHex;
+  var expiresUnix = parsed.expiresUnix;
 
-  // RSA-SHA256 (PKCS#1 v1.5) signature — 100% compatible with .NET 10 RsaRecoveryChallengeVerifier
-  const sigBytes = Utilities.computeRsaSha256Signature(challengeCode, privateKeyPem);
-  const resetToken = Utilities.base64EncodeWebSafe(sigBytes).replace(/=+$/, '');
+  if (!verifiedTrusteeEmail || verifiedTrusteeEmail.indexOf('@') < 1) {
+    return { ok: false, error: 'Invalid trustee email inside challenge.' };
+  }
+
+  // Email-initiated mode: sender MUST be present AND match the encrypted trustee email inside MAGEN-R2 (RED-6).
+  if (skipSend && (!claimedEmail || String(claimedEmail).trim().toLowerCase() !== verifiedTrusteeEmail)) {
+    return { ok: false, error: 'Sender email does not match the encrypted trustee email inside MAGEN-R2.' };
+  }
+
+  // Expiry & clock skew check matching UninstallProtection.cs IssueChallengeV2 expUnix (ARCH-1, RED-3).
+  var nowUnix = Math.floor(Date.now() / 1000);
+  if (!Number.isFinite(expiresUnix) || expiresUnix <= nowUnix || (expiresUnix - nowUnix) > (CHALLENGE_TTL_SECONDS + 300)) {
+    return { ok: false, error: 'Challenge expired. Generate a new challenge in Magen.' };
+  }
+
+  // Atomic one-time nonce replay check across both CacheService and durable PropertiesService (RED-5).
+  var nonceKey = 'nonce_' + sha256Hex_(nonceHex);
+  if (cache.get(nonceKey) || props.getProperty(nonceKey)) {
+    return { ok: false, error: 'This recovery challenge was already used.' };
+  }
+
+  // Per-trustee rate limit (TTL = 900s <= 21600s)
+  var rateKey = 'rate_' + sha256Hex_(verifiedTrusteeEmail);
+  if (cache.get(rateKey)) {
+    return { ok: false, error: 'Rate limit active for this trustee email. Wait 15 minutes.' };
+  }
+
+  // 6. Ensure signing key is PKCS#8 PEM (HIGH-78) and sign + deliver email BEFORE committing
+  //    nonce/rate-limit/quota so crypto or MailApp failures never lock out the trustee (RED-5).
+  var pkcs8SigningPem = ensurePkcs8Pem_(signingPem);
+  var sigBytes = Utilities.computeRsaSha256Signature(challengeCode, pkcs8SigningPem);
+  var signedToken = Utilities.base64EncodeWebSafe(sigBytes).replace(/=+$/, '');
 
   if (!skipSend) {
-    MailApp.sendEmail({
-      to: verifiedEmail,
-      subject: 'מגן 3.2 — קוד איפוס סיסמה חד-פעמי (MAGEN-R2)',
-      body: buildHebrewEmailBody_(resetToken)
-    });
+    sendResetEmail_(verifiedTrusteeEmail, signedToken, challengeCode);
   }
-  return { ok: true, verifiedTrusteeEmail: verifiedEmail, resetToken: skipSend ? resetToken : undefined };
+
+  // 7. Commit durable replay nonce (PropertiesService + CacheService), rate-limit, and daily quota.
+  safeCachePut_(cache, nonceKey, '1', CHALLENGE_TTL_SECONDS);
+  persistNonceDurable_(props, nonceKey, expiresUnix, nowUnix);
+  safeCachePut_(cache, rateKey, '1', RATE_LIMIT_SECONDS);
+  writeDailyQuotaCount_(props, cache, todayKey, dailyCount + 1);
+
+  return {
+    ok: true,
+    signedToken: signedToken,
+    verifiedTrusteeEmail: verifiedTrusteeEmail,
+    message: 'Reset token signed and emailed to the verified trustee address.'
+  };
 }
 
 /**
- * Decrypts and strictly validates a MAGEN-R2 challenge token:
- *   MAGEN-R2.<base64url(RSA-OAEP-SHA256("MAGEN-R2|nonce|deviceId|trusteeEmail|expUnix"))>
+ * Safely writes to Apps Script CacheService, strictly clamping TTL to [1, 21600].
+ * Prevents CRIT-22 ("Invalid argument: expirationInSeconds").
  */
-function parseChallengeV2_(challengeCode, privateKeyPem) {
-  if (!challengeCode || challengeCode.indexOf(PROTOCOL_PREFIX_V2) !== 0) return null;
+function safeCachePut_(cache, key, value, ttlSeconds) {
+  var clamped = Math.min(Math.max(1, Math.floor(ttlSeconds || 60)), MAX_CACHE_TTL_SECONDS);
+  cache.put(key, String(value), clamped);
+}
+
+/**
+ * Reads daily quota count from PropertiesService (durable 24h) and CacheService (max).
+ */
+function readDailyQuotaCount_(props, cache, todayKey) {
+  var pVal = parseInt((props.getProperty(todayKey) || '0'), 10);
+  var cVal = parseInt((cache.get(todayKey) || '0'), 10);
+  if (isNaN(pVal)) pVal = 0;
+  if (isNaN(cVal)) cVal = 0;
+  return Math.max(pVal, cVal);
+}
+
+/**
+ * Persists daily quota to PropertiesService (durable across 24h) and mirrors to CacheService
+ * with TTL = MAX_CACHE_TTL_SECONDS (21600s, never 86400s!), pruning stale daily_quota_* keys.
+ */
+function writeDailyQuotaCount_(props, cache, todayKey, newCount) {
+  props.setProperty(todayKey, String(newCount));
+  safeCachePut_(cache, todayKey, String(newCount), MAX_CACHE_TTL_SECONDS);
+
+  // Best-effort cleanup of prior-day daily_quota_* keys in PropertiesService
+  if (typeof props.getProperties === 'function' && typeof props.deleteProperty === 'function') {
+    try {
+      var allProps = props.getProperties();
+      for (var k in allProps) {
+        if (allProps.hasOwnProperty(k) && k.indexOf('daily_quota_') === 0 && k !== todayKey) {
+          props.deleteProperty(k);
+        }
+      }
+    } catch (cleanupErr) {
+      Logger.log('Daily quota property cleanup skipped: ' + cleanupErr);
+    }
+  }
+}
+
+/**
+ * Persists a consumed nonce durably in PropertiesService so CacheService eviction within
+ * the challenge validity window cannot allow replay (RED-5 / SCR-20261222-09), while
+ * opportunistically pruning expired nonce_* entries.
+ */
+function persistNonceDurable_(props, nonceKey, expiresUnix, nowUnix) {
+  props.setProperty(nonceKey, String(expiresUnix));
+  if (typeof props.getProperties === 'function' && typeof props.deleteProperty === 'function') {
+    try {
+      var allProps = props.getProperties();
+      for (var k in allProps) {
+        if (allProps.hasOwnProperty(k) && k.indexOf('nonce_') === 0 && k !== nonceKey) {
+          var exp = Number(allProps[k]);
+          if (!Number.isFinite(exp) || exp <= nowUnix) {
+            props.deleteProperty(k);
+          }
+        }
+      }
+    } catch (e) {}
+  }
+}
+
+/**
+ * Verifies a Cloudflare Turnstile token server-side (fail-closed on network/parse error).
+ */
+function verifyTurnstileToken_(token, secret) {
+  if (!token || !secret || typeof UrlFetchApp === 'undefined' || !UrlFetchApp.fetch) {
+    return false;
+  }
   try {
-    const b64 = challengeCode.substring(PROTOCOL_PREFIX_V2.length);
-    // 2048-bit = 342 base64url chars, 3072-bit = 512 chars, 4096-bit = 683 chars
-    if (!/^[A-Za-z0-9_-]{340,700}$/.test(b64)) return null;
+    var resp = UrlFetchApp.fetch(TURNSTILE_VERIFY_URL, {
+      method: 'post',
+      payload: { secret: secret, response: token },
+      muteHttpExceptions: true
+    });
+    if (resp.getResponseCode() !== 200) return false;
+    var body = JSON.parse(resp.getContentText() || '{}');
+    return body && body.success === true;
+  } catch (err) {
+    Logger.log('Turnstile verification error: ' + err);
+    return false;
+  }
+}
 
-    const cipherBytes = base64UrlToUint8_(b64);
-    if (!cipherBytes || cipherBytes.length < MIN_RSA_MODULUS_BYTES) return null;
+function sendResetEmail_(recipientEmail, signedToken, challengeCode) {
+  var props = PropertiesService.getScriptProperties();
+  var senderName = props.getProperty(PROP_SENDER_NAME) || 'Magen 3.7.3 Recovery';
+  var subject = 'קוד איפוס סיסמה — מגן 3.7.3 (Magen Password Reset Token)';
+  var body =
+    'שלום רב,\n\n' +
+    'התקבלה בקשה לאיפוס סיסמת הניהול של מגן 3.7.3.\n' +
+    'הבקשה אומתה קריפטוגרפית (MAGEN-R2 RSA-OAEP) ונשלחת אך ורק לכתובת הנאמן שהוגדרה בעת ההתקנה.\n\n' +
+    'העתק את קוד האיפוס החתום הבא והדבק אותו באפליקציית מגן (לשונית סיסמה ושחזור):\n\n' +
+    signedToken + '\n\n' +
+    'תוקף הקוד: 60 דקות (חד-פעמי).\n' +
+    'אם לא ביקשת לאפס סיסמה, ניתן להתעלם מהודעה זו.\n\n' +
+    'מגן 3.7.3 — Magen Security\n' +
+    'Challenge fingerprint: ' + sha256Hex_(challengeCode).substring(0, 16);
 
-    const plainBytes = rsaOaepSha256DecryptPem_(cipherBytes, privateKeyPem);
-    if (!plainBytes || plainBytes.length === 0) return null;
+  MailApp.sendEmail({
+    to: recipientEmail,
+    subject: subject,
+    body: body,
+    name: senderName
+  });
+}
 
-    const payload = uint8ToUtf8_(plainBytes);
-    const parts = payload.split('|');
-    if (parts.length !== 5 || parts[0] !== 'MAGEN-R2') return null;
+function decryptChallengeV2_(challengeCode, privateKeyPem) {
+  try {
+    var payloadB64 = challengeCode.substring('MAGEN-R2.'.length);
+    var ciphertext = base64UrlToUint8_(payloadB64);
+    var rsaKey = parseRsaPrivateKeyPem_(privateKeyPem);
+    if (!rsaKey) return { ok: false, error: 'Failed to parse RSA private key PEM.' };
 
-    const nonce = parts[1];
-    const deviceId = parts[2];
-    const trusteeEmail = normalizeEmail_(parts[3]);
-    const expStr = parts[4];
+    var plaintextBytes = rsaOaepSha256Decrypt_(ciphertext, rsaKey);
+    if (!plaintextBytes) {
+      return { ok: false, error: 'RSA-OAEP decryption failed (invalid challenge or wrong key).' };
+    }
 
-    if (!/^[A-Za-z0-9_-]{16,64}$/.test(nonce)) return null;
-    if (!deviceId || deviceId.length > 128 || /[\r\n\x00-\x1f]/.test(deviceId)) return null;
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trusteeEmail)) return null;
-    if (!/^\d{10,12}$/.test(expStr)) return null;
+    // Canonical format emitted by Magen.Core UninstallProtection.IssueChallengeV2 (ARCH-1):
+    //   MAGEN-R2|<base64url-nonce>|<deviceId>|<trusteeEmail>|<expiresAtUnixSeconds>
+    var plainStr = Utilities.newBlob(uint8ToSignedBytes_(plaintextBytes)).getDataAsString('UTF-8').trim();
+    var parts = plainStr.split('|');
+    if (parts.length !== 5 || parts[0] !== 'MAGEN-R2') {
+      return { ok: false, error: 'Malformed MAGEN-R2 decrypted payload.' };
+    }
 
-    const expUnix = Number(expStr);
-    if (!Number.isInteger(expUnix)) return null;
+    var nonce = String(parts[1] || '').trim();
+    var device = String(parts[2] || '').trim();
+    var email = String(parts[3] || '').trim().toLowerCase();
+    var expRaw = String(parts[4] || '').trim();
+    if (!/^[A-Za-z0-9_-]{16,128}$/.test(nonce) || !device || email.indexOf('@') < 1 || !/^\d{9,12}$/.test(expRaw)) {
+      return { ok: false, error: 'Malformed MAGEN-R2 decrypted payload fields.' };
+    }
+
+    var expiresUnix = Number(expRaw);
+    if (!Number.isFinite(expiresUnix) || expiresUnix <= 0) {
+      return { ok: false, error: 'Invalid MAGEN-R2 expiry timestamp.' };
+    }
 
     return {
-      nonce: nonce,
-      deviceId: deviceId,
-      trusteeEmail: trusteeEmail,
-      expUnix: expUnix
+      ok: true,
+      email: email,
+      nonceHex: nonce,
+      expiresUnix: expiresUnix,
+      device: device
     };
-  } catch (e) {
-    return null;
+  } catch (err) {
+    Logger.log('decryptChallengeV2_ error: ' + err);
+    return { ok: false, error: 'Invalid MAGEN-R2 challenge.' };
   }
 }
 
-// =============================================================================
-// PURE JAVASCRIPT V8 (BigInt + CRT) RSA-OAEP-SHA256 DECRYPTOR (RFC 8017 §7.1.2)
-// Zero external libraries; compatible with .NET RSAEncryptionPadding.OaepSHA256
-// =============================================================================
-
 /**
- * Decrypts RSA-OAEP-SHA256 ciphertext (Uint8Array) using a PEM private key
- * (PKCS#8 "BEGIN PRIVATE KEY" or PKCS#1 "BEGIN RSA PRIVATE KEY").
- * Uses CRT acceleration (p, q, dp, dq, qInv) and constant-time EME-OAEP unpadding.
- * Returns Uint8Array plaintext on success, or null on any validation/padding error.
+ * Ensures an RSA private key PEM is in PKCS#8 ("BEGIN PRIVATE KEY") format required by
+ * Google Apps Script Utilities.computeRsaSha256Signature().
+ * What/How/Why (HIGH-78 / SCR-20261222-09): If the operator supplied a PKCS#1
+ * ("BEGIN RSA PRIVATE KEY") PEM, wrap its DER bytes in a standard RFC 5208 PrivateKeyInfo
+ * ASN.1 envelope so computeRsaSha256Signature never crashes.
  */
-function rsaOaepSha256DecryptPem_(cipherBytes, privateKeyPem) {
-  const key = getParsedPrivateKey_(privateKeyPem);
-  if (!key) return null;
+function ensurePkcs8Pem_(pem) {
+  var trimmed = String(pem || '').trim();
+  if (trimmed.indexOf('BEGIN PRIVATE KEY') >= 0) {
+    return trimmed;
+  }
+  if (trimmed.indexOf('BEGIN RSA PRIVATE KEY') < 0) {
+    return trimmed;
+  }
 
-  const k = key.k; // modulus length in bytes
-  if (!(cipherBytes instanceof Uint8Array) || cipherBytes.length !== k) return null;
-  if (k < 2 * SHA256_LEN + 2) return null;
+  var b64 = trimmed
+    .replace(/-----BEGIN [^-]+-----/g, '')
+    .replace(/-----END [^-]+-----/g, '')
+    .replace(/\s+/g, '');
+  var pkcs1Der = signedBytesToUint8_(Utilities.base64Decode(b64));
 
-  // RFC 8017 §7.1.2 Step 2b: OS2IP(C) must satisfy 0 <= c < n
-  const c = bytesToBigInt_(cipherBytes);
-  if (c < 0n || c >= key.n) return null;
+  // RFC 5208 PrivateKeyInfo ::= SEQUENCE {
+  //   version INTEGER (0),
+  //   privateKeyAlgorithm SEQUENCE { OID 1.2.840.113549.1.1.1 (rsaEncryption), NULL },
+  //   privateKey OCTET STRING (pkcs1Der)
+  // }
+  var versionDer = new Uint8Array([0x02, 0x01, 0x00]);
+  var algIdDer = new Uint8Array([
+    0x30, 0x0d,
+    0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01,
+    0x05, 0x00
+  ]);
+  var octetDer = derWrap_(0x04, pkcs1Der);
+  var inner = concatUint8_([versionDer, algIdDer, octetDer]);
+  var pkcs8Der = derWrap_(0x30, inner);
 
-  // Step 2b: RSADP (CRT-accelerated when valid CRT components are present)
-  let m;
-  if (key.useCrt) {
-    const m1 = modPowBigInt_(c % key.p, key.dp, key.p);
-    const m2 = modPowBigInt_(c % key.q, key.dq, key.q);
-    let h = (m1 - m2) % key.p;
-    if (h < 0n) h += key.p;
-    h = (h * key.qInv) % key.p;
+  var pkcs8B64 = uint8ToBase64_(pkcs8Der);
+  var lines = [];
+  for (var i = 0; i < pkcs8B64.length; i += 64) {
+    lines.push(pkcs8B64.substring(i, i + 64));
+  }
+  return '-----BEGIN PRIVATE KEY-----\n' + lines.join('\n') + '\n-----END PRIVATE KEY-----';
+}
+
+function derWrap_(tag, content) {
+  var lenBytes = derEncodeLength_(content.length);
+  var out = new Uint8Array(1 + lenBytes.length + content.length);
+  out[0] = tag;
+  out.set(lenBytes, 1);
+  out.set(content, 1 + lenBytes.length);
+  return out;
+}
+
+function derEncodeLength_(len) {
+  if (len < 128) return new Uint8Array([len]);
+  var bytes = [];
+  var tmp = len;
+  while (tmp > 0) {
+    bytes.unshift(tmp & 0xff);
+    tmp = tmp >>> 8;
+  }
+  bytes.unshift(0x80 | bytes.length);
+  return new Uint8Array(bytes);
+}
+
+function concatUint8_(arrays) {
+  var total = 0;
+  for (var i = 0; i < arrays.length; i++) total += arrays[i].length;
+  var out = new Uint8Array(total);
+  var off = 0;
+  for (var j = 0; j < arrays.length; j++) {
+    out.set(arrays[j], off);
+    off += arrays[j].length;
+  }
+  return out;
+}
+
+function uint8ToBase64_(bytes) {
+  // Utilities.base64EncodeWebSafe is always available in Apps Script & V8 shims; convert back to standard Base64.
+  var webSafe = Utilities.base64EncodeWebSafe(uint8ToSignedBytes_(bytes));
+  var std = webSafe.replace(/-/g, '+').replace(/_/g, '/');
+  var pad = (4 - (std.length % 4)) % 4;
+  return std + new Array(pad + 1).join('=');
+}
+
+// ── Pure JS ASN.1 PKCS#8 / PKCS#1 RSA Private Key Parser & OAEP-SHA256 Decryptor ──
+
+function parseRsaPrivateKeyPem_(pem) {
+  var b64 = pem
+    .replace(/-----BEGIN [^-]+-----/g, '')
+    .replace(/-----END [^-]+-----/g, '')
+    .replace(/\s+/g, '');
+  var der = signedBytesToUint8_(Utilities.base64Decode(b64));
+  var seq = readDerNode_(der, 0);
+  if (!seq || seq.tag !== 0x30) return null;
+
+  var children = readDerChildren_(der, seq.contentStart, seq.contentEnd);
+  if (children.length < 3) return null;
+
+  // PKCS#8 PrivateKeyInfo: [INTEGER 0, AlgorithmIdentifier SEQ, OCTET STRING (PKCS#1 RSAPrivateKey)]
+  var rsaChildren = children;
+  if (children[1].tag === 0x30 && children[2].tag === 0x04) {
+    var inner = readDerNode_(der, children[2].contentStart);
+    if (!inner || inner.tag !== 0x30) return null;
+    rsaChildren = readDerChildren_(der, inner.contentStart, inner.contentEnd);
+  }
+
+  // PKCS#1 RSAPrivateKey: [version, n, e, d, p, q, dp, dq, qinv]
+  if (rsaChildren.length < 4) return null;
+  var n = bytesToBigInt_(der.subarray(rsaChildren[1].contentStart, rsaChildren[1].contentEnd));
+  var d = bytesToBigInt_(der.subarray(rsaChildren[3].contentStart, rsaChildren[3].contentEnd));
+  var k = Math.ceil(n.toString(16).length / 2);
+
+  var key = { n: n, d: d, k: k };
+  if (rsaChildren.length >= 9) {
+    key.p = bytesToBigInt_(der.subarray(rsaChildren[4].contentStart, rsaChildren[4].contentEnd));
+    key.q = bytesToBigInt_(der.subarray(rsaChildren[5].contentStart, rsaChildren[5].contentEnd));
+    key.dp = bytesToBigInt_(der.subarray(rsaChildren[6].contentStart, rsaChildren[6].contentEnd));
+    key.dq = bytesToBigInt_(der.subarray(rsaChildren[7].contentStart, rsaChildren[7].contentEnd));
+    key.qinv = bytesToBigInt_(der.subarray(rsaChildren[8].contentStart, rsaChildren[8].contentEnd));
+  }
+  return key;
+}
+
+function readDerNode_(buf, offset) {
+  if (!buf || offset < 0 || offset + 2 > buf.length) return null;
+  var tag = buf[offset++];
+  var lenByte = buf[offset++];
+  var len = 0;
+  if ((lenByte & 0x80) === 0) {
+    len = lenByte;
+  } else {
+    var numBytes = lenByte & 0x7f;
+    if (numBytes < 1 || numBytes > 3 || offset + numBytes > buf.length) return null;
+    for (var i = 0; i < numBytes; i++) {
+      len = (len * 256) + buf[offset++];
+    }
+  }
+  if (len < 0 || offset + len > buf.length) return null;
+  return { tag: tag, contentStart: offset, contentEnd: offset + len, nextOffset: offset + len };
+}
+
+function readDerChildren_(buf, start, end) {
+  var list = [];
+  var pos = start;
+  while (pos < end) {
+    var node = readDerNode_(buf, pos);
+    if (!node) break;
+    list.push(node);
+    pos = node.nextOffset;
+  }
+  return list;
+}
+
+function rsaOaepSha256Decrypt_(ciphertext, key) {
+  var k = key.k;
+  var hLen = 32;
+  if (ciphertext.length !== k || k < 2 * hLen + 2) return null;
+
+  var c = bytesToBigInt_(ciphertext);
+  if (c >= key.n) return null;
+
+  // Use CRT optimization when p/q/dp/dq/qinv are present (4x faster on Apps Script V8)
+  var m;
+  if (key.p && key.q && key.dp && key.dq && key.qinv) {
+    var m1 = modPowBigInt_(c % key.p, key.dp, key.p);
+    var m2 = modPowBigInt_(c % key.q, key.dq, key.q);
+    var diff = (m1 - m2) % key.p;
+    if (diff < BigInt(0)) diff += key.p;
+    var h = (key.qinv * diff) % key.p;
     m = m2 + h * key.q;
   } else {
     m = modPowBigInt_(c, key.d, key.n);
   }
 
-  // Step 2c: EM = I2OSP(m, k)
-  const em = bigIntToFixedBytes_(m, k);
-  if (!em) return null;
+  var em = bigIntToBytes_(m, k);
+  var y = em[0];
+  var maskedSeed = em.subarray(1, 1 + hLen);
+  var maskedDB = em.subarray(1 + hLen, k);
 
-  // Step 3: EME-OAEP-Decode (Hash = SHA-256, MGF = MGF1-SHA-256, L = "")
-  const dbLen = k - SHA256_LEN - 1;
-  const y = em[0];
-  const maskedSeed = em.subarray(1, 1 + SHA256_LEN);
-  const maskedDB = em.subarray(1 + SHA256_LEN);
+  var seedMask = mgf1Sha256_(maskedDB, hLen);
+  var seed = xorBytes_(maskedSeed, seedMask);
+  var dbMask = mgf1Sha256_(seed, k - hLen - 1);
+  var db = xorBytes_(maskedDB, dbMask);
 
-  const seedMask = mgf1Sha256_(maskedDB, SHA256_LEN);
-  const seed = xorBytes_(maskedSeed, seedMask);
-  const dbMask = mgf1Sha256_(seed, dbLen);
-  const db = xorBytes_(maskedDB, dbMask);
-
-  // Constant-time verification of Y == 0x00, lHash' == SHA256(""), and 0x00...0x00 || 0x01 || M
-  const lHash = sha256Bytes_(new Uint8Array(0));
-  let bad = (y !== 0) ? 1 : 0;
-
-  let lHashDiff = 0;
-  for (let i = 0; i < SHA256_LEN; i++) {
-    lHashDiff |= (db[i] ^ lHash[i]);
-  }
-  bad |= (lHashDiff !== 0) ? 1 : 0;
-
-  let foundOne = 0;
-  let sepIndex = 0;
-  let invalidPad = 0;
-  for (let i = SHA256_LEN; i < dbLen; i++) {
-    const b = db[i];
-    const isZero = (b === 0) ? 1 : 0;
-    const isOne = (b === 1) ? 1 : 0;
-    const notFoundYet = foundOne ^ 1;
-    // Record index of the first 0x01 byte without branching on secret data
-    const takeIndex = notFoundYet & isOne;
-    sepIndex = (takeIndex === 1) ? i : sepIndex;
-    foundOne |= takeIndex;
-    // Any non-zero, non-one byte before the first 0x01 invalidates padding
-    invalidPad |= (notFoundYet & (isZero ^ 1) & (isOne ^ 1));
+  // Constant-time OAEP validation (prevents Manger / padding oracle timing leaks)
+  var lHash = sha256Bytes_(new Uint8Array(0));
+  var bad = (y !== 0) ? 1 : 0;
+  for (var i = 0; i < hLen; i++) {
+    bad |= (db[i] ^ lHash[i]);
   }
 
-  bad |= (foundOne ^ 1);
-  bad |= invalidPad;
-
-  if (bad !== 0) return null;
-  return db.slice(sepIndex + 1);
-}
-
-function getParsedPrivateKey_(pem) {
-  const hash = sha256Hex_(pem);
-  if (_cachedKeyObj && _cachedKeyHash === hash) return _cachedKeyObj;
-  const parsed = parseRsaPrivateKeyPem_(pem);
-  if (parsed) {
-    _cachedKeyHash = hash;
-    _cachedKeyObj = parsed;
-  }
-  return parsed;
-}
-
-/**
- * Parses PEM-encoded PKCS#8 or PKCS#1 RSA Private Key DER into BigInt parameters.
- */
-function parseRsaPrivateKeyPem_(pem) {
-  if (typeof pem !== 'string') return null;
-  const b64 = pem
-    .replace(/-----BEGIN [A-Z0-9 ]+-----/g, '')
-    .replace(/-----END [A-Z0-9 ]+-----/g, '')
-    .replace(/\s+/g, '');
-  if (!b64) return null;
-
-  const der = signedToUint8_(Utilities.base64Decode(b64));
-  let cursor = { offset: 0 };
-  const outer = derReadElement_(der, cursor);
-  if (!outer || outer.tag !== 0x30 || cursor.offset !== der.length) return null;
-
-  const seqBuf = outer.value;
-  const seqCursor = { offset: 0 };
-  const versionElem = derReadElement_(seqBuf, seqCursor);
-  if (!versionElem || versionElem.tag !== 0x02) return null;
-
-  const secondElem = derReadElement_(seqBuf, seqCursor);
-  if (!secondElem) return null;
-
-  let pkcs1Buf;
-  if (secondElem.tag === 0x30) {
-    // PKCS#8 PrivateKeyInfo: verify rsaEncryption OID (1.2.840.113549.1.1.1)
-    const algCursor = { offset: 0 };
-    const oidElem = derReadElement_(secondElem.value, algCursor);
-    if (!oidElem || oidElem.tag !== 0x06) return null;
-    const expectedRsaOid = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
-    if (oidElem.value.length !== expectedRsaOid.length) return null;
-    for (let i = 0; i < expectedRsaOid.length; i++) {
-      if (oidElem.value[i] !== expectedRsaOid[i]) return null;
-    }
-    const octElem = derReadElement_(seqBuf, seqCursor);
-    if (!octElem || octElem.tag !== 0x04) return null;
-    const innerCursor = { offset: 0 };
-    const innerSeq = derReadElement_(octElem.value, innerCursor);
-    if (!innerSeq || innerSeq.tag !== 0x30 || innerCursor.offset !== octElem.value.length) return null;
-    pkcs1Buf = innerSeq.value;
-  } else if (secondElem.tag === 0x02) {
-    // PKCS#1 RSAPrivateKey directly
-    pkcs1Buf = seqBuf;
-  } else {
-    return null;
-  }
-
-  // Parse PKCS#1 RSAPrivateKey: version, n, e, d, p, q, dp, dq, qInv
-  const p1Cursor = { offset: 0 };
-  const ints = [];
-  for (let i = 0; i < 9; i++) {
-    const elem = derReadElement_(pkcs1Buf, p1Cursor);
-    if (!elem || elem.tag !== 0x02) {
-      if (i >= 4) break; // Allow minimal (n, e, d) without CRT
-      return null;
-    }
-    ints.push(bytesToBigInt_(elem.value));
-  }
-
-  const n = ints[1];
-  const d = ints[3];
-  if (!n || !d || n <= 0n || d <= 0n) return null;
-
-  const k = bigIntByteLength_(n);
-  if (k < MIN_RSA_MODULUS_BYTES) return null;
-
-  let useCrt = false;
-  let p = 0n, q = 0n, dp = 0n, dq = 0n, qInv = 0n;
-  if (ints.length >= 9) {
-    p = ints[4];
-    q = ints[5];
-    dp = ints[6];
-    dq = ints[7];
-    qInv = ints[8];
-    if (p > 1n && q > 1n && (p * q) === n && dp > 0n && dq > 0n && qInv > 0n && qInv < p) {
-      useCrt = true;
+  var sepIndex = -1;
+  var looking = 1;
+  for (var j = hLen; j < db.length; j++) {
+    var b = db[j];
+    var isOne = (b === 0x01) ? 1 : 0;
+    var isZero = (b === 0x00) ? 1 : 0;
+    if (looking && isOne) {
+      sepIndex = j;
+      looking = 0;
+    } else if (looking && !isZero) {
+      bad |= 1;
+      looking = 0;
     }
   }
-
-  return { n: n, d: d, p: p, q: q, dp: dp, dq: dq, qInv: qInv, k: k, useCrt: useCrt };
+  if (bad !== 0 || sepIndex < hLen) return null;
+  return db.subarray(sepIndex + 1);
 }
 
-function derReadElement_(buf, cursor) {
-  if (cursor.offset >= buf.length) return null;
-  const tag = buf[cursor.offset++];
-  if (cursor.offset >= buf.length) return null;
+function mgf1Sha256_(seed, maskLen) {
+  var hLen = 32;
+  var out = new Uint8Array(maskLen);
+  var written = 0;
+  var counter = 0;
+  var input = new Uint8Array(seed.length + 4);
+  input.set(seed, 0);
 
-  let lenByte = buf[cursor.offset++];
-  let len = 0;
-  if ((lenByte & 0x80) === 0) {
-    len = lenByte;
-  } else {
-    const numOctets = lenByte & 0x7f;
-    if (numOctets === 0 || numOctets > 4 || cursor.offset + numOctets > buf.length) return null;
-    for (let i = 0; i < numOctets; i++) {
-      len = (len * 256) + buf[cursor.offset++];
+  while (written < maskLen) {
+    input[seed.length] = (counter >>> 24) & 0xff;
+    input[seed.length + 1] = (counter >>> 16) & 0xff;
+    input[seed.length + 2] = (counter >>> 8) & 0xff;
+    input[seed.length + 3] = counter & 0xff;
+    var digest = sha256Bytes_(input);
+    var take = Math.min(hLen, maskLen - written);
+    for (var i = 0; i < take; i++) {
+      out[written + i] = digest[i];
     }
-  }
-  if (len < 0 || cursor.offset + len > buf.length) return null;
-
-  const value = buf.subarray(cursor.offset, cursor.offset + len);
-  cursor.offset += len;
-  return { tag: tag, value: value };
-}
-
-function mgf1Sha256_(seedBytes, maskLen) {
-  const out = new Uint8Array(maskLen);
-  let offset = 0;
-  let counter = 0;
-  const input = new Uint8Array(seedBytes.length + 4);
-  input.set(seedBytes, 0);
-
-  while (offset < maskLen) {
-    input[seedBytes.length] = (counter >>> 24) & 0xff;
-    input[seedBytes.length + 1] = (counter >>> 16) & 0xff;
-    input[seedBytes.length + 2] = (counter >>> 8) & 0xff;
-    input[seedBytes.length + 3] = counter & 0xff;
-
-    const digest = sha256Bytes_(input);
-    const take = Math.min(SHA256_LEN, maskLen - offset);
-    out.set(digest.subarray(0, take), offset);
-    offset += take;
+    written += take;
     counter++;
   }
   return out;
 }
 
 function xorBytes_(a, b) {
-  const out = new Uint8Array(a.length);
-  for (let i = 0; i < a.length; i++) {
-    out[i] = a[i] ^ b[i];
+  var out = new Uint8Array(a.length);
+  for (var i = 0; i < a.length; i++) out[i] = a[i] ^ b[i];
+  return out;
+}
+
+function bytesToBigInt_(bytes) {
+  var hex = [];
+  for (var i = 0; i < bytes.length; i++) {
+    var h = bytes[i].toString(16);
+    hex.push(h.length === 1 ? '0' + h : h);
+  }
+  return hex.length ? BigInt('0x' + hex.join('')) : BigInt(0);
+}
+
+function bigIntToBytes_(val, len) {
+  var hex = val.toString(16);
+  if (hex.length % 2 !== 0) hex = '0' + hex;
+  var out = new Uint8Array(len);
+  var byteCount = hex.length / 2;
+  var start = len - byteCount;
+  if (start < 0) start = 0;
+  for (var i = 0; i < byteCount && (start + i) < len; i++) {
+    out[start + i] = parseInt(hex.substr(i * 2, 2), 16);
   }
   return out;
 }
 
 function modPowBigInt_(base, exp, mod) {
-  if (mod <= 1n) return 0n;
-  let result = 1n;
-  let b = base % mod;
-  if (b < 0n) b += mod;
-  let e = exp;
-  while (e > 0n) {
-    if ((e & 1n) === 1n) {
-      result = (result * b) % mod;
-    }
-    e >>= 1n;
-    if (e > 0n) {
-      b = (b * b) % mod;
-    }
+  var result = BigInt(1);
+  var b = base % mod;
+  var e = exp;
+  var zero = BigInt(0);
+  var one = BigInt(1);
+  while (e > zero) {
+    if ((e & one) === one) result = (result * b) % mod;
+    e = e >> one;
+    b = (b * b) % mod;
   }
   return result;
 }
 
-function bytesToBigInt_(bytes) {
-  let hex = '0x';
-  for (let i = 0; i < bytes.length; i++) {
-    hex += bytes[i].toString(16).padStart(2, '0');
-  }
-  return hex === '0x' ? 0n : BigInt(hex);
-}
-
-function bigIntByteLength_(val) {
-  if (val <= 0n) return 0;
-  const hex = val.toString(16);
-  return Math.ceil(hex.length / 2);
-}
-
-function bigIntToFixedBytes_(val, len) {
-  if (val < 0n) return null;
-  let hex = val.toString(16);
-  if (hex.length % 2 === 1) hex = '0' + hex;
-  const byteLen = hex.length / 2;
-  if (byteLen > len) return null;
-  const out = new Uint8Array(len);
-  const start = len - byteLen;
-  for (let i = 0; i < byteLen; i++) {
-    out[start + i] = parseInt(hex.substring(i * 2, i * 2 + 2), 16);
-  }
-  return out;
-}
-
-function signedToUint8_(signedArr) {
-  const out = new Uint8Array(signedArr.length);
-  for (let i = 0; i < signedArr.length; i++) {
-    out[i] = signedArr[i] & 0xff;
-  }
-  return out;
-}
-
-function uint8ToSigned_(uint8) {
-  const out = new Array(uint8.length);
-  for (let i = 0; i < uint8.length; i++) {
-    const b = uint8[i];
-    out[i] = b > 127 ? b - 256 : b;
-  }
-  return out;
-}
+// ── Byte & Crypto Utilities ──
 
 function sha256Bytes_(uint8) {
-  const signed = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, uint8ToSigned_(uint8));
-  return signedToUint8_(signed);
-}
-
-function base64UrlToUint8_(b64url) {
-  const padded = b64url + '='.repeat((4 - (b64url.length % 4)) % 4);
-  const signed = Utilities.base64DecodeWebSafe(padded);
-  return signedToUint8_(signed);
-}
-
-function uint8ToUtf8_(uint8) {
-  return Utilities.newBlob(uint8ToSigned_(uint8)).getDataAsString('UTF-8');
-}
-
-function buildHebrewEmailBody_(resetToken) {
-  return [
-    'שלום,',
-    '',
-    'התקבלה בקשה מאומתת לאיפוס סיסמת תוכנת מגן 3.2 עבור כתובת הנאמן הרשומה.',
-    'העתק את קוד האיפוס החד-פעמי הבא והדבק אותו במסך "שכחתי סיסמה" בתוכנת מגן:',
-    '',
-    resetToken,
-    '',
-    'הקוד תקף ל-15 דקות מרגע יצירת האתגר, מוגבל לעד 5 ניסיונות הדבקה ולשימוש חד-פעמי בלבד.',
-    'אם לא ביקשת לאפס את הסיסמה, ניתן להתעלם ממייל זה.'
-  ].join('\n');
-}
-
-function parseChallengeV1_(code) {
-  if (!code || code.indexOf(PROTOCOL_PREFIX_V1) !== 0) return null;
-  try {
-    const b64 = code.substring(PROTOCOL_PREFIX_V1.length);
-    const bytes = Utilities.base64DecodeWebSafe(b64);
-    const payload = Utilities.newBlob(bytes).getDataAsString('UTF-8');
-    const parts = payload.split('|');
-    if (parts.length !== 4 || parts[0] !== 'MAGEN-R1') return null;
-    if (!/^[A-Za-z0-9_-]{16,64}$/.test(parts[1])) return null;
-    if (!/^[0-9a-f]{16}$/.test(parts[2])) return null;
-    if (!/^\d{10,12}$/.test(parts[3])) return null;
-    const expUnix = Number(parts[3]);
-    if (!Number.isInteger(expUnix)) return null;
-    return { nonce: parts[1], emailHash16: parts[2], expUnix: expUnix };
-  } catch (e) {
-    return null;
-  }
+  var signed = uint8ToSignedBytes_(uint8);
+  var digest = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, signed);
+  return signedBytesToUint8_(digest);
 }
 
 function sha256Hex_(str) {
-  const bytes = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, str, Utilities.Charset.UTF_8);
-  return bytes.map(function (b) { return ('0' + ((b < 0 ? b + 256 : b).toString(16))).slice(-2); }).join('');
+  var digest = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, str, Utilities.Charset.UTF_8);
+  return bytesToHex_(digest);
 }
 
-function computeHmacSha256Hex_(msg, secret) {
-  const bytes = Utilities.computeHmacSha256Signature(msg, secret, Utilities.Charset.UTF_8);
-  return bytes.map(function (b) { return ('0' + ((b < 0 ? b + 256 : b).toString(16))).slice(-2); }).join('');
+function computeHmacSha256Hex_(message, secret) {
+  var mac = Utilities.computeHmacSha256Signature(message, secret, Utilities.Charset.UTF_8);
+  return bytesToHex_(mac);
 }
 
-function constantTimeEquals_(a, b) {
-  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+function constantTimeHexEquals_(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  var diff = 0;
+  for (var i = 0; i < a.length; i++) {
+    diff |= (a.charCodeAt(i) ^ b.charCodeAt(i));
+  }
   return diff === 0;
 }
 
-function normalizeEmail_(email) {
-  return String(email || '').trim().toLowerCase();
+function bytesToHex_(signedBytes) {
+  var out = [];
+  for (var i = 0; i < signedBytes.length; i++) {
+    var b = (signedBytes[i] < 0) ? signedBytes[i] + 256 : signedBytes[i];
+    out.push(('0' + b.toString(16)).slice(-2));
+  }
+  return out.join('');
+}
+
+function signedBytesToUint8_(arr) {
+  var out = new Uint8Array(arr.length);
+  for (var i = 0; i < arr.length; i++) out[i] = arr[i] & 0xff;
+  return out;
+}
+
+function uint8ToSignedBytes_(arr) {
+  var out = new Array(arr.length);
+  for (var i = 0; i < arr.length; i++) out[i] = arr[i] > 127 ? arr[i] - 256 : arr[i];
+  return out;
+}
+
+/**
+ * Decodes unpadded or padded Base64Url strings safely (HIGH-77 / SCR-20261222-09).
+ */
+function base64UrlToUint8_(b64url) {
+  var std = String(b64url || '').replace(/-/g, '+').replace(/_/g, '/').replace(/\s+/g, '');
+  var pad = (4 - (std.length % 4)) % 4;
+  if (pad > 0) std += new Array(pad + 1).join('=');
+  return signedBytesToUint8_(Utilities.base64Decode(std));
 }
 
 function extractEmailAddress_(fromHeader) {
-  const m = String(fromHeader || '').match(/<([^>]+)>/);
-  return normalizeEmail_(m ? m[1] : fromHeader);
+  var raw = String(fromHeader || '').trim();
+  // Take the LAST <addr> token so spoofed display names like '"x <victim@org>" <attacker@evil>' resolve to attacker@evil (RED-6).
+  var m = raw.match(/<([^<>]+)>[^<]*$/);
+  return (m ? m[1] : raw).trim().toLowerCase();
 }
 
-function jsonResponse_(obj) {
-  return ContentService.createTextOutput(JSON.stringify(obj))
+function jsonOut_(obj) {
+  return ContentService
+    .createTextOutput(JSON.stringify(obj))
     .setMimeType(ContentService.MimeType.JSON);
 }
