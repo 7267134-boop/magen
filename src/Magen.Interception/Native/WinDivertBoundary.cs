@@ -281,7 +281,8 @@ internal sealed class WinDivertBoundary : IInterceptionEngine, ITrafficSteeringE
             {
                 ActiveMode = InterceptionMode.WfpAndSystemProxy;
                 _activelyRoutingTraffic = _systemProxyConfigurer?.Enable() ?? false;
-                _started = true;
+                // SCR-20261225-13 (MED-33): Mark _started ONLY when traffic routing actually succeeded so StartAsync can retry.
+                _started = _activelyRoutingTraffic;
                 _logger.LogInformation(
                     "Interception started in driverless WfpAndSystemProxy mode (configured={ConfiguredMode}, systemProxyActive={ProxyActive}, endpoint={Endpoint}).",
                     _configuredMode, _activelyRoutingTraffic, _systemProxyConfigurer?.ProxyEndpoint ?? "n/a");
@@ -302,7 +303,7 @@ internal sealed class WinDivertBoundary : IInterceptionEngine, ITrafficSteeringE
                     "WinDivert driver unavailable in Auto mode; falling back cleanly to WfpAndSystemProxy.");
                 ActiveMode = InterceptionMode.WfpAndSystemProxy;
                 _activelyRoutingTraffic = _systemProxyConfigurer?.Enable() ?? false;
-                _started = true;
+                _started = _activelyRoutingTraffic;
             }
         }
 
@@ -590,6 +591,61 @@ internal sealed class WinDivertBoundary : IInterceptionEngine, ITrafficSteeringE
         return Ipv6PacketDisposition.DropFailClosed;
     }
 
+    /// <summary>Disposition for fragmented IPv4 packets (SCR-20261225-13, MED-35).</summary>
+    internal enum Ipv4FragmentDisposition : byte
+    {
+        NotFragmented = 0,
+        PassThroughLoopbackFragment = 1,
+        DropFragmentFailClosed = 2,
+    }
+
+    /// <summary>
+    /// Classifies IPv4 fragments fail-closed (MED-35): non-loopback fragments (MF=1 or FragOffset &gt; 0)
+    /// are dropped so uninspected trailing fragments never leak when fragment 0 is withheld.
+    /// </summary>
+    internal static Ipv4FragmentDisposition ClassifyIpv4Fragment(ReadOnlySpan<byte> packetSpan)
+    {
+        if (!PacketOps.IsIpv4Fragmented(packetSpan))
+            return Ipv4FragmentDisposition.NotFragmented;
+
+        uint src = BinaryPrimitives.ReadUInt32BigEndian(packetSpan.Slice(12, 4));
+        uint dst = BinaryPrimitives.ReadUInt32BigEndian(packetSpan.Slice(16, 4));
+        if (src == LoopbackIpHostOrder || dst == LoopbackIpHostOrder)
+            return Ipv4FragmentDisposition.PassThroughLoopbackFragment;
+
+        return Ipv4FragmentDisposition.DropFragmentFailClosed;
+    }
+
+    /// <summary>
+    /// What/How/Why (SCR-20261225-13, MED-35):
+    /// Applies outbound NAT FIRST and records Reverse-NAT mapping ONLY when ApplyOutboundNat succeeds,
+    /// preventing orphan Reverse-NAT entries on MF=1 fragments or malformed packets.
+    /// </summary>
+    internal bool TryApplyOutboundNatAndRecord(
+        Span<byte> packetSpan,
+        ushort targetPort,
+        long nowTicks,
+        ref WindivertAddress addr)
+    {
+        if (!PacketOps.IsIpv4WithTransport(packetSpan))
+            return false;
+
+        int ihl = (packetSpan[0] & 0x0F) * 4;
+        byte proto = packetSpan[9];
+        uint origSrcIp = BinaryPrimitives.ReadUInt32BigEndian(packetSpan.Slice(12, 4));
+        uint origDstIp = BinaryPrimitives.ReadUInt32BigEndian(packetSpan.Slice(16, 4));
+        ushort origSrcPort = BinaryPrimitives.ReadUInt16BigEndian(packetSpan.Slice(ihl, 2));
+        ushort origDstPort = BinaryPrimitives.ReadUInt16BigEndian(packetSpan.Slice(ihl + 2, 2));
+        uint origIfIdx = addr.IfIdx;
+        uint origSubIfIdx = addr.SubIfIdx;
+
+        if (!PacketOps.ApplyOutboundNat(packetSpan, targetPort, ref addr))
+            return false;
+
+        _reverseNat.Record(origSrcIp, origSrcPort, proto, origDstIp, origDstPort, nowTicks, origIfIdx, origSubIfIdx);
+        return true;
+    }
+
     private void HandlePacket(byte[] buffer, int recvLen, ref WindivertAddress addr)
     {
         var packetSpan = buffer.AsSpan(0, recvLen);
@@ -612,10 +668,16 @@ internal sealed class WinDivertBoundary : IInterceptionEngine, ITrafficSteeringE
             return;
         }
 
-        // BUG-08 fix: non-first IPv4 fragments carry payload without L4 headers; reinject untouched.
-        if (PacketOps.IsIpv4NonFirstFragment(packetSpan))
+        // SCR-20261225-13 (MED-35): Drop non-loopback IPv4 fragments fail-closed (both MF=1 and FragOffset > 0).
+        var fragDisp = ClassifyIpv4Fragment(packetSpan);
+        if (fragDisp == Ipv4FragmentDisposition.PassThroughLoopbackFragment)
         {
             Reinject(buffer, (uint)recvLen, ref addr);
+            return;
+        }
+        if (fragDisp == Ipv4FragmentDisposition.DropFragmentFailClosed)
+        {
+            _logger.LogTrace("Dropped non-loopback IPv4 fragment fail-closed (MED-35).");
             return;
         }
 
@@ -640,7 +702,7 @@ internal sealed class WinDivertBoundary : IInterceptionEngine, ITrafficSteeringE
                 if (PacketOps.ApplyInboundReverseNat(packetSpan, origIp, origPort, origIfIdx, origSubIfIdx, ref addr))
                     Reinject(buffer, (uint)recvLen, ref addr);
             }
-            else
+            else if (view.DestIpv4HostOrder() == LoopbackIpHostOrder)
             {
                 Reinject(buffer, (uint)recvLen, ref addr);
             }
@@ -727,22 +789,12 @@ internal sealed class WinDivertBoundary : IInterceptionEngine, ITrafficSteeringE
                     }
                     return;
                 }
-                _reverseNat.Record(
-                    view.SourceIpv4HostOrder(), view.SourcePort, view.Protocol,
-                    view.DestIpv4HostOrder(), view.DestPort,
-                    DateTimeOffset.UtcNow.UtcTicks,
-                    addr.IfIdx, addr.SubIfIdx);
-                if (PacketOps.ApplyOutboundNat(packetSpan, (ushort)Constants.DnsSinkholePort, ref addr))
+                if (TryApplyOutboundNatAndRecord(packetSpan, (ushort)Constants.DnsSinkholePort, DateTimeOffset.UtcNow.UtcTicks, ref addr))
                     Reinject(buffer, (uint)recvLen, ref addr);
                 return;
 
             case RouteAction.RedirectToMitm:
-                _reverseNat.Record(
-                    view.SourceIpv4HostOrder(), view.SourcePort, view.Protocol,
-                    view.DestIpv4HostOrder(), view.DestPort,
-                    DateTimeOffset.UtcNow.UtcTicks,
-                    addr.IfIdx, addr.SubIfIdx);
-                if (PacketOps.ApplyOutboundNat(packetSpan, (ushort)Constants.MitmProxyPort, ref addr))
+                if (TryApplyOutboundNatAndRecord(packetSpan, (ushort)Constants.MitmProxyPort, DateTimeOffset.UtcNow.UtcTicks, ref addr))
                     Reinject(buffer, (uint)recvLen, ref addr);
                 return;
 

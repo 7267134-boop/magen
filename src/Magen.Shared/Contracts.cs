@@ -1,5 +1,6 @@
 namespace Magen.Shared;
 
+using System.Buffers.Binary;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
@@ -112,8 +113,20 @@ public readonly record struct FlowInfo
     public FlowInfo(
         uint SourceIp, ushort SourcePort, uint DestIp, ushort DestPort,
         byte Protocol, bool IsTcp, bool IsUdp, uint ProcessId, bool IsHeadless)
-        : this(new IPAddress((long)SourceIp), SourcePort, new IPAddress((long)DestIp), DestPort,
+        : this(Ipv4HostOrderToIpAddress(SourceIp), SourcePort, Ipv4HostOrderToIpAddress(DestIp), DestPort,
                Protocol, IsTcp, IsUdp, ProcessId, IsHeadless) { }
+
+    /// <summary>
+    /// What/How/Why (SCR-20261225-13, MED-34):
+    /// Converts a host-order uint32 IPv4 address (e.g. 0x7F000001 for 127.0.0.1) into network byte order
+    /// before constructing IPAddress, preventing octet reversal on little-endian x64 hosts.
+    /// </summary>
+    internal static IPAddress Ipv4HostOrderToIpAddress(uint hostOrderIpv4)
+    {
+        Span<byte> buf = stackalloc byte[4];
+        BinaryPrimitives.WriteUInt32BigEndian(buf, hostOrderIpv4);
+        return new IPAddress(buf);
+    }
 
     public FlowInfo(uint SourceIp, ushort SourcePort, uint DestIp, ushort DestPort)
         : this(SourceIp, SourcePort, DestIp, DestPort, ProtoTcp, true, false, 0u, false) { }
@@ -136,7 +149,7 @@ public readonly record struct FlowInfo
             return 0u;
         Span<byte> buf = stackalloc byte[4];
         return ip.TryWriteBytes(buf, out var written) && written == 4
-            ? BitConverter.ToUInt32(buf)
+            ? BinaryPrimitives.ReadUInt32BigEndian(buf)
             : 0u;
     }
 }

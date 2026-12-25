@@ -123,9 +123,15 @@ internal sealed class WfpFailClosedManager : IDisposable
     internal const byte WeightWinDivertBaselinePermit = 5;
     internal const byte WeightDenyAll = 0;
 
+    // What/How/Why (SCR-20261225-13, MED-27):
+    // Highest FWPM_SUBLAYER0 priority weight (Rule 5 compliant static readonly) so external AV/firewall
+    // sublayers with CLEAR_ACTION_RIGHT do not preempt Magen enforcement rules.
+    internal static readonly ushort SubLayerWeight = ushort.MaxValue;
+
     private readonly object _lifecycleLock = new();
     private readonly bool _useDynamicWfpSession;
     private readonly InterceptionMode _interceptionMode;
+    private readonly bool _allowDirectSvchostCrlOcsp;
     private readonly List<Guid> _dynamicSessionFilterKeys = new();
     private WfpNative.WfpEngineHandle? _persistentEngine;
     private WfpNative.WfpEngineHandle? _dynamicEngine;
@@ -133,15 +139,27 @@ internal sealed class WfpFailClosedManager : IDisposable
     private bool _disposed;
 
     public WfpFailClosedManager(InterceptionOptions? options = null)
+        : this(options, allowDirectSvchostCrlOcsp: false)
+    {
+    }
+
+    internal WfpFailClosedManager(InterceptionOptions? options, bool allowDirectSvchostCrlOcsp)
     {
         _useDynamicWfpSession = options?.UseDynamicWfpSession ?? true;
         _interceptionMode = options?.Mode ?? InterceptionMode.WfpAndSystemProxy;
+        _allowDirectSvchostCrlOcsp = allowDirectSvchostCrlOcsp;
     }
 
     public WfpFailClosedManager(bool useDynamicWfpSession)
+        : this(useDynamicWfpSession, allowDirectSvchostCrlOcsp: false)
+    {
+    }
+
+    internal WfpFailClosedManager(bool useDynamicWfpSession, bool allowDirectSvchostCrlOcsp)
     {
         _useDynamicWfpSession = useDynamicWfpSession;
         _interceptionMode = InterceptionMode.WfpAndSystemProxy;
+        _allowDirectSvchostCrlOcsp = allowDirectSvchostCrlOcsp;
     }
 
     /// <summary>Descriptor for deterministic CI verification of WFP proxy-enforcement rules without Fwpuclnt.dll.</summary>
@@ -184,7 +202,8 @@ internal sealed class WfpFailClosedManager : IDisposable
         InterceptionMode Mode,
         Guid SubLayerId,
         bool SubLayerPersistent,
-        IReadOnlyList<WfpRulePlanEntry> Rules);
+        IReadOnlyList<WfpRulePlanEntry> Rules,
+        ushort SubLayerWeight = ushort.MaxValue);
 
     /// <summary>Synthetic outbound flow probe evaluated against <see cref="WfpRuleSetPlan"/>.</summary>
     internal readonly record struct WfpPacketProbe(
@@ -367,11 +386,14 @@ internal sealed class WfpFailClosedManager : IDisposable
                 WfpNative.FWPM_LAYER_ALE_AUTH_CONNECT_V6, defenderPath, "Windows Defender V6", persistent);
         }
 
-        // [R08-P0-02] Scope CRL/OCSP TCP/80 strictly to Windows crypto host processes (svchost.exe / lsass.exe)
-        // via ALE_APP_ID AND condition — NEVER open TCP/80 globally to browsers or arbitrary user processes!
+        // What/How/Why (SCR-20261225-13, MED-26):
+        // - What: Stops granting svchost.exe unrestricted external TCP/80 bypass by default.
+        // - How:  Only lsass.exe retains direct scoped TCP/80 CRL/OCSP permit unless allowDirectSvchostCrlOcsp
+        //         is explicitly enabled; svchost (BITS/WinHTTP/WPAD) routes through the local proxy.
+        // - Why:  Prevents BITS/WinHTTP arbitrary HTTP content transfer bypassing Magen MITM inspection.
         var svchostPath = TryResolveSystem32ExecutablePath("svchost.exe");
         var lsassPath = TryResolveSystem32ExecutablePath("lsass.exe");
-        if (!string.IsNullOrWhiteSpace(svchostPath))
+        if (_allowDirectSvchostCrlOcsp && !string.IsNullOrWhiteSpace(svchostPath))
         {
             AddCrlOcspPermit(engine, PermitCrlOcspV4Key,
                 WfpNative.FWPM_LAYER_ALE_AUTH_CONNECT_V4, svchostPath, "V4-svchost", persistent);
@@ -525,6 +547,31 @@ internal sealed class WfpFailClosedManager : IDisposable
         dyn?.Dispose();
     }
 
+    /// <summary>
+    /// What/How/Why (SCR-20261225-13, MED-29):
+    /// Clears tracked dynamic filter keys and active flag strictly AFTER the WFP transaction commit succeeds,
+    /// so transient FwpmTransactionCommit0 failures preserve keys for retry instead of stranding live filters.
+    /// </summary>
+    internal static void RemoveDynamicSessionKeysTransactional(
+        List<Guid> trackedKeys,
+        ref bool permitsActive,
+        Action<Guid> deleteFilter,
+        Action commitTransaction)
+    {
+        ArgumentNullException.ThrowIfNull(trackedKeys);
+        ArgumentNullException.ThrowIfNull(deleteFilter);
+        ArgumentNullException.ThrowIfNull(commitTransaction);
+
+        var keys = trackedKeys.ToArray();
+        for (int i = 0; i < keys.Length; i++)
+            deleteFilter(keys[i]);
+
+        commitTransaction();
+
+        trackedKeys.Clear();
+        permitsActive = false;
+    }
+
     private WfpNative.WfpEngineHandle? RemovePermitsLocked()
     {
         var dyn = _dynamicEngine;
@@ -532,19 +579,23 @@ internal sealed class WfpFailClosedManager : IDisposable
 
         if (_dynamicPermitsOnBaseSession)
         {
-            var keys = _dynamicSessionFilterKeys.ToArray();
-            _dynamicSessionFilterKeys.Clear();
-            _dynamicPermitsOnBaseSession = false;
-
-            if (_persistentEngine != null && !_persistentEngine.IsInvalid && !_persistentEngine.IsClosed && keys.Length > 0)
+            if (_persistentEngine != null && !_persistentEngine.IsInvalid && !_persistentEngine.IsClosed && _dynamicSessionFilterKeys.Count > 0)
             {
                 using var txn = new WfpTransaction(_persistentEngine);
-                for (int i = 0; i < keys.Length; i++)
-                {
-                    var k = keys[i];
-                    DeleteFilterIgnoreNotFound(_persistentEngine, ref k);
-                }
-                txn.Commit();
+                RemoveDynamicSessionKeysTransactional(
+                    _dynamicSessionFilterKeys,
+                    ref _dynamicPermitsOnBaseSession,
+                    k =>
+                    {
+                        var keyCopy = k;
+                        DeleteFilterIgnoreNotFound(_persistentEngine, ref keyCopy);
+                    },
+                    () => txn.Commit());
+            }
+            else
+            {
+                _dynamicSessionFilterKeys.Clear();
+                _dynamicPermitsOnBaseSession = false;
             }
         }
 
@@ -688,11 +739,14 @@ internal sealed class WfpFailClosedManager : IDisposable
             throw new InvalidOperationException($"FwpmFilterDeleteByKey0({key}) failed: 0x{rc:X8}");
     }
 
-    private void AddSubLayer(WfpNative.WfpEngineHandle engine, bool persistent)
-    {
-        var sub = new WfpNative.FWPM_SUBLAYER0
+    /// <summary>
+    /// Builds the FWPM_SUBLAYER0 definition with maximum priority weight (SCR-20261225-13, MED-27).
+    /// </summary>
+    internal static WfpNative.FWPM_SUBLAYER0 BuildSubLayerStruct(bool persistent) =>
+        new()
         {
             subLayerKey = SubLayerKey,
+            weight = SubLayerWeight,
             flags = persistent ? WfpNative.FWPM_SUBLAYER_FLAG_PERSISTENT : 0u,
             displayData = new WfpNative.FWPM_DISPLAY_DATA0
             {
@@ -700,6 +754,10 @@ internal sealed class WfpFailClosedManager : IDisposable
                 description = "Magen 3.7.3 content protection filtering sublayer"
             }
         };
+
+    private void AddSubLayer(WfpNative.WfpEngineHandle engine, bool persistent)
+    {
+        var sub = BuildSubLayerStruct(persistent);
         uint rc = WfpNative.FwpmSubLayerAdd0(engine, ref sub, IntPtr.Zero);
         if (rc != 0 && rc != FwpEAlreadyExists)
             throw new InvalidOperationException($"FwpmSubLayerAdd0 failed: 0x{rc:X8}");
@@ -1204,24 +1262,45 @@ private void AddCrlOcspPermit(
     ///    bypass ports (1080, 3128, 4433, 8000, 8888, 9050, 9150).
     /// 5. ZERO blanket Weight-5 PERMIT — all unmatched external ports fall through to Weight-0 DENY-ALL!
     /// </summary>
+    /// <summary>
+    /// What/How/Why (SCR-20261225-13, MED-28):
+    /// Installs mandatory ALE_APP_ID permits for Magen.Core.exe (IPv4 + IPv6) and fails explicitly
+    /// without mutating trackedKeys if resolution/registration fails, preventing Magen.Core self-lockout.
+    /// </summary>
+    internal static void InstallRequiredCoreAppIdPermits(
+        string? magenCoreExecutablePath,
+        Func<Guid, Guid, string, string, bool> tryAddPermit,
+        List<Guid>? trackedKeys = null)
+    {
+        ArgumentNullException.ThrowIfNull(tryAddPermit);
+
+        if (string.IsNullOrWhiteSpace(magenCoreExecutablePath))
+            throw new InvalidOperationException("Magen.Core executable path is empty; refusing to install WFP proxy blocks without self-permit (MED-28).");
+
+        var pending = new List<Guid>(2);
+        if (!tryAddPermit(PermitMagenCoreV4Key, WfpNative.FWPM_LAYER_ALE_AUTH_CONNECT_V4, magenCoreExecutablePath, "Magen.Core V4"))
+            throw new InvalidOperationException($"Failed to install required WFP ALE_APP_ID permit (V4) for '{magenCoreExecutablePath}' (MED-28).");
+        pending.Add(PermitMagenCoreV4Key);
+
+        if (!tryAddPermit(PermitMagenCoreV6Key, WfpNative.FWPM_LAYER_ALE_AUTH_CONNECT_V6, magenCoreExecutablePath, "Magen.Core V6"))
+            throw new InvalidOperationException($"Failed to install required WFP ALE_APP_ID permit (V6) for '{magenCoreExecutablePath}' (MED-28).");
+        pending.Add(PermitMagenCoreV6Key);
+
+        trackedKeys?.AddRange(pending);
+    }
+
     private void ApplyProxyEnforcementRulesLocked(
         WfpNative.WfpEngineHandle dynamicEngine,
         string? magenCoreExecutablePath,
         List<Guid>? trackedKeys = null)
     {
-        if (!string.IsNullOrWhiteSpace(magenCoreExecutablePath) && File.Exists(magenCoreExecutablePath))
-        {
-            if (TryAddAppIdPermit(dynamicEngine, PermitMagenCoreV4Key,
-                WfpNative.FWPM_LAYER_ALE_AUTH_CONNECT_V4, magenCoreExecutablePath, "Magen.Core V4", persistent: false))
-            {
-                trackedKeys?.Add(PermitMagenCoreV4Key);
-            }
-            if (TryAddAppIdPermit(dynamicEngine, PermitMagenCoreV6Key,
-                WfpNative.FWPM_LAYER_ALE_AUTH_CONNECT_V6, magenCoreExecutablePath, "Magen.Core V6", persistent: false))
-            {
-                trackedKeys?.Add(PermitMagenCoreV6Key);
-            }
-        }
+        if (string.IsNullOrWhiteSpace(magenCoreExecutablePath) || !File.Exists(magenCoreExecutablePath))
+            throw new InvalidOperationException($"Magen.Core executable '{magenCoreExecutablePath}' not found; aborting proxy enforcement to prevent self-lockout (MED-28).");
+
+        InstallRequiredCoreAppIdPermits(
+            magenCoreExecutablePath,
+            (key, layer, exePath, label) => TryAddAppIdPermit(dynamicEngine, key, layer, exePath, label, persistent: false),
+            trackedKeys);
         // Note: QUIC/DoT/DoQ Weight-12 blocks are already installed in InstallPersistentDenyAllLocked().
 
         void BlockBoth(Guid v4Key, Guid v6Key, byte proto, ushort port, string label)
@@ -1319,16 +1398,28 @@ private void AddCrlOcspPermit(
     /// </summary>
     internal static IReadOnlyList<WfpRuleDescriptor> BuildProxyEnforcementPlan(
         string? magenCoreExecutablePath,
-        string? svchostExecutablePath = null)
+        string? svchostExecutablePath = null,
+        string? lsassExecutablePath = null,
+        bool allowDirectSvchostCrlOcsp = false)
     {
         var coreExe = string.IsNullOrWhiteSpace(magenCoreExecutablePath) ? @"C:\Program Files\Magen\Magen.Core.exe" : magenCoreExecutablePath;
         var svchostExe = string.IsNullOrWhiteSpace(svchostExecutablePath) ? @"C:\Windows\System32\svchost.exe" : svchostExecutablePath;
-        return new List<WfpRuleDescriptor>
+        var lsassExe = string.IsNullOrWhiteSpace(lsassExecutablePath) ? @"C:\Windows\System32\lsass.exe" : lsassExecutablePath;
+        var plan = new List<WfpRuleDescriptor>
         {
             new(PermitMagenCoreV4Key, "Magen.Core V4 Permit", WfpNative.FWP_ACTION_PERMIT, WeightMaxPermit, ProtoAny, 0, true, coreExe),
             new(PermitMagenCoreV6Key, "Magen.Core V6 Permit", WfpNative.FWP_ACTION_PERMIT, WeightMaxPermit, ProtoAny, 0, true, coreExe),
-            new(PermitCrlOcspV4Key, "CRL/OCSP V4 App-Scoped Permit", WfpNative.FWP_ACTION_PERMIT, WeightMaxPermit, ProtoTcp, HttpCrlOcspPort, true, svchostExe),
-            new(PermitCrlOcspV6Key, "CRL/OCSP V6 App-Scoped Permit", WfpNative.FWP_ACTION_PERMIT, WeightMaxPermit, ProtoTcp, HttpCrlOcspPort, true, svchostExe),
+            // SCR-20261225-13 (MED-26): Only lsass.exe gets direct scoped CRL/OCSP TCP/80 by default; svchost (BITS/WinHTTP) is opt-in.
+            new(PermitCrlOcspLsassV4Key, "CRL/OCSP V4 Lsass App-Scoped Permit", WfpNative.FWP_ACTION_PERMIT, WeightMaxPermit, ProtoTcp, HttpCrlOcspPort, true, lsassExe),
+            new(PermitCrlOcspLsassV6Key, "CRL/OCSP V6 Lsass App-Scoped Permit", WfpNative.FWP_ACTION_PERMIT, WeightMaxPermit, ProtoTcp, HttpCrlOcspPort, true, lsassExe),
+        };
+        if (allowDirectSvchostCrlOcsp)
+        {
+            plan.Add(new(PermitCrlOcspV4Key, "CRL/OCSP V4 App-Scoped Permit", WfpNative.FWP_ACTION_PERMIT, WeightMaxPermit, ProtoTcp, HttpCrlOcspPort, true, svchostExe));
+            plan.Add(new(PermitCrlOcspV6Key, "CRL/OCSP V6 App-Scoped Permit", WfpNative.FWP_ACTION_PERMIT, WeightMaxPermit, ProtoTcp, HttpCrlOcspPort, true, svchostExe));
+        }
+        plan.AddRange(new WfpRuleDescriptor[]
+        {
             new(PermitDnsSinkholeLoopbackV4Key, "DNS Sinkhole Loopback V4 Permit", WfpNative.FWP_ACTION_PERMIT, WeightLoopbackDnsPermit, ProtoUdp, (ushort)Constants.DnsSinkholePort, false, null),
             new(PermitDnsSinkholeLoopbackV6Key, "DNS Sinkhole Loopback V6 Permit", WfpNative.FWP_ACTION_PERMIT, WeightLoopbackDnsPermit, ProtoUdp, (ushort)Constants.DnsSinkholePort, false, null),
             new(PermitSvchostLoopbackDnsV4Key, "Svchost Loopback DNS V4 Permit", WfpNative.FWP_ACTION_PERMIT, WeightLoopbackDnsPermit, ProtoUdp, DnsPort, true, svchostExe),
@@ -1365,7 +1456,8 @@ private void AddCrlOcspPermit(
             new(BlockBypassTor9050V6Key, "Block Bypass Tor/9050 V6", WfpNative.FWP_ACTION_BLOCK, WeightDirectBypassBlock, ProtoTcp, BypassTorSocksPort, false, null),
             new(BlockBypassTor9150V4Key, "Block Bypass Tor/9150 V4", WfpNative.FWP_ACTION_BLOCK, WeightDirectBypassBlock, ProtoTcp, BypassTorBrowserPort, false, null),
             new(BlockBypassTor9150V6Key, "Block Bypass Tor/9150 V6", WfpNative.FWP_ACTION_BLOCK, WeightDirectBypassBlock, ProtoTcp, BypassTorBrowserPort, false, null),
-        };
+        });
+        return plan;
     }
 
     /// <summary>
@@ -1380,7 +1472,8 @@ private void AddCrlOcspPermit(
         string? magenCoreExe = null,
         string? svchostExe = null,
         string? lsassExe = null,
-        string? defenderExe = null)
+        string? defenderExe = null,
+        bool allowDirectSvchostCrlOcsp = false)
     {
         var core = string.IsNullOrWhiteSpace(magenCoreExe) ? @"C:\Program Files\Magen\Magen.Core.exe" : magenCoreExe;
         var svchost = string.IsNullOrWhiteSpace(svchostExe) ? @"C:\Windows\System32\svchost.exe" : svchostExe;
@@ -1401,8 +1494,6 @@ private void AddCrlOcspPermit(
             new(PermitDhcpV6Key, "Scoped DHCP Permit V6", true, WfpNative.FWP_ACTION_PERMIT, WeightMaxPermit, ProtoUdp, DhcpClientPortV6, DhcpServerPortV6, WfpAddressScope.BroadcastOrLinkLocalOnly, true, svchost, baseSurvivesCrash),
             new(PermitDefenderV4Key, "Defender Permit V4", false, WfpNative.FWP_ACTION_PERMIT, WeightMaxPermit, ProtoAny, 0, 0, WfpAddressScope.Any, true, defender, baseSurvivesCrash),
             new(PermitDefenderV6Key, "Defender Permit V6", true, WfpNative.FWP_ACTION_PERMIT, WeightMaxPermit, ProtoAny, 0, 0, WfpAddressScope.Any, true, defender, baseSurvivesCrash),
-            new(PermitCrlOcspV4Key, "CRL/OCSP Svchost V4", false, WfpNative.FWP_ACTION_PERMIT, WeightMaxPermit, ProtoTcp, 0, HttpCrlOcspPort, WfpAddressScope.Any, true, svchost, baseSurvivesCrash),
-            new(PermitCrlOcspV6Key, "CRL/OCSP Svchost V6", true, WfpNative.FWP_ACTION_PERMIT, WeightMaxPermit, ProtoTcp, 0, HttpCrlOcspPort, WfpAddressScope.Any, true, svchost, baseSurvivesCrash),
             new(PermitCrlOcspLsassV4Key, "CRL/OCSP Lsass V4", false, WfpNative.FWP_ACTION_PERMIT, WeightMaxPermit, ProtoTcp, 0, HttpCrlOcspPort, WfpAddressScope.Any, true, lsass, baseSurvivesCrash),
             new(PermitCrlOcspLsassV6Key, "CRL/OCSP Lsass V6", true, WfpNative.FWP_ACTION_PERMIT, WeightMaxPermit, ProtoTcp, 0, HttpCrlOcspPort, WfpAddressScope.Any, true, lsass, baseSurvivesCrash),
             new(BlockQuicUdp443V4Key, "Block QUIC UDP/443 V4", false, WfpNative.FWP_ACTION_BLOCK, WeightQuicAndDotBlock, ProtoUdp, 0, HttpsPort, WfpAddressScope.Any, false, null, baseSurvivesCrash),
@@ -1414,6 +1505,11 @@ private void AddCrlOcspPermit(
             new(BlockV4Key, "Deny-All V4", false, WfpNative.FWP_ACTION_BLOCK, WeightDenyAll, ProtoAny, 0, 0, WfpAddressScope.Any, false, null, baseSurvivesCrash),
             new(BlockV6Key, "Deny-All V6", true, WfpNative.FWP_ACTION_BLOCK, WeightDenyAll, ProtoAny, 0, 0, WfpAddressScope.Any, false, null, baseSurvivesCrash),
         };
+        if (allowDirectSvchostCrlOcsp)
+        {
+            rules.Add(new(PermitCrlOcspV4Key, "CRL/OCSP Svchost V4", false, WfpNative.FWP_ACTION_PERMIT, WeightMaxPermit, ProtoTcp, 0, HttpCrlOcspPort, WfpAddressScope.Any, true, svchost, baseSurvivesCrash));
+            rules.Add(new(PermitCrlOcspV6Key, "CRL/OCSP Svchost V6", true, WfpNative.FWP_ACTION_PERMIT, WeightMaxPermit, ProtoTcp, 0, HttpCrlOcspPort, WfpAddressScope.Any, true, svchost, baseSurvivesCrash));
+        }
 
         // Dynamic session rules (always die with process crash)
         if (mode == InterceptionMode.WinDivert)
@@ -1448,7 +1544,7 @@ private void AddCrlOcspPermit(
             AddDynamicBlock(BlockBypassTor9150V4Key, BlockBypassTor9150V6Key, ProtoTcp, BypassTorBrowserPort, "Block Bypass Tor/9150");
         }
 
-        return new WfpRuleSetPlan(useDynamicWfpSession, mode, SubLayerKey, baseSurvivesCrash, rules);
+        return new WfpRuleSetPlan(useDynamicWfpSession, mode, SubLayerKey, baseSurvivesCrash, rules, SubLayerWeight);
     }
 
     /// <summary>

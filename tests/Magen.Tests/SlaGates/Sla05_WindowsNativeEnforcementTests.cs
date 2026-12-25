@@ -172,17 +172,28 @@ public sealed class Sla05_WindowsNativeEnforcementTests
             Assert.True(ok, $"Companion verification failed for {rel}: {error}");
         }
 
-        // MED-24 Fail-Closed invariant: tampered calibration JSON MUST be rejected by Ed25519SignatureVerifier
+        // MED-24 CLOSED: Production calibration JSON MUST verify against the pinned Ed25519 release keyring,
+        // and any 1-bit flip in either payload or signature MUST be rejected Fail-Closed.
         string calJson = Path.Combine(repoRoot, "artifacts", "modesty-calibration-0-100.json");
         string calSig = calJson + ".sig";
         Assert.True(File.Exists(calJson) && File.Exists(calSig));
         byte[] calBytes = File.ReadAllBytes(calJson);
         byte[] sigBytes = File.ReadAllBytes(calSig);
         Assert.Equal(64, sigBytes.Length);
-        Assert.False(Ed25519SignatureVerifier.VerifyAgainstPinnedReleaseKeys(sigBytes, calBytes),
-            "MED-24 invariant: un-resigned calibration JSON must remain rejected Fail-Closed until offline re-signing.");
+        Assert.True(Ed25519SignatureVerifier.VerifyAgainstPinnedReleaseKeys(sigBytes, calBytes),
+            "Production calibration JSON must verify against pinned Ed25519 release keyring.");
 
-        Metric("signed_models_and_med24", $"{onnxModels.Length} ONNX + {companions.Length} companions OK; MED-24=Fail-Closed", "100.00% PASS", true);
+        byte[] tamperedJson = (byte[])calBytes.Clone();
+        tamperedJson[0] ^= 0x01;
+        Assert.False(Ed25519SignatureVerifier.VerifyAgainstPinnedReleaseKeys(sigBytes, tamperedJson),
+            "1-bit payload tamper in calibration JSON must be rejected Fail-Closed.");
+
+        byte[] tamperedSig = (byte[])sigBytes.Clone();
+        tamperedSig[0] ^= 0x01;
+        Assert.False(Ed25519SignatureVerifier.VerifyAgainstPinnedReleaseKeys(tamperedSig, calBytes),
+            "1-bit signature tamper on calibration JSON must be rejected Fail-Closed.");
+
+        Metric("signed_models_and_med24", $"{onnxModels.Length} ONNX + {companions.Length} companions + calibration OK; Ed25519=Fail-Closed", "100.00% PASS", true);
     }
 
     [Fact]

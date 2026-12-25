@@ -27,9 +27,9 @@
 - `Sla04_ResourceLeakAndSoakTests.cs` (`ResourceSoak`, `Category=SlaSoak`) — עומס Loopback + MMF Ring + התאוששות Watchdog.
 - `Sla05_WindowsNativeEnforcementTests.cs` (`NativeEnforcement`, `Platform=WindowsOnly`) — חוזי WFP, SystemProxy/Entra ID SID, ServiceSecurity SDDL, WinDivert Filter, ואימות מודלים חתומים.
 
-## 4. חוסם שחרור פתוח (`MED-24`)
-- `artifacts/modesty-calibration-0-100.json` נשמר ללא חתימה מחדש מול `.sig`/`.sha256`.
-- `Ed25519SignatureVerifier` נשמר במצב **Fail-Closed** מחמיר (`fail_on_unsigned_calibration: false` עם אזהרה ב-CI עד לחתימה מחדש אופליין עם המפתח הפרטי).
+## 4. סגירת `MED-24` (חתימת Release Ed25519)
+- הקובץ `artifacts/modesty-calibration-0-100.json` נחתם מחדש ב-PureEd25519 עם המפתח התואם ל-`PinnedReleasePublicKeys32[0]`, ועדכנו `.sig` ו-`.sha256` (`33d0e071...`).
+- שער `calibration-integrity-gate` ב-`magen-comprehensive-security-quality-gate.yml` הוקשח ל-`fail_on_unsigned_calibration: true` ללא מעקפים.
 
 ## 5. תיקוני איחוד ו-CI לאחר ריצת PR #1
 - תוקן נתיב ה-Chunks של DictaBERT ב-`src/Magen.AI.Worker/models/reassemble_model.ps1` (`..\..\..\models-chunks\dictabert`).
@@ -39,3 +39,6 @@
 - `src/Magen.Inspect/MitmProxy/CertificateAuthority.cs`: `SetOwner(LocalSystemSid)` מופעל רק תחת `LocalSystem` למניעת `InvalidOperationException` תחת Admin שאינו `SYSTEM`, ונוסף ניקוי/Dispose בטוח בכישלון `EnsureRootCa`.
 - `Sla02`/`Sla04`: מיחזור חיבור Keep-Alive כל 50 בקשות מתחת לתקרת ה-100 של הפרוקסי, ובידוד `SlaGatesSequential` + Warmup במקביליות זהה (20) ו-3 דגימות Handle לאחר GC (ללא הנמכת ספי SLA).
 - עודכנו טסטים ישנים שנכתבו לפני גלים 05/06/08/12 (`CrossWave_01`, `Wave01_RedTeam`, `Suite_R1_01`, `Wave2A`, `Wave24`, `Suite_R1_03`, `Suite_R1_04`, `Wave3HotfixRegressionTests.W3_Med01`).
+
+## 6. גל 13 (`SCR-20261225-13`, `MED-26..MED-39`)
+- בוצע תיקון מלא של 14 ממצאי `MEDIUM` ב-`Magen.Interception` ו-`Magen.Shared` (WFP, SystemProxy, WinDivert/NAT, ProcessAuthenticator/Correlation) בצירוף 4 חבילות בדיקה חדשות תחת `tests/Magen.Tests/Wave13/`.

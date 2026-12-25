@@ -352,8 +352,9 @@ public sealed class Wave03_AgentA_WfpRulePlanAndTeardownTests
     // ── Defender & CRL/OCSP App-Scoping Regression Matrix ──
 
     [Theory]
-    [InlineData(false, ProtoTcp, 80, SvchostExe, WfpNative.FWP_ACTION_PERMIT)]
-    [InlineData(true, ProtoTcp, 80, SvchostExe, WfpNative.FWP_ACTION_PERMIT)]
+    // Wave 13 MED-26: svchost.exe external TCP/80 blocked by default to prevent BITS/WinHTTP bypass; lsass remains permitted.
+    [InlineData(false, ProtoTcp, 80, SvchostExe, WfpNative.FWP_ACTION_BLOCK)]
+    [InlineData(true, ProtoTcp, 80, SvchostExe, WfpNative.FWP_ACTION_BLOCK)]
     [InlineData(false, ProtoTcp, 80, LsassExe, WfpNative.FWP_ACTION_PERMIT)]
     [InlineData(true, ProtoTcp, 80, LsassExe, WfpNative.FWP_ACTION_PERMIT)]
     [InlineData(false, ProtoTcp, 80, ChromeExe, WfpNative.FWP_ACTION_BLOCK)]

@@ -12,7 +12,7 @@ on:
         description: 'Fail hard if artifacts/modesty-calibration-0-100.json SHA-256 differs from .sha256'
         type: boolean
         required: true
-        default: false
+        default: true
   push:
     branches:
       - main
@@ -153,13 +153,8 @@ jobs:
           echo "Recorded SHA-256: $EXPECTED_SHA"
 
           if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
-            KNOWN_UNRESIGNED="33d0e0717738232ed3fe327c74e5852350a637ea563828199de3fb9f0253f272"
-            if [ "${{ inputs.fail_on_unsigned_calibration }}" = "true" ] || [ "$ACTUAL_SHA" != "$KNOWN_UNRESIGNED" ]; then
-              echo "::error::Calibration SHA-256 mismatch! Re-sign artifacts/modesty-calibration-0-100.json before release."
-              exit 1
-            else
-              echo "::warning::Known un-resigned calibration file from commit 4357f25e detected. Ed25519SignatureVerifier remains Fail-Closed (falls back to embedded calibration). Re-sign before final release."
-            fi
+            echo "::error::Calibration SHA-256 mismatch! Re-sign artifacts/modesty-calibration-0-100.json before release."
+            exit 1
           else
             echo "Calibration SHA-256 & 64-byte Ed25519 signature file verified."
           fi

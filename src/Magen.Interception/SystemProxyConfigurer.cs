@@ -3,6 +3,7 @@ namespace Magen.Interception;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
+using System.Text.Json;
 using Magen.Shared;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -67,11 +68,33 @@ internal sealed class SystemProxyConfigurer : IDisposable
         string WinHttpBypassList,
         string NetshWinHttpArgs);
 
+    /// <summary>Session-aware WinINet notification plan (SCR-20261225-13, MED-30).</summary>
+    internal readonly record struct WinInetNotificationPlan(
+        bool RunningInSession0,
+        IReadOnlyList<uint> TargetInteractiveSessionIds,
+        bool DirectWinInetBroadcast,
+        bool RequiresPerSessionRefresh);
+
+    /// <summary>Internal abstraction for crash-safe proxy apply/rollback verification without touching real registry (MED-31/MED-32).</summary>
+    internal interface IProxyRegistryBackend
+    {
+        IReadOnlyList<string> EnumerateHiveIds();
+        ProxySnapshot? Read(string hiveId);
+        void Write(string hiveId, HardenedProxyRegistryPlan plan);
+        void Restore(string hiveId, ProxySnapshot restored);
+        void Notify(WinInetNotificationPlan plan);
+    }
+
+    private static readonly int WtsActiveState = 0;
+
     private readonly object _sync = new();
     private readonly ILogger<SystemProxyConfigurer> _logger;
     private readonly int _proxyPort;
     private readonly Func<bool>? _applyOverride;
     private readonly Action? _restoreOverride;
+    private readonly string? _backupFilePath;
+    private readonly Action<WinInetNotificationPlan>? _sessionNotifyCallback;
+    private readonly IProxyRegistryBackend? _backend;
     private readonly Dictionary<string, ProxySnapshot> _snapshots = new(StringComparer.OrdinalIgnoreCase);
 
     private Timer? _reconcileTimer;
@@ -81,12 +104,29 @@ internal sealed class SystemProxyConfigurer : IDisposable
         ILogger<SystemProxyConfigurer>? logger = null,
         int? proxyPort = null,
         Func<bool>? applyOverride = null,
-        Action? restoreOverride = null)
+        Action? restoreOverride = null,
+        string? backupFilePath = null,
+        Action<WinInetNotificationPlan>? sessionNotifyCallback = null)
+        : this(logger, proxyPort, applyOverride, restoreOverride, backupFilePath, sessionNotifyCallback, backend: null)
+    {
+    }
+
+    internal SystemProxyConfigurer(
+        ILogger<SystemProxyConfigurer>? logger,
+        int? proxyPort,
+        Func<bool>? applyOverride,
+        Action? restoreOverride,
+        string? backupFilePath,
+        Action<WinInetNotificationPlan>? sessionNotifyCallback,
+        IProxyRegistryBackend? backend)
     {
         _logger = logger ?? NullLogger<SystemProxyConfigurer>.Instance;
         _proxyPort = proxyPort is > 0 and <= 65535 ? proxyPort.Value : Constants.MitmProxyPort;
         _applyOverride = applyOverride;
         _restoreOverride = restoreOverride;
+        _backupFilePath = backupFilePath;
+        _sessionNotifyCallback = sessionNotifyCallback;
+        _backend = backend;
     }
 
     /// <summary>True when Magen's system proxy configuration is currently active.</summary>
@@ -229,6 +269,66 @@ internal sealed class SystemProxyConfigurer : IDisposable
         return false;
     }
 
+    /// <summary>
+    /// Builds a Session-0-aware WinINet refresh plan (SCR-20261225-13, MED-30).
+    /// When running inside Windows Service Session 0, marks direct HWND_BROADCAST ineffective
+    /// and schedules per-session refresh across every active interactive session ID (&gt; 0).
+    /// </summary>
+    internal static WinInetNotificationPlan BuildWinInetNotificationPlan(
+        int currentSessionId,
+        IReadOnlyList<uint>? activeInteractiveSessions)
+    {
+        var targets = new List<uint>();
+        if (activeInteractiveSessions is not null)
+        {
+            var seen = new HashSet<uint>();
+            for (int i = 0; i < activeInteractiveSessions.Count; i++)
+            {
+                uint sid = activeInteractiveSessions[i];
+                if (sid != 0 && seen.Add(sid))
+                    targets.Add(sid);
+            }
+        }
+
+        bool inSession0 = currentSessionId == 0;
+        return new WinInetNotificationPlan(
+            RunningInSession0: inSession0,
+            TargetInteractiveSessionIds: targets,
+            DirectWinInetBroadcast: !inSession0,
+            RequiresPerSessionRefresh: inSession0 && targets.Count > 0);
+    }
+
+    internal static void PersistSnapshotsToDisk(string path, IReadOnlyDictionary<string, ProxySnapshot> snapshots)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+            return;
+        var dir = Path.GetDirectoryName(path);
+        if (!string.IsNullOrWhiteSpace(dir))
+            Directory.CreateDirectory(dir);
+        string tmp = path + ".tmp";
+        var json = JsonSerializer.Serialize(snapshots);
+        File.WriteAllText(tmp, json, new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+        File.Move(tmp, path, overwrite: true);
+    }
+
+    internal static Dictionary<string, ProxySnapshot> LoadSnapshotsFromDisk(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+            return new Dictionary<string, ProxySnapshot>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            var json = File.ReadAllText(path, System.Text.Encoding.UTF8);
+            var parsed = JsonSerializer.Deserialize<Dictionary<string, ProxySnapshot>>(json);
+            return parsed is null
+                ? new Dictionary<string, ProxySnapshot>(StringComparer.OrdinalIgnoreCase)
+                : new Dictionary<string, ProxySnapshot>(parsed, StringComparer.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return new Dictionary<string, ProxySnapshot>(StringComparer.OrdinalIgnoreCase);
+        }
+    }
+
     internal static ProxySnapshot ComputeRestoreValues(ProxySnapshot? snapshot, string proxyEndpoint)
     {
         if (snapshot is not { } prev)
@@ -238,9 +338,79 @@ internal sealed class SystemProxyConfigurer : IDisposable
             ProxyServerMatchesEndpoint(prev.ProxyServer, proxyEndpoint);
 
         if (snapshotWasSelfLoopback)
-            return new ProxySnapshot(ProxyDisabledFlag, null, prev.ProxyOverride, prev.AutoConfigUrl, prev.AutoDetect);
+        {
+            // SCR-20261225-13 (MED-31): Clear Magen's own ProxyOverride during self-loopback crash recovery.
+            string? cleanedOverride =
+                string.IsNullOrWhiteSpace(prev.ProxyOverride) ||
+                string.Equals(prev.ProxyOverride.Trim(), DefaultProxyOverride, StringComparison.OrdinalIgnoreCase)
+                    ? null
+                    : prev.ProxyOverride;
+            return new ProxySnapshot(ProxyDisabledFlag, null, cleanedOverride, prev.AutoConfigUrl, prev.AutoDetect);
+        }
 
         return prev;
+    }
+
+    private string? GetEffectiveBackupPath()
+    {
+        if (!string.IsNullOrWhiteSpace(_backupFilePath))
+            return _backupFilePath;
+        if (_backend is not null || !OperatingSystem.IsWindows())
+            return null;
+        return Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+            "Magen", "config", "proxy-backup.json");
+    }
+
+    private void LoadPersistedSnapshotsLocked()
+    {
+        var path = GetEffectiveBackupPath();
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+            return;
+
+        var loaded = LoadSnapshotsFromDisk(path);
+        foreach (var kv in loaded)
+        {
+            if (!_snapshots.ContainsKey(kv.Key))
+                _snapshots[kv.Key] = kv.Value;
+        }
+    }
+
+    private void TryPersistSnapshotsLocked()
+    {
+        var path = GetEffectiveBackupPath();
+        if (string.IsNullOrWhiteSpace(path))
+            return;
+        try
+        {
+            PersistSnapshotsToDisk(path, _snapshots);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Best-effort proxy backup persistence failed ({Path}).", path);
+        }
+    }
+
+    private void TryDeletePersistedBackupLocked()
+    {
+        var path = GetEffectiveBackupPath();
+        if (string.IsNullOrWhiteSpace(path))
+            return;
+        try
+        {
+            if (File.Exists(path))
+                File.Delete(path);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Best-effort proxy backup cleanup failed ({Path}).", path);
+        }
+    }
+
+    private bool HasPersistedBackupLocked()
+    {
+        var path = GetEffectiveBackupPath();
+        return !string.IsNullOrWhiteSpace(path) && File.Exists(path);
     }
 
     /// <summary>
@@ -263,6 +433,11 @@ internal sealed class SystemProxyConfigurer : IDisposable
                 return IsActive;
             }
 
+            if (_backend is not null)
+            {
+                return EnableWithBackendLocked(_backend);
+            }
+
             if (!OperatingSystem.IsWindows())
             {
                 IsActive = true;
@@ -274,6 +449,7 @@ internal sealed class SystemProxyConfigurer : IDisposable
 
             try
             {
+                LoadPersistedSnapshotsLocked();
                 var updatedHives = ApplyWindowsSystemProxyLocked();
                 TryApplyWinHttpProxyBestEffort();
                 IsActive = true;
@@ -285,9 +461,66 @@ internal sealed class SystemProxyConfigurer : IDisposable
             }
             catch (Exception ex)
             {
-                _logger.LogWarning(ex, "Failed to apply Windows System Proxy settings for {Endpoint}.", ProxyEndpoint);
+                // SCR-20261225-13 (MED-32): Partial failure rollback so hives already modified are restored immediately.
+                _logger.LogWarning(ex, "Failed to apply Windows System Proxy settings for {Endpoint}; rolling back partial changes.", ProxyEndpoint);
+                try { RestoreWindowsSystemProxyLocked(); } catch { }
+                IsActive = false;
                 return false;
             }
+        }
+    }
+
+    private bool EnableWithBackendLocked(IProxyRegistryBackend backend)
+    {
+        var plan = BuildHardenedRegistryPlan(_proxyPort);
+        var mutatedHives = new List<string>();
+        try
+        {
+            LoadPersistedSnapshotsLocked();
+            var hives = backend.EnumerateHiveIds();
+            for (int i = 0; i < hives.Count; i++)
+            {
+                string hive = hives[i];
+                var current = backend.Read(hive);
+                if (!_snapshots.ContainsKey(hive))
+                {
+                    if (current is { } curSnap)
+                        _snapshots[hive] = curSnap;
+                    else
+                        _snapshots[hive] = new ProxySnapshot(ProxyDisabledFlag, null, null, null, null);
+                }
+            }
+
+            TryPersistSnapshotsLocked();
+
+            for (int i = 0; i < hives.Count; i++)
+            {
+                string hive = hives[i];
+                backend.Write(hive, plan);
+                mutatedHives.Add(hive);
+            }
+
+            var notifyPlan = BuildWinInetNotificationPlan(0, Array.Empty<uint>());
+            backend.Notify(notifyPlan);
+            _sessionNotifyCallback?.Invoke(notifyPlan);
+            IsActive = true;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Backend proxy Enable() failed after mutating {Count} hive(s); rolling back (MED-32).", mutatedHives.Count);
+            for (int i = 0; i < mutatedHives.Count; i++)
+            {
+                string hive = mutatedHives[i];
+                try
+                {
+                    _snapshots.TryGetValue(hive, out var snap);
+                    backend.Restore(hive, ComputeRestoreValues(snap, ProxyEndpoint));
+                }
+                catch { }
+            }
+            IsActive = false;
+            return false;
         }
     }
 
@@ -298,7 +531,9 @@ internal sealed class SystemProxyConfigurer : IDisposable
         {
             StopReconcileTimerLocked();
 
-            if (!IsActive)
+            // SCR-20261225-13 (MED-32): Restore even when IsActive==false if partial snapshots or crash backup exist.
+            bool hasRecoveryState = IsActive || _snapshots.Count > 0 || HasPersistedBackupLocked();
+            if (!hasRecoveryState)
                 return;
 
             IsActive = false;
@@ -309,13 +544,36 @@ internal sealed class SystemProxyConfigurer : IDisposable
                 return;
             }
 
+            if (_backend is not null)
+            {
+                try
+                {
+                    LoadPersistedSnapshotsLocked();
+                    foreach (var kv in _snapshots)
+                        _backend.Restore(kv.Key, ComputeRestoreValues(kv.Value, ProxyEndpoint));
+                    var notifyPlan = BuildWinInetNotificationPlan(0, Array.Empty<uint>());
+                    _backend.Notify(notifyPlan);
+                    _sessionNotifyCallback?.Invoke(notifyPlan);
+                    _snapshots.Clear();
+                    TryDeletePersistedBackupLocked();
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "Failed to restore backend System Proxy settings during Disable().");
+                }
+                return;
+            }
+
             if (!OperatingSystem.IsWindows())
                 return;
 
             try
             {
+                LoadPersistedSnapshotsLocked();
                 RestoreWindowsSystemProxyLocked();
                 TryResetWinHttpProxyBestEffort();
+                _snapshots.Clear();
+                TryDeletePersistedBackupLocked();
                 _logger.LogInformation("Windows System Proxy restored to pre-Magen settings across all user hives.");
             }
             catch (Exception ex)
@@ -451,6 +709,8 @@ internal sealed class SystemProxyConfigurer : IDisposable
         {
             _snapshots[snapshotId] = new ProxySnapshot(
                 curEnable, curServer, curOverride, curAutoConfigUrl, curAutoDetect);
+            // SCR-20261225-13 (MED-31): Persist original snapshot to disk BEFORE mutating registry values.
+            TryPersistSnapshotsLocked();
         }
 
         bool alreadyAligned =
@@ -514,6 +774,12 @@ internal sealed class SystemProxyConfigurer : IDisposable
                 {
                     userKey.SetValue(ProxyEnableValueName, ProxyDisabledFlag, RegistryValueKind.DWord);
                     userKey.DeleteValue(ProxyServerValueName, throwOnMissingValue: false);
+                    // SCR-20261225-13 (MED-31): Also clean Magen's ProxyOverride value in defensive sweep.
+                    if (userKey.GetValue(ProxyOverrideValueName) is string ov &&
+                        string.Equals(ov.Trim(), DefaultProxyOverride, StringComparison.OrdinalIgnoreCase))
+                    {
+                        userKey.DeleteValue(ProxyOverrideValueName, throwOnMissingValue: false);
+                    }
                 }
             }
             catch { }
@@ -589,8 +855,15 @@ internal sealed class SystemProxyConfigurer : IDisposable
     }
 
     [SupportedOSPlatform("windows")]
-    private static void NotifyWinInetSettingsChanged()
+    private void NotifyWinInetSettingsChanged()
     {
+        int currentSessionId = 0;
+        try { currentSessionId = Process.GetCurrentProcess().SessionId; } catch { currentSessionId = 0; }
+
+        var activeSessions = currentSessionId == 0 ? EnumerateActiveInteractiveSessionsWindows() : Array.Empty<uint>();
+        var plan = BuildWinInetNotificationPlan(currentSessionId, activeSessions);
+        _sessionNotifyCallback?.Invoke(plan);
+
         _ = InternetSetOption(IntPtr.Zero, InternetOptionSettingsChanged, IntPtr.Zero, 0);
         _ = InternetSetOption(IntPtr.Zero, InternetOptionRefresh, IntPtr.Zero, 0);
         _ = SendMessageTimeoutW(
@@ -601,7 +874,104 @@ internal sealed class SystemProxyConfigurer : IDisposable
             SmtoAbortIfHung,
             BroadcastTimeoutMs,
             out _);
+
+        // SCR-20261225-13 (MED-30): Propagate WinINet refresh into each active user session when running in Session 0.
+        if (plan.RequiresPerSessionRefresh)
+        {
+            for (int i = 0; i < plan.TargetInteractiveSessionIds.Count; i++)
+                TryRefreshWinInetInSession(plan.TargetInteractiveSessionIds[i]);
+        }
     }
+
+    [SupportedOSPlatform("windows")]
+    private static IReadOnlyList<uint> EnumerateActiveInteractiveSessionsWindows()
+    {
+        var result = new List<uint>();
+        IntPtr pSessionInfo = IntPtr.Zero;
+        try
+        {
+            if (!WTSEnumerateSessionsW(IntPtr.Zero, 0, 1, out pSessionInfo, out int count) || pSessionInfo == IntPtr.Zero)
+                return result;
+
+            int structSize = Marshal.SizeOf<WTS_SESSION_INFOW>();
+            for (int i = 0; i < count; i++)
+            {
+                var info = Marshal.PtrToStructure<WTS_SESSION_INFOW>(IntPtr.Add(pSessionInfo, i * structSize));
+                if (info.SessionId != 0 && info.State == WtsActiveState)
+                    result.Add(info.SessionId);
+            }
+        }
+        catch
+        {
+            // Best-effort enumeration.
+        }
+        finally
+        {
+            if (pSessionInfo != IntPtr.Zero)
+                WTSFreeMemory(pSessionInfo);
+        }
+        return result;
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static void TryRefreshWinInetInSession(uint sessionId)
+    {
+        IntPtr userToken = IntPtr.Zero;
+        bool impersonated = false;
+        try
+        {
+            if (!WTSQueryUserToken(sessionId, out userToken) || userToken == IntPtr.Zero)
+                return;
+            if (!ImpersonateLoggedOnUser(userToken))
+                return;
+            impersonated = true;
+            _ = InternetSetOption(IntPtr.Zero, InternetOptionSettingsChanged, IntPtr.Zero, 0);
+            _ = InternetSetOption(IntPtr.Zero, InternetOptionRefresh, IntPtr.Zero, 0);
+        }
+        catch
+        {
+            // Non-SYSTEM callers lack SE_TCB_NAME; best-effort only.
+        }
+        finally
+        {
+            if (impersonated)
+                _ = RevertToSelf();
+            if (userToken != IntPtr.Zero)
+                _ = CloseHandle(userToken);
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct WTS_SESSION_INFOW
+    {
+        public uint SessionId;
+        [MarshalAs(UnmanagedType.LPWStr)] public string pWinStationName;
+        public int State;
+    }
+
+    [DllImport("wtsapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool WTSEnumerateSessionsW(
+        IntPtr hServer, int reserved, int version, out IntPtr ppSessionInfo, out int pCount);
+
+    [DllImport("wtsapi32.dll")]
+    private static extern void WTSFreeMemory(IntPtr pMemory);
+
+    [DllImport("wtsapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool WTSQueryUserToken(uint sessionId, out IntPtr phToken);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ImpersonateLoggedOnUser(IntPtr hToken);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool RevertToSelf();
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CloseHandle(IntPtr hObject);
 
     [DllImport("wininet.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
