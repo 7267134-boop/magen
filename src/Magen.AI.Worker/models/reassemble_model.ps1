@@ -1,6 +1,6 @@
 ﻿# Magen 3.7.3 — Reassemble text_dictabert_int8.onnx from 24 Drive/Git chunks (SCR-20261213-01, F-072)
 param(
-    [string]$ChunksDir = (Join-Path $PSScriptRoot '..\..\..\..\models-chunks\dictabert'),
+    [string]$ChunksDir = (Join-Path $PSScriptRoot '..\..\..\models-chunks\dictabert'),
     [string]$OutFile = (Join-Path $PSScriptRoot 'text_dictabert_int8.onnx')
 )
 $ErrorActionPreference = 'Stop'

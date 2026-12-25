@@ -27,10 +27,12 @@ public sealed class CrossWave_01_InstallersAuthAndCryptoTests : IDisposable
     }
 
     private static DpapiMachineSecretStore NewStore(string dir) =>
-        new(dir,
-            protect: (data, _) => (byte[])data.Clone(),
-            unprotect: (data, _) => (byte[])data.Clone(),
-            applyAcl: false);
+        OperatingSystem.IsWindows()
+            ? new DpapiMachineSecretStore(dir: dir, applyAcl: false)
+            : new DpapiMachineSecretStore(dir,
+                protect: (data, _) => (byte[])data.Clone(),
+                unprotect: (data, _) => (byte[])data.Clone(),
+                applyAcl: false);
 
     public void Dispose()
     {

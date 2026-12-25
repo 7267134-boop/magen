@@ -14,6 +14,7 @@ namespace Magen.Tests.SlaGates;
 /// Anti-Bypass (Unicode/BiDi/IDN/Punycode/Encoding/DoH/ECH/CNAME/Smuggling/DecompBomb),
 /// and Ed25519 Fail-Closed Integrity Invariant.
 /// </summary>
+[Collection("SlaGatesSequential")]
 [Trait("Category", "SlaGate")]
 [Trait("SlaPillar", "AccuracyAntiBypass")]
 public sealed class Sla03_FilteringAccuracyAndAntiBypassTests

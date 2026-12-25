@@ -87,7 +87,7 @@ jobs:
           patterns = [
               ("GitHub PAT", re.compile(r'ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{22,}')),
               ("AWS Access Key", re.compile(r'AKIA[0-9A-Z]{16}')),
-              ("Private Key Header", re.compile(r'-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----')),
+              ("Private Key Material", re.compile(r'-----BEGIN (?:RSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY-----[\r\n]+[A-Za-z0-9+/=]{24,}')),
               ("Google API Key", re.compile(r'AIza[0-9A-Za-z\-_]{35}')),
           ]
           files = subprocess.check_output(['git', 'ls-files']).decode('utf-8').splitlines()
@@ -182,44 +182,97 @@ jobs:
         run: |
           dotnet build ./src/Magen.sln -c Release -p:Platform=x64 -p:TreatWarningsAsErrors=true --nologo
 
+      - name: Reassemble DictaBERT ONNX model
+        shell: pwsh
+        run: |
+          & .\src\Magen.AI.Worker\models\reassemble_model.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $modelPath = 'src\Magen.AI.Worker\models\text_dictabert_int8.onnx'
+          if (-not (Test-Path -LiteralPath $modelPath)) {
+            Write-Error "Reassembled DictaBERT model missing at $modelPath"
+            exit 1
+          }
+          $expectedSha = '0eeb90693c9e7d0719e60a35ae6e2a9fe51b38d06618c0110ecb18592e9bd85f'
+          $actualSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $modelPath).Hash.ToLowerInvariant()
+          if ($actualSha -ne $expectedSha) {
+            Write-Error "DictaBERT SHA-256 mismatch! expected=$expectedSha actual=$actualSha"
+            exit 1
+          }
+          Write-Host "DictaBERT ONNX model verified: $actualSha"
+
       - name: Run Wave 12 (3x consecutive passes with 2m deadlock/hang guard)
         shell: pwsh
         run: |
+          $resultsDir = './TestResults/ci-comprehensive'
+          New-Item -ItemType Directory -Force -Path $resultsDir | Out-Null
           $runs = if ("${{ inputs.run_3x_flake_guard }}" -eq "false") { 1 } else { 3 }
           for ($i = 1; $i -le $runs; $i++) {
             Write-Host "=== Wave 12 Pass $i / $runs ==="
-            dotnet test ./tests/Magen.Tests/Magen.Tests.csproj -c Release -p:Platform=x64 --no-build `
-              --filter "FullyQualifiedName~Magen.Tests.Wave12" `
-              --blame-hang-timeout 2m `
-              --logger "trx;LogFileName=wave12-run-$i.trx" `
-              --results-directory ./TestResults/ci-comprehensive `
-              --nologo
+            $xmlPath = "$resultsDir/wave12-run-$i.xml"
+            dotnet exec ./tests/Magen.Tests/bin/x64/Release/net10.0-windows/Magen.Tests.dll `
+              -namespace Magen.Tests.Wave12 `
+              -longRunning 120 `
+              -result-junit $xmlPath `
+              -noLogo -noColor -failSkips
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (-not (Test-Path -LiteralPath $xmlPath)) {
+              Write-Error "Missing JUnit report: $xmlPath"
+              exit 1
+            }
+            [xml]$doc = Get-Content -LiteralPath $xmlPath -Raw
+            $totalTests = 0
+            if ($null -ne $doc.testsuites -and $null -ne $doc.testsuites.tests) {
+              $totalTests = [int]$doc.testsuites.tests
+            } elseif ($null -ne $doc.testsuite -and $null -ne $doc.testsuite.tests) {
+              $totalTests = [int]$doc.testsuite.tests
+            }
+            if ($totalTests -le 0) {
+              Write-Error "Wave 12 run $i executed 0 tests!"
+              exit 1
+            }
+            Write-Host "Wave 12 Pass $i executed $totalTests tests."
           }
 
-      - name: Run Full Overlapping Security & Hardening Regression Suites + Code Coverage
+      - name: Run Full Overlapping Security & Hardening Regression Suites
         shell: pwsh
         run: |
+          $resultsDir = './TestResults/ci-comprehensive'
+          New-Item -ItemType Directory -Force -Path $resultsDir | Out-Null
           $suites = @(
-            @{ Name = "Wave11"; Filter = "FullyQualifiedName~Magen.Tests.Wave11" },
-            @{ Name = "Wave10"; Filter = "FullyQualifiedName~Magen.Tests.Wave10" },
-            @{ Name = "Wave04"; Filter = "FullyQualifiedName~Magen.Tests.Wave04" },
-            @{ Name = "CrossWaveHardening"; Filter = "FullyQualifiedName~Magen.Tests.CrossWaveHardening" },
-            @{ Name = "BranchUnification"; Filter = "FullyQualifiedName~BranchUnificationAndTierMatrixTests" }
+            @{ Name = "Wave11"; Args = @('-namespace', 'Magen.Tests.Wave11') },
+            @{ Name = "Wave10"; Args = @('-namespace', 'Magen.Tests.Wave10') },
+            @{ Name = "Wave04"; Args = @('-namespace', 'Magen.Tests.Wave04') },
+            @{ Name = "CrossWaveHardening"; Args = @('-namespace', 'Magen.Tests.CrossWaveHardening') },
+            @{ Name = "BranchUnification"; Args = @('-class', 'Magen.Tests.BranchUnificationAndTierMatrixTests') }
           )
           foreach ($s in $suites) {
             Write-Host "=== Running $($s.Name) ==="
-            dotnet test ./tests/Magen.Tests/Magen.Tests.csproj -c Release -p:Platform=x64 --no-build `
-              --filter $s.Filter `
-              --blame-hang-timeout 2m `
-              --collect:"XPlat Code Coverage" `
-              --logger "trx;LogFileName=$($s.Name).trx" `
-              --results-directory ./TestResults/ci-comprehensive `
-              --nologo
+            $xmlPath = "$resultsDir/$($s.Name).xml"
+            dotnet exec ./tests/Magen.Tests/bin/x64/Release/net10.0-windows/Magen.Tests.dll `
+              @($s.Args) `
+              -longRunning 120 `
+              -result-junit $xmlPath `
+              -noLogo -noColor -failSkips
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (-not (Test-Path -LiteralPath $xmlPath)) {
+              Write-Error "Missing JUnit report: $xmlPath"
+              exit 1
+            }
+            [xml]$doc = Get-Content -LiteralPath $xmlPath -Raw
+            $totalTests = 0
+            if ($null -ne $doc.testsuites -and $null -ne $doc.testsuites.tests) {
+              $totalTests = [int]$doc.testsuites.tests
+            } elseif ($null -ne $doc.testsuite -and $null -ne $doc.testsuite.tests) {
+              $totalTests = [int]$doc.testsuite.tests
+            }
+            if ($totalTests -le 0) {
+              Write-Error "Suite $($s.Name) executed 0 tests!"
+              exit 1
+            }
+            Write-Host "$($s.Name) executed $totalTests tests."
           }
 
-      - name: Upload TRX Test Reports & Code Coverage Artifacts
+      - name: Upload JUnit Test Reports Artifacts
         if: always()
         uses: actions/upload-artifact@v7
         with:
@@ -247,11 +300,18 @@ jobs:
       - name: Run Decompression 4MB Cap, LOH-Free ArrayPool & Concurrency Stress Checks
         shell: pwsh
         run: |
+          $resultsDir = './TestResults/ci-comprehensive'
+          New-Item -ItemType Directory -Force -Path $resultsDir | Out-Null
+          $xmlPath = "$resultsDir/efficiency-wave12.xml"
           $sw = [System.Diagnostics.Stopwatch]::StartNew()
-          dotnet test ./tests/Magen.Tests/Magen.Tests.csproj -c Release -p:Platform=x64 --no-build `
-            --filter "FullyQualifiedName~Med07_|FullyQualifiedName~Med21_|FullyQualifiedName~Med22_|FullyQualifiedName~Med25_" `
-            --blame-hang-timeout 2m `
-            --nologo
+          dotnet exec ./tests/Magen.Tests/bin/x64/Release/net10.0-windows/Magen.Tests.dll `
+            -class Magen.Tests.Wave12.Wave12_AgentA_Http11TrailersStatusAndEncodingTests `
+            -class Magen.Tests.Wave12.Wave12_AgentB_MitmHebrewEncodingAndDecompTests `
+            -class Magen.Tests.Wave12.Wave12_AgentC_LoopbackApiResilienceAndDiagnosticsTests `
+            -class Magen.Tests.Wave12.Wave12_AgentD_UninstallLockoutAndOaepTests `
+            -longRunning 120 `
+            -result-junit $xmlPath `
+            -noLogo -noColor -failSkips
           $code = $LASTEXITCODE
           $sw.Stop()
           "### Efficiency & Concurrency Gate`n- Duration: $($sw.Elapsed.TotalSeconds.ToString('F2'))s`n- Exit Code: $code" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8

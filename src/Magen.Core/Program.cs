@@ -197,6 +197,17 @@ internal static class Program
             return Task.FromResult(2);
         }
 
+        var store = OperatingSystem.IsWindows()
+            ? new DpapiMachineSecretStore(dir: secretsDir)
+            : new DpapiMachineSecretStore(dir: secretsDir, protect: (d, _) => (byte[])d.Clone(), unprotect: (d, _) => (byte[])d.Clone(), applyAcl: false);
+
+        // HIGH-19 (SCR-20261221-01): Never allow silent overwrite of an already-seeded uninstall password (even with invalid/missing trustee email).
+        if (store.HasPassword())
+        {
+            Console.Error.WriteLine("ERROR: uninstall password already configured; refusing overwrite.");
+            return Task.FromResult(1);
+        }
+
         if (!string.IsNullOrEmpty(trusteeEmail))
         {
             int atIdx = trusteeEmail.IndexOf('@');
@@ -220,17 +231,6 @@ internal static class Program
                 Console.Error.WriteLine("ABORTED: intensity must be an integer between 0 and 100.");
                 return Task.FromResult(2);
             }
-        }
-
-        var store = OperatingSystem.IsWindows()
-            ? new DpapiMachineSecretStore(dir: secretsDir)
-            : new DpapiMachineSecretStore(dir: secretsDir, protect: (d, _) => (byte[])d.Clone(), unprotect: (d, _) => (byte[])d.Clone(), applyAcl: false);
-
-        // HIGH-19 (SCR-20261221-01): Never allow silent overwrite of an already-seeded uninstall password (even without trustee email).
-        if (store.HasPassword())
-        {
-            Console.Error.WriteLine("ERROR: uninstall password already configured; refusing overwrite.");
-            return Task.FromResult(1);
         }
 
         if (!string.IsNullOrWhiteSpace(trusteeEmail) && trusteeEmail.Contains('@'))

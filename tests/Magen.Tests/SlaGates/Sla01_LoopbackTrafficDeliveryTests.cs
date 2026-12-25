@@ -23,6 +23,7 @@ namespace Magen.Tests.SlaGates;
 /// burst CONNECT &gt;= 99.5%, DNS &gt;= 99.95%, HTTP 206 Range 100% SHA-256 integrity,
 /// and 0 stalled requests exceeding hard deadlines.
 /// </summary>
+[Collection("SlaGatesSequential")]
 [Trait("Category", "SlaGate")]
 [Trait("SlaPillar", "Delivery")]
 public sealed class Sla01_LoopbackTrafficDeliveryTests

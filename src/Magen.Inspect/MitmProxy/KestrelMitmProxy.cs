@@ -2249,12 +2249,19 @@ internal sealed class MitmProxyCore : IDisposable
                 // What/How/Why (SCR-20261223-12, MED-07):
                 // Pass explicit maxOutputBytes: maxHtmlBuffer (4 MB) instead of default 8 MB cap so buffered
                 // HTML decompression stays strictly bounded to MaxHtmlBufferBytes.
-                byte[] plainBytes;
+                byte[]? plainBytes = null;
+                bool bufferedDecompCapExceeded = false;
                 try
                 {
                     plainBytes = hasContentEncoding
                         ? Http11.DecompressContentEncoding(rawHtml.GetBuffer().AsSpan(0, (int)rawHtml.Length), contentEncoding, maxOutputBytes: maxHtmlBuffer)
                         : rawHtml.ToArray();
+                }
+                catch (InvalidDataException ex) when (hasContentEncoding && !useDomFilter && ex.Message.Contains("exceeded safety cap", StringComparison.Ordinal))
+                {
+                    // Compressed size fit in maxHtmlBuffer, but decompressed HTML exceeds maxHtmlBuffer;
+                    // hand off to streaming O(1) decompressor (enforces 32 MB bomb cap & full inspection).
+                    bufferedDecompCapExceeded = true;
                 }
                 catch (Exception ex)
                 {
@@ -2263,91 +2270,94 @@ internal sealed class MitmProxyCore : IDisposable
                     return false;
                 }
 
-                // What/How/Why (SCR-20261223-12, MED-04):
-                // Detect HTML charset from Content-Type or <meta charset> (including Hebrew windows-1255 / iso-8859-8)
-                // so DOM filtering and TextScoringEngine decode non-UTF-8 pages accurately, and update Content-Type
-                // to charset=utf-8 whenever modified HTML is re-encoded as UTF-8.
-                Encoding htmlEncoding = Http11.DetectHtmlEncoding(headCopy, plainBytes);
-                string? decodedHtmlOnce = (useDomFilter || _domBlockCache is not null)
-                    ? htmlEncoding.GetString(plainBytes)
-                    : null;
-
-                List<ulong>? unseenBlockFps = null;
-                byte[] scoringInputBytes = plainBytes;
-                Encoding scoringEncoding = htmlEncoding;
-                byte htmlIntensityByte = GetActiveIntensityByte();
-
-                // Magen 2.4 Fix 3: Skip recurring cached clean DOM blocks before TextScoringEngine / DictaBERT.
-                if (_domBlockCache is not null && _domFilter is not null && decodedHtmlOnce is not null)
+                if (!bufferedDecompCapExceeded)
                 {
-                    string unseenText = _domFilter.ExtractUnseenBlocksForScoring(
-                        decodedHtmlOnce, htmlIntensityByte, out int skippedClean, out bool blockedBlockHit, out unseenBlockFps);
-                    if (blockedBlockHit)
-                    {
-                        await SendBlockPageAsync(browser, host, ct).ConfigureAwait(false);
-                        return false;
-                    }
-                    if (skippedClean > 0)
-                    {
-                        scoringInputBytes = Encoding.UTF8.GetBytes(unseenText);
-                        scoringEncoding = Encoding.UTF8;
-                    }
-                }
+                    // What/How/Why (SCR-20261223-12, MED-04):
+                    // Detect HTML charset from Content-Type or <meta charset> (including Hebrew windows-1255 / iso-8859-8)
+                    // so DOM filtering and TextScoringEngine decode non-UTF-8 pages accurately, and update Content-Type
+                    // to charset=utf-8 whenever modified HTML is re-encoded as UTF-8.
+                    Encoding htmlEncoding = Http11.DetectHtmlEncoding(headCopy, plainBytes!);
+                    string? decodedHtmlOnce = (useDomFilter || _domBlockCache is not null)
+                        ? htmlEncoding.GetString(plainBytes!)
+                        : null;
 
-                if (scoringInputBytes.Length > 0)
-                {
-                    var htmlInspector = new HtmlBodyInspector(_scoring, new StreamingRewriter(null), bodyEncoding: scoringEncoding);
-                    _ = htmlInspector.ProcessChunk(scoringInputBytes);
-                    _ = htmlInspector.Flush();
+                    List<ulong>? unseenBlockFps = null;
+                    byte[] scoringInputBytes = plainBytes!;
+                    Encoding scoringEncoding = htmlEncoding;
+                    byte htmlIntensityByte = GetActiveIntensityByte();
 
-                    if (htmlInspector.Tripped)
+                    // Magen 2.4 Fix 3: Skip recurring cached clean DOM blocks before TextScoringEngine / DictaBERT.
+                    if (_domBlockCache is not null && _domFilter is not null && decodedHtmlOnce is not null)
                     {
-                        _fastAccessGate?.RecordVerdictFeedback(
-                            host, requestTarget, ActionDirective.BlockConnection, htmlIntensityByte,
-                            ComputeCostTier.L2DomText, ContentVolatility.Volatile, htmlInspector.LastProbability);
-                        await SendBlockPageAsync(browser, host, ct).ConfigureAwait(false);
-                        return false;
-                    }
-
-                    if (htmlInspector.GrayEscalated && _pipeline is not null)
-                    {
-                        byte[] pipelineBytes = scoringEncoding.CodePage == Encoding.UTF8.CodePage
-                            ? scoringInputBytes
-                            : Encoding.UTF8.GetBytes(scoringEncoding.GetString(scoringInputBytes, 0, Math.Min(scoringInputBytes.Length, MaxPipelineSampleBytes)));
-                        using var sampleMs = new MemoryStream(pipelineBytes, 0, Math.Min(pipelineBytes.Length, MaxPipelineSampleBytes), writable: false);
-                        if (await EscalateToPipelineAsync(requestUrl, sampleMs, ct).ConfigureAwait(false))
+                        string unseenText = _domFilter.ExtractUnseenBlocksForScoring(
+                            decodedHtmlOnce, htmlIntensityByte, out int skippedClean, out bool blockedBlockHit, out unseenBlockFps);
+                        if (blockedBlockHit)
                         {
                             await SendBlockPageAsync(browser, host, ct).ConfigureAwait(false);
                             return false;
                         }
+                        if (skippedClean > 0)
+                        {
+                            scoringInputBytes = Encoding.UTF8.GetBytes(unseenText);
+                            scoringEncoding = Encoding.UTF8;
+                        }
                     }
+
+                    if (scoringInputBytes.Length > 0)
+                    {
+                        var htmlInspector = new HtmlBodyInspector(_scoring, new StreamingRewriter(null), bodyEncoding: scoringEncoding);
+                        _ = htmlInspector.ProcessChunk(scoringInputBytes);
+                        _ = htmlInspector.Flush();
+
+                        if (htmlInspector.Tripped)
+                        {
+                            _fastAccessGate?.RecordVerdictFeedback(
+                                host, requestTarget, ActionDirective.BlockConnection, htmlIntensityByte,
+                                ComputeCostTier.L2DomText, ContentVolatility.Volatile, htmlInspector.LastProbability);
+                            await SendBlockPageAsync(browser, host, ct).ConfigureAwait(false);
+                            return false;
+                        }
+
+                        if (htmlInspector.GrayEscalated && _pipeline is not null)
+                        {
+                            byte[] pipelineBytes = scoringEncoding.CodePage == Encoding.UTF8.CodePage
+                                ? scoringInputBytes
+                                : Encoding.UTF8.GetBytes(scoringEncoding.GetString(scoringInputBytes, 0, Math.Min(scoringInputBytes.Length, MaxPipelineSampleBytes)));
+                            using var sampleMs = new MemoryStream(pipelineBytes, 0, Math.Min(pipelineBytes.Length, MaxPipelineSampleBytes), writable: false);
+                            if (await EscalateToPipelineAsync(requestUrl, sampleMs, ct).ConfigureAwait(false))
+                            {
+                                await SendBlockPageAsync(browser, host, ct).ConfigureAwait(false);
+                                return false;
+                            }
+                        }
+                    }
+
+                    if (unseenBlockFps is { Count: > 0 } && _domFilter is not null)
+                        _domFilter.RecordBlockFingerprints(unseenBlockFps, ActionDirective.Allow, htmlIntensityByte);
+
+                    byte[] finalBody = plainBytes!;
+                    string? cspNonce = null;
+                    bool reencodedAsUtf8 = false;
+                    if (useDomFilter && _domFilter is not null && activeSnapshot is not null)
+                    {
+                        string htmlStr = decodedHtmlOnce ?? htmlEncoding.GetString(plainBytes!);
+                        // [R2-P0-05] Generate 128-bit cryptographic per-page CSP nonce & authorize injected <style nonce="...">
+                        var domResult = _domFilter.FilterHtmlWithCsp(htmlStr, activeSnapshot, out cspNonce);
+                        finalBody = Encoding.UTF8.GetBytes(domResult.Html);
+                        reencodedAsUtf8 = htmlEncoding.CodePage != Encoding.UTF8.CodePage;
+                    }
+
+                    _fastAccessGate?.RecordVerdictFeedback(
+                        host, requestTarget, ActionDirective.Allow, htmlIntensityByte,
+                        ComputeCostTier.L2DomText, ContentVolatility.Volatile, 0.05);
+                    var cleanHead = Http11.RewriteResponseHeadersForInspection(
+                        headCopy, stripContentEncoding: true, exactContentLength: finalBody.Length, cspNonce: cspNonce, forceUtf8Charset: reencodedAsUtf8);
+                    await WriteWithTimeoutAsync(browser, cleanHead, ct).ConfigureAwait(false);
+                    if (finalBody.Length > 0)
+                        await WriteWithTimeoutAsync(browser, finalBody, ct).ConfigureAwait(false);
+                    await browser.FlushAsync(ct).ConfigureAwait(false);
+                    return !eofReached && (hasContentLength || chunked) && !upstreamWantsClose;
                 }
-
-                if (unseenBlockFps is { Count: > 0 } && _domFilter is not null)
-                    _domFilter.RecordBlockFingerprints(unseenBlockFps, ActionDirective.Allow, htmlIntensityByte);
-
-                byte[] finalBody = plainBytes;
-                string? cspNonce = null;
-                bool reencodedAsUtf8 = false;
-                if (useDomFilter && _domFilter is not null && activeSnapshot is not null)
-                {
-                    string htmlStr = decodedHtmlOnce ?? htmlEncoding.GetString(plainBytes);
-                    // [R2-P0-05] Generate 128-bit cryptographic per-page CSP nonce & authorize injected <style nonce="...">
-                    var domResult = _domFilter.FilterHtmlWithCsp(htmlStr, activeSnapshot, out cspNonce);
-                    finalBody = Encoding.UTF8.GetBytes(domResult.Html);
-                    reencodedAsUtf8 = htmlEncoding.CodePage != Encoding.UTF8.CodePage;
-                }
-
-                _fastAccessGate?.RecordVerdictFeedback(
-                    host, requestTarget, ActionDirective.Allow, htmlIntensityByte,
-                    ComputeCostTier.L2DomText, ContentVolatility.Volatile, 0.05);
-                var cleanHead = Http11.RewriteResponseHeadersForInspection(
-                    headCopy, stripContentEncoding: true, exactContentLength: finalBody.Length, cspNonce: cspNonce, forceUtf8Charset: reencodedAsUtf8);
-                await WriteWithTimeoutAsync(browser, cleanHead, ct).ConfigureAwait(false);
-                if (finalBody.Length > 0)
-                    await WriteWithTimeoutAsync(browser, finalBody, ct).ConfigureAwait(false);
-                await browser.FlushAsync(ct).ConfigureAwait(false);
-                return !eofReached && (hasContentLength || chunked) && !upstreamWantsClose;
             }
 
             // What/How/Why (SCR-20261222-05, CRIT-12):

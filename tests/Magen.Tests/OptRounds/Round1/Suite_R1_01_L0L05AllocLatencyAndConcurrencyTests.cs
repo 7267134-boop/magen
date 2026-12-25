@@ -182,7 +182,8 @@ public sealed class Suite_R1_01_L0L05AllocLatencyAndConcurrencyTests
     [InlineData("xn--bcher-kva.example", 50, VerdictKind.Block)]
     // Unknown / intensity / invalid inputs
     [InlineData("unknown-clean-site.example.org", 0, VerdictKind.Unclear)]
-    [InlineData("unknown-clean-site.example.org", 100, VerdictKind.Unclear)]
+    [InlineData("unknown-clean-site.example.org", 50, VerdictKind.Unclear)]
+    [InlineData("unknown-clean-site.example.org", 100, VerdictKind.Block)] // Wave 08 HIGH-49: intensity 100 enforces WhitelistOnlyMode
     [InlineData("", 50, VerdictKind.Unclear)]
     [InlineData("   ...   ", 50, VerdictKind.Unclear)]
     public void EvaluateDomain_VariationsAndIntensity_ReturnsExpectedVerdict(

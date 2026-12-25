@@ -1377,7 +1377,7 @@ public sealed class Suite_R1_04_L3VisionPhashVideoAndMediaPerfTests
     {
         byte[] payload1 = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
         byte[] payload2 = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
-        string safeSvg = $"<svg><image href=\"data:image/png;base64,{Convert.ToBase64String(payload1)}\"/><image xlink:href=\"data:image/jpeg;base64,{Convert.ToBase64String(payload2)}\"/></svg>";
+        string safeSvg = $"<svg xmlns:xlink=\"http://www.w3.org/1999/xlink\"><image href=\"data:image/png;base64,{Convert.ToBase64String(payload1)}\"/><image xlink:href=\"data:image/jpeg;base64,{Convert.ToBase64String(payload2)}\"/></svg>";
 
         var extracted = CanonicalMediaDecoder.ExtractSafeSvgBase64Images(safeSvg);
         Assert.Equal(2, extracted.Count);

@@ -147,13 +147,21 @@ internal sealed class CertificateAuthority : IDisposable
         {
             if (autoInstallRootCaAtRuntime)
             {
-                if (OperatingSystem.IsWindows())
-                    TryLockPrivateKeyToSystemOnly(existing, throwOnFailure: throwOnStoreFailure);
+                try
+                {
+                    if (OperatingSystem.IsWindows())
+                        TryLockPrivateKeyToSystemOnly(existing, throwOnFailure: throwOnStoreFailure);
 
-                if (rootStoreInstaller is not null)
-                    rootStoreInstaller(existing);
-                else
-                    TryEnsurePublicCertInRootStore(existing, throwOnFailure: throwOnStoreFailure);
+                    if (rootStoreInstaller is not null)
+                        rootStoreInstaller(existing);
+                    else
+                        TryEnsurePublicCertInRootStore(existing, throwOnFailure: throwOnStoreFailure);
+                }
+                catch
+                {
+                    existing.Dispose();
+                    throw;
+                }
             }
             return existing;
         }
@@ -199,6 +207,7 @@ internal sealed class CertificateAuthority : IDisposable
                 CryptographicOperations.ZeroMemory(pfxBytes);
             }
 
+            bool addedToMyStore = false;
             try
             {
                 // Wave 04 (HIGH-08): Lock private key ACL to SYSTEM-only BEFORE adding to LocalMachine\My
@@ -210,6 +219,7 @@ internal sealed class CertificateAuthority : IDisposable
                 {
                     myStore.Open(OpenFlags.ReadWrite);
                     myStore.Add(persisted);
+                    addedToMyStore = true;
                 }
 
                 // Install PUBLIC-ONLY cert (zero private key) into LocalMachine\Root.
@@ -220,6 +230,20 @@ internal sealed class CertificateAuthority : IDisposable
             }
             catch
             {
+                if (addedToMyStore)
+                {
+                    try
+                    {
+                        using var cleanupStore = new X509Store(StoreName.My, StoreLocation.LocalMachine);
+                        cleanupStore.Open(OpenFlags.ReadWrite);
+                        var matches = cleanupStore.Certificates.Find(X509FindType.FindByThumbprint, persisted.Thumbprint, validOnly: false);
+                        foreach (var c in matches)
+                        {
+                            try { cleanupStore.Remove(c); } finally { c.Dispose(); }
+                        }
+                    }
+                    catch { /* best-effort rollback on failed root store install */ }
+                }
                 // Shabbat Council P1 (HIGH-08): Never leak the persisted cert handle on install failure.
                 persisted.Dispose();
                 throw;
@@ -617,7 +641,18 @@ internal sealed class CertificateAuthority : IDisposable
                 security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
 
                 var systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
-                security.SetOwner(systemSid);
+                bool isSystem = false;
+                try
+                {
+                    using var identity = WindowsIdentity.GetCurrent();
+                    isSystem = identity.IsSystem;
+                }
+                catch
+                {
+                    isSystem = false;
+                }
+                if (isSystem)
+                    security.SetOwner(systemSid);
                 security.AddAccessRule(new FileSystemAccessRule(
                     systemSid,
                     FileSystemRights.FullControl,

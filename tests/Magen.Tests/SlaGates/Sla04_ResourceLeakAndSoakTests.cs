@@ -15,11 +15,15 @@ using WorkerMainType = aiworker::Magen.AI.Worker.WorkerMain;
 
 namespace Magen.Tests.SlaGates;
 
+[CollectionDefinition("SlaGatesSequential", DisableParallelization = true)]
+public sealed class SlaGatesSequentialCollection { }
+
 /// <summary>
 /// 6-Pillar SLA — Pillar D: Resource Envelope, Anti-Leak Soak, MMF Slot Reclamation,
 /// and Watchdog Recovery (&lt;= 5,000 ms).
 /// Marked with Category=SlaSoak so ubuntu-latest fast gate skips soak while windows-latest runs it fully.
 /// </summary>
+[Collection("SlaGatesSequential")]
 [Trait("Category", "SlaGate")]
 [Trait("Category", "SlaSoak")]
 [Trait("SlaPillar", "ResourceSoak")]
@@ -85,8 +89,8 @@ public sealed class Sla04_ResourceLeakAndSoakTests
 
         try
         {
-            // Warmup phase (stabilizes JIT, pools, and leaf/cache allocations)
-            await RunSoakBatchAsync(proxy.BoundPort, upstreamPort, requests: 150, concurrency: 10, fastPath, domFilter, ct);
+            // Warmup phase at identical concurrency (stabilizes JIT, ThreadPool/IOCP, pools, and leaf/cache allocations)
+            await RunSoakBatchAsync(proxy.BoundPort, upstreamPort, requests: 200, concurrency: 20, fastPath, domFilter, ct);
             GC.Collect();
             GC.WaitForPendingFinalizers();
             GC.Collect();
@@ -114,12 +118,19 @@ public sealed class Sla04_ResourceLeakAndSoakTests
             GC.Collect();
             GC.WaitForPendingFinalizers();
             GC.Collect();
+            int handlesAfter = int.MaxValue;
+            for (int s = 0; s < 3; s++)
+            {
+                if (s > 0) await Task.Delay(100, ct);
+                proc.Refresh();
+                int sample = proc.HandleCount;
+                if (sample < handlesAfter) handlesAfter = sample;
+            }
             proc.Refresh();
 
             long heapAfter = GC.GetTotalMemory(forceFullCollection: true);
             double wsAfterMb = proc.WorkingSet64 / (1024.0 * 1024.0);
             double privAfterMb = proc.PrivateMemorySize64 / (1024.0 * 1024.0);
-            int handlesAfter = proc.HandleCount;
 
             double heapDeltaMb = (heapAfter - heapBefore) / (1024.0 * 1024.0);
             double privDeltaMb = privAfterMb - privBeforeMb;

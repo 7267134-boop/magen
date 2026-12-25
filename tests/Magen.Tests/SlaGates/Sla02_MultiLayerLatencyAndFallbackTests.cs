@@ -17,6 +17,7 @@ namespace Magen.Tests.SlaGates;
 /// 6-Pillar SLA — Pillar B: Multi-Layer Latency (p50/p95/p99), Throughput,
 /// Proxy Overhead Delta (+Δ), and AI Worker Timeout Fallback (&lt;= 1,500 ms).
 /// </summary>
+[Collection("SlaGatesSequential")]
 [Trait("Category", "SlaGate")]
 [Trait("SlaPillar", "LatencyFallback")]
 public sealed class Sla02_MultiLayerLatencyAndFallbackTests
@@ -377,40 +378,61 @@ public sealed class Sla02_MultiLayerLatencyAndFallbackTests
     private static async Task<double[]> MeasureKeepAliveAsync(
         int port, string reqText, int expectedBodyLen, int warmup, int iterations, CancellationToken ct)
     {
-        using var client = new TcpClient { NoDelay = true };
-        await client.ConnectAsync(IPAddress.Loopback, port, ct);
-        await using var stream = client.GetStream();
+        const int maxReqsPerConn = 50; // Recycle below KestrelMitmProxy's 100-req keep-alive cap (line 1613)
         byte[] reqBytes = Encoding.ASCII.GetBytes(reqText);
         byte[] buf = new byte[16384];
+        byte[] acc = new byte[expectedBodyLen + 1024];
 
         double[] ms = new double[iterations];
         double tickToMs = 1_000.0 / Stopwatch.Frequency;
 
-        for (int i = 0; i < warmup + iterations; i++)
-        {
-            long t0 = Stopwatch.GetTimestamp();
-            await stream.WriteAsync(reqBytes, ct);
-            await stream.FlushAsync(ct);
+        TcpClient? client = null;
+        NetworkStream? stream = null;
+        int connReqs = 0;
 
-            int headerEnd = -1;
-            int totalRead = 0;
-            byte[] acc = new byte[expectedBodyLen + 1024];
-            while (headerEnd < 0)
+        try
+        {
+            for (int i = 0; i < warmup + iterations; i++)
             {
-                int n = await stream.ReadAsync(acc.AsMemory(totalRead, acc.Length - totalRead), ct);
-                if (n <= 0) throw new EndOfStreamException("Unexpected EOF during keep-alive measurement.");
-                totalRead += n;
-                headerEnd = acc.AsSpan(0, totalRead).IndexOf("\r\n\r\n"u8);
+                if (client is null || stream is null || connReqs >= maxReqsPerConn)
+                {
+                    if (stream is not null) await stream.DisposeAsync();
+                    client?.Dispose();
+                    client = new TcpClient { NoDelay = true };
+                    await client.ConnectAsync(IPAddress.Loopback, port, ct);
+                    stream = client.GetStream();
+                    connReqs = 0;
+                }
+
+                long t0 = Stopwatch.GetTimestamp();
+                await stream.WriteAsync(reqBytes, ct);
+                await stream.FlushAsync(ct);
+
+                int headerEnd = -1;
+                int totalRead = 0;
+                while (headerEnd < 0)
+                {
+                    int n = await stream.ReadAsync(acc.AsMemory(totalRead, acc.Length - totalRead), ct);
+                    if (n <= 0) throw new EndOfStreamException("Unexpected EOF during keep-alive measurement.");
+                    totalRead += n;
+                    headerEnd = acc.AsSpan(0, totalRead).IndexOf("\r\n\r\n"u8);
+                }
+                int bodyHave = totalRead - (headerEnd + 4);
+                while (bodyHave < expectedBodyLen)
+                {
+                    int n = await stream.ReadAsync(buf.AsMemory(0, Math.Min(buf.Length, expectedBodyLen - bodyHave)), ct);
+                    if (n <= 0) throw new EndOfStreamException("Unexpected EOF in body during keep-alive measurement.");
+                    bodyHave += n;
+                }
+                double elapsed = (Stopwatch.GetTimestamp() - t0) * tickToMs;
+                connReqs++;
+                if (i >= warmup) ms[i - warmup] = elapsed;
             }
-            int bodyHave = totalRead - (headerEnd + 4);
-            while (bodyHave < expectedBodyLen)
-            {
-                int n = await stream.ReadAsync(buf.AsMemory(0, Math.Min(buf.Length, expectedBodyLen - bodyHave)), ct);
-                if (n <= 0) throw new EndOfStreamException("Unexpected EOF in body during keep-alive measurement.");
-                bodyHave += n;
-            }
-            double elapsed = (Stopwatch.GetTimestamp() - t0) * tickToMs;
-            if (i >= warmup) ms[i - warmup] = elapsed;
+        }
+        finally
+        {
+            if (stream is not null) await stream.DisposeAsync();
+            client?.Dispose();
         }
         return ms;
     }

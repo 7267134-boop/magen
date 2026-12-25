@@ -14,6 +14,7 @@ namespace Magen.Tests.SlaGates;
 /// Strictly read-only / in-memory / isolated temp-dir verification — NEVER alters WFP, Firewall,
 /// System Proxy, Services, Registry, or Root CA stores on the runner or host.
 /// </summary>
+[Collection("SlaGatesSequential")]
 [Trait("Category", "SlaGate")]
 [Trait("Platform", "WindowsOnly")]
 [Trait("SlaPillar", "NativeEnforcement")]

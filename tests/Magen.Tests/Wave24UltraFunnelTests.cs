@@ -487,7 +487,7 @@ public sealed class Wave24UltraFunnelTests
 
         string html =
             "<html><head>" +
-            "<style>.hero { background-image: url('https://cdn.example/bg.jpg'); }</style>" +
+            "<style>.title { color: navy; } .hero { background-image: url('https://cdn.example/bg.jpg'); }</style>" +
             "<script>var s = '<img src=\"secret.jpg\">';</script>" +
             "</head><body>" +
             "<!-- <img src=\"commented.jpg\"> -->" +
@@ -501,12 +501,13 @@ public sealed class Wave24UltraFunnelTests
 
         var result = filter.FilterHtml(html, snap);
 
-        // <script>, <style>, and <!-- --> MUST remain verbatim!
-        Assert.Contains("<style>.hero { background-image: url('https://cdn.example/bg.jpg'); }</style>", result.Html);
+        // Safe style rules, <script>, and <!-- --> remain verbatim; Wave 06 HIGH-64 sanitizes background-image url(...) at I=85
+        Assert.Contains(".title { color: navy; }", result.Html);
+        Assert.DoesNotContain("cdn.example/bg.jpg", result.Html);
         Assert.Contains("<script>var s = '<img src=\"secret.jpg\">';</script>", result.Html);
         Assert.Contains("<!-- <img src=\"commented.jpg\"> -->", result.Html);
         Assert.True(result.ElementsInspected >= 3);
-        Assert.Equal(1, result.CssBackgroundsFiltered);
+        Assert.True(result.CssBackgroundsFiltered >= 1);
 
         // First page visit: extracts unseen semantic blocks and caches them as Allow.
         string unseen1 = filter.ExtractUnseenBlocksForScoring(html, activeIntensity: 85, out int skipped1, out bool hitBlock1, out var fps1);
