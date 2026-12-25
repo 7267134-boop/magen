@@ -164,7 +164,10 @@ public static class PipelinePriorFusion
         double adjusted = baseCutoff + clampedAdj;
 
         double intensity = snapshot?.Intensity ?? ((double.IsFinite(ctx.PolicySensitivity) ? Math.Clamp(ctx.PolicySensitivity, 0.0, 1.0) : 0.50) * 100.0);
-        if (intensity >= 90.0)
+        // SCR-20261225-14 (MED-53): Align Mehadrin 0.12 hard ceiling with Tier == MehadrinAbsolute
+        // so fractional intensities in [89.5, 90.0) never bypass the ceiling.
+        HalachicTier effectiveTier = snapshot?.Halachic.Tier ?? HalachicModestyProfile.ResolveTier(intensity);
+        if (effectiveTier == HalachicTier.MehadrinAbsolute)
         {
             adjusted = Math.Min(adjusted, Constants.VisionThresholdMehadrinHardCeiling);
         }
@@ -206,11 +209,14 @@ public static class PipelinePriorFusion
         float dominantProb = -1f;
         double blockedMass = 0.0;
         byte blockedMask = snapshot.Halachic.BlockedVisionClassMask;
+        ReadOnlySpan<float> perClassMaxProb = HalachicModestyProfile.GetPerClassMaxProb(snapshot.Halachic.Tier);
+        int perClassExceededIdx = -1;
 
         for (int c = 0; c < Constants.VisionClassCount; c++)
         {
             float p = classProbabilities[c];
-            if (!float.IsFinite(p))
+            // SCR-20261225-14 (MED-48): Fail-closed on non-finite OR out-of-range (< 0 or > 1) probabilities.
+            if (!float.IsFinite(p) || p < 0f || p > 1f)
             {
                 return new VisionClassEvaluation(
                     ShouldBlock: true,
@@ -219,21 +225,25 @@ public static class PipelinePriorFusion
                     EffectiveVisionThreshold0To1: effectiveThreshold,
                     DominantClassIndex: c,
                     DominantClassProbability: 1.0f,
-                    Reason: "NonFiniteVisionProbability_FailClosed");
+                    Reason: !float.IsFinite(p)
+                        ? "NonFiniteVisionProbability_FailClosed"
+                        : "OutOfRangeVisionProbability_FailClosed");
             }
 
-            float clamped = Math.Clamp(p, 0f, 1f);
-            weightedSeverity += clamped * ClassSeverity0To1[c];
+            weightedSeverity += p * ClassSeverity0To1[c];
 
-            if (clamped > dominantProb)
+            // SCR-20261225-14 (MED-48): Break exact ties toward the HIGHER (more severe) class index.
+            if (p >= dominantProb)
             {
-                dominantProb = clamped;
+                dominantProb = p;
                 dominantIdx = c;
             }
 
             if ((blockedMask & (1 << c)) != 0)
             {
-                blockedMass += clamped;
+                blockedMass += p;
+                if (p >= perClassMaxProb[c])
+                    perClassExceededIdx = c;
             }
         }
 
@@ -242,13 +252,16 @@ public static class PipelinePriorFusion
 
         bool dominantIsBlockedClass = (blockedMask & (1 << dominantIdx)) != 0;
         bool shouldBlock = (dominantIsBlockedClass && dominantProb >= 0.50f)
+                           || perClassExceededIdx >= 0
                            || blockedMass >= 0.55
                            || weightedSeverity >= effectiveThreshold;
 
         bool isGray = !shouldBlock && weightedSeverity >= Math.Min(grayCutoff, effectiveThreshold * 0.85);
 
         string reason = shouldBlock
-            ? (dominantIsBlockedClass ? $"BlockedClass_C{dominantIdx}" : "SeverityCutoffExceeded")
+            ? (perClassExceededIdx >= 0
+                ? $"PerClassMaxProbExceeded_C{perClassExceededIdx}"
+                : (dominantIsBlockedClass ? $"BlockedClass_C{dominantIdx}" : "SeverityCutoffExceeded"))
             : (isGray ? "GrayBorderline" : "AllowedClass");
 
         return new VisionClassEvaluation(

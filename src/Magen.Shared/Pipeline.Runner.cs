@@ -185,6 +185,38 @@ public sealed class PipelineRunner
             return new StageOutcome(StageOutcomeKind.TerminalBlock, "end-of-funnel", ReasonCode.ThresholdBlock);
         }
 
+        var policy = _overrideBorderlinePolicy ?? ctx.BorderlinePolicy;
+
+        // SCR-20261225-14 (MED-49): Enforce per-object Risk.ObjectScores >= ObjectBlock before TerminalAllow
+        // (unless unresolved AI escalation under BorderlinePolicy.Block already mandates full-connection block).
+        if (!(ctx.EscalatedToAi && policy == BorderlinePolicy.Block) && ctx.Risk.ObjectScores.Count > 0)
+        {
+            Dictionary<string, ActionDirective>? objectVerdicts = null;
+            foreach (var kv in ctx.Risk.ObjectScores)
+            {
+                var score = kv.Value;
+                var objProb = score.Probability;
+                if (!double.IsFinite(score.LogOdds) || !double.IsFinite(objProb) || objProb >= ctx.Thresholds.ObjectBlock)
+                {
+                    objectVerdicts ??= new Dictionary<string, ActionDirective>(StringComparer.OrdinalIgnoreCase);
+                    objectVerdicts[kv.Key] = score.IntendedAction is ActionDirective.BlurNode or ActionDirective.RemoveNode
+                        ? score.IntendedAction.Value
+                        : ActionDirective.RemoveNode;
+                }
+            }
+
+            if (objectVerdicts is not null && objectVerdicts.Count > 0)
+            {
+                ctx.FinalVerdict = UnifiedVerdict.CreateSurgical(
+                    ctx.Fco.RequestId,
+                    SourceLayer.HeuristicHIL,
+                    prob,
+                    objectVerdicts,
+                    flagged: ctx.EscalatedToAi || prob > allowThreshold);
+                return new StageOutcome(StageOutcomeKind.TerminalAllow, "end-of-funnel-surgical", ReasonCode.GrayEscalation);
+            }
+        }
+
         if (!ctx.EscalatedToAi && prob <= allowThreshold)
         {
             ctx.FinalVerdict = UnifiedVerdict.CreateAllow(
@@ -192,7 +224,6 @@ public sealed class PipelineRunner
             return new StageOutcome(StageOutcomeKind.TerminalAllow, "end-of-funnel", ReasonCode.ThresholdAllow);
         }
 
-        var policy = _overrideBorderlinePolicy ?? ctx.BorderlinePolicy;
         var stageLabel = ctx.EscalatedToAi
             ? (string.IsNullOrEmpty(ctx.EscalationStageName) ? "ai-escalation-unresolved" : ctx.EscalationStageName)
             : "end-of-funnel";

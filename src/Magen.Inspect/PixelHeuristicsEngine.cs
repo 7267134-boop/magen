@@ -244,9 +244,9 @@ internal sealed class ModestyCalibrationTable
             var k = i / 100.0;
             // Magen 2.2: Aligned k^0.90 exponent matching HalachicModestyProfile embedded fallback exactly.
             var kp = Math.Pow(k, 0.90);
-            var blockCutoff = Math.Round(78.0 - 64.0 * kp, 2);
-            // Magen 2.4 Fix 2: proportional gray cutoff prevents collapse to 4.00 at Intensity >= 75.
-            var grayCutoff = Math.Round(Math.Max(9.5, blockCutoff * 0.58), 2);
+            // SCR-20261225-14 (MED-43): Match canonical v2 HalachicModestyProfile curve (88.0..10.5).
+            var blockCutoff = Math.Round(HalachicModestyProfile.ComputeCanonicalVisionThreshold0To1(i) * 100.0, 2);
+            var grayCutoff = Math.Round(blockCutoff * 0.58, 2);
             var modelThresh = blockCutoff;
             var skinRatioBlock = Math.Round(0.45 - 0.37 * kp, 4);
             var skinRatioGray = Math.Round(Math.Max(0.065, skinRatioBlock * 0.65), 4);

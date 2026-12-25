@@ -127,7 +127,10 @@ public class RingChannelImprovementTests
         var second = await channel.InferAsync(Job("https://again.example"),
             CancellationToken.None);
         Assert.Null(second);
-        Assert.Equal((int)aiworker::Magen.AI.Ipc.SlotStatus.Filled,
-            aiworker::Magen.AI.Ipc.RingProtocol.ReadStatus(acc, 0)); // slot reused
+        // SCR-20261225-14 (MED-41): Stale Complete slot was reclaimed (+1 dropped) AND
+        // the timed-out unclaimed Filled slot was atomically rolled back to Empty for immediate reuse.
+        Assert.Equal(1, channel.DroppedLateResults);
+        Assert.Equal((int)aiworker::Magen.AI.Ipc.SlotStatus.Empty,
+            aiworker::Magen.AI.Ipc.RingProtocol.ReadStatus(acc, 0));
     }
 }

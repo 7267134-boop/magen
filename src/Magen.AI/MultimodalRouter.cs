@@ -192,13 +192,22 @@ internal sealed class IpcMultimodalAnalyzer : IAsyncMultimodalAnalyzer
                 verdict = await ring.InferAsync(textJob, ct).ConfigureAwait(false);
             }
         }
+        else if (isVisualModality)
+        {
+            // SCR-20261225-14 (MED-50): Route visual modalities (Image/Video) to InferImageAsync on any
+            // custom IAiInferenceChannel wrapper instead of passing a dummy "image://payload/..." text job to InferAsync.
+            verdict = await _channel.InferImageAsync(
+                requestId, payload, ct, priorLogOdds, thresholdFloat, activeIntensity)
+                .ConfigureAwait(false);
+        }
         else
         {
-            var descriptor = isVisualModality
-                ? $"{Modality.ToString().ToLowerInvariant()}://payload/{payload.Length}"
-                : Encoding.UTF8.GetString(payload.Span);
-            var job = FilteringContextObject.Create(pid: 0, url: descriptor, isHeadless: false) with
+            var job = FilteringContextObject.Create(
+                pid: 0,
+                url: Encoding.UTF8.GetString(payload.Span),
+                isHeadless: false) with
             {
+                RequestId = requestId,
                 PriorProbability = fusion.FusedProbability,
                 EffectiveBlockThreshold = effectiveThreshold,
                 Intensity = (byte)Math.Clamp(activeIntensity, 0, 100)

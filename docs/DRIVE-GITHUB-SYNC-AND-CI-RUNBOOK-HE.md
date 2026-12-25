@@ -42,3 +42,8 @@
 
 ## 6. גל 13 (`SCR-20261225-13`, `MED-26..MED-39`)
 - בוצע תיקון מלא של 14 ממצאי `MEDIUM` ב-`Magen.Interception` ו-`Magen.Shared` (WFP, SystemProxy, WinDivert/NAT, ProcessAuthenticator/Correlation) בצירוף 4 חבילות בדיקה חדשות תחת `tests/Magen.Tests/Wave13/`.
+- אומת **11/11 GitHub Actions Workflows GREEN** בקומיט `fa70b66d2bb876b2285c102892ac6ed971969a60` (כולל `MED-24` Ed25519 Re-Sign ו-`fail_on_unsigned_calibration: true`).
+
+## 7. גל 14 (`SCR-20261225-14`, `MED-40..MED-53`)
+- בוצע תיקון מלא של 14 ממצאי `MEDIUM` ב-`Magen.AI`, `Magen.Shared` ו-`Magen.Inspect` (`MmfRingBufferChannel`, `SandboxLauncher`, `AdmissionControl`, `MultimodalRouter`, `HalachicModestyProfile`, `UnifiedPolicySnapshot`, `Constants`, `DnsCategory`, `PipelinePriorFusion`, `Pipeline.Runner`, `PixelHeuristicsEngine`) בצירוף 4 חבילות בדיקה חדשות תחת `tests/Magen.Tests/Wave14/`.
+- פירוט מלא: `docs/adr/SCR-20261225-14-Wave14-SharedMmfAdmissionAndFusionMedium.md`.

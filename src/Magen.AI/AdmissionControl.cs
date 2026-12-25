@@ -57,7 +57,8 @@ internal sealed class AdmissionControl
         if (_policyProvider is not null)
         {
             var ai = _policyProvider.Current.Ai;
-            blockT = ai.PageBlockThreshold;
+            // SCR-20261225-14 (MED-45): Honor PageBlockThresholdHeadless under IUnifiedPolicyProvider.
+            blockT = headless ? ai.PageBlockThresholdHeadless : ai.PageBlockThreshold;
             allowT = headless ? ai.PageAllowThresholdHeadless : ai.PageAllowThresholdGui;
             effectiveMaxInFlight = Math.Max(0, ai.MaxInFlight);
         }
@@ -67,9 +68,9 @@ internal sealed class AdmissionControl
             effectiveMaxInFlight = _maxInFlight;
         }
 
-        // AI-14: Non-finite probability (NaN/Infinity) must fail closed rather than returning Terminal.
-        if (!double.IsFinite(pageProbability))
-            return AdmissionDecision.SafeDefault(ReasonCode.FailClosedError, requestId);
+        // AI-14 / SCR-20261225-14 (MED-45): Non-finite probability or thresholds fail closed with severity 8 & prob 1.0.
+        if (!double.IsFinite(pageProbability) || !double.IsFinite(blockT) || !double.IsFinite(allowT))
+            return AdmissionDecision.FailClosed(ReasonCode.FailClosedError, requestId);
 
         // Not gray => terminal path handled upstream; admission says "no job".
         if (pageProbability > allowT && pageProbability < blockT
@@ -119,10 +120,19 @@ internal readonly record struct AdmissionDecision(
     public static AdmissionDecision Escalate()
         => new(AdmissionKind.Escalate, ReasonCode.GrayEscalation, null);
 
-    /// <summary>Saturation outcome: block at reduced severity, flagged for HITL.</summary>
-    public static AdmissionDecision SafeDefault(ReasonCode reason, Guid? requestId = null)
+    /// <summary>Fail-closed outcome: severity 8 and probability 1.0 (SCR-20261225-14, MED-45).</summary>
+    public static AdmissionDecision FailClosed(ReasonCode reason = ReasonCode.FailClosedError, Guid? requestId = null)
         => new(AdmissionKind.SafeDefaultBlock, reason,
             UnifiedVerdict.CreateBlock(requestId ?? Guid.NewGuid(),
-                SourceLayer.None, prob: 0.5,
-                severity: Constants.VerdictSeverityGraySafeDefault, reason: reason));
+                SourceLayer.None, prob: 1.0,
+                severity: Constants.VerdictSeverityFailClosed, reason: reason));
+
+    /// <summary>Saturation outcome: block at reduced severity, flagged for HITL (delegates FailClosedError to severity 8).</summary>
+    public static AdmissionDecision SafeDefault(ReasonCode reason, Guid? requestId = null)
+        => reason == ReasonCode.FailClosedError
+            ? FailClosed(reason, requestId)
+            : new(AdmissionKind.SafeDefaultBlock, reason,
+                UnifiedVerdict.CreateBlock(requestId ?? Guid.NewGuid(),
+                    SourceLayer.None, prob: 0.5,
+                    severity: Constants.VerdictSeverityGraySafeDefault, reason: reason));
 }

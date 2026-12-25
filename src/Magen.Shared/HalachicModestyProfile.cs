@@ -294,6 +294,29 @@ public readonly record struct HalachicModestyProfile
         _ => 0b1111_1000,                                  // [3, 4, 5, 6, 7]
     };
 
+    private static readonly float[] s_perClassMaxProbBasicSafe = [1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 0.85f, 0.45f];
+    private static readonly float[] s_perClassMaxProbFamilyProtected = [1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 0.92f, 0.72f, 0.38f];
+    private static readonly float[] s_perClassMaxProbTraditionalAdvanced = [1.0f, 1.0f, 1.0f, 1.0f, 0.95f, 0.78f, 0.55f, 0.30f];
+    private static readonly float[] s_perClassMaxProbReligiousNational = [1.0f, 1.0f, 1.0f, 1.0f, 0.80f, 0.50f, 0.40f, 0.24f];
+    private static readonly float[] s_perClassMaxProbToraniStrict = [1.0f, 1.0f, 1.0f, 0.92f, 0.42f, 0.36f, 0.28f, 0.18f];
+    private static readonly float[] s_perClassMaxProbHarediMehadrin = [1.0f, 1.0f, 1.0f, 0.55f, 0.32f, 0.26f, 0.20f, 0.14f];
+    private static readonly float[] s_perClassMaxProbMehadrinAbsolute = [1.0f, 1.0f, 1.0f, 0.38f, 0.24f, 0.20f, 0.15f, 0.10f];
+
+    /// <summary>
+    /// Canonical 8-class <c>perClassMaxProb</c> caps synchronized with <c>artifacts/modesty-calibration-0-100.json</c>
+    /// (SCR-20261225-14, MED-48).
+    /// </summary>
+    public static ReadOnlySpan<float> GetPerClassMaxProb(HalachicTier tier) => tier switch
+    {
+        HalachicTier.BasicSafe => s_perClassMaxProbBasicSafe,
+        HalachicTier.FamilyProtected => s_perClassMaxProbFamilyProtected,
+        HalachicTier.TraditionalAdvanced => s_perClassMaxProbTraditionalAdvanced,
+        HalachicTier.ReligiousNational => s_perClassMaxProbReligiousNational,
+        HalachicTier.ToraniStrict => s_perClassMaxProbToraniStrict,
+        HalachicTier.HarediMehadrin => s_perClassMaxProbHarediMehadrin,
+        _ => s_perClassMaxProbMehadrinAbsolute,
+    };
+
     public static string GetCatalogOnlySwimwearAction(HalachicTier tier) => tier switch
     {
         HalachicTier.BasicSafe or HalachicTier.FamilyProtected or HalachicTier.TraditionalAdvanced => "Allow",
@@ -403,6 +426,7 @@ public sealed class HalachicModestyPolicyBinder
 
     private readonly HalachicModestyProfile[] _curve;
     private readonly HalachicTierDescriptor[] _tiers;
+    private readonly float[][] _perClassMaxProbByTier;
 
     private static HalachicModestyPolicyBinder s_default = s_embeddedFallback;
 
@@ -425,15 +449,34 @@ public sealed class HalachicModestyPolicyBinder
         string sourceDescription,
         string? fallbackReason,
         string schemaVersion,
-        string generatedAtUtc)
+        string generatedAtUtc,
+        float[][]? perClassMaxProbByTier = null)
     {
         _curve = curve;
         _tiers = tiers;
+        _perClassMaxProbByTier = perClassMaxProbByTier ?? BuildCanonicalPerClassMaxProbTable();
         LoadStatus = loadStatus;
         SourceDescription = sourceDescription;
         FallbackReason = fallbackReason;
         SchemaVersion = schemaVersion;
         GeneratedAtUtc = generatedAtUtc;
+    }
+
+    /// <summary>Returns the loaded (or canonical fallback) 8-class <c>perClassMaxProb</c> array for a tier.</summary>
+    public ReadOnlySpan<float> GetPerClassMaxProb(HalachicTier tier)
+    {
+        int idx = (int)tier;
+        if ((uint)idx >= TierCount)
+            return HalachicModestyProfile.GetPerClassMaxProb(HalachicTier.BasicSafe);
+        return _perClassMaxProbByTier[idx];
+    }
+
+    private static float[][] BuildCanonicalPerClassMaxProbTable()
+    {
+        var table = new float[TierCount][];
+        for (int t = 0; t < TierCount; t++)
+            table[t] = HalachicModestyProfile.GetPerClassMaxProb((HalachicTier)t).ToArray();
+        return table;
     }
 
     /// <summary>Replaces <see cref="Default"/> atomically (typically once during service startup).</summary>
@@ -502,8 +545,11 @@ public sealed class HalachicModestyPolicyBinder
         double largestBlobBlock = R4(Lerp(a.PixelHeuristics.LargestBlobBlock, b.PixelHeuristics.LargestBlobBlock, frac));
         double skinSmoothnessMin = R3(Lerp(a.PixelHeuristics.SkinSmoothnessMin, b.PixelHeuristics.SkinSmoothnessMin, frac));
 
-        double k = clamped / 100.0;
-        HalachicVideoSamplingPolicy videoSampling = ComputeVideoSampling(k);
+        // SCR-20261225-14 (MED-53): Preserve loaded videoSampleFps by interpolating adjacent points instead of recomputing.
+        double interpFps = Math.Clamp(R2(Lerp(a.VideoSampling.SampleRateFps, b.VideoSampling.SampleRateFps, frac)), 0.05, 60.0);
+        int interpFrames = Math.Max(1, (int)Math.Round(Lerp(a.VideoSampling.FrameSampleCount, b.VideoSampling.FrameSampleCount, frac), MidpointRounding.AwayFromZero));
+        int interpIntervalMs = (int)Math.Clamp(Math.Round(1000.0 / interpFps, MidpointRounding.AwayFromZero), 16, 60_000);
+        HalachicVideoSamplingPolicy videoSampling = new(interpFrames, interpFps, interpIntervalMs);
 
         return new HalachicModestyProfile
         {
@@ -661,15 +707,42 @@ public sealed class HalachicModestyPolicyBinder
 
         var tiers = new HalachicTierDescriptor[TierCount];
         Array.Copy(s_embeddedTiers, tiers, TierCount);
+        var seenTiers = new bool[TierCount];
+        var perClassByTier = BuildCanonicalPerClassMaxProbTable();
         for (int t = 0; t < doc.Tiers.Length; t++)
         {
             TierDto dto = doc.Tiers[t];
             if (!TryParseTierId(dto.Id, out HalachicTier parsedTier) ||
-                dto.Range is null || dto.Range.Length != 2)
+                seenTiers[(int)parsedTier] ||
+                dto.Range is null || dto.Range.Length != 2 ||
+                dto.Range[0] < 0 || dto.Range[1] > 100 || dto.Range[0] > dto.Range[1])
             {
                 status = HalachicCalibrationLoadStatus.FallbackSchemaMismatch;
-                return CreateFallbackWithReason(status, $"Invalid tier definition at index {t} in '{sourceLabel}'.");
+                return CreateFallbackWithReason(status, $"Invalid or duplicate tier definition at index {t} in '{sourceLabel}'.");
             }
+
+            if (dto.PerClassMaxProb is not null)
+            {
+                if (dto.PerClassMaxProb.Length != Constants.VisionClassCount)
+                {
+                    status = HalachicCalibrationLoadStatus.FallbackSchemaMismatch;
+                    return CreateFallbackWithReason(status, $"Invalid perClassMaxProb length at tier {t} in '{sourceLabel}'.");
+                }
+                var parsedCaps = new float[Constants.VisionClassCount];
+                for (int c = 0; c < Constants.VisionClassCount; c++)
+                {
+                    float cap = dto.PerClassMaxProb[c];
+                    if (!float.IsFinite(cap) || cap <= 0f || cap > 1f)
+                    {
+                        status = HalachicCalibrationLoadStatus.FallbackSchemaMismatch;
+                        return CreateFallbackWithReason(status, $"Out-of-range perClassMaxProb[{c}] at tier {t} in '{sourceLabel}'.");
+                    }
+                    parsedCaps[c] = cap;
+                }
+                perClassByTier[(int)parsedTier] = parsedCaps;
+            }
+
+            seenTiers[(int)parsedTier] = true;
 
             HumanPresencePolicy presencePolicy;
             if (!TryParseHumanPresencePolicy(dto.HumanPresencePolicy, out presencePolicy))
@@ -732,8 +805,9 @@ public sealed class HalachicModestyPolicyBinder
             double pageBlock = p.MagenIntensityProfile?.PageBlockThreshold ?? ip.PageBlockThreshold;
             double pageAllowGui = p.MagenIntensityProfile?.PageAllowThresholdGui ?? ip.PageAllowThresholdGui;
             double pageAllowHeadless = p.MagenIntensityProfile?.PageAllowThresholdHeadless ?? ip.PageAllowThresholdHeadless;
-            double objBlock = p.MagenIntensityProfile?.ObjectBlockThreshold
-                ?? (p.OnnxBlockProbabilityThreshold.HasValue ? R3(p.OnnxBlockProbabilityThreshold.Value) : ip.ObjectBlockThreshold);
+            // SCR-20261225-14 (MED-44): Preserve ObjectBlockThreshold on the 0.80..0.68 IntensityProfile scale
+            // instead of overwriting it with v2 OnnxBlockProbabilityThreshold (0.88..0.105).
+            double objBlock = p.MagenIntensityProfile?.ObjectBlockThreshold ?? ip.ObjectBlockThreshold;
             int slowPathBudgetMs = p.MagenIntensityProfile?.SlowPathBudgetMs ?? ip.SlowPathBudgetMs;
             double densityHits = p.MagenIntensityProfile?.DensityRuleHitsPerKb ?? ip.DensityRuleHitsPerKb;
 
@@ -746,14 +820,39 @@ public sealed class HalachicModestyPolicyBinder
                 return CreateFallbackWithReason(status, $"Non-finite curve value at array index {idx} in '{sourceLabel}'.");
             }
 
+            // SCR-20261225-14 (MED-53): Validate strict positive/range bounds on all curve parameters and videoSampleFps.
+            if (blockCutoff <= 0.0 || blockCutoff > 100.0 ||
+                grayCutoff < 0.0 || grayCutoff > blockCutoff ||
+                modelThreshold <= 0.0 || modelThreshold > 100.0 ||
+                skinRatioBlock <= 0.0 || skinRatioBlock > 1.0 ||
+                skinRatioGray < 0.0 || skinRatioGray > 1.0 ||
+                largestBlobBlock <= 0.0 || largestBlobBlock > 1.0 ||
+                skinSmoothnessMin < 0.0 || skinSmoothnessMin > 1.0 ||
+                pageBlock <= 0.0 || pageBlock > 1.0 ||
+                pageAllowGui < 0.0 || pageAllowGui >= pageBlock ||
+                pageAllowHeadless < 0.0 || pageAllowHeadless >= pageBlock ||
+                objBlock <= 0.0 || objBlock > 1.0 ||
+                slowPathBudgetMs <= 0 || densityHits <= 0.0)
+            {
+                status = HalachicCalibrationLoadStatus.FallbackSchemaMismatch;
+                return CreateFallbackWithReason(status, $"Out-of-range curve value at array index {idx} in '{sourceLabel}'.");
+            }
+
+            if (p.VideoSampleFps.HasValue &&
+                (!double.IsFinite(p.VideoSampleFps.Value) || p.VideoSampleFps.Value < 0.05 || p.VideoSampleFps.Value > 60.0))
+            {
+                status = HalachicCalibrationLoadStatus.FallbackSchemaMismatch;
+                return CreateFallbackWithReason(status, $"Invalid videoSampleFps ({p.VideoSampleFps.Value}) at array index {idx} in '{sourceLabel}'.");
+            }
+
             seen[p.Intensity] = true;
             ref readonly HalachicTierDescriptor tierDesc = ref tiers[(int)pointTier];
 
-            HalachicVideoSamplingPolicy videoPolicy = p.VideoSampleFps.HasValue && double.IsFinite(p.VideoSampleFps.Value) && p.VideoSampleFps.Value > 0.0
+            HalachicVideoSamplingPolicy videoPolicy = p.VideoSampleFps.HasValue
                 ? new HalachicVideoSamplingPolicy(
                     FrameSampleCount: 1 + (int)Math.Round(3.0 * k),
                     SampleRateFps: R2(p.VideoSampleFps.Value),
-                    SampleIntervalMs: (int)Math.Round(1000.0 / p.VideoSampleFps.Value, MidpointRounding.AwayFromZero))
+                    SampleIntervalMs: (int)Math.Clamp(Math.Round(1000.0 / p.VideoSampleFps.Value, MidpointRounding.AwayFromZero), 16, 60_000))
                 : ComputeVideoSampling(k);
 
             curve[p.Intensity] = new HalachicModestyProfile
@@ -812,7 +911,8 @@ public sealed class HalachicModestyPolicyBinder
             sourceDescription: sourceLabel,
             fallbackReason: null,
             schemaVersion: doc.Schema ?? HalachicModestyProfile.ExpectedSchema,
-            generatedAtUtc: doc.GeneratedAtUtc ?? string.Empty);
+            generatedAtUtc: doc.GeneratedAtUtc ?? string.Empty,
+            perClassMaxProbByTier: perClassByTier);
     }
 
     private static HalachicModestyPolicyBinder CreateFallbackWithReason(
@@ -828,7 +928,9 @@ public sealed class HalachicModestyPolicyBinder
             ref readonly HalachicTierDescriptor tierDesc = ref s_embeddedTiers[(int)tier];
             IntensityProfile ip = s_intensityProfiles[i];
 
-            double blockCutoff = R2(78.0 - 64.0 * kp);
+            // SCR-20261225-14 (MED-43): Align embedded fallback curve to canonical v2 (88.0..10.5)
+            // instead of legacy v1 (78.0..14.0) so UnifiedPolicySnapshot has zero internal mismatch.
+            double blockCutoff = R2(HalachicModestyProfile.ComputeCanonicalVisionThreshold0To1(i) * 100.0);
             // Magen 3.3 P0 Monotonicity Fix: Strictly decreasing grayCutoff across all 101 points (0..100).
             double grayCutoff = R2(blockCutoff * 0.58);
             double skinRatioBlock = R4(0.45 - 0.37 * kp);
@@ -1086,6 +1188,9 @@ public sealed class HalachicModestyPolicyBinder
 
         [JsonPropertyName("humanPresencePolicy")]
         public string? HumanPresencePolicy { get; init; }
+
+        [JsonPropertyName("perClassMaxProb")]
+        public float[]? PerClassMaxProb { get; init; }
     }
 
     private sealed class CurvePointDto

@@ -173,11 +173,11 @@ public static class Constants
     public const double DnsCategorySocialMediaMinIntensity = 76.0;
     public const double DnsCategoryStandardAllowMaxIntensity = 85.0;
 
-    // ── Thresholds (⟲ legacy FilteringThresholds values) ─────────────
+    // ── Thresholds (⟲ legacy FilteringThresholds values; MED-46 headless stricter than GUI) ──
     public const double PageBlockThresholdGui = 0.85;
     public const double PageBlockThresholdHeadless = 0.70;
     public const double PageAllowThresholdGui = 0.10;
-    public const double PageAllowThresholdHeadless = 0.15;
+    public const double PageAllowThresholdHeadless = 0.08;
     public const double ObjectBlockThreshold = 0.80;
 
     // ── Verdict cache (03.7 ⟲ asymmetric TTL policy) ─────────────────
