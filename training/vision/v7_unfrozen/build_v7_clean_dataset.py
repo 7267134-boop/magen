@@ -198,8 +198,8 @@ def main():
     rng = np.random.RandomState(20261214)
 
     # 1. Exact holdout lock
-    c45 = np.load(SHARDS / "corpus_45k.npz", allow_pickle=True)
-    coco = np.load(SHARDS / "coco_5k.npz", allow_pickle=True)
+    c45 = np.load(SHARDS / "corpus_45k.npz", allow_pickle=False)
+    coco = np.load(SHARDS / "coco_5k.npz", allow_pickle=False)
     holdout_names = set(c45["names"][c45["is_holdout"]].tolist()) | set(coco["names"][coco["is_holdout"]].tolist())
     c45_rk = softmax(c45["v47_logits"])[:, 5:].sum(axis=1)
     c45_train_info = {str(nm): (float(rk), float(sr)) for nm, ho, rk, sr in zip(c45["names"], c45["is_holdout"], c45_rk, c45["skin_ratio"]) if not ho}

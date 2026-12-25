@@ -317,68 +317,122 @@ internal sealed class DnsSourceFetcher : BackgroundService
     /// Loads a categorized TSV.GZ DNS dataset after verifying its RFC 8032 Ed25519 signature ([R10-P2-01])
     /// and publishes it via atomic pointer swap into CategorizedDnsIndexProvider.
     /// </summary>
+    /// <summary>
+    /// SCR-20261222-08 / HIGH-52 (What/How/Why):
+    /// - What: Single-pass bounded atomic read + Ed25519 verification + LimitedStream gzip-bomb cap + MaxTotalDomains cap.
+    /// - How: Reads compressed archive ONCE via DnsEd25519Verifier.TryReadAndVerifyFile (or TryReadBoundedFile when
+    ///   requireSignature=false), decompresses directly from the verified in-memory MemoryStream through LimitedStream
+    ///   (hard cap maxDecompressedBytes), and enforces maxDomains without ever re-opening path on disk.
+    /// - Why: Eliminates TOCTOU file-swap window between verification and decompression, and prevents gzip-bomb/OOM crashes.
+    /// </summary>
     internal async Task<int> LoadCategorizedTsvGzAsync(
         string path,
         CancellationToken ct,
         bool requireSignature = true,
-        byte[]? publicKeyOverride32 = null)
+        byte[]? publicKeyOverride32 = null,
+        long? maxCompressedBytes = null,
+        long maxDecompressedBytes = DnsSourceCatalog.MaxDecompressedBytesPerSource,
+        int maxDomains = DnsSourceCatalog.MaxTotalDomains)
     {
         if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
             return 0;
 
-        // [R10-P2-01]: Enforce Ed25519 signature verification before parsing untrusted DNS updates.
-        if (requireSignature && !DnsEd25519Verifier.VerifyFile(path, path + ".sig", publicKeyOverride32))
+        long effectiveMaxCompressed = maxCompressedBytes ?? DnsEd25519Verifier.DefaultMaxSignedFileBytes;
+        byte[] verifiedCompressedBytes;
+        if (requireSignature)
         {
-            _logger.LogError("Rejected DNS categorized dataset {Path}: Ed25519 signature verification failed.", path);
+            if (!DnsEd25519Verifier.TryReadAndVerifyFile(
+                    path,
+                    out verifiedCompressedBytes,
+                    path + ".sig",
+                    publicKeyOverride32,
+                    effectiveMaxCompressed))
+            {
+                _logger.LogError("Rejected DNS categorized dataset {Path}: Ed25519 signature verification or size bound failed.", path);
+                return 0;
+            }
+        }
+        else if (!DnsEd25519Verifier.TryReadBoundedFile(path, effectiveMaxCompressed, out verifiedCompressedBytes))
+        {
+            _logger.LogError("Rejected DNS categorized dataset {Path}: compressed size exceeded cap ({MaxBytes}).", path, effectiveMaxCompressed);
             return 0;
         }
 
-        var merged = new Dictionary<ulong, ushort>(65536);
-        await using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, useAsync: true);
-        await using var gz = new GZipStream(fs, CompressionMode.Decompress);
-        using var reader = new StreamReader(gz, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize: 65536);
-
-        string? line;
+        int domainCap = Math.Max(1, maxDomains);
+        var merged = new Dictionary<ulong, ushort>(Math.Min(65536, domainCap));
         int loaded = 0;
-        char[] lowerBuf = new char[256];
-        while ((line = await reader.ReadLineAsync(ct).ConfigureAwait(false)) is not null)
+
+        try
         {
-            if (line.Length == 0 || line[0] == '#')
-                continue;
-            int tab = line.IndexOf('	');
-            if (tab <= 0 || tab + 1 >= line.Length)
-                continue;
+            await using var ms = new MemoryStream(verifiedCompressedBytes, writable: false);
+            await using var gz = new GZipStream(ms, CompressionMode.Decompress);
+            await using var limited = new LimitedStream(gz, Math.Max(1L, maxDecompressedBytes));
+            using var reader = new StreamReader(limited, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize: 65536);
 
-            ReadOnlySpan<char> rawDom = line.AsSpan(0, tab).Trim().TrimEnd('.');
-            if (rawDom.IsEmpty)
-                continue;
-            if (!ushort.TryParse(line.AsSpan(tab + 1).Trim(), out ushort mask) || mask == 0)
-                continue;
-
-            // Zero-allocation ASCII lowercasing on stackalloc char[256] (MICRO-OPT-03)
-            ulong hash;
-            if (rawDom.Length <= 256 && Ascii.IsValid(rawDom))
+            string? line;
+            char[] lowerBuf = new char[256];
+            while ((line = await reader.ReadLineAsync(ct).ConfigureAwait(false)) is not null)
             {
-                Span<char> lower = lowerBuf.AsSpan(0, rawDom.Length);
-                for (int i = 0; i < rawDom.Length; i++)
-                    lower[i] = char.ToLowerInvariant(rawDom[i]);
-                ReadOnlySpan<char> canon = lower.Length > 4 && lower.StartsWith("www.", StringComparison.Ordinal)
-                    ? lower[4..]
-                    : lower;
-                hash = CategorizedDomainIndex.HashSpan(canon);
-            }
-            else
-            {
-                var canonStr = DomainVerdictEngine.Normalize(new string(rawDom));
-                if (canonStr.Length == 0) continue;
-                hash = CategorizedDomainIndex.HashSpan(canonStr.AsSpan());
-            }
+                if (line.Length == 0 || line[0] == '#')
+                    continue;
+                int tab = line.IndexOf('\t');
+                if (tab <= 0 || tab + 1 >= line.Length)
+                    continue;
 
-            if (merged.TryGetValue(hash, out ushort existing))
-                merged[hash] = (ushort)(existing | mask);
-            else
-                merged[hash] = mask;
-            loaded++;
+                ReadOnlySpan<char> rawDom = line.AsSpan(0, tab).Trim().TrimEnd('.');
+                if (rawDom.IsEmpty)
+                    continue;
+                if (!ushort.TryParse(line.AsSpan(tab + 1).Trim(), out ushort mask) || mask == 0)
+                    continue;
+
+                // Zero-allocation ASCII lowercasing on stackalloc char[256] (MICRO-OPT-03)
+                ulong hash;
+                if (rawDom.Length <= 256 && Ascii.IsValid(rawDom))
+                {
+                    Span<char> lower = lowerBuf.AsSpan(0, rawDom.Length);
+                    for (int i = 0; i < rawDom.Length; i++)
+                        lower[i] = char.ToLowerInvariant(rawDom[i]);
+                    ReadOnlySpan<char> canon = lower.Length > 4 && lower.StartsWith("www.", StringComparison.Ordinal)
+                        ? lower[4..]
+                        : lower;
+                    hash = CategorizedDomainIndex.HashSpan(canon);
+                }
+                else
+                {
+                    var canonStr = DomainVerdictEngine.Normalize(new string(rawDom));
+                    if (canonStr.Length == 0) continue;
+                    hash = CategorizedDomainIndex.HashSpan(canonStr.AsSpan());
+                }
+
+                if (merged.TryGetValue(hash, out ushort existing))
+                {
+                    merged[hash] = (ushort)(existing | mask);
+                }
+                else
+                {
+                    // SCR-20261222-08 / HIGH-52 Round-2 (FINDING-R4): Fail-closed on exceeding maxDomains cap
+                    // rather than silently truncating and swapping in a partial index (which could drop blocked entries).
+                    if (merged.Count >= domainCap)
+                    {
+                        _logger.LogError(
+                            "Rejected DNS categorized dataset {Path}: unique domain count exceeded hard cap ({Cap}).",
+                            path, domainCap);
+                        return 0;
+                    }
+                    merged[hash] = mask;
+                }
+                loaded++;
+            }
+        }
+        catch (IOException ex)
+        {
+            _logger.LogError(ex, "Rejected DNS categorized dataset {Path}: decompressed size cap or stream integrity violation.", path);
+            return 0;
+        }
+        catch (InvalidDataException ex)
+        {
+            _logger.LogError(ex, "Rejected DNS categorized dataset {Path}: invalid gzip payload.", path);
+            return 0;
         }
 
         if (merged.Count > 0 && _categorizedProvider is not null)
@@ -1392,7 +1446,21 @@ internal sealed class LimitedStream : Stream
     public override void SetLength(long v) => throw new NotSupportedException();
     public override void Write(byte[] b, int o, int c) => throw new NotSupportedException();
     public override int Read(byte[] b, int o, int c) =>
-        throw new NotSupportedException(); // async-only path ⟲
+        Read(b.AsSpan(o, c));
+
+    public override int Read(Span<byte> buffer)
+    {
+        if (buffer.IsEmpty) return 0;
+        if (_read >= Limit)
+        {
+            if (_inner.Read(_probe.AsSpan(0, 1)) == 0) return 0;
+            throw new IOException("blocklist source exceeded size cap");
+        }
+        if (buffer.Length > Limit - _read) buffer = buffer[..(int)(Limit - _read)];
+        var n = _inner.Read(buffer);
+        _read += n;
+        return n;
+    }
 
     protected override void Dispose(bool disposing)
     {

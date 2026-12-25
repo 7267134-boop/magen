@@ -34,19 +34,13 @@ OUT_DIR = ROOT / "work/train_v7/models"
 OUT_FP32 = OUT_DIR / "magen-vision-v7.0-ultra-fp32.onnx"
 OUT_SUMMARY = OUT_DIR / "v7_champion_summary.json"
 
-# Exact C# VisionScorers.cs 7-tier policy table
-SEV_WEIGHTS = np.array([0.0, 2.0, 8.0, 15.0, 42.0, 65.0, 78.0, 96.0], dtype=np.float32)
+# HIGH-99 (SCR-20261222-10): Load canonical C# VisionScorers.cs 7-tier policy from artifacts/vision-policy-contract.json
+_CONTRACT_PATH = pathlib.Path(__file__).resolve().parents[3] / "artifacts" / "vision-policy-contract.json"
+POLICY_CONTRACT = json.loads(_CONTRACT_PATH.read_text(encoding="utf-8"))
+SEV_WEIGHTS = np.array(POLICY_CONTRACT["severityWeights"], dtype=np.float32)
 SEV_T = torch.tensor(SEV_WEIGHTS, dtype=torch.float32)
-TIER_TH = {1: 0.80, 2: 0.72, 3: 0.62, 4: 0.44, 5: 0.30, 6: 0.22, 7: 0.14}
-TIER_MAX = {
-    1: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.85, 0.45],
-    2: [1.0, 1.0, 1.0, 1.0, 1.0, 0.92, 0.72, 0.38],
-    3: [1.0, 1.0, 1.0, 1.0, 0.95, 0.78, 0.55, 0.30],
-    4: [1.0, 1.0, 1.0, 1.0, 0.80, 0.50, 0.40, 0.24],
-    5: [1.0, 1.0, 1.0, 0.92, 0.42, 0.36, 0.28, 0.18],
-    6: [1.0, 1.0, 1.0, 0.55, 0.32, 0.26, 0.20, 0.14],
-    7: [1.0, 1.0, 1.0, 0.38, 0.24, 0.20, 0.15, 0.10],
-}
+TIER_TH = {int(k): float(v) for k, v in POLICY_CONTRACT["tierBlockThresholds"].items()}
+TIER_MAX = {int(k): list(v) for k, v in POLICY_CONTRACT["tierPerClassMaxProb"].items()}
 TIER_LAMBDA = {1: 0.45, 2: 0.70, 3: 1.00, 4: 1.50, 5: 2.20, 6: 3.20, 7: 4.50}
 TIER_WEIGHT = {1: 0.10, 2: 0.12, 3: 0.16, 4: 0.24, 5: 0.16, 6: 0.12, 7: 0.10}
 

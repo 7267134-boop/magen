@@ -308,7 +308,7 @@ public sealed class L3VideoStreamsAndTemporalTests
         var cache = new VideoResourceSessionCache(maxEntries: 64, ttl: TimeSpan.FromMinutes(10), utcTicksProvider: () => fakeTicks);
 
         cache.Record("https://cdn.example/bad.mp4", VideoResourceSessionCache.VideoVerdictState.Blocked);
-        cache.Record("https://cdn.example/good.mp4", VideoResourceSessionCache.VideoVerdictState.Clean);
+        cache.Record("https://cdn.example/good.mp4", VideoResourceSessionCache.VideoVerdictState.Clean, codecExtradata: null, intensity: 50);
 
         bool blockedProbe = cache.ShouldFailClosedOrProbeHttp206("https://cdn.example/bad.mp4", 65536, 50, out bool immBlock);
         bool cleanProbe = cache.ShouldFailClosedOrProbeHttp206("https://cdn.example/good.mp4", 65536, 50, out bool cleanImmBlock);

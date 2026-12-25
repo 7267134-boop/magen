@@ -63,13 +63,32 @@ internal sealed class DnsFeedbackCache : IDnsFeedbackReporter
         return false;
     }
 
-    /// <summary>Feedback write ⟲ prompt Part B. Called by the proxy/AI stage.</summary>
+    /// <summary>
+    /// Feedback write ⟲ prompt Part B. Called by the proxy/AI stage.
+    /// SCR-20261222-08 / HIGH-50: Only ActionDirective.Allow maps to VerdictKind.Allow;
+    /// RemoveNode / BlurNode evict any stale Allow without downgrading an existing Block.
+    /// </summary>
     public void Report(string domain, ActionDirective directive)
     {
         var nowTicks = DateTime.UtcNow.Ticks;
-        Report(domain,
-            directive == ActionDirective.BlockConnection ? VerdictKind.Block : VerdictKind.Allow,
-            nowTicks);
+        if (directive == ActionDirective.BlockConnection)
+        {
+            Report(domain, VerdictKind.Block, nowTicks);
+        }
+        else if (directive == ActionDirective.Allow)
+        {
+            Report(domain, VerdictKind.Allow, nowTicks);
+        }
+        else
+        {
+            var canonical = DomainVerdictEngine.Normalize(domain);
+            if (canonical.Length > 0 &&
+                _map.TryGetValue(canonical, out var existing) &&
+                existing.Verdict == (byte)VerdictKind.Allow)
+            {
+                _map.TryRemove(new KeyValuePair<string, Entry>(canonical, existing));
+            }
+        }
     }
 
     public void Report(string domain, VerdictKind verdict, long nowTicks)

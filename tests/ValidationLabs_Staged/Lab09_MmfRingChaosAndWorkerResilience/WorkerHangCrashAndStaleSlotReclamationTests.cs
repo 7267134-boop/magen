@@ -55,7 +55,7 @@ public sealed class WorkerHangCrashAndStaleSlotReclamationTests
                     bool didWork = false;
                     for (int s = 0; s < Slots && !ct.IsCancellationRequested; s++)
                     {
-                        if (!NativeRingAtomics.TryClaimFilledSlot(acc, s, out Guid jobId))
+                        if (!Lab09RingTestHelpers.TryClaimFilledSlot(acc, s, out Guid jobId))
                             continue;
 
 
@@ -66,9 +66,10 @@ public sealed class WorkerHangCrashAndStaleSlotReclamationTests
                             calibratedLogOddsDelta: -2.2f,
                             predictedClassBitmask: 0,
                             maxSeverityScore: 0.08f,
-                            ActionDirective.Allow,
-                            ReasonCode.Clean,
-                            RingStatusCode.Ok);
+                            (int)ActionDirective.Allow,
+                            (int)ReasonCode.None,
+                            (int)RingStatusCode.Ok,
+                            Stopwatch.GetTimestamp());
                         slotEvents[s].Set();
                         resultReady.Set();
                     }
@@ -102,10 +103,8 @@ public sealed class WorkerHangCrashAndStaleSlotReclamationTests
         using (var acc = mmf.CreateViewAccessor())
         {
             var timedOutTasks = Enumerable.Range(0, Slots).Select(i =>
-                channel.InferAsync(new FilteringContextObject
+                channel.InferAsync(new FilteringContextObject(Guid.NewGuid(), 0, $"https://hang.magen.local/slot/{i}", DateTimeOffset.UtcNow, 0.5, false)
                 {
-                    RequestId = Guid.NewGuid(),
-                    Url = $"https://hang.magen.local/slot/{i}",
                     TextSample = $"hung-job-{i}",
                     Intensity = 75
                 }, CancellationToken.None)).ToArray();
@@ -114,7 +113,7 @@ public sealed class WorkerHangCrashAndStaleSlotReclamationTests
             // Simulate hung worker moving slots to Processing without ever committing
             await Task.Delay(20);
             for (int s = 0; s < Slots; s++)
-                NativeRingAtomics.TryClaimFilledSlot(acc, s, out _);
+                Lab09RingTestHelpers.TryClaimFilledSlot(acc, s, out _);
 
 
             var hungResults = await Task.WhenAll(timedOutTasks);
@@ -131,10 +130,8 @@ public sealed class WorkerHangCrashAndStaleSlotReclamationTests
         UnifiedVerdict? req17 = null;
         for (int attempt = 0; attempt < 30 && req17 is null; attempt++)
         {
-            req17 = await channel.InferAsync(new FilteringContextObject
-            {
-                RequestId = Guid.NewGuid(),
-                Url = "https://recover.magen.local/request-17",
+            req17 = await channel.InferAsync(new FilteringContextObject(Guid.NewGuid(), 0, "https://recover.magen.local/request-17", DateTimeOffset.UtcNow, 0.5, false)
+                {
                 TextSample = "request-17-after-worker-crash",
                 Intensity = 50
             }, CancellationToken.None);
@@ -184,10 +181,8 @@ public sealed class WorkerHangCrashAndStaleSlotReclamationTests
         int succeeded = 0;
         for (int i = 0; i < Slots + 2; i++)
         {
-            var res = await channel.InferAsync(new FilteringContextObject
-            {
-                RequestId = Guid.NewGuid(),
-                Url = $"https://reclaim.magen.local/{stuckSlot}/{i}",
+            var res = await channel.InferAsync(new FilteringContextObject(Guid.NewGuid(), 0, $"https://reclaim.magen.local/{stuckSlot}/{i}", DateTimeOffset.UtcNow, 0.5, false)
+                {
                 TextSample = "reclaim-check"
             }, CancellationToken.None);
             if (res is not null) succeeded++;
@@ -224,12 +219,10 @@ public sealed class WorkerHangCrashAndStaleSlotReclamationTests
 
         // No worker started -> guaranteed SlowPathBudgetMs expiry
         var sw = Stopwatch.StartNew();
-        var verdict = await channel.InferAsync(new FilteringContextObject
-        {
-            RequestId = Guid.NewGuid(),
-            Url = $"https://timeout.magen.local/tier/{intensity}",
+        var verdict = await channel.InferAsync(new FilteringContextObject(Guid.NewGuid(), 0, $"https://timeout.magen.local/tier/{intensity}", DateTimeOffset.UtcNow, 0.5, false)
+                {
             TextSample = "timeout-tier-check",
-            Intensity = intensity
+            Intensity = (byte?)intensity
         }, CancellationToken.None);
         sw.Stop();
 
@@ -257,10 +250,8 @@ public sealed class WorkerHangCrashAndStaleSlotReclamationTests
 
         using var cts1 = new CancellationTokenSource();
         var w1 = StartHealthyWorkerAsync(ring, cts1.Token);
-        var r1 = await channel.InferAsync(new FilteringContextObject
-        {
-            RequestId = Guid.NewGuid(),
-            Url = $"https://cycle.magen.local/{cycle}/before",
+        var r1 = await channel.InferAsync(new FilteringContextObject(Guid.NewGuid(), 0, $"https://cycle.magen.local/{cycle}/before", DateTimeOffset.UtcNow, 0.5, false)
+                {
             TextSample = "before-crash"
         }, CancellationToken.None);
         Assert.NotNull(r1);
@@ -274,10 +265,8 @@ public sealed class WorkerHangCrashAndStaleSlotReclamationTests
         // Spin up worker 2 on the exact same MmfRingBufferChannel
         using var cts2 = new CancellationTokenSource();
         var w2 = StartHealthyWorkerAsync(ring, cts2.Token);
-        var r2 = await channel.InferAsync(new FilteringContextObject
-        {
-            RequestId = Guid.NewGuid(),
-            Url = $"https://cycle.magen.local/{cycle}/after",
+        var r2 = await channel.InferAsync(new FilteringContextObject(Guid.NewGuid(), 0, $"https://cycle.magen.local/{cycle}/after", DateTimeOffset.UtcNow, 0.5, false)
+                {
             TextSample = "after-crash"
         }, CancellationToken.None);
 

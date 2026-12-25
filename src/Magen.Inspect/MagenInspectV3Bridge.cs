@@ -176,7 +176,11 @@ internal sealed class MagenInspectV3Bridge : IFastVideoFrameScannerSink, IDispos
         try
         {
             ResetStream();
-            return await _extractor.ExtractAndScanAsync(networkStream, this, cancellationToken).ConfigureAwait(false);
+            // What/How/Why (SCR-20261222-07, CRIT-16):
+            // Parity with ScanBufferedSpanCore: fail closed (Block) on zero-scanned compressed streams under strict policies.
+            bool failClosedWhenUnscanned = ActiveProfile.HumanPresencePolicy is
+                HumanPresencePolicy.DenyBiasUnverifiedFigures or HumanPresencePolicy.WhitelistOnlyImages;
+            return await _extractor.ExtractAndScanAsync(networkStream, this, failClosedWhenUnscanned, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -205,7 +209,9 @@ internal sealed class MagenInspectV3Bridge : IFastVideoFrameScannerSink, IDispos
                 _scanner.ResetStream();
                 _lastVerdict = null;
             }
-            return await _extractor.ExtractAndScanAsync(networkStream, this, cancellationToken).ConfigureAwait(false);
+            bool failClosedWhenUnscanned = resolved.HumanPresencePolicy is
+                HumanPresencePolicy.DenyBiasUnverifiedFigures or HumanPresencePolicy.WhitelistOnlyImages;
+            return await _extractor.ExtractAndScanAsync(networkStream, this, failClosedWhenUnscanned, cancellationToken).ConfigureAwait(false);
         }
         finally
         {

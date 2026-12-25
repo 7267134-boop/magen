@@ -491,10 +491,121 @@ internal static class SafeImageDecoder
     internal static readonly long MaxImagePixels = 30_000_000L;
     internal static readonly int MaxImageDimensionPx = 8192;
     internal static readonly int MaxSampledAnimationFrames = 4;
+    internal static readonly int MaxAnimationTotalFrames = 2048;
+    internal static readonly int MaxAnimationCompositingSteps = 256;
+    internal static readonly long MaxAnimationCompositePixelBudget = 120_000_000L;
 
     /// <summary>
-    /// Decodes a single frame (or up to 4 evenly spaced frames for animated GIF/WebP) safely.
-    /// Returns <c>false</c> on decompression bomb, malformed stream, or dimension overflow.
+    /// [SCR-20261222-06 / HIGH-44] Validates an animated GIF/WebP frame dependency chain (RequiredFrame)
+    /// against out-of-range indices, forward/self references, cycles, and excessive compositing depth.
+    /// </summary>
+    internal static bool TryBuildCompositingChain(
+        ReadOnlySpan<int> requiredFrames,
+        int targetFrame,
+        int maxChainDepth,
+        out int[] orderedChain,
+        out string error)
+    {
+        orderedChain = Array.Empty<int>();
+        error = string.Empty;
+
+        if (targetFrame < 0 || targetFrame >= requiredFrames.Length)
+        {
+            error = $"invalid target frame index {targetFrame}";
+            return false;
+        }
+
+        int cap = Math.Max(1, Math.Min(maxChainDepth, MaxAnimationCompositingSteps));
+        var reverseChain = new List<int>(Math.Min(16, cap));
+        var visited = new HashSet<int>();
+
+        int cur = targetFrame;
+        while (cur >= 0)
+        {
+            if (cur >= requiredFrames.Length)
+            {
+                error = $"requiredFrame {cur} out of range";
+                return false;
+            }
+            if (!visited.Add(cur))
+            {
+                error = $"cycle detected in animation RequiredFrame chain at frame {cur}";
+                return false;
+            }
+            if (reverseChain.Count >= cap)
+            {
+                error = $"animation compositing chain exceeded cap ({cap})";
+                return false;
+            }
+
+            reverseChain.Add(cur);
+            int req = requiredFrames[cur];
+            if (req < -1 || req >= cur)
+            {
+                // Valid RequiredFrame is -1 (independent keyframe) or strictly earlier frame [0..cur-1].
+                if (req >= cur)
+                {
+                    error = $"non-backward RequiredFrame {req} for frame {cur}";
+                    return false;
+                }
+                error = $"invalid negative RequiredFrame {req} for frame {cur}";
+                return false;
+            }
+            cur = req;
+        }
+
+        reverseChain.Reverse();
+        orderedChain = reverseChain.ToArray();
+        return true;
+    }
+
+    /// <summary>
+    /// [SCR-20261222-06 / HIGH-44] Checks per-frame and cumulative animation compositing pixel budgets
+    /// to reject animation decompression bombs before allocating bitmaps.
+    /// </summary>
+    internal static bool IsWithinAnimationBudget(int width, int height, int frameCount, int totalCompositeSteps, out string error)
+    {
+        error = string.Empty;
+        if (width <= 0 || height <= 0)
+        {
+            error = "invalid image dimensions";
+            return false;
+        }
+
+        long singleFramePixels = (long)width * height;
+        if (width > MaxImageDimensionPx || height > MaxImageDimensionPx || singleFramePixels > MaxImagePixels)
+        {
+            error = $"decompression bomb guard rejected {width}x{height} ({singleFramePixels} px)";
+            return false;
+        }
+
+        if (frameCount > MaxAnimationTotalFrames)
+        {
+            error = $"animation frame-count bomb guard rejected {frameCount} frames (cap {MaxAnimationTotalFrames})";
+            return false;
+        }
+
+        if (totalCompositeSteps > MaxAnimationCompositingSteps)
+        {
+            error = $"animation compositing step cap exceeded ({totalCompositeSteps} > {MaxAnimationCompositingSteps})";
+            return false;
+        }
+
+        long cumulativePixels = singleFramePixels * Math.Max(1, totalCompositeSteps);
+        if (cumulativePixels > MaxAnimationCompositePixelBudget)
+        {
+            error = $"animation pixel budget exceeded ({cumulativePixels} > {MaxAnimationCompositePixelBudget})";
+            return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Decodes a single frame (or up to 4 evenly spaced composited frames for animated GIF/WebP) safely.
+    /// [SCR-20261222-06 / HIGH-44] Resolves SKCodecFrameInfo.RequiredFrame dependency chains and
+    /// DisposalMethod semantics so delta-encoded GIF/WebP frames are fully composited before scoring,
+    /// while enforcing animation frame-count and cumulative pixel bomb caps.
     /// </summary>
     public static bool TryDecodeFrames(
         byte[] imageBuffer,
@@ -522,30 +633,37 @@ internal static class SafeImageDecoder
             }
 
             var info = codec.Info;
-            if (info.Width <= 0 || info.Height <= 0)
-            {
-                error = "invalid image dimensions";
+            int frameCount = Math.Max(1, codec.FrameCount);
+            if (!IsWithinAnimationBudget(info.Width, info.Height, frameCount, 1, out error))
                 return false;
-            }
-
-            long totalPixels = (long)info.Width * info.Height;
-            if (info.Width > MaxImageDimensionPx || info.Height > MaxImageDimensionPx || totalPixels > MaxImagePixels)
-            {
-                error = $"decompression bomb guard rejected {info.Width}x{info.Height} ({totalPixels} px)";
-                return false;
-            }
 
             var targetInfo = new SKImageInfo(info.Width, info.Height, SKColorType.Rgba8888, SKAlphaType.Premul);
-            int frameCount = Math.Max(1, codec.FrameCount);
+
+            if (frameCount == 1)
+            {
+                var bmp = new SKBitmap(targetInfo);
+                bool transferred = false;
+                try
+                {
+                    var status = codec.GetPixels(targetInfo, bmp.GetPixels(), new SKCodecOptions(0));
+                    if (status is SKCodecResult.Success or SKCodecResult.IncompleteInput)
+                    {
+                        frames = new[] { bmp };
+                        transferred = true;
+                        return true;
+                    }
+                    error = "no decodable frames";
+                    return false;
+                }
+                finally
+                {
+                    if (!transferred) bmp.Dispose();
+                }
+            }
 
             Span<int> frameIndices = stackalloc int[4];
             int sampleCount;
-            if (frameCount == 1)
-            {
-                frameIndices[0] = 0;
-                sampleCount = 1;
-            }
-            else if (frameCount <= MaxSampledAnimationFrames)
+            if (frameCount <= MaxSampledAnimationFrames)
             {
                 sampleCount = frameCount;
                 for (int i = 0; i < frameCount; i++) frameIndices[i] = i;
@@ -559,20 +677,91 @@ internal static class SafeImageDecoder
                 frameIndices[3] = frameCount - 1;
             }
 
-            var decodedList = new List<SKBitmap>(sampleCount);
+            var frameInfos = codec.FrameInfo;
+            bool hasFrameInfo = frameInfos is not null && frameInfos.Length >= frameCount;
+            int[] requiredFrames = new int[frameCount];
+            if (hasFrameInfo)
+            {
+                for (int i = 0; i < frameCount; i++)
+                    requiredFrames[i] = frameInfos![i].RequiredFrame;
+            }
+            else
+            {
+                Array.Fill(requiredFrames, -1);
+            }
+
+            // Collect unique compositing chains & check cumulative animation pixel budget upfront.
+            var chains = new int[sampleCount][];
+            var uniqueFramesNeeded = new HashSet<int>();
             for (int i = 0; i < sampleCount; i++)
             {
-                var bmp = new SKBitmap(targetInfo);
-                var opts = new SKCodecOptions(frameIndices[i]);
-                var status = codec.GetPixels(targetInfo, bmp.GetPixels(), opts);
-                if (status is SKCodecResult.Success or SKCodecResult.IncompleteInput)
+                if (!TryBuildCompositingChain(requiredFrames, frameIndices[i], MaxAnimationCompositingSteps, out chains[i], out error))
+                    return false;
+                for (int k = 0; k < chains[i].Length; k++)
+                    uniqueFramesNeeded.Add(chains[i][k]);
+            }
+
+            if (!IsWithinAnimationBudget(info.Width, info.Height, frameCount, uniqueFramesNeeded.Count, out error))
+                return false;
+
+            var decodedList = new List<SKBitmap>(sampleCount);
+            try
+            {
+                for (int i = 0; i < sampleCount; i++)
                 {
-                    decodedList.Add(bmp);
+                    int[] chain = chains[i];
+                    var canvasBmp = new SKBitmap(targetInfo);
+                    bool canvasTransferred = false;
+                    try
+                    {
+                        canvasBmp.Erase(SKColors.Transparent);
+                        bool chainOk = true;
+                        int priorInCanvas = -1;
+
+                        for (int step = 0; step < chain.Length; step++)
+                        {
+                            int fIdx = chain[step];
+                            int req = requiredFrames[fIdx];
+                            if (req < 0)
+                            {
+                                canvasBmp.Erase(SKColors.Transparent);
+                                priorInCanvas = -1;
+                            }
+                            else if (hasFrameInfo && priorInCanvas >= 0 &&
+                                     frameInfos![priorInCanvas].DisposalMethod == SKCodecAnimationDisposalMethod.RestoreBackgroundColor)
+                            {
+                                canvasBmp.Erase(SKColors.Transparent);
+                                priorInCanvas = -1;
+                            }
+
+                            var opts = priorInCanvas >= 0
+                                ? new SKCodecOptions(fIdx, priorInCanvas)
+                                : new SKCodecOptions(fIdx);
+                            var status = codec.GetPixels(targetInfo, canvasBmp.GetPixels(), opts);
+                            if (status is not (SKCodecResult.Success or SKCodecResult.IncompleteInput))
+                            {
+                                chainOk = false;
+                                break;
+                            }
+                            priorInCanvas = fIdx;
+                        }
+
+                        if (chainOk)
+                        {
+                            decodedList.Add(canvasBmp);
+                            canvasTransferred = true;
+                        }
+                    }
+                    finally
+                    {
+                        if (!canvasTransferred) canvasBmp.Dispose();
+                    }
                 }
-                else
-                {
-                    bmp.Dispose();
-                }
+            }
+            catch
+            {
+                for (int d = 0; d < decodedList.Count; d++) decodedList[d].Dispose();
+                throw;
             }
 
             if (decodedList.Count == 0)
@@ -1365,31 +1554,80 @@ internal sealed class OnnxVisionScorer : IVisionScorer
         if (rgbBuffer.Length < requiredBytes)
             return new InferenceResult(1.0f, ActionDirective.BlockConnection, ReasonCode.FailClosedError);
 
-        // [SCR-20261214-16] Direct zero-SkiaSharp downsample to pooled 384x384 RGB (~442 KB vs ~8.3 MB 1080p SKBitmap),
-        // giving 18x lower RAM and full YOLO-1C Non-Human Person Gate coverage on video keyframes.
+        // HIGH-98 (SCR-20261222-10):
+        // What: Replace nearest-neighbor video-frame downsampling with bilinear interpolation to 384x384 RGB24.
+        // How:  Uses center-aligned bilinear sampling matching cv2.INTER_LINEAR and SkiaSharp SKFilterMode.Linear.
+        // Why:  Eliminates aliasing & preprocessing drift between Python QA/training and C# video keyframe inference.
         var rentedRgb384 = ArrayPool<byte>.Shared.Rent(Rgb384ByteCount);
         try
         {
-            for (int dy = 0; dy < Rgb384Dim; dy++)
-            {
-                int sy = (int)(((long)dy * height) / Rgb384Dim);
-                int srcRow = sy * width * 3;
-                int dstRow = dy * Rgb384Dim * 3;
-                for (int dx = 0; dx < Rgb384Dim; dx++)
-                {
-                    int sx = (int)(((long)dx * width) / Rgb384Dim);
-                    int sOff = srcRow + (sx * 3);
-                    int dOff = dstRow + (dx * 3);
-                    rentedRgb384[dOff] = rgbBuffer[sOff];
-                    rentedRgb384[dOff + 1] = rgbBuffer[sOff + 1];
-                    rentedRgb384[dOff + 2] = rgbBuffer[sOff + 2];
-                }
-            }
+            DownsampleRgb24Bilinear(
+                rgbBuffer.AsSpan(0, (int)requiredBytes),
+                width,
+                height,
+                rentedRgb384.AsSpan(0, Rgb384ByteCount),
+                Rgb384Dim,
+                Rgb384Dim);
             return ScoreRgb384(rentedRgb384.AsSpan(0, Rgb384ByteCount), blockThreshold, tierIndex);
         }
         finally
         {
             ArrayPool<byte>.Shared.Return(rentedRgb384);
+        }
+    }
+
+    /// <summary>
+    /// HIGH-98 (SCR-20261222-10): Center-aligned bilinear RGB24 resampler matching OpenCV INTER_LINEAR
+    /// and SkiaSharp SKFilterMode.Linear with zero heap allocations.
+    /// </summary>
+    internal static void DownsampleRgb24Bilinear(
+        ReadOnlySpan<byte> src,
+        int srcW,
+        int srcH,
+        Span<byte> dst,
+        int dstW,
+        int dstH)
+    {
+        float scaleX = (float)srcW / dstW;
+        float scaleY = (float)srcH / dstH;
+        int maxX = srcW - 1;
+        int maxY = srcH - 1;
+
+        for (int dy = 0; dy < dstH; dy++)
+        {
+            float fy = ((dy + 0.5f) * scaleY) - 0.5f;
+            int y0 = Math.Clamp((int)MathF.Floor(fy), 0, maxY);
+            int y1 = Math.Min(y0 + 1, maxY);
+            float wy = Math.Clamp(fy - y0, 0.0f, 1.0f);
+            float wy0 = 1.0f - wy;
+
+            int row0 = y0 * srcW * 3;
+            int row1 = y1 * srcW * 3;
+            int dstRow = dy * dstW * 3;
+
+            for (int dx = 0; dx < dstW; dx++)
+            {
+                float fx = ((dx + 0.5f) * scaleX) - 0.5f;
+                int x0 = Math.Clamp((int)MathF.Floor(fx), 0, maxX);
+                int x1 = Math.Min(x0 + 1, maxX);
+                float wx = Math.Clamp(fx - x0, 0.0f, 1.0f);
+                float wx0 = 1.0f - wx;
+
+                float w00 = wx0 * wy0;
+                float w10 = wx * wy0;
+                float w01 = wx0 * wy;
+                float w11 = wx * wy;
+
+                int i00 = row0 + (x0 * 3);
+                int i10 = row0 + (x1 * 3);
+                int i01 = row1 + (x0 * 3);
+                int i11 = row1 + (x1 * 3);
+                int dOff = dstRow + (dx * 3);
+
+                dst[dOff]     = (byte)Math.Clamp((int)MathF.Round((src[i00] * w00) + (src[i10] * w10) + (src[i01] * w01) + (src[i11] * w11)), 0, 255);
+                dst[dOff + 1] = (byte)Math.Clamp((int)MathF.Round((src[i00 + 1] * w00) + (src[i10 + 1] * w10) + (src[i01 + 1] * w01) + (src[i11 + 1] * w11)), 0, 255);
+                dst[dOff + 2] = (byte)Math.Clamp((int)MathF.Round((src[i00 + 2] * w00) + (src[i10 + 2] * w10) + (src[i01 + 2] * w01) + (src[i11 + 2] * w11)), 0, 255);
+            }
         }
     }
 

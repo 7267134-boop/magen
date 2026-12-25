@@ -279,7 +279,9 @@ internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
     private readonly int _hotLruCapacity;
     private readonly int _requestedShardCount;
     private readonly Func<uint> _nowUnixSeconds;
-    private readonly CacheKeyHierarchy _keys;
+    private CacheKeyHierarchy _keys;
+    private bool _hasPersistentKey;
+    private readonly List<CacheKeyHierarchy> _retiredKeys = new();
     private readonly TinyLfuSketch _admissionSketch = new();
     private readonly object _metaIoLock = new();
     private readonly ReaderWriterLockSlim _topologyLock = new(LockRecursionPolicy.NoRecursion);
@@ -326,6 +328,7 @@ internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
         {
             _activeQuotaBytes = Constants.VerdictStoreDisabledDiskBytes;
             _keys = new CacheKeyHierarchy(keyDirectory: null);
+            _hasPersistentKey = false;
             _policyEpoch = 1u;
             _shardCount = 0;
             _pagesPerShard = 0;
@@ -335,6 +338,7 @@ internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
 
         Directory.CreateDirectory(_directory);
         _keys = new CacheKeyHierarchy(keyDirectory: _directory);
+        _hasPersistentKey = true;
         _policyEpoch = LoadMetadataEpoch();
 
         InitializeDiskShardsLocked(maxDiskBytes);
@@ -359,7 +363,7 @@ internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
             return (0UL, 0UL);
         try
         {
-            return _keys.ComputeBlindIndex(ns, canonicalKey);
+            return Volatile.Read(ref _keys).ComputeBlindIndex(ns, canonicalKey);
         }
         catch (ObjectDisposedException) when (Volatile.Read(ref _disposed) != 0)
         {
@@ -510,6 +514,47 @@ internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
             }
 
             Directory.CreateDirectory(_directory);
+
+            // SCR-20261222-08 / HIGH-59 (What/How/Why):
+            // - What: Upgrade ephemeral 0 GB CacheKeyHierarchy to a persistent _directory-backed key on live resize > 0.
+            // - How: Under _topologyLock write lock, creates CacheKeyHierarchy(_directory), swaps _keys atomically,
+            //   retires the ephemeral key for safe Dispose, clears ephemeral RAM-only entries, and synchronizes metadata epoch.
+            // - Why: Prevents shards written after 0 GB -> ResizeQuotaBytes(>0) from failing AES-GCM authentication on restart.
+            if (!_hasPersistentKey)
+            {
+                var persistentKeys = new CacheKeyHierarchy(keyDirectory: _directory);
+                var oldKeys = Interlocked.Exchange(ref _keys, persistentKeys);
+                _retiredKeys.Add(oldKeys);
+                _hasPersistentKey = true;
+
+                lock (_ramOnlySync)
+                {
+                    _ramOnlyMap.Clear();
+                    while (_ramOnlyOrder.TryDequeue(out _)) { }
+                }
+
+                uint loadedEpoch = LoadMetadataEpoch();
+                Volatile.Write(ref _policyEpoch, loadedEpoch);
+                SaveMetadataEpoch(loadedEpoch);
+            }
+            else if (_activeQuotaBytes == 0)
+            {
+                // SCR-20261222-08 / HIGH-59 Round-2 (FINDING-R1): When toggling Positive -> 0 GB -> Positive,
+                // _hasPersistentKey is already true; harvest live RAM-only entries back into protectedVerdicts
+                // and clear _ramOnlyMap so zero live verdicts are lost and zero stale RAM entries remain.
+                lock (_ramOnlySync)
+                {
+                    foreach (var kv in _ramOnlyMap)
+                    {
+                        var e = kv.Value;
+                        if (e.TtlExpiryUnix > now && e.PolicyEpoch == epoch)
+                            protectedVerdicts.Add(e);
+                    }
+                    _ramOnlyMap.Clear();
+                    while (_ramOnlyOrder.TryDequeue(out _)) { }
+                }
+            }
+
             InitializeDiskShardsLocked(clampedNew);
 
             // Re-insert harvested L4 AI / Block verdicts into the resized encrypted topology.
@@ -824,6 +869,9 @@ internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
             _topologyLock.ExitWriteLock();
             _topologyLock.Dispose();
             _keys.Dispose();
+            for (int i = 0; i < _retiredKeys.Count; i++)
+                _retiredKeys[i].Dispose();
+            _retiredKeys.Clear();
         }
     }
 

@@ -9,8 +9,19 @@ on:
       - 'tests/**'
       - 'build.ps1'
       - '.github/workflows/magen-windows-os-matrix.yml'
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - 'build.ps1'
+      - '.github/workflows/magen-windows-os-matrix.yml'
   schedule:
     - cron: '0 3 * * 1'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -37,13 +48,27 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
-      - name: Reassemble DictaBERT v2 INT8 ONNX
+      - name: Reassemble DictaBERT v2 INT8 ONNX & Verify SHA-256
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $target = Join-Path $env:GITHUB_WORKSPACE 'src\Magen.AI.Worker\models\text_dictabert_int8.onnx'
+          $expectedSha = '0eeb90693c9e7d0719e60a35ae6e2a9fe51b38d06618c0110ecb18592e9bd85f'
           $parts = Get-ChildItem -LiteralPath 'models-chunks\dictabert' -Filter 'text_dictabert_v2_int8.onnx.part*' | Sort-Object Name
-          $out = [System.IO.File]::Create('src\Magen.AI.Worker\models\text_dictabert_int8.onnx')
+          if ($parts.Count -ne 24) {
+            throw "Expected 24 DictaBERT chunks, found $($parts.Count)."
+          }
+          $out = [System.IO.File]::Create($target)
           try { foreach ($p in $parts) { $b = [System.IO.File]::ReadAllBytes($p.FullName); $out.Write($b, 0, $b.Length) } } finally { $out.Close() }
+          $len = (Get-Item -LiteralPath $target).Length
+          if ($len -ne 165346425) {
+            throw "DictaBERT size mismatch! Expected 165346425 bytes, got $len."
+          }
+          $actualSha = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualSha -ne $expectedSha) {
+            throw "DictaBERT SHA-256 mismatch! Expected $expectedSha, got $actualSha."
+          }
+          Write-Host "[OK] Verified text_dictabert_int8.onnx ($len B, SHA-256: $actualSha)"
 
       - name: Strict Build (Release | x64 | TreatWarningsAsErrors=true)
         shell: pwsh
@@ -57,14 +82,26 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $dll = 'tests\Magen.Tests\bin\x64\Release\net10.0-windows\Magen.Tests.dll'
-          dotnet exec $dll -result-junit "junit-${{ matrix.os }}.xml" -nologo
+          $xmlOut = "xunit-${{ matrix.os }}.xml"
+          $junitOut = "junit-${{ matrix.os }}.xml"
+          dotnet exec $dll -result-xml $xmlOut -result-junit $junitOut -noLogo -noColor -longRunning 60
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path -LiteralPath $xmlOut)) { throw "Missing xUnit XML report: $xmlOut" }
+          [xml]$doc = [System.IO.File]::ReadAllText($xmlOut, [System.Text.Encoding]::UTF8)
+          $asm = $doc.assemblies.assembly
+          $total = [int]$asm.total
+          $passed = [int]$asm.passed
+          $failed = [int]$asm.failed
+          $skipped = [int]$asm.skipped
+          if ($total -le 0) { throw "ZERO tests executed on ${{ matrix.os }}!" }
           '## Magen OS Matrix — `${{ matrix.os }}`' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
-          '- **Status:** PASS | **OS:** `${{ matrix.os }}` | **Config:** Release x64' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          "- **Status:** PASS | **OS:** \`${{ matrix.os }}\` | **Config:** Release x64 | **Tests:** $passed/$total passed ($failed failed, $skipped skipped, $($asm.time)s)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
       - name: Upload JUnit Report
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: junit-${{ matrix.os }}
-          path: junit-${{ matrix.os }}.xml
+          path: |
+            junit-${{ matrix.os }}.xml
+            xunit-${{ matrix.os }}.xml

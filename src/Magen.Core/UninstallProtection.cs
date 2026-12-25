@@ -2,6 +2,7 @@ namespace Magen.Core;
 
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Principal;
@@ -90,12 +91,15 @@ internal sealed class DpapiMachineSecretStore
     public const string HashFileName = "uninstall.hash.bin";
     public const string SaltFileName = "uninstall.salt.bin";
     public const string LockoutFileName = "uninstall.lockout.bin";
+    internal const string LockoutShadowFileName = "uninstall.lockout.bak";
     public const string StageFileName = "uninstall.stage.bin";
     public const string RecoveryEmailFileName = "recovery.email.bin";
     public const string RecoveryKeyHashFileName = "recovery.key.hash.bin";
     public const string RecoveryKeySaltFileName = "recovery.key.salt.bin";
     public const string ConfigKeyFileName = "config.key.bin";
     public const int MinPasswordLength = 8;
+    public const int MaxRecoveryEmailUtf8Bytes = 128;
+    public const int ClockRollbackToleranceSeconds = 60;
 
     public const int FreeAttemptsBeforeBackoff = 3;
     public const int BaseBackoffSeconds = 5;
@@ -109,7 +113,12 @@ internal sealed class DpapiMachineSecretStore
     private readonly Func<byte[], DataProtectionScope, byte[]> _unprotect;
     private readonly Func<DateTimeOffset> _clock;
     private readonly object _lockoutGate = new();
+    private readonly string _crossProcessMutexName;
+    private readonly TimeSpan _crossProcessLockTimeout;
+    [ThreadStatic] private static Dictionary<string, int>? _crossProcessLockDepths;
+    private int _localMutexFallbackLogged;
     private DateTimeOffset _lastSeenUtcWatermark = DateTimeOffset.MinValue;
+    private LockoutState? _lastKnownLockout;
     private sealed record StagedUninstallAuth(string StageToken, string AuthorizedVia, DateTimeOffset ExpiresUtc);
     private StagedUninstallAuth? _stagedUninstall;
 
@@ -121,7 +130,8 @@ internal sealed class DpapiMachineSecretStore
         Func<byte[], DataProtectionScope, byte[]>? protect = null,
         Func<byte[], DataProtectionScope, byte[]>? unprotect = null,
         bool applyAcl = true,
-        Func<DateTimeOffset>? clock = null)
+        Func<DateTimeOffset>? clock = null,
+        TimeSpan? crossProcessLockTimeout = null)
     {
         ApplyAcl = applyAcl;
         _dir = dir ?? Path.Combine(
@@ -132,7 +142,87 @@ internal sealed class DpapiMachineSecretStore
         _unprotect = unprotect ?? ((data, scope)
             => ProtectedData.Unprotect(data, Entropy, scope));
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
+        _crossProcessLockTimeout = crossProcessLockTimeout is { Ticks: > 0 } t
+            ? t
+            : TimeSpan.FromSeconds(10);
+        var normDir = Path.GetFullPath(_dir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar).ToLowerInvariant();
+        var dirHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(normDir)))[..16];
+        _crossProcessMutexName = OperatingSystem.IsWindows()
+            ? $"Global\\MagenLockout_{dirHash}"
+            : $"MagenLockout_{dirHash}";
     }
+
+    // What/How/Why (SCR-20261223-12, MED-22):
+    // - What: Cross-process synchronization around uninstall.lockout.bin and secret mutations.
+    // - How: Acquires an in-process lock (_lockoutGate) plus a per-directory Named OS Mutex
+    //   (falling back to Local\ if Global\ denies access on non-elevated Windows accounts, and
+    //   recovering safely from AbandonedMutexException if a previous CLI process crashed).
+    // - Why: Eliminates cross-process race windows between MagenCore and MagenCore --prepare-uninstall CLI.
+    private T WithCrossProcessLock<T>(Func<T> action)
+    {
+        lock (_lockoutGate)
+        {
+            var depths = _crossProcessLockDepths ??= new Dictionary<string, int>(StringComparer.Ordinal);
+            if (depths.TryGetValue(_crossProcessMutexName, out var depth) && depth > 0)
+            {
+                depths[_crossProcessMutexName] = depth + 1;
+                try { return action(); }
+                finally
+                {
+                    if (depth == 0) depths.Remove(_crossProcessMutexName);
+                    else depths[_crossProcessMutexName] = depth;
+                }
+            }
+
+            Mutex? mutex = null;
+            bool acquired = false;
+            try
+            {
+                try
+                {
+                    mutex = new Mutex(false, _crossProcessMutexName);
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    if (Interlocked.Exchange(ref _localMutexFallbackLogged, 1) == 0)
+                        MagenTelemetry.Tamper("uninstall-lockout-mutex-fallback-local");
+                    if (_crossProcessMutexName.StartsWith("Global\\", StringComparison.Ordinal))
+                        mutex = new Mutex(false, "Local\\" + _crossProcessMutexName["Global\\".Length..]);
+                }
+
+                if (mutex is not null)
+                {
+                    try
+                    {
+                        acquired = mutex.WaitOne(_crossProcessLockTimeout);
+                    }
+                    catch (AbandonedMutexException)
+                    {
+                        MagenTelemetry.Tamper("uninstall-lockout-mutex-abandoned");
+                        acquired = true;
+                    }
+
+                    if (!acquired)
+                        throw new TimeoutException($"Timed out waiting for cross-process lockout mutex '{_crossProcessMutexName}'.");
+                }
+
+                depths[_crossProcessMutexName] = 1;
+                try { return action(); }
+                finally { depths.Remove(_crossProcessMutexName); }
+            }
+            finally
+            {
+                if (acquired && mutex is not null)
+                {
+                    try { mutex.ReleaseMutex(); } catch (ApplicationException) { }
+                }
+                mutex?.Dispose();
+            }
+        }
+    }
+
+    private void WithCrossProcessLock(Action action)
+        => WithCrossProcessLock<int>(() => { action(); return 0; });
 
     /// <summary>
     /// Loads or provisions the persistent 32-byte AES-256-GCM config encryption key wrapped with DPAPI LocalMachine.
@@ -146,7 +236,7 @@ internal sealed class DpapiMachineSecretStore
 
     private byte[]? TryGetOrCreateMasterSecret32()
     {
-        lock (_lockoutGate)
+        return WithCrossProcessLock<byte[]?>(() =>
         {
             var path = Path.Combine(_dir, ConfigKeyFileName);
             try
@@ -174,7 +264,7 @@ internal sealed class DpapiMachineSecretStore
             {
                 return null;
             }
-        }
+        });
     }
 
     /// <summary>
@@ -218,7 +308,7 @@ internal sealed class DpapiMachineSecretStore
     /// <summary>Derive + protect + persist at installer boundary.</summary>
     public void SavePassword(string password)
     {
-        lock (_lockoutGate)
+        WithCrossProcessLock(() =>
         {
             // BUG-15: Lock down directory BEFORE writing any secret files (eliminates ACL TOCTOU).
             Directory.CreateDirectory(_dir);
@@ -227,7 +317,7 @@ internal sealed class DpapiMachineSecretStore
             WriteAtomic(Path.Combine(_dir, HashFileName), hash);
             WriteAtomic(Path.Combine(_dir, SaltFileName), salt);
             SaveLockoutState(new LockoutState(0, DateTimeOffset.MinValue, _clock()));
-        }
+        });
     }
 
     /// <summary>
@@ -263,6 +353,78 @@ internal sealed class DpapiMachineSecretStore
     public static string NormalizeEmail(string email) =>
         (email ?? string.Empty).Trim().ToLowerInvariant();
 
+    // What/How/Why (SCR-20261223-12, MED-23):
+    // - What: Validates recovery/trustee emails before storage and MAGEN-R2 RSA-OAEP sealing.
+    // - How: Rejects '|' (MAGEN-R2 pipe field delimiter), ASCII control characters (<0x20 / 0x7F),
+    //   whitespace, missing '@' or '.', and UTF-8 lengths exceeding MaxRecoveryEmailUtf8Bytes (128B).
+    // - Why: Prevents pipe-delimiter injection into MAGEN-R2 payloads and RSA-2048 OAEP-SHA256
+    //   190-byte CryptographicException overflows.
+    public static bool IsValidRecoveryEmail(string? email, out string? error)
+    {
+        var norm = NormalizeEmail(email ?? string.Empty);
+        if (string.IsNullOrWhiteSpace(norm))
+        {
+            error = "A valid recovery email address is required.";
+            return false;
+        }
+        if (norm.Contains('|'))
+        {
+            error = "Recovery email must not contain the '|' delimiter character.";
+            return false;
+        }
+        if (ContainsUnpairedSurrogate(norm))
+        {
+            error = "Recovery email must not contain unpaired UTF-16 surrogate characters.";
+            return false;
+        }
+        foreach (var rune in norm.EnumerateRunes())
+        {
+            if (Rune.IsControl(rune) || Rune.IsWhiteSpace(rune) || Rune.GetUnicodeCategory(rune) == UnicodeCategory.Format)
+            {
+                error = "Recovery email must not contain whitespace, control, or BiDi/format characters.";
+                return false;
+            }
+        }
+        int atIdx = norm.IndexOf('@');
+        if (atIdx <= 0 || atIdx != norm.LastIndexOf('@') || atIdx == norm.Length - 1)
+        {
+            error = "A valid recovery email address is required.";
+            return false;
+        }
+        var domain = norm.AsSpan(atIdx + 1);
+        if (!domain.Contains('.') || domain[0] == '.' || domain[^1] == '.' || domain.IndexOf("..", StringComparison.Ordinal) >= 0)
+        {
+            error = "A valid recovery email address is required.";
+            return false;
+        }
+        if (Encoding.UTF8.GetByteCount(norm) > MaxRecoveryEmailUtf8Bytes)
+        {
+            error = $"Recovery email exceeds maximum length of {MaxRecoveryEmailUtf8Bytes} bytes.";
+            return false;
+        }
+        error = null;
+        return true;
+    }
+
+    internal static bool ContainsUnpairedSurrogate(string value)
+    {
+        for (int i = 0; i < value.Length; i++)
+        {
+            char c = value[i];
+            if (char.IsHighSurrogate(c))
+            {
+                if (i + 1 >= value.Length || !char.IsLowSurrogate(value[i + 1]))
+                    return true;
+                i++;
+            }
+            else if (char.IsLowSurrogate(c))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /// <summary>Computes the lowercase SHA-256 hex digest of a normalized recovery email.</summary>
     public static string HashEmailHex(string email)
     {
@@ -284,10 +446,10 @@ internal sealed class DpapiMachineSecretStore
             return (false, $"Password must be at least {MinPasswordLength} characters.", null);
 
         var normEmail = NormalizeEmail(recoveryEmail);
-        if (string.IsNullOrWhiteSpace(normEmail) || !normEmail.Contains('@') || !normEmail.Contains('.'))
-            return (false, "A valid recovery email address is required.", null);
+        if (!IsValidRecoveryEmail(normEmail, out var emailErr))
+            return (false, emailErr, null);
 
-        lock (_lockoutGate)
+        return WithCrossProcessLock<(bool Ok, string? Error, string? OfflineRecoveryKey)>(() =>
         {
             if (HasPassword())
                 return (false, "Password already configured.", null);
@@ -296,7 +458,7 @@ internal sealed class DpapiMachineSecretStore
             SaveRecoveryEmail(normEmail);
             var offlineKey = GenerateAndSaveOfflineRecoveryKey();
             return (true, null, offlineKey);
-        }
+        });
     }
 
     /// <summary>
@@ -308,7 +470,7 @@ internal sealed class DpapiMachineSecretStore
         if (string.IsNullOrWhiteSpace(newPassword) || newPassword.Length < MinPasswordLength)
             return (false, $"New password must be at least {MinPasswordLength} characters.");
 
-        lock (_lockoutGate)
+        return WithCrossProcessLock<(bool Ok, string? Error)>(() =>
         {
             if (!VerifyPassword(currentPassword))
                 return (false, "Current password is incorrect or account is temporarily locked out.");
@@ -316,27 +478,29 @@ internal sealed class DpapiMachineSecretStore
             if (!string.IsNullOrWhiteSpace(newRecoveryEmail))
             {
                 var normEmail = NormalizeEmail(newRecoveryEmail);
-                if (!normEmail.Contains('@') || !normEmail.Contains('.'))
-                    return (false, "Invalid recovery email address.");
+                if (!IsValidRecoveryEmail(normEmail, out var emailErr))
+                    return (false, emailErr);
                 SaveRecoveryEmail(normEmail);
             }
 
             SavePassword(newPassword);
             return (true, null);
-        }
+        });
     }
 
     /// <summary>Persists the user's recovery email encrypted at rest via DPAPI LocalMachine + SYSTEM ACL.</summary>
     public void SaveRecoveryEmail(string recoveryEmail)
     {
         var norm = NormalizeEmail(recoveryEmail);
-        lock (_lockoutGate)
+        if (!IsValidRecoveryEmail(norm, out var emailErr))
+            throw new ArgumentException(emailErr, nameof(recoveryEmail));
+        WithCrossProcessLock(() =>
         {
             Directory.CreateDirectory(_dir);
             if (ApplyAcl) LockDownDirectory(_dir);
             var protectedBytes = _protect(Encoding.UTF8.GetBytes(norm), DataProtectionScope.LocalMachine);
             WriteAtomic(Path.Combine(_dir, RecoveryEmailFileName), protectedBytes);
-        }
+        });
     }
 
     /// <summary>Returns the SHA-256 hex digest of the stored recovery email, or null if not configured.</summary>
@@ -389,7 +553,7 @@ internal sealed class DpapiMachineSecretStore
         }
         var key = sb.ToString();
 
-        lock (_lockoutGate)
+        return WithCrossProcessLock(() =>
         {
             Directory.CreateDirectory(_dir);
             if (ApplyAcl) LockDownDirectory(_dir);
@@ -397,7 +561,7 @@ internal sealed class DpapiMachineSecretStore
             WriteAtomic(Path.Combine(_dir, RecoveryKeyHashFileName), hash);
             WriteAtomic(Path.Combine(_dir, RecoveryKeySaltFileName), salt);
             return key;
-        }
+        });
     }
 
     /// <summary>
@@ -409,7 +573,7 @@ internal sealed class DpapiMachineSecretStore
         if (string.IsNullOrWhiteSpace(newPassword) || newPassword.Length < MinPasswordLength)
             return (false, $"New password must be at least {MinPasswordLength} characters.");
 
-        lock (_lockoutGate)
+        return WithCrossProcessLock<(bool Ok, string? Error)>(() =>
         {
             var now = _clock();
             var state = LoadLockoutState();
@@ -454,24 +618,22 @@ internal sealed class DpapiMachineSecretStore
             try { if (File.Exists(hashPath)) File.Delete(hashPath); } catch (IOException) { } catch (UnauthorizedAccessException) { }
             try { if (File.Exists(saltPath)) File.Delete(saltPath); } catch (IOException) { } catch (UnauthorizedAccessException) { }
             return (true, null);
-        }
+        });
     }
 
     /// <summary>Checks whether password verification is currently locked out.</summary>
     public bool IsLockedOut(out TimeSpan remaining)
     {
-        lock (_lockoutGate)
+        var (locked, rem) = WithCrossProcessLock(() =>
         {
             var state = LoadLockoutState();
             var now = _clock();
             if (state.LockoutUntilUtc > now)
-            {
-                remaining = state.LockoutUntilUtc - now;
-                return true;
-            }
-            remaining = TimeSpan.Zero;
-            return false;
-        }
+                return (true, state.LockoutUntilUtc - now);
+            return (false, TimeSpan.Zero);
+        });
+        remaining = rem;
+        return locked;
     }
 
     /// <summary>
@@ -480,7 +642,7 @@ internal sealed class DpapiMachineSecretStore
     /// </summary>
     public bool VerifyPassword(string password)
     {
-        lock (_lockoutGate)
+        return WithCrossProcessLock(() =>
         {
             var now = _clock();
             var state = LoadLockoutState();
@@ -526,7 +688,7 @@ internal sealed class DpapiMachineSecretStore
 
             SaveLockoutState(new LockoutState(nextFailures, lockoutUntil));
             return false;
-        }
+        });
     }
 
     /// <summary>
@@ -554,7 +716,9 @@ internal sealed class DpapiMachineSecretStore
         if (string.IsNullOrWhiteSpace(secret))
             return false;
 
-        lock (_lockoutGate)
+        string localAuthorizedVia = string.Empty;
+        string? localStageToken = null;
+        bool staged = WithCrossProcessLock(() =>
         {
             var now = _clock();
             var activeStage = LoadActiveStagedUninstall(now);
@@ -592,9 +756,9 @@ internal sealed class DpapiMachineSecretStore
             {
                 if (state.FailedAttempts > 0 || state.LockoutUntilUtc > DateTimeOffset.MinValue)
                     SaveLockoutState(new LockoutState(0, DateTimeOffset.MinValue));
-                stageToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
-                SaveStagedUninstall(new StagedUninstallAuth(stageToken, "password", now.Add(ttl)));
-                authorizedVia = "password";
+                localStageToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+                SaveStagedUninstall(new StagedUninstallAuth(localStageToken, "password", now.Add(ttl)));
+                localAuthorizedVia = "password";
                 return true;
             }
 
@@ -627,9 +791,9 @@ internal sealed class DpapiMachineSecretStore
             {
                 if (state.FailedAttempts > 0 || state.LockoutUntilUtc > DateTimeOffset.MinValue)
                     SaveLockoutState(new LockoutState(0, DateTimeOffset.MinValue));
-                stageToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
-                SaveStagedUninstall(new StagedUninstallAuth(stageToken, "offline recovery key", now.Add(ttl)));
-                authorizedVia = "offline recovery key";
+                localStageToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+                SaveStagedUninstall(new StagedUninstallAuth(localStageToken, "offline recovery key", now.Add(ttl)));
+                localAuthorizedVia = "offline recovery key";
                 return true;
             }
 
@@ -645,7 +809,10 @@ internal sealed class DpapiMachineSecretStore
 
             SaveLockoutState(new LockoutState(nextFailures, lockoutUntil));
             return false;
-        }
+        });
+        authorizedVia = localAuthorizedVia;
+        stageToken = localStageToken;
+        return staged;
     }
 
     /// <summary>
@@ -657,7 +824,7 @@ internal sealed class DpapiMachineSecretStore
         if (string.IsNullOrWhiteSpace(stageToken))
             return false;
 
-        lock (_lockoutGate)
+        return WithCrossProcessLock(() =>
         {
             var now = _clock();
             var activeStage = LoadActiveStagedUninstall(now);
@@ -685,7 +852,7 @@ internal sealed class DpapiMachineSecretStore
             }
 
             return true;
-        }
+        });
     }
 
     /// <summary>
@@ -697,7 +864,7 @@ internal sealed class DpapiMachineSecretStore
         if (string.IsNullOrWhiteSpace(stageToken))
             return false;
 
-        lock (_lockoutGate)
+        return WithCrossProcessLock(() =>
         {
             var activeStage = LoadActiveStagedUninstall(_clock());
             if (activeStage is null)
@@ -710,7 +877,7 @@ internal sealed class DpapiMachineSecretStore
 
             ClearStagedUninstall();
             return true;
-        }
+        });
     }
 
     private StagedUninstallAuth? LoadActiveStagedUninstall(DateTimeOffset now)
@@ -773,7 +940,7 @@ internal sealed class DpapiMachineSecretStore
     /// </summary>
     internal void RecordFailedAttempt()
     {
-        lock (_lockoutGate)
+        WithCrossProcessLock(() =>
         {
             var now = _clock();
             var state = LoadLockoutState();
@@ -786,47 +953,135 @@ internal sealed class DpapiMachineSecretStore
                 lockoutUntil = now.AddSeconds(delaySeconds);
             }
             SaveLockoutState(new LockoutState(nextFailures, lockoutUntil));
-        }
+        });
     }
 
+    private LockoutState? TryReadLockoutFile(string path)
+    {
+        if (!File.Exists(path)) return null;
+        var raw = _unprotect(File.ReadAllBytes(path), DataProtectionScope.LocalMachine);
+        return JsonSerializer.Deserialize<LockoutState>(raw);
+    }
+
+    // What/How/Why (SCR-20261223-12, MED-22):
+    // - What: Hardens uninstall.lockout.bin against deletion, corruption, downgrade (1h -> 5s), and
+    //   false-positive NTP clock adjustments.
+    // - How:
+    //   1. Maintains a DPAPI-protected shadow copy (uninstall.lockout.bak) + in-memory _lastKnownLockout.
+    //   2. If uninstall.lockout.bin is deleted while a shadow copy or prior lockout exists, restores and
+    //      escalates the lockout rather than resetting FailedAttempts to 0.
+    //   3. If uninstall.lockout.bin is corrupted, preserves/escalates the higher of shadow/_lastKnownLockout
+    //      instead of downgrading a 1-hour lockout to BaseBackoffSeconds (5s).
+    //   4. Allows ClockRollbackToleranceSeconds (60s) of NTP backward clock skew without false tamper lockout.
+    // - Why: Blocks local lockout-reset tampering while preventing benign NTP syncs from locking out admins.
     private LockoutState LoadLockoutState()
     {
         var path = Path.Combine(_dir, LockoutFileName);
+        var shadowPath = Path.Combine(_dir, LockoutShadowFileName);
         var now = _clock();
-        if (!File.Exists(path)) return new LockoutState(0, DateTimeOffset.MinValue, now);
+
+        if (!File.Exists(path))
+        {
+            LockoutState? recovered = null;
+            if (File.Exists(shadowPath))
+            {
+                try { recovered = TryReadLockoutFile(shadowPath); }
+                catch (Exception ex) when (ex is IOException or CryptographicException or JsonException or UnauthorizedAccessException)
+                {
+                    recovered = null;
+                }
+            }
+
+            if (recovered is null && _lastKnownLockout is { FailedAttempts: > 0 })
+                recovered = _lastKnownLockout;
+
+            if (recovered is not null && (recovered.FailedAttempts > 0 || recovered.LockoutUntilUtc > now))
+            {
+                MagenTelemetry.Tamper("uninstall-lockout-file-deleted");
+                var escalated = EscalateTamperedLockout(recovered, now);
+                SaveLockoutState(escalated);
+                return escalated;
+            }
+
+            if (File.Exists(shadowPath) && recovered is null)
+            {
+                MagenTelemetry.Tamper("uninstall-lockout-file-deleted");
+                var escalated = EscalateTamperedLockout(_lastKnownLockout, now);
+                SaveLockoutState(escalated);
+                return escalated;
+            }
+
+            // MED-22 (v3): Cold-start dual-file deletion defense — SavePassword() always initializes both
+            // uninstall.lockout.bin and uninstall.lockout.bak alongside uninstall.hash.bin/salt.bin.
+            // If both lockout files are missing while credentials exist, escalate instead of resetting to 0.
+            if (File.Exists(Path.Combine(_dir, HashFileName)) || File.Exists(Path.Combine(_dir, SaltFileName)))
+            {
+                MagenTelemetry.Tamper("uninstall-lockout-file-deleted");
+                var escalated = EscalateTamperedLockout(_lastKnownLockout, now);
+                SaveLockoutState(escalated);
+                return escalated;
+            }
+
+            return new LockoutState(0, DateTimeOffset.MinValue, now);
+        }
 
         try
         {
-            var raw = _unprotect(File.ReadAllBytes(path), DataProtectionScope.LocalMachine);
-            var loaded = JsonSerializer.Deserialize<LockoutState>(raw);
+            var loaded = TryReadLockoutFile(path);
             if (loaded is null)
-                return new LockoutState(0, DateTimeOffset.MinValue, now);
+                throw new JsonException("Deserialized lockout state was null.");
 
             if (loaded.LastSeenUtc > _lastSeenUtcWatermark)
                 _lastSeenUtcWatermark = loaded.LastSeenUtc;
 
-            // Wave43 G3: Monotonic clock-rollback guard — if system clock was rolled back behind LastSeenUtc,
-            // enforce fail-closed cooldown rather than letting lockout expire early.
-            if (loaded.LastSeenUtc > now + TimeSpan.FromSeconds(5))
+            // MED-22: 60-second NTP clock-skew tolerance — only genuine rollbacks (> 60s) trigger fail-closed cooldown.
+            if (loaded.LastSeenUtc > now + TimeSpan.FromSeconds(ClockRollbackToleranceSeconds))
             {
                 MagenTelemetry.Tamper("uninstall-lockout-clock-rollback");
                 var penaltyUntil = now.AddSeconds(BaseBackoffSeconds);
                 var effectiveUntil = loaded.LockoutUntilUtc > penaltyUntil ? loaded.LockoutUntilUtc : penaltyUntil;
-                return new LockoutState(Math.Max(loaded.FailedAttempts, FreeAttemptsBeforeBackoff), effectiveUntil, loaded.LastSeenUtc);
+                var rolled = new LockoutState(Math.Max(loaded.FailedAttempts, FreeAttemptsBeforeBackoff), effectiveUntil, loaded.LastSeenUtc);
+                _lastKnownLockout = rolled;
+                return rolled;
             }
 
+            _lastKnownLockout = loaded;
             return loaded;
         }
         catch (Exception ex) when (ex is IOException or CryptographicException
                                        or JsonException or UnauthorizedAccessException)
         {
-            // Wave43 G3: Tampered or unreadable lockout state — persist a finite fail-safe cooldown so
-            // brute-force is blocked immediately AND legitimate recovery is not permanently bricked.
+            // MED-22: Never reset or downgrade lockout on corruption — recover from shadow/_lastKnownLockout and escalate.
             MagenTelemetry.Tamper("uninstall-lockout-state-corrupted");
-            var repaired = new LockoutState(FreeAttemptsBeforeBackoff, now.AddSeconds(BaseBackoffSeconds), now);
+            LockoutState? fallback = _lastKnownLockout;
+            if (File.Exists(shadowPath))
+            {
+                try
+                {
+                    var shadow = TryReadLockoutFile(shadowPath);
+                    if (shadow is not null && (fallback is null || shadow.FailedAttempts > fallback.FailedAttempts || shadow.LockoutUntilUtc > fallback.LockoutUntilUtc))
+                        fallback = shadow;
+                }
+                catch { /* ignore shadow read failure */ }
+            }
+
+            var repaired = EscalateTamperedLockout(fallback, now);
             SaveLockoutState(repaired);
             return repaired;
         }
+    }
+
+    private static LockoutState EscalateTamperedLockout(LockoutState? prior, DateTimeOffset now)
+    {
+        int prevFailures = prior?.FailedAttempts ?? 0;
+        int nextFailures = Math.Max(prevFailures + 1, FreeAttemptsBeforeBackoff);
+        int exponent = Math.Min(nextFailures - FreeAttemptsBeforeBackoff, 10);
+        int delaySeconds = Math.Min(MaxBackoffSeconds, BaseBackoffSeconds * (1 << exponent));
+        var computedUntil = now.AddSeconds(delaySeconds);
+        var priorUntil = prior?.LockoutUntilUtc ?? DateTimeOffset.MinValue;
+        var effectiveUntil = priorUntil > computedUntil ? priorUntil : computedUntil;
+        var watermark = prior is not null && prior.LastSeenUtc > now ? prior.LastSeenUtc : now;
+        return new LockoutState(nextFailures, effectiveUntil, watermark);
     }
 
     private void SaveLockoutState(LockoutState state)
@@ -839,11 +1094,13 @@ internal sealed class DpapiMachineSecretStore
                 ? state
                 : state with { LastSeenUtc = monotonicFloor };
             _lastSeenUtcWatermark = stamped.LastSeenUtc;
+            _lastKnownLockout = stamped;
             Directory.CreateDirectory(_dir);
             if (ApplyAcl) LockDownDirectory(_dir);
             var raw = JsonSerializer.SerializeToUtf8Bytes(stamped);
             var protectedBytes = _protect(raw, DataProtectionScope.LocalMachine);
             WriteAtomic(Path.Combine(_dir, LockoutFileName), protectedBytes);
+            WriteAtomic(Path.Combine(_dir, LockoutShadowFileName), protectedBytes);
         }
         catch (Exception ex) when (ex is IOException or CryptographicException
                                        or UnauthorizedAccessException)
@@ -1098,20 +1355,39 @@ internal sealed class RsaRecoveryChallengeVerifier
     {
         if (!_validatedKeyParams.HasValue)
             throw new InvalidOperationException("Recovery RSA public key is not configured.");
+        // What/How/Why (SCR-20261223-12, MED-23):
+        // - What: Rejects '|' delimiter injection and prevents RSA-OAEP-SHA256 CryptographicException
+        //   when trusteeEmail + deviceId exceeds the key's maximum OAEP plaintext size (190 bytes for RSA-2048).
+        // - How: Validates trusteeEmail via IsValidRecoveryEmail, sanitizes/validates deviceId against '|'
+        //   and control chars, and enforces innerBytes.Length <= (rsa.KeySize / 8) - 66 before Encrypt.
+        // - Why: Ensures malformed/oversized inputs return deterministic ArgumentException (HTTP 400 in API)
+        //   rather than unhandled CryptographicException.
         var normEmail = DpapiMachineSecretStore.NormalizeEmail(trusteeEmail);
-        if (string.IsNullOrWhiteSpace(normEmail) || !normEmail.Contains('@'))
-            throw new ArgumentException("Valid trustee email is required.", nameof(trusteeEmail));
+        if (!DpapiMachineSecretStore.IsValidRecoveryEmail(normEmail, out var emailErr))
+            throw new ArgumentException(emailErr ?? "Valid trustee email is required.", nameof(trusteeEmail));
+
         var cleanDevice = string.IsNullOrWhiteSpace(deviceId) ? "local-device" : deviceId.Trim();
+        if (cleanDevice.Contains('|')
+            || DpapiMachineSecretStore.ContainsUnpairedSurrogate(cleanDevice)
+            || cleanDevice.EnumerateRunes().Any(r => Rune.IsControl(r) || Rune.GetUnicodeCategory(r) == UnicodeCategory.Format))
+            throw new ArgumentException("Device identifier must not contain '|', unpaired surrogates, control, or BiDi/format characters.", nameof(deviceId));
+        if (Encoding.UTF8.GetByteCount(cleanDevice) > 64)
+            throw new ArgumentException("Device identifier exceeds maximum length of 64 bytes.", nameof(deviceId));
 
         PruneExpired();
         EvictOldestChallengeIfAtCapacity();
         var nonce = Base64UrlEncode(RandomNumberGenerator.GetBytes(16));
         var expiresAt = _clock().Add(ttl ?? DefaultChallengeTtl);
         var inner = $"MAGEN-R2|{nonce}|{cleanDevice}|{normEmail}|{expiresAt.ToUnixTimeSeconds()}";
+        var innerBytes = Encoding.UTF8.GetBytes(inner);
 
         using var rsa = RSA.Create();
         rsa.ImportParameters(_validatedKeyParams.Value);
-        var sealedBytes = rsa.Encrypt(Encoding.UTF8.GetBytes(inner), RSAEncryptionPadding.OaepSHA256);
+        int maxOaepSha256Bytes = (rsa.KeySize / 8) - (2 * 32) - 2; // 190 bytes for RSA-2048
+        if (innerBytes.Length > maxOaepSha256Bytes)
+            throw new ArgumentException($"MAGEN-R2 payload ({innerBytes.Length} bytes) exceeds RSA-OAEP-SHA256 limit ({maxOaepSha256Bytes} bytes).", nameof(trusteeEmail));
+
+        var sealedBytes = rsa.Encrypt(innerBytes, RSAEncryptionPadding.OaepSHA256);
         var challengeCode = ProtocolPrefixV2 + Base64UrlEncode(sealedBytes);
         _challenges[challengeCode] = new ChallengeRecord(expiresAt, DpapiMachineSecretStore.HashEmailHex(normEmail));
         return challengeCode;

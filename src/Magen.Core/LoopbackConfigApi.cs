@@ -9,6 +9,7 @@ using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using Magen.FastPath;
+using Magen.Inspect;
 using Magen.Shared;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -58,6 +59,7 @@ internal sealed class LoopbackConfigApi : BackgroundService
     private readonly string _tokenFilePath;
     private readonly byte[] _sessionTokenUtf8;
     private readonly object _writeLock = new();
+    private readonly object _listenerGate = new();
     private readonly TamperEvidentAuditChain _auditChain;
     private readonly ConcurrentDictionary<string, DateTimeOffset> _unlockSessions = new(StringComparer.Ordinal);
     private static readonly TimeSpan UnlockSessionTtl = TimeSpan.FromMinutes(5);
@@ -67,11 +69,21 @@ internal sealed class LoopbackConfigApi : BackgroundService
     private int _disposed;
     private readonly string? _uiDirectoryOverride;
     private readonly string? _calibrationFileOverride;
+    private readonly IInterceptionEngine? _interceptionEngine;
+    private readonly TextScoringEngine? _textScoringEngine;
+    private readonly Func<byte[], byte[], bool>? _calibrationSigVerifier;
+    private readonly bool _requireConfigEncryption;
+    private readonly int _bindMaxAttempts;
+    private readonly int _bindBaseDelayMs;
+    private volatile bool _isListening;
+    private volatile string? _lastBindError;
     private TcpListener? _listener;
     private CancellationTokenSource? _shutdownCts;
 
     internal string SessionToken { get; }
     internal TamperEvidentAuditChain AuditChain => _auditChain;
+    internal bool IsListening => _isListening;
+    internal string? LastBindError => _lastBindError;
 
     [ActivatorUtilitiesConstructor]
     public LoopbackConfigApi(
@@ -85,7 +97,9 @@ internal sealed class LoopbackConfigApi : BackgroundService
         DpapiMachineSecretStore? secretStore = null,
         RsaRecoveryChallengeVerifier? rsaRecovery = null,
         RuntimeUpdatePolicyGate? updateGate = null,
-        TamperEvidentAuditChain? auditChain = null)
+        TamperEvidentAuditChain? auditChain = null,
+        IInterceptionEngine? interceptionEngine = null,
+        TextScoringEngine? textScoringEngine = null)
         : this(
             opts,
             logger,
@@ -99,7 +113,10 @@ internal sealed class LoopbackConfigApi : BackgroundService
             rsaRecovery: rsaRecovery,
             updateGate: updateGate,
             configEncryptionKey32: secretStore?.TryGetOrCreateConfigEncryptionKey32(),
-            auditChain: auditChain)
+            auditChain: auditChain,
+            interceptionEngine: interceptionEngine,
+            textScoringEngine: textScoringEngine,
+            requireConfigEncryption: true)
     {
     }
 
@@ -118,12 +135,24 @@ internal sealed class LoopbackConfigApi : BackgroundService
         byte[]? configEncryptionKey32 = null,
         TamperEvidentAuditChain? auditChain = null,
         string? uiDirectoryOverride = null,
-        string? calibrationFileOverride = null)
+        string? calibrationFileOverride = null,
+        IInterceptionEngine? interceptionEngine = null,
+        TextScoringEngine? textScoringEngine = null,
+        Func<byte[], byte[], bool>? calibrationSigVerifier = null,
+        bool requireConfigEncryption = false,
+        int bindMaxAttempts = 5,
+        int bindBaseDelayMs = 200)
     {
         _opts = opts.Value;
         _auditChain = auditChain ?? new TamperEvidentAuditChain(secretStore?.TryGetOrCreateAuditHmacKey32());
         _uiDirectoryOverride = uiDirectoryOverride;
         _calibrationFileOverride = calibrationFileOverride;
+        _interceptionEngine = interceptionEngine;
+        _textScoringEngine = textScoringEngine;
+        _calibrationSigVerifier = calibrationSigVerifier;
+        _requireConfigEncryption = requireConfigEncryption;
+        _bindMaxAttempts = Math.Clamp(bindMaxAttempts, 1, 10);
+        _bindBaseDelayMs = Math.Clamp(bindBaseDelayMs, 1, 5000);
         _logger = logger;
         _history = history;
         _policyProvider = policyProvider;
@@ -215,70 +244,179 @@ internal sealed class LoopbackConfigApi : BackgroundService
     protected override async Task ExecuteAsync(CancellationToken ct)
     {
         HydratePersistedConfig();
-        PersistSessionToken();
 
         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         _shutdownCts = linkedCts;
         var loopCt = linkedCts.Token;
 
-        _listener = new TcpListener(IPAddress.Loopback, _opts.Port);
-        _listener.Start();
+        // What/How/Why (SCR-20261223-12, MED-21):
+        // - What: Hardens loopback API socket binding against port-squatting and transient port contention.
+        // - How: Sets ExclusiveAddressUse = true (blocking SO_REUSEADDR hijacks on Windows) and wraps
+        //   _listener.Start() in a bounded exponential-backoff retry loop catching SocketException.
+        //   If all attempts fail, records tamper/audit telemetry and returns cleanly instead of crashing Host.
+        // - Why: Unhandled SocketException in BackgroundService.ExecuteAsync previously terminated the
+        //   entire MagenCore service when port 8099 was temporarily occupied or squatted.
+        bool bound = false;
+        Exception? lastBindEx = null;
+        for (int attempt = 1; attempt <= _bindMaxAttempts && !loopCt.IsCancellationRequested; attempt++)
+        {
+            var candidate = new TcpListener(IPAddress.Loopback, _opts.Port);
+            try
+            {
+                try { candidate.Server.ExclusiveAddressUse = true; }
+                catch (SocketException) { /* best-effort on platforms where option is unsupported */ }
+
+                candidate.Start();
+                bool cancelledDuringBind;
+                lock (_listenerGate)
+                {
+                    cancelledDuringBind = Volatile.Read(ref _disposed) != 0 || loopCt.IsCancellationRequested;
+                    if (!cancelledDuringBind)
+                    {
+                        _listener = candidate;
+                        _isListening = true;
+                        _lastBindError = null;
+                    }
+                }
+                if (cancelledDuringBind)
+                {
+                    try { candidate.Stop(); } catch { /* ignore */ }
+                    return;
+                }
+                try
+                {
+                    PersistSessionToken();
+                }
+                catch
+                {
+                    TryDeleteSessionToken();
+                    lock (_listenerGate)
+                    {
+                        _isListening = false;
+                        try { _listener?.Stop(); } catch (ObjectDisposedException) { }
+                        _listener = null;
+                    }
+                    throw;
+                }
+                if (Volatile.Read(ref _disposed) != 0 || loopCt.IsCancellationRequested)
+                {
+                    TryDeleteSessionToken();
+                    lock (_listenerGate)
+                    {
+                        _isListening = false;
+                        try { _listener?.Stop(); } catch (ObjectDisposedException) { }
+                        _listener = null;
+                    }
+                    return;
+                }
+                bound = true;
+                break;
+            }
+            catch (SocketException ex)
+            {
+                lastBindEx = ex;
+                _lastBindError = ex.Message;
+                try { candidate.Stop(); } catch { /* ignore */ }
+                _logger.LogWarning(
+                    ex,
+                    "Loopback API bind attempt {Attempt}/{Max} on 127.0.0.1:{Port} failed (SocketError={Error}).",
+                    attempt, _bindMaxAttempts, _opts.Port, ex.SocketErrorCode);
+
+                if (attempt < _bindMaxAttempts)
+                {
+                    int delayMs = Math.Min(5000, _bindBaseDelayMs * (1 << (attempt - 1)));
+                    try { await Task.Delay(delayMs, loopCt).ConfigureAwait(false); }
+                    catch (OperationCanceledException) { return; }
+                }
+            }
+        }
+
+        if (!bound)
+        {
+            _isListening = false;
+            _lastBindError = lastBindEx?.Message ?? "Failed to bind loopback API listener";
+            MagenTelemetry.Tamper("loopback-api-port-bind-failed");
+            _auditChain.Append("SYSTEM", "loopback-bind-failed", $"Port {_opts.Port} unavailable after {_bindMaxAttempts} attempts: {_lastBindError}");
+            _logger.LogError(
+                lastBindEx,
+                "Loopback API could not bind 127.0.0.1:{Port} after {Max} attempts; continuing MagenCore without loopback UI listener.",
+                _opts.Port, _bindMaxAttempts);
+            return;
+        }
+
         _logger.LogInformation(
             "Authenticated Loopback API listening on http://127.0.0.1:{Port}/api/config, /api/audit/recent, and /api/auth/*",
             _opts.Port);
 
-        while (!loopCt.IsCancellationRequested)
+        try
         {
-            TcpClient client;
-            try { client = await _listener.AcceptTcpClientAsync(loopCt).ConfigureAwait(false); }
-            catch (OperationCanceledException) { break; }
-            catch (ObjectDisposedException) { break; }
-            catch (SocketException ex)
+            while (!loopCt.IsCancellationRequested)
             {
-                // CORE-18: Transient accept socket faults must not permanently kill the loopback API.
-                _logger.LogWarning(ex, "Loopback API accept fault; retrying.");
-                try { await Task.Delay(50, loopCt).ConfigureAwait(false); }
-                catch (OperationCanceledException) { break; }
-                continue;
-            }
+                TcpListener? activeListener;
+                lock (_listenerGate) { activeListener = _listener; }
+                if (activeListener is null) break;
 
-            // BUG-19: Bound concurrent connections via SemaphoreSlim(16) to prevent ThreadPool exhaustion.
-            bool gateAcquired = false;
-            try
-            {
-                gateAcquired = Volatile.Read(ref _disposed) == 0 && _connGate.Wait(0);
-            }
-            catch (ObjectDisposedException)
-            {
-                client.Dispose();
-                break;
-            }
-            if (!gateAcquired)
-            {
-                client.Dispose();
-                continue;
-            }
-            int handlerId = Interlocked.Increment(ref _nextHandlerId);
-            var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            _activeHandlers[handlerId] = tcs.Task;
-            _ = Task.Run(async () =>
-            {
-                try { await HandleAsync(client, loopCt).ConfigureAwait(false); }
-                finally
+                TcpClient client;
+                try { client = await activeListener.AcceptTcpClientAsync(loopCt).ConfigureAwait(false); }
+                catch (OperationCanceledException) { break; }
+                catch (ObjectDisposedException) { break; }
+                catch (SocketException ex)
                 {
-                    _activeHandlers.TryRemove(handlerId, out _);
-                    tcs.TrySetResult();
-                    try { _connGate.Release(); }
-                    catch (ObjectDisposedException) { }
+                    // CORE-18: Transient accept socket faults must not permanently kill the loopback API.
+                    _logger.LogWarning(ex, "Loopback API accept fault; retrying.");
+                    try { await Task.Delay(50, loopCt).ConfigureAwait(false); }
+                    catch (OperationCanceledException) { break; }
+                    continue;
                 }
-            }, CancellationToken.None);
+
+                // BUG-19: Bound concurrent connections via SemaphoreSlim(16) to prevent ThreadPool exhaustion.
+                bool gateAcquired = false;
+                try
+                {
+                    gateAcquired = Volatile.Read(ref _disposed) == 0 && _connGate.Wait(0);
+                }
+                catch (ObjectDisposedException)
+                {
+                    client.Dispose();
+                    break;
+                }
+                if (!gateAcquired)
+                {
+                    client.Dispose();
+                    continue;
+                }
+                int handlerId = Interlocked.Increment(ref _nextHandlerId);
+                var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                _activeHandlers[handlerId] = tcs.Task;
+                _ = Task.Run(async () =>
+                {
+                    try { await HandleAsync(client, loopCt).ConfigureAwait(false); }
+                    finally
+                    {
+                        _activeHandlers.TryRemove(handlerId, out _);
+                        tcs.TrySetResult();
+                        try { _connGate.Release(); }
+                        catch (ObjectDisposedException) { }
+                    }
+                }, CancellationToken.None);
+            }
+        }
+        finally
+        {
+            lock (_listenerGate)
+            {
+                _isListening = false;
+                try { _listener?.Stop(); } catch (ObjectDisposedException) { }
+                _listener = null;
+            }
+            TryDeleteSessionToken();
         }
     }
 
     public override async Task StopAsync(CancellationToken ct)
     {
         try { _shutdownCts?.Cancel(); } catch (ObjectDisposedException) { }
-        try { _listener?.Stop(); } catch (ObjectDisposedException) { }
+        lock (_listenerGate) { _isListening = false; try { _listener?.Stop(); } catch (ObjectDisposedException) { } _listener = null; }
         TryDeleteSessionToken();
         await base.StopAsync(ct).ConfigureAwait(false);
         var pending = _activeHandlers.Values.ToArray();
@@ -298,7 +436,7 @@ internal sealed class LoopbackConfigApi : BackgroundService
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
             return;
         try { _shutdownCts?.Cancel(); } catch (ObjectDisposedException) { }
-        try { _listener?.Stop(); } catch (ObjectDisposedException) { }
+        lock (_listenerGate) { _isListening = false; try { _listener?.Stop(); } catch (ObjectDisposedException) { } _listener = null; }
         _connGate.Dispose();
         base.Dispose();
     }
@@ -567,19 +705,7 @@ internal sealed class LoopbackConfigApi : BackgroundService
                         allowedCorsOrigin, isPreflight: false, cts.Token).ConfigureAwait(false);
                     return;
                 }
-                var (chainValid, chainCount, chainErr) = _auditChain.VerifyChain();
-                var statusPayload = JsonSerializer.Serialize(new
-                {
-                    status = "Healthy",
-                    version = "3.7.3",
-                    interceptionMode = "WfpAndSystemProxy",
-                    configEncrypted = _configEncryptionKey32 is not null,
-                    hasPassword = _secretStore?.HasPassword() ?? false,
-                    recoveryProtocol = "MAGEN-R2",
-                    auditChainValid = chainValid,
-                    auditChainCount = chainCount,
-                    auditChainError = chainErr
-                }, JsonOpts);
+                var statusPayload = BuildStatusPayloadJson();
                 await WriteResponseAsync(stream, 200, statusPayload,
                     allowedCorsOrigin, isPreflight: false, cts.Token).ConfigureAwait(false);
                 return;
@@ -1149,11 +1275,31 @@ internal sealed class LoopbackConfigApi : BackgroundService
                 }
                 else
                 {
-                    if (_secretStore?.HasPassword() == true)
+                    // What/How/Why (SCR-20261223-12, MED-25):
+                    // - What: Refuses silent plaintext dynamic-filtering.json writes whenever config
+                    //   encryption is required (always in production DI, when a password is configured,
+                    //   or when an existing MGC2-encrypted config file is already on disk).
+                    // - How: Checks _requireConfigEncryption, _secretStore?.HasPassword(), and existing
+                    //   MGC2 file magic before allowing fallback; emits tamper telemetry + audit chain entry.
+                    // - Why: Eliminates silent plaintext downgrade if DPAPI/key provisioning fails at boot.
+                    bool existingIsMgc2 = false;
+                    if (File.Exists(path))
+                    {
+                        try
+                        {
+                            using var fs = File.OpenRead(path);
+                            Span<byte> hdr = stackalloc byte[4];
+                            existingIsMgc2 = fs.Read(hdr) == 4 && hdr.SequenceEqual(ConfigMagicHeader);
+                        }
+                        catch (IOException) { existingIsMgc2 = true; }
+                        catch (UnauthorizedAccessException) { existingIsMgc2 = true; }
+                    }
+
+                    if (_requireConfigEncryption || _secretStore?.HasPassword() == true || existingIsMgc2)
                     {
                         MagenTelemetry.Tamper("config-plaintext-write-blocked");
-                        _auditChain.Append("TAMPER", "plaintext-write-blocked", "Refused plaintext dynamic-filtering.json write while config key is unavailable");
-                        return (false, "config encryption key unavailable after initialization; refusing plaintext downgrade");
+                        _auditChain.Append("TAMPER", "plaintext-write-blocked", "Refused plaintext dynamic-filtering.json write while config encryption key is unavailable");
+                        return (false, "config encryption key unavailable; refusing plaintext write");
                     }
                     File.WriteAllText(tmp, serialized, new UTF8Encoding(false));
                 }
@@ -1161,6 +1307,9 @@ internal sealed class LoopbackConfigApi : BackgroundService
                     File.Replace(tmp, path, destinationBackupFileName: null);
                 else
                     File.Move(tmp, path);
+                // What/How/Why (SCR-20261223-12, MED-21 / MED-16):
+                // Explicitly tighten DACL on the replaced config file itself to SYSTEM-only.
+                SecureDirectoryAcl.EnsureSystemOnlyFile(path);
 
                 SyncRuntimeStores(normalized);
 
@@ -1262,134 +1411,181 @@ internal sealed class LoopbackConfigApi : BackgroundService
         if (path == "/api/auth/status")
         {
             if (method != "GET") return (405, """{"error":"method not allowed"}""");
-            var locked = _secretStore.IsLockedOut(out var rem);
-            return (200, JsonSerializer.Serialize(new
+            try
             {
-                hasPassword = _secretStore.HasPassword(),
-                maskedRecoveryEmail = _secretStore.GetMaskedRecoveryEmail(),
-                isLockedOut = locked,
-                lockoutRemainingSeconds = (int)Math.Ceiling(rem.TotalSeconds),
-                recoveryConfigured = _rsaRecovery?.IsConfigured ?? false,
-                configEncrypted = _configEncryptionKey32 is not null
-            }, JsonOpts));
+                var locked = _secretStore.IsLockedOut(out var rem);
+                return (200, JsonSerializer.Serialize(new
+                {
+                    hasPassword = _secretStore.HasPassword(),
+                    maskedRecoveryEmail = _secretStore.GetMaskedRecoveryEmail(),
+                    isLockedOut = locked,
+                    lockoutRemainingSeconds = (int)Math.Ceiling(rem.TotalSeconds),
+                    recoveryConfigured = _rsaRecovery?.IsConfigured ?? false,
+                    configEncrypted = _configEncryptionKey32 is not null
+                }, JsonOpts));
+            }
+            catch (TimeoutException)
+            {
+                return (503, """{"error":"lock contention timeout; retry"}""");
+            }
         }
 
         if (method != "POST") return (405, """{"error":"method not allowed"}""");
 
+        // What/How/Why (SCR-20261223-12, MED-23 + MED-25):
+        // - What: Serializes all /api/auth/* mutations under _writeLock (shared with PUT /api/config),
+        //   audits every auth/recovery outcome in _auditChain, and converts crypto/arg/timeout faults cleanly.
+        // - How: Wraps the mutation switch in lock (_writeLock), logs AUTH/RECOVERY audit records for
+        //   setup, change-password, recovery/verify, and recovery/offline-key, converts crypto/arg errors
+        //   into HTTP 400 JSON, and converts cross-process lock TimeoutException into HTTP 503 JSON.
+        // - Why: Eliminates /api/auth/* vs PUT /api/config TOCTOU races, closes forensic audit blind spots,
+        //   and prevents malformed recovery payloads or lock contention from dropping TCP connections.
         try
         {
-            switch (path)
+            lock (_writeLock)
             {
-                case "/api/auth/unlock":
+                switch (path)
                 {
-                    if (!_secretStore.HasPassword())
-                        return (400, JsonSerializer.Serialize(new { error = "password not configured yet" }, JsonOpts));
-                    if (_secretStore.IsLockedOut(out var lockRem))
+                    case "/api/auth/unlock":
                     {
-                        _auditChain.Append("AUTH", "unlock-locked-out", $"Unlock blocked by lockout ({(int)Math.Ceiling(lockRem.TotalSeconds)}s remaining)");
-                        return (429, JsonSerializer.Serialize(new { error = $"too many failed attempts; retry in {(int)Math.Ceiling(lockRem.TotalSeconds)}s" }, JsonOpts));
+                        if (!_secretStore.HasPassword())
+                            return (400, JsonSerializer.Serialize(new { error = "password not configured yet" }, JsonOpts));
+                        if (_secretStore.IsLockedOut(out var lockRem))
+                        {
+                            _auditChain.Append("AUTH", "unlock-locked-out", $"Unlock blocked by lockout ({(int)Math.Ceiling(lockRem.TotalSeconds)}s remaining)");
+                            return (429, JsonSerializer.Serialize(new { error = $"too many failed attempts; retry in {(int)Math.Ceiling(lockRem.TotalSeconds)}s" }, JsonOpts));
+                        }
+                        var req = JsonSerializer.Deserialize<UnlockRequest>(body ?? "{}", JsonOpts);
+                        if (req is null || string.IsNullOrEmpty(req.Password))
+                            return (400, """{"error":"password required"}""");
+                        if (!_secretStore.VerifyPassword(req.Password))
+                        {
+                            _auditChain.Append("AUTH", "unlock-failed", "Invalid Magen password supplied to POST /api/auth/unlock");
+                            return (403, """{"error":"invalid password"}""");
+                        }
+                        var unlockTok = IssueUnlockToken();
+                        _auditChain.Append("AUTH", "unlock-succeeded", "In-memory 5-minute admin unlock session issued");
+                        return (200, JsonSerializer.Serialize(new
+                        {
+                            ok = true,
+                            unlockToken = unlockTok,
+                            expiresInSeconds = (int)UnlockSessionTtl.TotalSeconds
+                        }, JsonOpts));
                     }
-                    var req = JsonSerializer.Deserialize<UnlockRequest>(body ?? "{}", JsonOpts);
-                    if (req is null || string.IsNullOrEmpty(req.Password))
-                        return (400, """{"error":"password required"}""");
-                    if (!_secretStore.VerifyPassword(req.Password))
+
+                    case "/api/auth/setup":
                     {
-                        _auditChain.Append("AUTH", "unlock-failed", "Invalid Magen password supplied to POST /api/auth/unlock");
-                        return (403, """{"error":"invalid password"}""");
+                        if (_secretStore.HasPassword())
+                        {
+                            _auditChain.Append("AUTH", "setup-conflict", "POST /api/auth/setup rejected: password already configured");
+                            return (409, JsonSerializer.Serialize(new { error = "password already configured; use change-password" }, JsonOpts));
+                        }
+                        var req = JsonSerializer.Deserialize<SetupPasswordRequest>(body ?? "{}", JsonOpts);
+                        if (req is null) return (400, """{"error":"invalid payload"}""");
+                        var (ok, err, offlineKey) = _secretStore.SetupPassword(req.Password, req.RecoveryEmail);
+                        if (ok)
+                        {
+                            _auditChain.Append("AUTH", "setup-succeeded", "Initial admin password and recovery email configured");
+                            return (200, JsonSerializer.Serialize(new { ok = true, maskedRecoveryEmail = _secretStore.GetMaskedRecoveryEmail(), offlineRecoveryKey = offlineKey }, JsonOpts));
+                        }
+                        _auditChain.Append("AUTH", "setup-failed", $"POST /api/auth/setup failed: {err}");
+                        return (400, JsonSerializer.Serialize(new { error = err }, JsonOpts));
                     }
-                    var unlockTok = IssueUnlockToken();
-                    _auditChain.Append("AUTH", "unlock-succeeded", "In-memory 5-minute admin unlock session issued");
-                    return (200, JsonSerializer.Serialize(new
+
+                    case "/api/auth/change-password":
                     {
-                        ok = true,
-                        unlockToken = unlockTok,
-                        expiresInSeconds = (int)UnlockSessionTtl.TotalSeconds
-                    }, JsonOpts));
-                }
-
-                case "/api/auth/setup":
-                {
-                    if (_secretStore.HasPassword())
-                        return (409, JsonSerializer.Serialize(new { error = "password already configured; use change-password" }, JsonOpts));
-                    var req = JsonSerializer.Deserialize<SetupPasswordRequest>(body ?? "{}", JsonOpts);
-                    if (req is null) return (400, """{"error":"invalid payload"}""");
-                    var (ok, err, offlineKey) = _secretStore.SetupPassword(req.Password, req.RecoveryEmail);
-                    return ok
-                        ? (200, JsonSerializer.Serialize(new { ok = true, maskedRecoveryEmail = _secretStore.GetMaskedRecoveryEmail(), offlineRecoveryKey = offlineKey }, JsonOpts))
-                        : (400, JsonSerializer.Serialize(new { error = err }, JsonOpts));
-                }
-
-                case "/api/auth/change-password":
-                {
-                    var req = JsonSerializer.Deserialize<ChangePasswordRequest>(body ?? "{}", JsonOpts);
-                    if (req is null) return (400, """{"error":"invalid payload"}""");
-                    var (ok, err) = _secretStore.ChangePassword(req.CurrentPassword, req.NewPassword, req.RecoveryEmail);
-                    if (ok) _unlockSessions.Clear();
-                    return ok
-                        ? (200, JsonSerializer.Serialize(new { ok = true, maskedRecoveryEmail = _secretStore.GetMaskedRecoveryEmail() }, JsonOpts))
-                        : (403, JsonSerializer.Serialize(new { error = err }, JsonOpts));
-                }
-
-                case "/api/auth/recovery/challenge":
-                {
-                    if (_rsaRecovery is null || !_rsaRecovery.IsConfigured)
-                        return (503, JsonSerializer.Serialize(new { error = "recovery public key not configured" }, JsonOpts));
-                    var emailHash = _secretStore.GetRecoveryEmailHashHex();
-                    if (string.IsNullOrEmpty(emailHash))
-                        return (400, JsonSerializer.Serialize(new { error = "no recovery email registered" }, JsonOpts));
-                    var trusteeEmail = _secretStore.GetRecoveryEmailPlaintext();
-                    var challenge = !string.IsNullOrWhiteSpace(trusteeEmail)
-                        ? _rsaRecovery.IssueChallengeV2(trusteeEmail, Environment.MachineName)
-                        : _rsaRecovery.IssueChallenge(emailHash);
-                    _auditChain.Append("RECOVERY", "challenge-issued", challenge.StartsWith("MAGEN-R2.", StringComparison.Ordinal) ? "MAGEN-R2 RSA-OAEP challenge issued" : "MAGEN-R1 challenge issued");
-                    return (200, JsonSerializer.Serialize(new
-                    {
-                        ok = true,
-                        challengeCode = challenge,
-                        maskedRecoveryEmail = _secretStore.GetMaskedRecoveryEmail(),
-                        expiresInSeconds = (int)RsaRecoveryChallengeVerifier.DefaultChallengeTtl.TotalSeconds
-                    }, JsonOpts));
-                }
-
-                case "/api/auth/recovery/verify":
-                {
-                    if (_rsaRecovery is null || !_rsaRecovery.IsConfigured)
-                        return (503, JsonSerializer.Serialize(new { error = "recovery public key not configured" }, JsonOpts));
-                    // CORE-07: Enforce lockout cooldown on recovery token verification.
-                    if (_secretStore.IsLockedOut(out var lockoutRem))
-                        return (429, JsonSerializer.Serialize(new { error = $"too many failed attempts; retry in {(int)Math.Ceiling(lockoutRem.TotalSeconds)}s" }, JsonOpts));
-                    var req = JsonSerializer.Deserialize<VerifyRecoveryRequest>(body ?? "{}", JsonOpts);
-                    if (req is null || string.IsNullOrWhiteSpace(req.NewPassword) || req.NewPassword.Length < DpapiMachineSecretStore.MinPasswordLength)
-                        return (400, JsonSerializer.Serialize(new { error = $"new password must be at least {DpapiMachineSecretStore.MinPasswordLength} characters" }, JsonOpts));
-                    // CORE-08 + SCR-20261213-01 (F-087): Verify embedded challenge emailHash16 and record failed attempts into lockout state.
-                    if (!_rsaRecovery.VerifySignedResetToken(req.ChallengeCode, req.ResetToken, _secretStore.GetRecoveryEmailHashHex()))
-                    {
-                        _secretStore.RecordFailedAttempt();
-                        return (403, JsonSerializer.Serialize(new { error = "invalid or expired reset token" }, JsonOpts));
+                        var req = JsonSerializer.Deserialize<ChangePasswordRequest>(body ?? "{}", JsonOpts);
+                        if (req is null) return (400, """{"error":"invalid payload"}""");
+                        var (ok, err) = _secretStore.ChangePassword(req.CurrentPassword, req.NewPassword, req.RecoveryEmail);
+                        if (ok)
+                        {
+                            _unlockSessions.Clear();
+                            _auditChain.Append("AUTH", "change-password-succeeded", "Admin password updated via POST /api/auth/change-password");
+                            return (200, JsonSerializer.Serialize(new { ok = true, maskedRecoveryEmail = _secretStore.GetMaskedRecoveryEmail() }, JsonOpts));
+                        }
+                        _auditChain.Append("AUTH", "change-password-failed", $"POST /api/auth/change-password failed: {err}");
+                        return (403, JsonSerializer.Serialize(new { error = err }, JsonOpts));
                     }
-                    _secretStore.SavePassword(req.NewPassword);
-                    _unlockSessions.Clear();
-                    return (200, """{"ok":true}""");
-                }
 
-                case "/api/auth/recovery/offline-key":
-                {
-                    var req = JsonSerializer.Deserialize<OfflineKeyResetRequest>(body ?? "{}", JsonOpts);
-                    if (req is null) return (400, """{"error":"invalid payload"}""");
-                    var (ok, err) = _secretStore.VerifyOfflineRecoveryKeyAndResetPassword(req.OfflineRecoveryKey, req.NewPassword);
-                    if (ok) _unlockSessions.Clear();
-                    return ok
-                        ? (200, """{"ok":true}""")
-                        : (403, JsonSerializer.Serialize(new { error = err }, JsonOpts));
-                }
+                    case "/api/auth/recovery/challenge":
+                    {
+                        if (_rsaRecovery is null || !_rsaRecovery.IsConfigured)
+                            return (503, JsonSerializer.Serialize(new { error = "recovery public key not configured" }, JsonOpts));
+                        var emailHash = _secretStore.GetRecoveryEmailHashHex();
+                        if (string.IsNullOrEmpty(emailHash))
+                            return (400, JsonSerializer.Serialize(new { error = "no recovery email registered" }, JsonOpts));
+                        var trusteeEmail = _secretStore.GetRecoveryEmailPlaintext();
+                        var challenge = !string.IsNullOrWhiteSpace(trusteeEmail)
+                            ? _rsaRecovery.IssueChallengeV2(trusteeEmail, Environment.MachineName)
+                            : _rsaRecovery.IssueChallenge(emailHash);
+                        _auditChain.Append("RECOVERY", "challenge-issued", challenge.StartsWith("MAGEN-R2.", StringComparison.Ordinal) ? "MAGEN-R2 RSA-OAEP challenge issued" : "MAGEN-R1 challenge issued");
+                        return (200, JsonSerializer.Serialize(new
+                        {
+                            ok = true,
+                            challengeCode = challenge,
+                            maskedRecoveryEmail = _secretStore.GetMaskedRecoveryEmail(),
+                            expiresInSeconds = (int)RsaRecoveryChallengeVerifier.DefaultChallengeTtl.TotalSeconds
+                        }, JsonOpts));
+                    }
 
-                default:
-                    return (404, """{"error":"not found"}""");
+                    case "/api/auth/recovery/verify":
+                    {
+                        if (_rsaRecovery is null || !_rsaRecovery.IsConfigured)
+                            return (503, JsonSerializer.Serialize(new { error = "recovery public key not configured" }, JsonOpts));
+                        // CORE-07: Enforce lockout cooldown on recovery token verification.
+                        if (_secretStore.IsLockedOut(out var lockoutRem))
+                        {
+                            _auditChain.Append("RECOVERY", "verify-locked-out", $"Recovery verify blocked by lockout ({(int)Math.Ceiling(lockoutRem.TotalSeconds)}s remaining)");
+                            return (429, JsonSerializer.Serialize(new { error = $"too many failed attempts; retry in {(int)Math.Ceiling(lockoutRem.TotalSeconds)}s" }, JsonOpts));
+                        }
+                        var req = JsonSerializer.Deserialize<VerifyRecoveryRequest>(body ?? "{}", JsonOpts);
+                        if (req is null || string.IsNullOrWhiteSpace(req.NewPassword) || req.NewPassword.Length < DpapiMachineSecretStore.MinPasswordLength)
+                            return (400, JsonSerializer.Serialize(new { error = $"new password must be at least {DpapiMachineSecretStore.MinPasswordLength} characters" }, JsonOpts));
+                        // CORE-08 + SCR-20261213-01 (F-087): Verify embedded challenge emailHash16 and record failed attempts into lockout state.
+                        if (!_rsaRecovery.VerifySignedResetToken(req.ChallengeCode, req.ResetToken, _secretStore.GetRecoveryEmailHashHex()))
+                        {
+                            _secretStore.RecordFailedAttempt();
+                            _auditChain.Append("RECOVERY", "verify-failed", "Invalid or expired recovery reset token supplied");
+                            return (403, JsonSerializer.Serialize(new { error = "invalid or expired reset token" }, JsonOpts));
+                        }
+                        _secretStore.SavePassword(req.NewPassword);
+                        _unlockSessions.Clear();
+                        _auditChain.Append("RECOVERY", "verify-succeeded", "Admin password reset via signed RSA recovery token");
+                        return (200, """{"ok":true}""");
+                    }
+
+                    case "/api/auth/recovery/offline-key":
+                    {
+                        var req = JsonSerializer.Deserialize<OfflineKeyResetRequest>(body ?? "{}", JsonOpts);
+                        if (req is null) return (400, """{"error":"invalid payload"}""");
+                        var (ok, err) = _secretStore.VerifyOfflineRecoveryKeyAndResetPassword(req.OfflineRecoveryKey, req.NewPassword);
+                        if (ok)
+                        {
+                            _unlockSessions.Clear();
+                            _auditChain.Append("RECOVERY", "offline-key-succeeded", "Admin password reset via single-use offline recovery key");
+                            return (200, """{"ok":true}""");
+                        }
+                        _auditChain.Append("RECOVERY", "offline-key-failed", $"Offline recovery key reset failed: {err}");
+                        return (403, JsonSerializer.Serialize(new { error = err }, JsonOpts));
+                    }
+
+                    default:
+                        return (404, """{"error":"not found"}""");
+                }
             }
         }
         catch (JsonException ex)
         {
             return (400, JsonSerializer.Serialize(new { error = $"invalid JSON: {ex.Message}" }, JsonOpts));
+        }
+        catch (TimeoutException)
+        {
+            return (503, """{"error":"lock contention timeout; retry"}""");
+        }
+        catch (Exception ex) when (ex is ArgumentException or CryptographicException)
+        {
+            _auditChain.Append("AUTH", "auth-request-rejected", $"Rejected malformed/crypto-invalid auth payload on {path}: {ex.Message}");
+            return (400, JsonSerializer.Serialize(new { error = ex.Message }, JsonOpts));
         }
     }
 
@@ -1522,32 +1718,39 @@ internal sealed class LoopbackConfigApi : BackgroundService
     {
         if (_secretStore is null)
             return (503, JsonSerializer.Serialize(new { error = "secret store unavailable" }, JsonOpts), false);
-        if (!_secretStore.HasPassword())
-            return (400, JsonSerializer.Serialize(new { error = "password not configured yet" }, JsonOpts), false);
-        if (_secretStore.IsLockedOut(out var lockRem))
+        try
         {
-            _auditChain.Append("AUTH", "session-token-locked-out", $"Session token bootstrap blocked by lockout ({(int)Math.Ceiling(lockRem.TotalSeconds)}s remaining)");
-            return (429, JsonSerializer.Serialize(new { error = $"too many failed attempts; retry in {(int)Math.Ceiling(lockRem.TotalSeconds)}s" }, JsonOpts), false);
-        }
+            if (!_secretStore.HasPassword())
+                return (400, JsonSerializer.Serialize(new { error = "password not configured yet" }, JsonOpts), false);
+            if (_secretStore.IsLockedOut(out var lockRem))
+            {
+                _auditChain.Append("AUTH", "session-token-locked-out", $"Session token bootstrap blocked by lockout ({(int)Math.Ceiling(lockRem.TotalSeconds)}s remaining)");
+                return (429, JsonSerializer.Serialize(new { error = $"too many failed attempts; retry in {(int)Math.Ceiling(lockRem.TotalSeconds)}s" }, JsonOpts), false);
+            }
 
-        UnlockRequest? req;
-        try { req = JsonSerializer.Deserialize<UnlockRequest>(body ?? "{}", JsonOpts); }
-        catch (JsonException ex)
+            UnlockRequest? req;
+            try { req = JsonSerializer.Deserialize<UnlockRequest>(body ?? "{}", JsonOpts); }
+            catch (JsonException ex)
+            {
+                return (400, JsonSerializer.Serialize(new { error = $"invalid JSON: {ex.Message}" }, JsonOpts), false);
+            }
+
+            if (req is null || string.IsNullOrEmpty(req.Password))
+                return (400, """{"error":"password required"}""", false);
+
+            if (!_secretStore.VerifyPassword(req.Password))
+            {
+                _auditChain.Append("AUTH", "session-token-failed", "Invalid Magen password supplied to POST /api/auth/session-token");
+                return (403, """{"error":"invalid password"}""", false);
+            }
+
+            _auditChain.Append("AUTH", "session-token-issued", "Authenticated UI session token issued via POST /api/auth/session-token");
+            return (200, JsonSerializer.Serialize(new { ok = true, token = SessionToken }, JsonOpts), true);
+        }
+        catch (TimeoutException)
         {
-            return (400, JsonSerializer.Serialize(new { error = $"invalid JSON: {ex.Message}" }, JsonOpts), false);
+            return (503, """{"error":"lock contention timeout; retry"}""", false);
         }
-
-        if (req is null || string.IsNullOrEmpty(req.Password))
-            return (400, """{"error":"password required"}""", false);
-
-        if (!_secretStore.VerifyPassword(req.Password))
-        {
-            _auditChain.Append("AUTH", "session-token-failed", "Invalid Magen password supplied to POST /api/auth/session-token");
-            return (403, """{"error":"invalid password"}""", false);
-        }
-
-        _auditChain.Append("AUTH", "session-token-issued", "Authenticated UI session token issued via POST /api/auth/session-token");
-        return (200, JsonSerializer.Serialize(new { ok = true, token = SessionToken }, JsonOpts), true);
     }
 
     internal static string? ExtractCookieValue(string? cookieHeader, string cookieName)
@@ -1642,31 +1845,142 @@ internal sealed class LoopbackConfigApi : BackgroundService
         await stream.FlushAsync(ct).ConfigureAwait(false);
     }
 
+    // What/How/Why (SCR-20261223-12, MED-24):
+    // Computes real service health & interception status instead of hardcoded "Healthy"/"WfpAndSystemProxy".
+    internal string BuildStatusPayloadJson()
+    {
+        var (chainValid, chainCount, chainErr) = _auditChain.VerifyChain();
+        var degradedReasons = new List<string>(4);
+        if (!chainValid)
+            degradedReasons.Add($"audit-chain-invalid:{chainErr ?? "unknown"}");
+        var bindErr = _lastBindError;
+        if (bindErr is not null)
+            degradedReasons.Add($"loopback-bind-failed:{bindErr}");
+
+        bool hasPassword = _secretStore?.HasPassword() ?? false;
+        if (hasPassword && _configEncryptionKey32 is null)
+            degradedReasons.Add("config-encryption-key-unavailable");
+
+        bool? activelyRouting = null;
+        string interceptionMode;
+        if (_interceptionEngine is not null)
+        {
+            activelyRouting = _interceptionEngine.IsActivelyRoutingTraffic;
+            interceptionMode = activelyRouting.Value ? "WfpAndSystemProxy" : "Inactive";
+            if (!activelyRouting.Value)
+                degradedReasons.Add("interception-not-routing");
+        }
+        else
+        {
+            interceptionMode = "Unwired";
+        }
+
+        string status = degradedReasons.Count == 0 ? "Healthy" : "Degraded";
+        return JsonSerializer.Serialize(new
+        {
+            status,
+            version = "3.7.3",
+            interceptionMode,
+            activelyRouting,
+            degradedReasons,
+            configEncrypted = _configEncryptionKey32 is not null,
+            hasPassword,
+            recoveryProtocol = "MAGEN-R2",
+            auditChainValid = chainValid,
+            auditChainCount = chainCount,
+            auditChainError = chainErr
+        }, JsonOpts);
+    }
+
+    // What/How/Why (SCR-20261223-12, MED-24):
+    // - What: Verifies the Ed25519 signature (.sig) of any on-disk modesty-calibration-0-100.json
+    //   against the pinned release keyring (or injected verifier) before trusting it.
+    // - How: Reads file bytes + .sig atomically into memory (TOCTOU-free) and verifies via
+    //   Ed25519SignatureVerifier.VerifyAgainstPinnedReleaseKeys; on missing/invalid signature,
+    //   audits TAMPER and falls back safely to the compiled-in embedded calibration table.
+    // - Why: Prevents tampered on-disk calibration JSON from spoofing dashboard tier definitions.
     internal string LoadCalibrationProfileJson()
     {
         try
         {
             var candidates = new List<string>();
             if (!string.IsNullOrWhiteSpace(_calibrationFileOverride))
-                candidates.Add(_calibrationFileOverride);
-            candidates.Add(Path.Combine(AppContext.BaseDirectory, "artifacts", "modesty-calibration-0-100.json"));
-            candidates.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Magen", "config", "modesty-calibration-0-100.json"));
-
-            var dir = new DirectoryInfo(AppContext.BaseDirectory);
-            while (dir is not null)
             {
-                var probe = Path.Combine(dir.FullName, "artifacts", "modesty-calibration-0-100.json");
-                if (File.Exists(probe)) { candidates.Add(probe); break; }
-                dir = dir.Parent;
+                candidates.Add(_calibrationFileOverride);
+            }
+            else
+            {
+                candidates.Add(Path.Combine(AppContext.BaseDirectory, "artifacts", "modesty-calibration-0-100.json"));
+                candidates.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Magen", "config", "modesty-calibration-0-100.json"));
+
+                var dir = new DirectoryInfo(AppContext.BaseDirectory);
+                while (dir is not null)
+                {
+                    var probe = Path.Combine(dir.FullName, "artifacts", "modesty-calibration-0-100.json");
+                    if (File.Exists(probe)) { candidates.Add(probe); break; }
+                    dir = dir.Parent;
+                }
             }
 
+            var verifier = _calibrationSigVerifier ?? Ed25519SignatureVerifier.VerifyAgainstPinnedReleaseKeys;
+            const long MaxCalibrationJsonBytes = 1024 * 1024;
             foreach (var c in candidates)
             {
-                if (File.Exists(c))
-                    return File.ReadAllText(c, Encoding.UTF8);
+                try
+                {
+                    if (!File.Exists(c)) continue;
+                    var sigPath = c + ".sig";
+                    if (!File.Exists(sigPath))
+                    {
+                        MagenTelemetry.Tamper("calibration-signature-missing");
+                        _auditChain.Append("TAMPER", "calibration-signature-missing", $"Missing Ed25519 .sig for calibration profile '{Path.GetFileName(c)}'; using embedded fallback");
+                        continue;
+                    }
+
+                    var jsonAttrs = File.GetAttributes(c);
+                    var sigAttrs = File.GetAttributes(sigPath);
+                    if ((jsonAttrs & FileAttributes.ReparsePoint) != 0 || (sigAttrs & FileAttributes.ReparsePoint) != 0)
+                    {
+                        MagenTelemetry.Tamper("calibration-signature-invalid");
+                        _auditChain.Append("TAMPER", "calibration-signature-invalid", $"Rejected reparse point/symlink for calibration profile '{Path.GetFileName(c)}'; using embedded fallback");
+                        continue;
+                    }
+
+                    byte[] rawBytes;
+                    byte[] sigBytes;
+                    using (var jsonFs = File.Open(c, FileMode.Open, FileAccess.Read, FileShare.Read))
+                    using (var sigFs = File.Open(sigPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+                    {
+                        if (sigFs.Length != 64 || jsonFs.Length <= 0 || jsonFs.Length > MaxCalibrationJsonBytes)
+                        {
+                            MagenTelemetry.Tamper("calibration-signature-invalid");
+                            _auditChain.Append("TAMPER", "calibration-signature-invalid", $"Invalid size for calibration profile '{Path.GetFileName(c)}' (json={jsonFs.Length}B, sig={sigFs.Length}B); using embedded fallback");
+                            continue;
+                        }
+                        rawBytes = new byte[(int)jsonFs.Length];
+                        jsonFs.ReadExactly(rawBytes);
+                        sigBytes = new byte[64];
+                        sigFs.ReadExactly(sigBytes);
+                    }
+                    if (sigBytes.Length != 64 || !verifier(sigBytes, rawBytes))
+                    {
+                        MagenTelemetry.Tamper("calibration-signature-invalid");
+                        _auditChain.Append("TAMPER", "calibration-signature-invalid", $"Invalid Ed25519 signature for calibration profile '{Path.GetFileName(c)}'; using embedded fallback");
+                        continue;
+                    }
+
+                    return Encoding.UTF8.GetString(rawBytes);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    _logger.LogWarning(ex, "Calibration profile candidate '{Path}' read failed; trying next candidate.", c);
+                }
             }
         }
-        catch (IOException) { }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _logger.LogWarning(ex, "Calibration profile read failed; using compiled-in fallback.");
+        }
 
         return JsonSerializer.Serialize(new
         {
@@ -1684,6 +1998,26 @@ internal sealed class LoopbackConfigApi : BackgroundService
         }, JsonOpts);
     }
 
+    internal static bool IsDomainOrSubdomain(string host, string ruleDomain)
+    {
+        if (string.IsNullOrWhiteSpace(host) || string.IsNullOrWhiteSpace(ruleDomain))
+            return false;
+        var h = host.Trim().TrimEnd('.');
+        var d = ruleDomain.Trim().TrimStart('.').TrimEnd('.');
+        if (h.Length == 0 || d.Length == 0)
+            return false;
+        return h.Equals(d, StringComparison.OrdinalIgnoreCase)
+            || (h.Length > d.Length + 1
+                && h[h.Length - d.Length - 1] == '.'
+                && h.EndsWith(d, StringComparison.OrdinalIgnoreCase));
+    }
+
+    // What/How/Why (SCR-20261223-12, MED-24):
+    // - What: Upgrades EvaluateReadOnlyDryRun to use exact dot-boundary domain matching (preventing
+    //   "evilbank.com" from matching "bank.com") and real TextScoringEngine evaluation on `sample`.
+    // - How: Evaluates whitelist/blacklist via IsDomainOrSubdomain, then scores `sample` via
+    //   TextScoringEngine (using current intensity thresholds) and reflects real hits/points/directive.
+    // - Why: Eliminates false suffix-substring whitelist bypasses and makes dry-run diagnostics truthful.
     internal string EvaluateReadOnlyDryRun(string requestBody)
     {
         string url = string.Empty;
@@ -1697,10 +2031,77 @@ internal sealed class LoopbackConfigApi : BackgroundService
         catch (JsonException) { }
 
         var current = JsonSerializer.Deserialize<DashboardConfig>(LoadConfigJson(), JsonOpts) ?? Defaults;
-        var host = Uri.TryCreate(url, UriKind.Absolute, out var parsed) ? parsed.Host : url.Trim();
-        var inWl = (current.Whitelist ?? Array.Empty<string>()).Any(d => host.EndsWith(d, StringComparison.OrdinalIgnoreCase));
-        var inBl = (current.Blacklist ?? Array.Empty<string>()).Any(d => host.EndsWith(d, StringComparison.OrdinalIgnoreCase));
-        var verdict = inBl ? "Block (Personal Blacklist)" : (inWl ? "Allow (Personal Whitelist)" : $"Inspect (Intensity={current.Intensity})");
+        var trimmedUrl = url.Trim();
+        string host;
+        if (trimmedUrl.Contains("://", StringComparison.Ordinal) && Uri.TryCreate(trimmedUrl, UriKind.Absolute, out var parsed))
+            host = parsed.Host;
+        else if (!trimmedUrl.Contains("://", StringComparison.Ordinal) && Uri.TryCreate("https://" + trimmedUrl, UriKind.Absolute, out var parsedSchemeless))
+            host = parsedSchemeless.Host;
+        else
+            host = trimmedUrl;
+        var inWl = (current.Whitelist ?? Array.Empty<string>()).Any(d => IsDomainOrSubdomain(host, d));
+        var inBl = (current.Blacklist ?? Array.Empty<string>()).Any(d => IsDomainOrSubdomain(host, d));
+
+        int hits = 0;
+        double points = 0.0;
+        double probability = 0.0;
+        string l2Directive = "ALLOW";
+        string verdict;
+
+        if (inBl)
+        {
+            verdict = "Block (Personal Blacklist)";
+        }
+        else if (inWl)
+        {
+            verdict = "Allow (Personal Whitelist)";
+        }
+        else
+        {
+            if (!string.IsNullOrEmpty(sample))
+            {
+                if (_textScoringEngine is null)
+                {
+                    l2Directive = "UNWIRED";
+                    verdict = $"Inspect (Intensity={current.Intensity})";
+                }
+                else
+                {
+                    var scorer = _textScoringEngine;
+                    string carry = string.Empty;
+                    int carryScanned = 0;
+                    var seen = new HashSet<int>();
+                    hits = scorer.CountFlaggedWordsStreaming(sample.AsSpan(), ref carry, seen, isFinal: true, ref carryScanned);
+                    int byteLen = Math.Max(1, Encoding.UTF8.GetByteCount(sample));
+                    points = scorer.PageDensityPoints(hits, byteLen, allowDensityBonus: true);
+                    var decision = scorer.Decide(points, headless: false);
+                    probability = decision.Probability;
+                    if (decision.Directive == ActionDirective.BlockConnection)
+                    {
+                        l2Directive = "BLOCK";
+                        verdict = "Block (L2 Text Scoring)";
+                    }
+                    else if (decision.Gray == GrayBand.Yes || decision.Directive is null)
+                    {
+                        l2Directive = "GRAY_ESCALATE";
+                        verdict = "Escalate (L2 Gray Band)";
+                    }
+                    else
+                    {
+                        l2Directive = "ALLOW";
+                        verdict = $"Inspect (Intensity={current.Intensity})";
+                    }
+                }
+            }
+            else
+            {
+                verdict = $"Inspect (Intensity={current.Intensity})";
+            }
+        }
+
+        string l0Status = _interceptionEngine is null
+            ? "Unwired"
+            : (_interceptionEngine.IsActivelyRoutingTraffic ? "WfpAndSystemProxy (Active)" : "Inactive");
 
         return JsonSerializer.Serialize(new
         {
@@ -1710,12 +2111,19 @@ internal sealed class LoopbackConfigApi : BackgroundService
             intensity = current.Intensity,
             sampleLength = sample.Length,
             verdict,
+            textScore = new
+            {
+                hits,
+                points,
+                probability,
+                directive = l2Directive
+            },
             layers = new
             {
-                l0 = "WfpAndSystemProxy (Active)",
+                l0 = l0Status,
                 l05 = "ShardedDiskVerdictStore (AES-256-GCM)",
                 l1 = inBl ? "BLOCK" : (inWl ? "ALLOW" : "PASS_TO_L2"),
-                l2 = "UnicodeUniversal + MDIC v2",
+                l2 = $"TextScoringEngine ({l2Directive}, hits={hits}, pts={points})",
                 l3 = "PixelHeuristics + AVX2 pHash + I-Frame",
                 l4 = "AppContainer ONNX (Vision v4.2 + DictaBERT v2)"
             }

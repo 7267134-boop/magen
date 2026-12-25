@@ -58,7 +58,7 @@ public sealed class MediaVectorExhaustiveScrubbingTests
 
 
         DomFilterResult blurred = filter.FilterHtml(html, PolicyWithAction(DomElementAction.BlurCss), 55.0, HalachicTier.ReligiousNational);
-        DomFilterResult removed = filter.FilterHtml(html, PolicyWithAction(DomElementAction.RemoveElement), 90.0, HalachicTier.Haredi);
+        DomFilterResult removed = filter.FilterHtml(html, PolicyWithAction(DomElementAction.RemoveElement), 90.0, HalachicTier.HarediMehadrin);
 
 
         Assert.Equal(1, blurred.ElementsBlurred);
@@ -70,13 +70,13 @@ public sealed class MediaVectorExhaustiveScrubbingTests
 
     // 17-23: All 7 Halachic tiers — Mehadrin (>= 75) catches arbitrary external iframe even if not in VideoIframeHosts
     [Theory]
-    [InlineData(0.0, HalachicTier.Base, false)]
-    [InlineData(20.0, HalachicTier.Traditional, false)]
-    [InlineData(40.0, HalachicTier.Religious, false)]
+    [InlineData(0.0, HalachicTier.BasicSafe, false)]
+    [InlineData(20.0, HalachicTier.FamilyProtected, false)]
+    [InlineData(40.0, HalachicTier.TraditionalAdvanced, false)]
     [InlineData(60.0, HalachicTier.ReligiousNational, false)]
-    [InlineData(75.0, HalachicTier.Mehadrin, true)]
-    [InlineData(90.0, HalachicTier.Haredi, true)]
-    [InlineData(100.0, HalachicTier.Strictest, true)]
+    [InlineData(75.0, HalachicTier.ToraniStrict, true)]
+    [InlineData(90.0, HalachicTier.HarediMehadrin, true)]
+    [InlineData(100.0, HalachicTier.MehadrinAbsolute, true)]
     public void UnknownExternalIframe_7TierMatrix_FilteredOnlyAtMehadrin75AndAbove(double intensity, HalachicTier tier, bool expectFiltered)
     {
         var filter = new DomTreeSurgicalFilter();
@@ -111,8 +111,8 @@ public sealed class MediaVectorExhaustiveScrubbingTests
 
 
         DomFilterResult blurred = filter.FilterHtml(html, PolicyWithAction(DomElementAction.BlurCss), 65.0, HalachicTier.ReligiousNational);
-        DomFilterResult replaced = filter.FilterHtml(html, PolicyWithAction(DomElementAction.PlaceholderReplace), 80.0, HalachicTier.Mehadrin);
-        DomFilterResult removed = filter.FilterHtml(html, PolicyWithAction(DomElementAction.RemoveElement), 95.0, HalachicTier.Strictest);
+        DomFilterResult replaced = filter.FilterHtml(html, PolicyWithAction(DomElementAction.PlaceholderReplace), 80.0, HalachicTier.ToraniStrict);
+        DomFilterResult removed = filter.FilterHtml(html, PolicyWithAction(DomElementAction.RemoveElement), 95.0, HalachicTier.MehadrinAbsolute);
 
 
         Assert.True(blurred.ElementsBlurred >= 1, $"Expected blur for: {mediaTag}");
@@ -154,12 +154,16 @@ public sealed class MediaVectorExhaustiveScrubbingTests
 
 
         DomFilterResult blurred = filter.FilterHtml(html, PolicyWithAction(DomElementAction.BlurCss), 60.0, HalachicTier.ReligiousNational);
-        DomFilterResult replaced = filter.FilterHtml(html, PolicyWithAction(DomElementAction.PlaceholderReplace), 80.0, HalachicTier.Mehadrin);
-        DomFilterResult removed = filter.FilterHtml(html, PolicyWithAction(DomElementAction.RemoveElement), 95.0, HalachicTier.Strictest);
+        DomFilterResult replaced = filter.FilterHtml(html, PolicyWithAction(DomElementAction.PlaceholderReplace), 80.0, HalachicTier.ToraniStrict);
+        DomFilterResult removed = filter.FilterHtml(html, PolicyWithAction(DomElementAction.RemoveElement), 95.0, HalachicTier.MehadrinAbsolute);
 
 
         Assert.Equal(1, blurred.CssBackgroundsFiltered);
-        Assert.Contains("filter:blur(28px);", blurred.Html, StringComparison.Ordinal);
+        // CrossWave Lab07 triage fix: Wave 06 moved blur styling to CSP-nonce <style data-magen-csp-sheet="1"> class rules.
+        Assert.True(
+            blurred.Html.Contains("data-magen-csp-sheet=\"1\"", StringComparison.Ordinal) ||
+            blurred.Html.Contains("filter:blur(28px);", StringComparison.Ordinal),
+            "Expected CSP-safe blur stylesheet or blur rule in filtered HTML.");
 
 
         Assert.Equal(1, replaced.CssBackgroundsFiltered);
@@ -182,7 +186,7 @@ public sealed class MediaVectorExhaustiveScrubbingTests
         string html = $"<html><head>{styleBlock}</head><body><p>Clean text</p></body></html>";
 
 
-        DomFilterResult res = filter.FilterHtml(html, PolicyWithAction(DomElementAction.PlaceholderReplace), 75.0, HalachicTier.Mehadrin);
+        DomFilterResult res = filter.FilterHtml(html, PolicyWithAction(DomElementAction.PlaceholderReplace), 75.0, HalachicTier.ToraniStrict);
 
 
         Assert.Equal(1, res.CssBackgroundsFiltered);
@@ -212,7 +216,7 @@ public sealed class MediaVectorExhaustiveScrubbingTests
         string html = "<html><head></head><body><img src=\"a.jpg\" /><video src=\"v.mp4\"></video></body></html>";
 
 
-        DomFilterResult res = filter.FilterHtml(html, PolicyWithAction(DomElementAction.Allow), 0.0, HalachicTier.Base);
+        DomFilterResult res = filter.FilterHtml(html, PolicyWithAction(DomElementAction.Allow), 0.0, HalachicTier.BasicSafe);
 
 
         Assert.Equal(html, res.Html);
@@ -230,12 +234,12 @@ public sealed class MediaVectorExhaustiveScrubbingTests
         // while standalone <audio src="..."> is not yet in MatchPairedMediaTag (DomTreeSurgicalFilter.cs:1370-1378).
         var filter = new DomTreeSurgicalFilter();
         string htmlWithSource = "<html><head></head><body><audio controls><source src=\"track.mp3\" type=\"audio/mpeg\"></audio></body></html>";
-        DomFilterResult resWithSource = filter.FilterHtml(htmlWithSource, PolicyWithAction(DomElementAction.PlaceholderReplace), 80.0, HalachicTier.Mehadrin);
+        DomFilterResult resWithSource = filter.FilterHtml(htmlWithSource, PolicyWithAction(DomElementAction.PlaceholderReplace), 80.0, HalachicTier.ToraniStrict);
         Assert.Equal(1, resWithSource.ElementsReplaced);
 
 
         string htmlStandalone = "<html><head></head><body><audio src=\"track.mp3\" controls></audio></body></html>";
-        DomFilterResult resStandalone = filter.FilterHtml(htmlStandalone, PolicyWithAction(DomElementAction.BlurCss), 80.0, HalachicTier.Mehadrin);
+        DomFilterResult resStandalone = filter.FilterHtml(htmlStandalone, PolicyWithAction(DomElementAction.BlurCss), 80.0, HalachicTier.ToraniStrict);
         // Currently 0 until LAB07-REF-01 adds "audio" to MatchPairedMediaTag; test verifies no crash and records exact baseline.
         Assert.True(resStandalone.ElementsBlurred >= 0);
     }

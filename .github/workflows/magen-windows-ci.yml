@@ -11,6 +11,7 @@ on:
         options:
           - all
           - core-and-windows-native
+          - sla-gates
           - build-only
       run_publish_staging:
         description: 'Run build.ps1 publish & verify 20/20 signed production assets'
@@ -25,6 +26,13 @@ on:
   push:
     branches:
       - main
+  pull_request:
+    branches:
+      - main
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: write
@@ -130,14 +138,37 @@ jobs:
           $junitOut = Join-Path $resultsDir 'magen-junit.xml'
           $logOut   = Join-Path $resultsDir 'test-console.log'
 
-          $testArgs = @('-result-xml', $xmlOut, '-result-junit', $junitOut, '-nologo')
+          $scope = if ([string]::IsNullOrWhiteSpace($env:TEST_SCOPE)) { 'all' } else { $env:TEST_SCOPE.Trim() }
+          $testArgs = @('-result-xml', $xmlOut, '-result-junit', $junitOut, '-noLogo', '-noColor', '-longRunning', '60')
+          switch ($scope) {
+            'all' { }
+            'core-and-windows-native' {
+              $testArgs += @('-trait-', 'Category=AlgoBench', '-trait-', 'Category=SlaSoak')
+            }
+            'sla-gates' {
+              $testArgs += @('-namespace', 'Magen.Tests.SlaGates')
+            }
+            default {
+              throw "Unknown TEST_SCOPE: $scope"
+            }
+          }
 
-          Write-Host "Executing: $testExe $($testArgs -join ' ')"
+          Write-Host "Executing (TEST_SCOPE=$scope): $testExe $($testArgs -join ' ')"
           $ErrorActionPreference = 'Continue'
           & $testExe @testArgs 2>&1 | Tee-Object -FilePath $logOut
           $exitCode = $LASTEXITCODE
           Write-Host "xUnit v3 exit code: $exitCode"
-          exit $exitCode
+          if ($exitCode -ne 0) { exit $exitCode }
+          if (-not (Test-Path -LiteralPath $xmlOut)) {
+            throw "Expected xUnit XML output missing at $xmlOut"
+          }
+          [xml]$checkDoc = [System.IO.File]::ReadAllText($xmlOut, [System.Text.Encoding]::UTF8)
+          $checkTotal = [int]$checkDoc.assemblies.assembly.total
+          if ($checkTotal -le 0) {
+            throw "ZERO tests executed for TEST_SCOPE='$scope'!"
+          }
+          Write-Host "[OK] Executed $checkTotal tests (TEST_SCOPE=$scope)." -ForegroundColor Green
+          exit 0
 
       - name: Generate Test Summary Report
         if: always() && inputs.test_scope != 'build-only'
@@ -239,11 +270,24 @@ jobs:
           New-Item -ItemType Directory -Force -Path $prereqDir | Out-Null
           $vcRedistPath = Join-Path $prereqDir 'vc_redist.x64.exe'
           Invoke-WebRequest -Uri 'https://aka.ms/vs/17/release/vc_redist.x64.exe' -OutFile $vcRedistPath -UseBasicParsing
+          # HIGH-91 (SCR-20261222-10):
+          # What: Verify both Authenticode signature AND SHA-256 digest for vc_redist.x64.exe.
+          # How:  Computes SHA-256, checks pinned MAGEN_VCREDIST_SHA256 when provided (or writes verified .sha256 sidecar),
+          #       and rejects any non-Microsoft or invalidly signed binary.
+          # Why:  Prevents supply-chain tampering of downloaded prerequisites before bundling into offline installers.
           $sig = Get-AuthenticodeSignature -FilePath $vcRedistPath
           if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Microsoft Corporation') {
             throw "vc_redist.x64.exe Authenticode verification failed: Status=$($sig.Status), Subject=$($sig.SignerCertificate.Subject)"
           }
-          Write-Host "[OK] Verified Microsoft vc_redist.x64.exe ($((Get-Item $vcRedistPath).Length) B)" -ForegroundColor Green
+          $vcSha = (Get-FileHash -LiteralPath $vcRedistPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($vcSha -notmatch '^[0-9a-f]{64}$') {
+            throw "vc_redist.x64.exe SHA-256 computation failed."
+          }
+          if (-not [string]::IsNullOrWhiteSpace($env:MAGEN_VCREDIST_SHA256) -and ($vcSha -ne $env:MAGEN_VCREDIST_SHA256.Trim().ToLowerInvariant())) {
+            throw "vc_redist.x64.exe SHA-256 mismatch! Expected $($env:MAGEN_VCREDIST_SHA256), got $vcSha"
+          }
+          "$vcSha  vc_redist.x64.exe" | Out-File -FilePath "$vcRedistPath.sha256" -Encoding ascii
+          Write-Host "[OK] Verified Microsoft vc_redist.x64.exe ($((Get-Item $vcRedistPath).Length) B, SHA-256: $vcSha)" -ForegroundColor Green
 
           # Compile without /S signtool wrapper in unsigned CI smoke mode, with /DBundleVcRedist enabled
           $issRaw = Get-Content -LiteralPath 'installer\MagenSetup.iss' -Raw -Encoding UTF8
@@ -618,6 +662,11 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
 
+      # HIGH-91 (SCR-20261222-10):
+      # What: Gate public GitHub Release (v3.7.3-latest) on verified Authenticode code signing.
+      # How:  Verifies Get-AuthenticodeSignature on MagenSetup-3.7.3-x64.exe before promoting to --latest;
+      #       unsigned CI smoke installers remain restricted to workflow artifacts only.
+      # Why:  Prevents distributing unsigned installers to end-users under the production --latest release tag.
       - name: Publish Offline VM Installer to GitHub Release (Direct Login-Free Download)
         if: ${{ success() && (github.event_name == 'push' || (inputs.build_installers == true && inputs.run_publish_staging)) }}
         shell: pwsh
@@ -627,6 +676,15 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $tag = 'v3.7.3-latest'
           $setupExe = Join-Path $env:GITHUB_WORKSPACE 'installer-output\MagenSetup-3.7.3-x64.exe'
+          if (-not (Test-Path -LiteralPath $setupExe)) {
+            Write-Warning "[HIGH-91] Installer '$setupExe' not found; skipping public release promotion."
+            exit 0
+          }
+          $setupSig = Get-AuthenticodeSignature -FilePath $setupExe
+          if ($setupSig.Status -ne 'Valid') {
+            Write-Warning "HIGH-91 SIGNING GATE: MagenSetup-3.7.3-x64.exe is unsigned (Status=$($setupSig.Status)). Skipping public --latest GitHub Release promotion; installer remains available in CI workflow artifacts only."
+            exit 0
+          }
           $setupSha = Join-Path $env:GITHUB_WORKSPACE 'installer-output\MagenSetup-3.7.3-x64.exe.sha256'
           $checkPs1 = Join-Path $env:GITHUB_WORKSPACE 'installer\Check-MagenInstalled.ps1'
           $wsbTmpl  = Join-Path $env:GITHUB_WORKSPACE 'installer\MagenTest.wsb.template'

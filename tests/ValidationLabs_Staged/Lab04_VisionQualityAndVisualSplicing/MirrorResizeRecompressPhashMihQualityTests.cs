@@ -1,3 +1,4 @@
+#pragma warning disable CS0618 // HIGH-97 (SCR-20261222-10): legacy SkiaSharp DrawBitmap in Lab04 fixture
 namespace Magen.Tests.ValidationLabs.Lab04_VisionQualityAndVisualSplicing;
 
 using System.Security.Cryptography;

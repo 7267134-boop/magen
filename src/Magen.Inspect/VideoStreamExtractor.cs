@@ -597,9 +597,16 @@ internal sealed class VideoStreamExtractor
     /// short-circuits on the first <see cref="VideoScanDecision.Block"/>, and deterministically
     /// returns all <see cref="ArrayPool{T}"/> buffers.
     /// </summary>
+    public ValueTask<VideoBridgeScanReport> ExtractAndScanAsync(
+        Stream networkStream,
+        IFastVideoFrameScannerSink scannerSink,
+        CancellationToken cancellationToken = default)
+        => ExtractAndScanAsync(networkStream, scannerSink, failClosedWhenUnscanned: false, cancellationToken);
+
     public async ValueTask<VideoBridgeScanReport> ExtractAndScanAsync(
         Stream networkStream,
         IFastVideoFrameScannerSink scannerSink,
+        bool failClosedWhenUnscanned,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(scannerSink);
@@ -621,13 +628,17 @@ internal sealed class VideoStreamExtractor
 
         if (extraction.Frames.Count == 0)
         {
-            // INSP-05: Fail-closed on explicit DoS container violations instead of silently returning Skipped.
-            bool isDosViolation = extraction.Status is
+            // INSP-05 + SCR-20261222-07 (CRIT-16): Fail-closed on explicit DoS container violations,
+            // and on MalformedHeader/TimedOut under strict DenyBias/Whitelist policies (parity with ScanBufferedSpanCore).
+            bool isFailClosedViolation = extraction.Status is
                 VideoExtractionStatus.DoSMaxBoxSizeExceeded or
                 VideoExtractionStatus.DoSMaxBoxCountExceeded or
-                VideoExtractionStatus.DoSMaxDepthExceeded;
+                VideoExtractionStatus.DoSMaxDepthExceeded ||
+                (failClosedWhenUnscanned && extraction.Status is
+                    VideoExtractionStatus.MalformedHeader or
+                    VideoExtractionStatus.TimedOut);
             return new VideoBridgeScanReport(
-                isDosViolation ? VideoScanDecision.Block : VideoScanDecision.Skipped,
+                isFailClosedViolation ? VideoScanDecision.Block : VideoScanDecision.Skipped,
                 extraction.Status,
                 extraction.Metadata,
                 0,
@@ -661,6 +672,20 @@ internal sealed class VideoStreamExtractor
                     extraction.Elapsed,
                     $"Blocked on frame #{frame.Descriptor.FrameIndex} ({frame.Descriptor.SourceTag}).");
             }
+        }
+
+        // What/How/Why (SCR-20261222-07, CRIT-16):
+        // Never fail open to VideoScanDecision.Allow when 0 frames were actually scanned locally
+        // (e.g., all extracted frames require compressed bitstream decode in the Magen.AI.Worker sandbox).
+        if (scanned == 0)
+        {
+            return new VideoBridgeScanReport(
+                failClosedWhenUnscanned ? VideoScanDecision.Block : VideoScanDecision.Skipped,
+                extraction.Status,
+                extraction.Metadata,
+                0,
+                extraction.Elapsed,
+                "Zero keyframes scanned (all extracted frames require sandbox keyframe decode).");
         }
 
         return new VideoBridgeScanReport(
@@ -1222,8 +1247,9 @@ internal sealed class VideoStreamExtractor
                     }
                     else
                     {
-                        // Unknown codec: guard against H.264 SEI (0x26 -> type 6) and PPS (0x28 -> type 8) masquerading as HEVC IDR.
-                        if (h264Type is 7 or 8)
+                        // Unknown codec: guard against H.264 SEI (0x26 -> type 6) and PPS (0x28 -> type 8) masquerading as HEVC IDR,
+                        // while allowing HEVC IDR_N_LP (0x28 0x01) once a genuine HEVC VPS/SPS/PPS has been observed.
+                        if (!sawHevcParamSet && (h264Type is 7 or 8))
                         {
                             sawAvcParamSet = true;
                             if (paramSetSpanStart < 0) paramSetSpanStart = pos;
@@ -1234,13 +1260,16 @@ internal sealed class VideoStreamExtractor
                             isAvcIdr = true;
                             sourceTag = "mp4:mdat:avc-idr";
                         }
-                        else if (!sawAvcParamSet && h264Type != 6 && hevcType is 32 or 33 or 34)
+                        // What/How/Why (SCR-20261222-07, HIGH-70):
+                        // Require valid base-layer HEVC 2-byte header (nuh_layer_id == 0, temporal_id_plus1 in 1..7)
+                        // so H.264 P/B-slice 0x41 (whose shifted bits equal 32) is never misclassified as HEVC VPS.
+                        else if (!sawAvcParamSet && h264Type != 6 && IsLikelyHevcParamSetHeader(mdatPayload, pos + 4))
                         {
                             sawHevcParamSet = true;
                             if (paramSetSpanStart < 0) paramSetSpanStart = pos;
                             paramSetSpanEnd = pos + 4 + (int)nalLen;
                         }
-                        else if (sawHevcParamSet && hevcType is 16 or 17 or 18 or 19 or 20 or 21)
+                        else if (sawHevcParamSet && IsLikelyHevcIrapHeader(mdatPayload, pos + 4))
                         {
                             isHevcIdr = true;
                             sourceTag = hevcType == 21
@@ -1258,7 +1287,10 @@ internal sealed class VideoStreamExtractor
                     int naluEnd = pos + 4 + (int)nalLen;
                     bool includeParamSets = paramSetSpanStart >= 0 && paramSetSpanEnd <= pos &&
                                             (naluEnd - paramSetSpanStart) <= _options.MaxKeyframePayloadBytes;
-                    int sliceStart = includeParamSets ? paramSetSpanStart : (pos + 4);
+                    // What/How/Why (SCR-20261222-07, HIGH-70):
+                    // Preserve the 4-byte AVCC/HVCC length prefix consistently whether or not parameter sets are prepended,
+                    // matching MediaFoundationKeyframeDecoder.BuildAnnexBFrameBuffer wire expectations.
+                    int sliceStart = includeParamSets ? paramSetSpanStart : pos;
                     int rawAvailable = naluEnd - sliceStart;
                     int sliceLen = Math.Min(rawAvailable, _options.MaxKeyframePayloadBytes);
 
@@ -1842,66 +1874,83 @@ internal sealed class VideoStreamExtractor
         extradataLength = 0;
         if (bitstream.IsEmpty) return false;
 
-        // Locate Annex-B start code (00 00 01 or 00 00 00 01) for H.264 (SPS 7 / PPS 8 / IDR 5)
-        // or HEVC (VPS 32 / SPS 33 / PPS 34 / BLA 16..18 / IDR 19..20 / CRA 21), preserving
-        // leading parameter sets before the IRAP/IDR slice.
+        // What/How/Why (SCR-20261222-07, HIGH-70):
+        // Distinguish AVCC/HVCC length-prefixed NALU buffers from Annex-B start-code bitstreams so
+        // 4-byte NALU lengths like 0x000001xx are never false-matched as Annex-B 00 00 01 start codes,
+        // and tighten HEVC VPS/SPS/PPS checks against H.264 P-slice 0x41.
         int naluStart = 0;
-        bool sawAvcParam = false;
-        bool sawHevcParam = false;
-        for (int i = 0; i + 4 < bitstream.Length; i++)
+        bool hasLengthPrefixedExtradata = !codecExtradata.IsEmpty && codecTag is 1 or 2;
+        bool startsWithAnnexB = !hasLengthPrefixedExtradata && HasAnnexBStartCodePrefix(bitstream);
+        if (!startsWithAnnexB && TryFindLengthPrefixedKeyframeOffset(bitstream, codecExtradata, codecTag, out int lpOffset))
         {
-            if (bitstream[i] == 0x00 && bitstream[i + 1] == 0x00 &&
-                (bitstream[i + 2] == 0x01 || (bitstream[i + 2] == 0x00 && bitstream[i + 3] == 0x01)))
+            naluStart = lpOffset;
+        }
+        else
+        {
+            // Locate Annex-B start code (00 00 01 or 00 00 00 01) for H.264 (SPS 7 / PPS 8 / IDR 5)
+            // or HEVC (VPS 32 / SPS 33 / PPS 34 / BLA 16..18 / IDR 19..20 / CRA 21), preserving
+            // leading parameter sets before the IRAP/IDR slice.
+            bool sawAvcParam = false;
+            bool sawHevcParam = false;
+            for (int i = 0; i + 3 < bitstream.Length; i++)
             {
-                int hdrIdx = bitstream[i + 2] == 0x01 ? i + 3 : i + 4;
-                if (hdrIdx < bitstream.Length && (bitstream[hdrIdx] & 0x80) == 0)
+                bool is3Byte = bitstream[i] == 0x00 && bitstream[i + 1] == 0x00 && bitstream[i + 2] == 0x01;
+                bool is4Byte = !is3Byte && i + 4 < bitstream.Length &&
+                               bitstream[i] == 0x00 && bitstream[i + 1] == 0x00 && bitstream[i + 2] == 0x00 && bitstream[i + 3] == 0x01;
+                if (is3Byte || is4Byte)
                 {
-                    int nalTypeH264 = bitstream[hdrIdx] & 0x1F;
-                    int nalTypeHevc = (bitstream[hdrIdx] >> 1) & 0x3F;
+                    int hdrIdx = is3Byte ? i + 3 : i + 4;
+                    if (hdrIdx < bitstream.Length && (bitstream[hdrIdx] & 0x80) == 0)
+                    {
+                        int nalTypeH264 = bitstream[hdrIdx] & 0x1F;
+                        int nalTypeHevc = (bitstream[hdrIdx] >> 1) & 0x3F;
 
-                    if (codecTag == 1)
-                    {
-                        if (nalTypeH264 is 5 or 7 or 8)
+                        if (codecTag == 1)
                         {
-                            naluStart = i;
-                            break;
+                            if (nalTypeH264 is 5 or 7 or 8)
+                            {
+                                naluStart = i;
+                                break;
+                            }
+                        }
+                        else if (codecTag == 2)
+                        {
+                            if (nalTypeHevc is 32 or 33 or 34 or 16 or 17 or 18 or 19 or 20 or 21)
+                            {
+                                naluStart = i;
+                                break;
+                            }
+                        }
+                        else
+                        {
+                            // Unspecified codec: preserve H.264 SPS/IDR and HEVC VPS/SPS/PPS/IRAP,
+                            // while preventing H.264 SEI (0x26 -> type 6), PPS (0x28 -> type 8), and P-slice (0x41 -> hevcType 32)
+                            // from misclassifying as HEVC.
+                            if (nalTypeH264 is 7 or 8)
+                            {
+                                sawAvcParam = true;
+                                naluStart = i;
+                                break;
+                            }
+                            if (nalTypeH264 == 5)
+                            {
+                                naluStart = i;
+                                break;
+                            }
+                            if (!sawAvcParam && nalTypeH264 != 6 && IsLikelyHevcParamSetHeader(bitstream, hdrIdx))
+                            {
+                                sawHevcParam = true;
+                                naluStart = i;
+                                break;
+                            }
+                            if (sawHevcParam && IsLikelyHevcIrapHeader(bitstream, hdrIdx))
+                            {
+                                naluStart = i;
+                                break;
+                            }
                         }
                     }
-                    else if (codecTag == 2)
-                    {
-                        if (nalTypeHevc is 32 or 33 or 34 or 16 or 17 or 18 or 19 or 20 or 21)
-                        {
-                            naluStart = i;
-                            break;
-                        }
-                    }
-                    else
-                    {
-                        // Unspecified codec: preserve H.264 SPS/IDR and HEVC VPS/SPS/PPS/IRAP,
-                        // while preventing H.264 SEI (0x26 -> type 6) and PPS (0x28 -> type 8) from matching HEVC IDR.
-                        if (nalTypeH264 is 7 or 8)
-                        {
-                            sawAvcParam = true;
-                            naluStart = i;
-                            break;
-                        }
-                        if (nalTypeH264 == 5)
-                        {
-                            naluStart = i;
-                            break;
-                        }
-                        if (!sawAvcParam && nalTypeH264 != 6 && nalTypeHevc is 32 or 33 or 34)
-                        {
-                            sawHevcParam = true;
-                            naluStart = i;
-                            break;
-                        }
-                        if (sawHevcParam && nalTypeHevc is 16 or 17 or 18 or 19 or 20 or 21)
-                        {
-                            naluStart = i;
-                            break;
-                        }
-                    }
+                    if (is4Byte) i++; // avoid re-matching inner 00 00 01 of a 4-byte start code
                 }
             }
         }
@@ -1923,6 +1972,150 @@ internal sealed class VideoStreamExtractor
     /// Maps ISO BMFF / Matroska video codec identifiers to canonical Media Foundation codec tags:
     /// 1 = H.264, 2 = HEVC, 3 = VP8, 4 = VP9, 5 = AV1.
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool IsLikelyHevcParamSetHeader(ReadOnlySpan<byte> buf, int hdrIdx)
+    {
+        if ((uint)hdrIdx >= (uint)buf.Length || hdrIdx + 1 >= buf.Length) return false;
+        byte b0 = buf[hdrIdx];
+        if ((b0 & 0x80) != 0) return false; // forbidden_zero_bit must be 0
+        int hevcType = (b0 >> 1) & 0x3F;
+        if (hevcType is not (32 or 33 or 34)) return false;
+        byte b1 = buf[hdrIdx + 1];
+        // Base-layer HEVC VPS/SPS/PPS: nuh_layer_id == 0 ((b0 & 0x01) == 0 && (b1 >> 3) == 0)
+        // and nuh_temporal_id_plus1 in 1..7. Rejects H.264 P/B-slice 0x41 0x9A.
+        return (b0 & 0x01) == 0 && b1 is >= 0x01 and <= 0x07;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsLikelyHevcIrapHeader(ReadOnlySpan<byte> buf, int hdrIdx)
+    {
+        if ((uint)hdrIdx >= (uint)buf.Length || hdrIdx + 1 >= buf.Length) return false;
+        byte b0 = buf[hdrIdx];
+        if ((b0 & 0x80) != 0) return false;
+        int hevcType = (b0 >> 1) & 0x3F;
+        if (hevcType is not (16 or 17 or 18 or 19 or 20 or 21)) return false;
+        byte b1 = buf[hdrIdx + 1];
+        return (b0 & 0x01) == 0 && b1 is >= 0x01 and <= 0x07;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool HasAnnexBStartCodePrefix(ReadOnlySpan<byte> buf) =>
+        (buf.Length >= 3 && buf[0] == 0x00 && buf[1] == 0x00 && buf[2] == 0x01) ||
+        (buf.Length >= 4 && buf[0] == 0x00 && buf[1] == 0x00 && buf[2] == 0x00 && buf[3] == 0x01);
+
+    private static int ResolveLengthPrefixedNaluSize(ReadOnlySpan<byte> codecExtradata, ushort codecTag)
+    {
+        if (codecTag == 1 && codecExtradata.Length >= 7 && codecExtradata[0] == 1)
+            return (codecExtradata[4] & 0x03) + 1;
+        if (codecTag == 2 && codecExtradata.Length >= 23 && codecExtradata[0] == 1)
+            return (codecExtradata[21] & 0x03) + 1;
+        return 0;
+    }
+
+    private static bool TryReadBigEndianNaluLength(ReadOnlySpan<byte> buf, int pos, int lenSize, out int nalLen)
+    {
+        nalLen = 0;
+        if (pos < 0 || pos + lenSize > buf.Length) return false;
+        uint raw = lenSize switch
+        {
+            1 => buf[pos],
+            2 => BinaryPrimitives.ReadUInt16BigEndian(buf.Slice(pos, 2)),
+            3 => ((uint)buf[pos] << 16) | ((uint)buf[pos + 1] << 8) | buf[pos + 2],
+            4 => BinaryPrimitives.ReadUInt32BigEndian(buf.Slice(pos, 4)),
+            _ => 0u
+        };
+        if (raw == 0 || raw > (uint)(buf.Length - pos - lenSize)) return false;
+        nalLen = (int)raw;
+        return true;
+    }
+
+    private static bool TryFindLengthPrefixedKeyframeOffset(
+        ReadOnlySpan<byte> bitstream,
+        ReadOnlySpan<byte> codecExtradata,
+        ushort codecTag,
+        out int naluStart)
+    {
+        naluStart = 0;
+        int lenSize = ResolveLengthPrefixedNaluSize(codecExtradata, codecTag);
+        if (lenSize == 0)
+        {
+            // Probe whether bitstream is a valid 4-byte length-prefixed AVCC/HVCC sequence starting at offset 0.
+            if (!TryReadBigEndianNaluLength(bitstream, 0, 4, out int firstLen))
+                return false;
+            if ((bitstream[4] & 0x80) != 0)
+                return false;
+            int nextPos = 4 + firstLen;
+            if (nextPos < bitstream.Length && !TryReadBigEndianNaluLength(bitstream, nextPos, 4, out _))
+                return false;
+            lenSize = 4;
+        }
+
+        int pos = 0;
+        bool sawAvcParam = false;
+        bool sawHevcParam = false;
+        bool walkedAny = false;
+        while (pos + lenSize < bitstream.Length)
+        {
+            if (!TryReadBigEndianNaluLength(bitstream, pos, lenSize, out int nalLen))
+                break;
+
+            int hdrIdx = pos + lenSize;
+            walkedAny = true;
+            if ((bitstream[hdrIdx] & 0x80) == 0)
+            {
+                int nalTypeH264 = bitstream[hdrIdx] & 0x1F;
+                int nalTypeHevc = (bitstream[hdrIdx] >> 1) & 0x3F;
+
+                if (codecTag == 1)
+                {
+                    if (nalTypeH264 is 5 or 7 or 8)
+                    {
+                        naluStart = pos;
+                        return true;
+                    }
+                }
+                else if (codecTag == 2)
+                {
+                    if (nalTypeHevc is 32 or 33 or 34 or 16 or 17 or 18 or 19 or 20 or 21)
+                    {
+                        naluStart = pos;
+                        return true;
+                    }
+                }
+                else
+                {
+                    if (nalTypeH264 is 7 or 8)
+                    {
+                        sawAvcParam = true;
+                        naluStart = pos;
+                        return true;
+                    }
+                    if (nalTypeH264 == 5)
+                    {
+                        naluStart = pos;
+                        return true;
+                    }
+                    if (!sawAvcParam && nalTypeH264 != 6 && IsLikelyHevcParamSetHeader(bitstream, hdrIdx))
+                    {
+                        sawHevcParam = true;
+                        naluStart = pos;
+                        return true;
+                    }
+                    if (sawHevcParam && IsLikelyHevcIrapHeader(bitstream, hdrIdx))
+                    {
+                        naluStart = pos;
+                        return true;
+                    }
+                }
+            }
+
+            pos += lenSize + nalLen;
+        }
+
+        // If it was a valid length-prefixed stream with no keyframe found, keep offset 0 (do not fall into Annex-B scan!).
+        return walkedAny;
+    }
+
     internal static ushort ResolveCodecTag(string? videoCodec, ushort fallback = 1)
     {
         if (string.IsNullOrWhiteSpace(videoCodec)) return fallback;
@@ -2201,7 +2394,7 @@ internal sealed class VideoStreamExtractor
             bool sawAvcParam = false;
             bool sawHevcParam = false;
             string codecName = "avc1";
-            for (int i = 0; i + 4 < esSpan.Length; i++)
+            for (int i = 0; i + 3 < esSpan.Length; i++)
             {
                 if (esSpan[i] == 0x00 && esSpan[i + 1] == 0x00 &&
                     (esSpan[i + 2] == 0x01 || (esSpan[i + 2] == 0x00 && esSpan[i + 3] == 0x01)))
@@ -2211,15 +2404,16 @@ internal sealed class VideoStreamExtractor
                     {
                         int h264Type = esSpan[hdrIdx] & 0x1F;
                         int hevcType = (esSpan[hdrIdx] >> 1) & 0x3F;
-                        // Check HEVC VPS(32)/SPS(33)/PPS(34) first (with non-zero temporal_id_plus1 in byte 2 if present)
-                        bool validHevcSecondByte = hdrIdx + 1 < esSpan.Length && (esSpan[hdrIdx + 1] & 0x07) != 0;
-                        if (!sawAvcParam && validHevcSecondByte && hevcType is 32 or 33 or 34)
+                        // What/How/Why (SCR-20261222-07, HIGH-70):
+                        // Require strict base-layer HEVC VPS/SPS/PPS header (nuh_layer_id == 0, temporal_id_plus1 in 1..7)
+                        // so H.264 P-slice 0x41 0x9A is never misclassified as HEVC VPS.
+                        if (!sawAvcParam && h264Type != 6 && IsLikelyHevcParamSetHeader(esSpan, hdrIdx))
                         {
                             sawHevcParam = true;
                             codecName = "hvc1";
                             continue;
                         }
-                        if (sawHevcParam && hevcType is 16 or 17 or 18 or 19 or 20 or 21)
+                        if (sawHevcParam && IsLikelyHevcIrapHeader(esSpan, hdrIdx))
                         {
                             foundIdr = true;
                             codecName = "hvc1";
@@ -2301,11 +2495,15 @@ internal sealed class VideoResourceSessionCache
 {
     internal enum VideoVerdictState : byte { Unknown = 0, Clean = 1, Blocked = 2 }
 
+    // What/How/Why (SCR-20261222-07, HIGH-71):
+    // Track Intensity on SessionEntry so Clean verdicts verified at a permissive intensity
+    // never bypass probing when active filtering intensity is raised.
     internal readonly record struct SessionEntry(
         VideoVerdictState State,
         byte[]? CodecExtradata,
         long UpdatedUtcTicks,
-        long LastAccessUtcTicks = 0);
+        long LastAccessUtcTicks = 0,
+        int Intensity = 0);
 
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, SessionEntry> _entries =
         new(StringComparer.OrdinalIgnoreCase);
@@ -2328,44 +2526,71 @@ internal sealed class VideoResourceSessionCache
     public int Count => _entries.Count;
 
     public VideoVerdictState GetState(string canonicalUrl, out byte[]? codecExtradata)
+        => GetState(canonicalUrl, out codecExtradata, out _);
+
+    public VideoVerdictState GetState(string canonicalUrl, out byte[]? codecExtradata, out int recordedIntensity)
     {
         codecExtradata = null;
+        recordedIntensity = 0;
         if (string.IsNullOrWhiteSpace(canonicalUrl)) return VideoVerdictState.Unknown;
         if (_entries.TryGetValue(canonicalUrl, out var entry))
         {
             long nowTicks = _utcTicksProvider();
             if (nowTicks - entry.UpdatedUtcTicks > _ttlTicks)
             {
-                _entries.TryRemove(canonicalUrl, out _);
+                // What/How/Why (SCR-20261222-07, HIGH-71):
+                // Value-checked conditional removal prevents a stale TTL expiry check from deleting a
+                // fresh concurrent Record(canonicalUrl, Blocked) inserted by another thread.
+                _entries.TryRemove(new KeyValuePair<string, SessionEntry>(canonicalUrl, entry));
                 return VideoVerdictState.Unknown;
             }
 
             // Refresh LRU access timestamp atomically via TryUpdate so a concurrent Record(Blocked) is never overwritten.
             _entries.TryUpdate(canonicalUrl, entry with { LastAccessUtcTicks = nowTicks }, entry);
             codecExtradata = entry.CodecExtradata;
+            recordedIntensity = entry.Intensity;
             return entry.State;
         }
         return VideoVerdictState.Unknown;
     }
 
     public void Record(string canonicalUrl, VideoVerdictState state, byte[]? codecExtradata = null)
+        => Record(canonicalUrl, state, codecExtradata, intensity: 0);
+
+    public void Record(string canonicalUrl, VideoVerdictState state, byte[]? codecExtradata, int intensity)
     {
         if (string.IsNullOrWhiteSpace(canonicalUrl)) return;
+        int clampedIntensity = Math.Clamp(intensity, 0, 100);
         long nowTicks = _utcTicksProvider();
         if (!_entries.ContainsKey(canonicalUrl) && _entries.Count >= _maxEntries)
         {
             EvictExpiredAndLru(nowTicks);
         }
-        var incoming = new SessionEntry(state, codecExtradata, nowTicks, nowTicks);
+        var incoming = new SessionEntry(state, codecExtradata, nowTicks, nowTicks, clampedIntensity);
         _entries.AddOrUpdate(
             canonicalUrl,
             incoming,
             (_, existing) =>
-                existing.State == VideoVerdictState.Blocked &&
-                state != VideoVerdictState.Blocked &&
-                (nowTicks - existing.UpdatedUtcTicks) <= _ttlTicks
-                    ? existing with { LastAccessUtcTicks = nowTicks, CodecExtradata = existing.CodecExtradata ?? codecExtradata }
-                    : incoming);
+            {
+                bool existingFresh = (nowTicks - existing.UpdatedUtcTicks) <= _ttlTicks;
+                if (existingFresh && existing.State == VideoVerdictState.Blocked && state != VideoVerdictState.Blocked)
+                {
+                    return existing with
+                    {
+                        LastAccessUtcTicks = nowTicks,
+                        CodecExtradata = existing.CodecExtradata ?? codecExtradata
+                    };
+                }
+                if (existingFresh && existing.State == VideoVerdictState.Clean && state == VideoVerdictState.Clean)
+                {
+                    return incoming with
+                    {
+                        Intensity = Math.Max(existing.Intensity, clampedIntensity),
+                        CodecExtradata = codecExtradata ?? existing.CodecExtradata
+                    };
+                }
+                return incoming;
+            });
     }
 
     private void EvictExpiredAndLru(long nowTicks)
@@ -2379,28 +2604,37 @@ internal sealed class VideoResourceSessionCache
             {
                 if (nowTicks - kvp.Value.UpdatedUtcTicks > _ttlTicks)
                 {
-                    _entries.TryRemove(kvp.Key, out _);
+                    // Value-checked conditional removal (SCR-20261222-07, HIGH-71)
+                    _entries.TryRemove(kvp);
                 }
             }
 
             if (_entries.Count < _maxEntries) return;
 
             // Step 2: Controlled LRU eviction of the oldest ~10% (at least 1) entries — NEVER wipe entire cache.
+            // What/How/Why (SCR-20261222-07, HIGH-71 Round-2):
+            // Use value-checked TryRemove(kvp) so a key concurrently upgraded to Blocked is never deleted,
+            // and evict non-Blocked entries before Blocked entries to resist cache-flooding bypasses.
             int toEvict = Math.Max(1, _maxEntries / 10);
-            var candidates = new List<KeyValuePair<string, long>>(_entries.Count);
+            var candidates = new List<(KeyValuePair<string, SessionEntry> Kvp, long AccessTicks, bool IsBlocked)>(_entries.Count);
             foreach (var kvp in _entries)
             {
                 long accessTicks = kvp.Value.LastAccessUtcTicks > 0
                     ? kvp.Value.LastAccessUtcTicks
                     : kvp.Value.UpdatedUtcTicks;
-                candidates.Add(new KeyValuePair<string, long>(kvp.Key, accessTicks));
+                bool isBlocked = kvp.Value.State == VideoVerdictState.Blocked;
+                candidates.Add((kvp, accessTicks, isBlocked));
             }
-            candidates.Sort((a, b) => a.Value.CompareTo(b.Value));
+            candidates.Sort((a, b) =>
+            {
+                int blkCmp = a.IsBlocked.CompareTo(b.IsBlocked);
+                return blkCmp != 0 ? blkCmp : a.AccessTicks.CompareTo(b.AccessTicks);
+            });
 
             int removed = 0;
             for (int i = 0; i < candidates.Count && removed < toEvict; i++)
             {
-                if (_entries.TryRemove(candidates[i].Key, out _))
+                if (_entries.TryRemove(candidates[i].Kvp))
                 {
                     removed++;
                 }
@@ -2415,17 +2649,23 @@ internal sealed class VideoResourceSessionCache
     public bool ShouldFailClosedOrProbeHttp206(string canonicalUrl, long rangeStartByte, int intensity, out bool immediateBlock)
     {
         immediateBlock = false;
-        var state = GetState(canonicalUrl, out _);
+        var state = GetState(canonicalUrl, out _, out int recordedIntensity);
         if (state == VideoVerdictState.Blocked)
         {
             immediateBlock = true;
             return true;
         }
         if (state == VideoVerdictState.Clean)
-            return false;
+        {
+            // What/How/Why (SCR-20261222-07, HIGH-71):
+            // Trust a cached Clean verdict only if it was verified at >= the active intensity.
+            // Raising filtering intensity invalidates prior permissive Clean entries and forces re-probing.
+            if (recordedIntensity >= intensity)
+                return false;
+        }
 
-        // Unknown video receiving mid-stream Range (bytes > 0) or non-FastStart stream:
-        // NEVER Fail-Open at active filtering intensities (>= 36).
+        // Unknown video (or Clean video verified at a lower intensity) receiving mid-stream Range (bytes > 0)
+        // or non-FastStart stream: NEVER Fail-Open at active filtering intensities (>= 36).
         return rangeStartByte > 0 || intensity >= 36;
     }
 }

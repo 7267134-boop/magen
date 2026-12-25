@@ -1,138 +1,153 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="he" dir="rtl">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>מגן 3.2 מאוחד — פורטל שחזור סיסמה מאובטח (MAGEN-R2)</title>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>מגן 3.7.3 — פורטל שחזור סיסמה מאובטח (MAGEN-R2)</title>
   <style>
-    :root {
-      --bg: #f8fafc; --card: #ffffff; --ink: #0f172a; --muted: #475569;
-      --accent: #0f766e; --accent-dark: #115e59; --border: #e2e8f0;
-      --ok-bg: #f0fdf4; --ok-ink: #166534; --err-bg: #fef2f2; --err-ink: #991b1b;
-    }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-      background: var(--bg); color: var(--ink); line-height: 1.55;
-      min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px;
-    }
-    .wrap { width: 100%; max-width: 660px; }
-    .card {
-      background: var(--card); border: 1px solid var(--border); border-radius: 16px;
-      padding: 28px; box-shadow: 0 8px 28px rgba(15,23,42,.06);
-    }
-    .hdr { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 16px; }
-    h1 { margin: 0; font-size: 22px; }
-    .pill {
-      font-size: 12px; font-weight: 700; padding: 4px 10px; border-radius: 999px;
-      background: #ccfbf1; color: var(--accent-dark); white-space: nowrap;
-    }
-    p.sub { margin: 0 0 18px; color: var(--muted); font-size: 14px; }
-    label { display: block; font-size: 13px; font-weight: 700; margin: 12px 0 6px; }
-    input, textarea {
-      width: 100%; padding: 11px 13px; border: 1px solid var(--border); border-radius: 10px;
-      font-size: 14px; font-family: inherit; background: #fff;
-    }
-    textarea { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; resize: vertical; }
-    .btn {
-      width: 100%; margin-top: 16px; padding: 12px 16px; border: 0; border-radius: 10px;
-      background: var(--accent); color: #fff; font-size: 15px; font-weight: 700; cursor: pointer;
-    }
-    .btn:hover { background: var(--accent-dark); }
-    .btn:disabled { opacity: .6; cursor: wait; }
-    .msg {
-      margin-top: 14px; padding: 12px 14px; border-radius: 10px; font-size: 13.5px; display: none;
-    }
-    .msg.ok { display: block; background: var(--ok-bg); color: var(--ok-ink); border: 1px solid #bbf7d0; }
-    .msg.err { display: block; background: var(--err-bg); color: var(--err-ink); border: 1px solid #fecaca; }
-    .alt {
-      margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--border);
-      font-size: 13px; color: var(--muted);
-    }
-    .alt a { color: var(--accent-dark); font-weight: 700; }
-    .foot { text-align: center; margin-top: 14px; font-size: 12px; color: var(--muted); }
+    :root { --bg:#0f172a; --card:#1e293b; --accent:#0ea5e9; --ok:#22c55e; --err:#ef4444; --txt:#f8fafc; --muted:#94a3b8; }
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, 'Segoe UI', Roboto, Arial, sans-serif; }
+    body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center; background:var(--bg); color:var(--txt); padding:20px; }
+    .card { width:100%; max-width:560px; background:var(--card); border:1px solid #334155; border-radius:16px; padding:28px; box-shadow:0 20px 50px rgba(0,0,0,.45); }
+    h1 { margin:0 0 8px; font-size:1.5rem; }
+    p.sub { margin:0 0 18px; color:var(--muted); font-size:.95rem; line-height:1.5; }
+    label { display:block; font-weight:600; margin:14px 0 6px; font-size:.92rem; }
+    input, textarea { width:100%; padding:11px 12px; border-radius:10px; border:1px solid #475569; background:#0f172a; color:var(--txt); font-size:.95rem; }
+    textarea { min-height:92px; font-family:ui-monospace, Consolas, monospace; direction:ltr; text-align:left; }
+    button, .btn-link { width:100%; margin-top:14px; padding:12px; border:0; border-radius:10px; background:var(--accent); color:#042f2e; font-weight:700; font-size:1rem; cursor:pointer; display:block; text-align:center; text-decoration:none; }
+    button:disabled { opacity:.55; cursor:not-allowed; }
+    .btn-secondary { background:#334155; color:var(--txt); }
+    .msg { margin-top:16px; padding:12px; border-radius:10px; display:none; font-size:.92rem; line-height:1.5; }
+    .msg.ok { display:block; background:rgba(34,197,94,.15); border:1px solid var(--ok); color:#bbf7d0; }
+    .msg.err { display:block; background:rgba(239,68,68,.15); border:1px solid var(--err); color:#fecaca; }
+    .box { margin-top:18px; padding:12px; border-radius:10px; background:#0f172a; border:1px solid #334155; font-size:.86rem; color:var(--muted); line-height:1.55; }
+    .foot { margin-top:16px; font-size:.82rem; color:var(--muted); border-top:1px solid #334155; padding-top:12px; line-height:1.5; }
+    code { color:#7dd3fc; }
   </style>
 </head>
 <body>
-  <main class="wrap">
-    <section class="card">
-      <div class="hdr">
-        <h1>מגן 3.2 — שחזור סיסמה מאובטח</h1>
-        <span class="pill">MAGEN-R2 · RSA-OAEP + RSA-2048</span>
+  <div class="card">
+    <h1>🛡️ פורטל שחזור סיסמה — מגן 3.7.3</h1>
+    <p class="sub">
+      הדבק את קוד האתגר המוצפן <code>MAGEN-R2.</code> שהופק מתוך תוכנת מגן (לשונית סיסמה ושחזור).
+      השרת יפענח את כתובת הנאמן המוצפנת (RSA-OAEP) וישלח קוד איפוס חתום אך ורק לנאמן שאומת בעת ההתקנה.
+    </p>
+
+    <form id="recoveryForm">
+      <label for="challenge">קוד אתגר MAGEN-R2 מתוך תוכנת מגן</label>
+      <textarea id="challenge" required placeholder="MAGEN-R2.eyJ..."></textarea>
+
+      <!-- What/How/Why (HIGH-75 / HIGH-76 / SCR-20261222-09):
+           Support Turnstile token (preferred web anti-bot) or optional deviceProof
+           matching Code.gs fail-closed authorization contract. -->
+      <div id="turnstileGroup" style="display:none">
+        <label for="turnstileToken">אימות אנושי (Cloudflare Turnstile)</label>
+        <input id="turnstileToken" type="text" placeholder="טוקן Turnstile" dir="ltr" />
       </div>
-      <p class="sub">
-        הזן את כתובת אימייל הנאמן הרשומה ואת <strong>קוד האתגר המוצפן (MAGEN-R2...)</strong> שהופק בתוכנת מגן.
-        כתובת הנאמן מוצפנת בתוך האתגר ב-RSA-OAEP כך שאף גורם אינו יכול להחליף כתובת יעד.
-      </p>
 
-      <form id="recoveryForm">
-        <label for="email">כתובת אימייל הנאמן (כפי שהוגדרה בהתקנת מגן)</label>
-        <input id="email" type="email" required placeholder="trustee@example.com" autocomplete="email">
-
-        <label for="challenge">קוד האתגר מתוכנת מגן (MAGEN-R2...)</label>
-        <textarea id="challenge" rows="4" required placeholder="MAGEN-R2...."></textarea>
-
-        <button class="btn" id="submitBtn" type="submit">שלח קוד איפוס חתום לנאמן</button>
-      </form>
-
-      <div id="statusBox" class="msg" role="status"></div>
-
-      <div class="alt">
-        <strong>חלופת מייל ישיר מהנאמן (מומלץ ללא Web App):</strong>
-        ניתן לשלוח את קוד ה-<code>MAGEN-R2</code> ישירות מתיבת הנאמן הרשומה אל
-        <a id="mailtoLink" href="mailto:magen.recovery@gmail.com?subject=MAGEN-RESET">magen.recovery@gmail.com</a>
-        ולקבל תשובה חתומה תוך 1–5 דקות (או להשתמש ב-Offline Recovery Key במצב אופליין מלא).
+      <div id="proofGroup" style="display:none">
+        <label for="deviceProof">אישור התקן (HMAC deviceProof — אופציונלי)</label>
+        <input id="deviceProof" type="text" placeholder="64-hex HMAC-SHA256" dir="ltr" />
       </div>
-    </section>
-    <p class="foot">מגן 3.2 מאוחד · LockService + הגנת מכסה יומית · ללא שמירת סיסמאות בענן</p>
-  </main>
+
+      <button type="submit" id="submitBtn">שלח קוד איפוס חתום לנאמן</button>
+      <a id="mailtoBtn" class="btn-link btn-secondary" href="#" style="display:none">📧 או שלח את קוד האתגר במייל (מצב Email-Initiated ללא תלות ב-Web POST)</a>
+    </form>
+
+    <div id="statusBox" class="msg"></div>
+
+    <div class="box">
+      <strong>שיטת שחזור מומלצת ללא חשיפת Web POST (אפס Spam/DoS):</strong><br/>
+      הנאמן הרשום יכול לשלוח מייל ישירות לכתובת השחזור של הארגון/המשפחה כשהגוף מכיל את קוד ה-<code>MAGEN-R2.</code>.
+      הטריגר <code>pollRecoveryInbox()</code> מאמת שהשולח תואם לכתובת הנאמן המוצפנת ושולח חזרה קוד איפוס חתום תוך דקה.
+    </div>
+
+    <div class="foot">
+      • פרוטוקול <strong>MAGEN-R2 בלבד</strong> (פרוטוקול MAGEN-R1 מבוטל לצמיתות).<br/>
+      • מפתחות RSA מופרדים: מפתח ייעודי לפענוח OAEP ומפתח ייעודי לחתימה (PKCS#8).<br/>
+      • למקרה של ניתוק מוחלט מהאינטרנט, ניתן להשתמש ב-<code>OFFLINE_RECOVERY_KEY</code> שהודפס בעת ההתקנה.
+    </div>
+  </div>
 
   <script>
-    const APPS_SCRIPT_WEBAPP_URL = "https://script.google.com/macros/s/REPLACE_WITH_YOUR_DEPLOYMENT_ID/exec";
-    const RECOVERY_INBOX_EMAIL = "magen.recovery@gmail.com";
+    // Replace with your deployed Google Apps Script Web App URL (https://script.google.com/macros/s/.../exec)
+    const APPS_SCRIPT_WEB_APP_URL = "https://script.google.com/macros/s/REPLACE_WITH_YOUR_DEPLOYMENT_ID/exec";
+    // Optional: set to your recovery inbox address (e.g. "magen-recovery@yourdomain.org") for 1-click email-initiated recovery
+    const RECOVERY_INBOX_EMAIL = "";
+    // Optional: set to "turnstile" or "hmac" to display the corresponding authorization input matching Code.gs
+    const PORTAL_AUTH_MODE = "turnstile";
 
-    document.getElementById("mailtoLink").textContent = RECOVERY_INBOX_EMAIL;
+    const form = document.getElementById("recoveryForm");
+    const btn = document.getElementById("submitBtn");
     const box = document.getElementById("statusBox");
-    const showMsg = (ok, text) => {
-      box.className = "msg " + (ok ? "ok" : "err");
+    const mailtoBtn = document.getElementById("mailtoBtn");
+
+    if (PORTAL_AUTH_MODE === "turnstile") {
+      document.getElementById("turnstileGroup").style.display = "block";
+    } else if (PORTAL_AUTH_MODE === "hmac") {
+      document.getElementById("proofGroup").style.display = "block";
+    }
+
+    if (RECOVERY_INBOX_EMAIL) {
+      mailtoBtn.style.display = "block";
+      mailtoBtn.addEventListener("click", (ev) => {
+        const ch = document.getElementById("challenge").value.trim();
+        if (!ch.startsWith("MAGEN-R2.")) {
+          ev.preventDefault();
+          show("err", "הזן תחילה קוד אתגר תקין המתחיל ב-MAGEN-R2.");
+          return;
+        }
+        mailtoBtn.href = "mailto:" + encodeURIComponent(RECOVERY_INBOX_EMAIL) +
+          "?subject=" + encodeURIComponent("MAGEN-R2 Recovery Request") +
+          "&body=" + encodeURIComponent(ch);
+      });
+    }
+
+    function show(type, text) {
+      box.className = "msg " + type;
       box.textContent = text;
-    };
+    }
 
-    document.getElementById("challenge").addEventListener("input", (e) => {
-      const c = e.target.value.trim();
-      document.getElementById("mailtoLink").href =
-        `mailto:${RECOVERY_INBOX_EMAIL}?subject=${encodeURIComponent("MAGEN-RESET")}&body=${encodeURIComponent(c)}`;
-    });
-
-    document.getElementById("recoveryForm").addEventListener("submit", async (ev) => {
-      ev.preventDefault();
-      const btn = document.getElementById("submitBtn");
-      const email = document.getElementById("email").value.trim().toLowerCase();
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
       const challengeCode = document.getElementById("challenge").value.trim();
+      const turnstileToken = (document.getElementById("turnstileToken")?.value || "").trim();
+      const deviceProof = (document.getElementById("deviceProof")?.value || "").trim();
 
-      if (!challengeCode.startsWith("MAGEN-R2.")) {
-        return showMsg(false, "קוד האתגר חייב להתחיל ב-MAGEN-R2. (פרוטוקול MAGEN-R1 הישן הושבת למניעת אורקל חתימה).");
+      if (challengeCode.startsWith("MAGEN-R1.")) {
+        show("err", "פרוטוקול MAGEN-R1 מבוטל לצמיתות. הפק אתגר MAGEN-R2 חדש מתוך מגן 3.7.3.");
+        return;
       }
-      if (APPS_SCRIPT_WEBAPP_URL.includes("REPLACE_WITH_YOUR_DEPLOYMENT_ID")) {
-        return showMsg(false, "יש להגדיר את APPS_SCRIPT_WEBAPP_URL בקובץ index.html (ראה recovery-portal/README.md).");
+      if (!challengeCode.startsWith("MAGEN-R2.")) {
+        show("err", "קוד האתגר חייב להתחיל ב-MAGEN-R2.");
+        return;
+      }
+      if (APPS_SCRIPT_WEB_APP_URL.includes("REPLACE_WITH_YOUR_DEPLOYMENT_ID")) {
+        show("err", "הפורטל טרם חובר לכתובת Apps Script Web App. השתמש במצב מייל יזום (pollRecoveryInbox) או הגדר APPS_SCRIPT_WEB_APP_URL.");
+        return;
       }
 
       btn.disabled = true;
-      showMsg(true, "מאמת את מעטפת MAGEN-R2 ושולח קוד איפוס חתום לתיבת הנאמן...");
+      show("ok", "מאמת את קוד ה-MAGEN-R2 ושולח קוד איפוס חתום לנאמן...");
+
       try {
-        const resp = await fetch(APPS_SCRIPT_WEBAPP_URL, {
+        const payload = { challengeCode };
+        if (turnstileToken) payload.turnstileToken = turnstileToken;
+        if (deviceProof) payload.deviceProof = deviceProof;
+
+        const resp = await fetch(APPS_SCRIPT_WEB_APP_URL, {
           method: "POST",
           headers: { "Content-Type": "text/plain;charset=utf-8" },
-          body: JSON.stringify({ email, challengeCode })
+          body: JSON.stringify(payload)
         });
-        const data = await resp.json().catch(() => ({}));
-        if (resp.ok && data.ok) {
-          showMsg(true, "קוד האיפוס החתום נשלח בהצלחה ל-" + email + "! הדבק אותו בתוכנת מגן (עד 5 ניסיונות הדבקה ב-15 דקות).");
+        const data = await resp.json();
+        if (data.ok) {
+          show("ok", "✅ קוד האיפוס החתום נשלח בהצלחה לכתובת האימייל של הנאמן המוצפנת באתגר.");
         } else {
-          showMsg(false, "שגיאה: " + (data.error || "לא ניתן היה לשלוח את קוד האיפוס כרגע."));
+          show("err", "❌ השחזור נדחה: " + (data.error || "שגיאה לא ידועה"));
         }
       } catch (err) {
-        showMsg(false, "שגיאת תקשורת מול שירות השחזור. ניתן להשתמש בחלופת המייל הישיר או ב-Offline Recovery Key.");
+        show("err", "❌ שגיאת תקשורת מול שרת השחזור: " + err.message);
       } finally {
         btn.disabled = false;
       }

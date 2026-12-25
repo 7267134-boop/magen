@@ -67,7 +67,7 @@ public sealed class HttpRequestSmugglingAndDomainFrontingTests
     {
         var bytes = Encoding.Latin1.GetBytes(rawRequest);
         var result = Http11.ValidateRequestFraming(bytes);
-        Assert.False(result.IsValid, $"Smuggling vector '{vectorId}' MUST be rejected by Http11.ValidateRequestFraming.");
+        Assert.False(result.RejectionReason is null, $"Smuggling vector '{vectorId}' MUST be rejected by Http11.ValidateRequestFraming.");
         Lab06ScorecardCollector.RecordVectorResult($"smuggle_req_{vectorId}", true);
     }
 
@@ -92,7 +92,7 @@ public sealed class HttpRequestSmugglingAndDomainFrontingTests
     {
         var bytes = Encoding.Latin1.GetBytes(rawResponse);
         var result = Http11.ValidateResponseFraming(bytes);
-        Assert.False(result.IsValid, $"Malformed response '{vectorId}' MUST be rejected.");
+        Assert.False(result.RejectionReason is null, $"Malformed response '{vectorId}' MUST be rejected.");
         Lab06ScorecardCollector.RecordVectorResult($"smuggle_resp_{vectorId}", true);
     }
 
@@ -104,7 +104,7 @@ public sealed class HttpRequestSmugglingAndDomainFrontingTests
     {
         var bytes = Encoding.Latin1.GetBytes(validRequest);
         var result = Http11.ValidateRequestFraming(bytes);
-        Assert.True(result.IsValid, $"Valid RFC 9112 request was wrongly rejected: {validRequest}");
+        Assert.True(result.RejectionReason is null, $"Valid RFC 9112 request was wrongly rejected: {validRequest}");
     }
 
     // -------------------------------------------------------------------------

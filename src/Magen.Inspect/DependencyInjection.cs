@@ -16,20 +16,20 @@ public static class DependencyInjection
     /// install paths first so Windows Services with CWD=System32 always locate bundled dictionaries, followed
     /// by v3.6-production lexicon, ProgramData, and legacy fallbacks).
     /// </summary>
-    private static readonly string[] DictionarySearchPaths =
+    // [SCR-20261222-06 / HIGH-60]
+    // What: Restrict default dictionary search paths to trusted absolute install / ProgramData directories.
+    // How: Removed all CWD-relative paths ("models/", "artifacts/", "bundles/") so an unprivileged working
+    //      directory cannot plant a forged dictionary ahead of the signed install-directory bundle.
+    // Why: Prevents CWD-hijacking and enforces pinned Ed25519 verification on production dictionaries.
+    internal static readonly string[] DictionarySearchPaths =
     {
         Path.Combine(AppContext.BaseDirectory, "models", "dictionary_v2.mdic"),
         Path.Combine(AppContext.BaseDirectory, "models", "v3.6-production", "magen-lexicon-v3.2.mdic"),
-        Path.Combine("models", "dictionary_v2.mdic"),
-        Path.Combine("models", "v3.6-production", "magen-lexicon-v3.2.mdic"),
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
             "Magen", "models", "dictionary_v2.mdic"),
         Path.Combine(AppContext.BaseDirectory, "artifacts", "models", "dictionary_v2.mdic"),
-        Path.Combine("artifacts", "models", "dictionary_v2.mdic"),
-        Path.Combine("bundles", "dictionary.dat"),
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
             "Magen", "dictionaries", "flagged.dat"),
-        Path.Combine("artifacts", "dictionaries", "flagged.dat"),
     };
 
     /// <summary>
@@ -216,7 +216,8 @@ public static class DependencyInjection
                 perceptualHashIndex: sp.GetService<IPerceptualHashIndex>(),
                 domBlockCache: sp.GetService<IDomBlockFingerprintCache>(),
                 fastPathEngine: sp.GetService<IFastPathEngine>(),
-                fastAccessGate: sp.GetService<IUnifiedFastAccessGate>()));
+                fastAccessGate: sp.GetService<IUnifiedFastAccessGate>(),
+                protectedConfigApiPort: sp.GetService<ConfigApiOptions>()?.Port));
 
         return services;
     }
@@ -273,7 +274,6 @@ public static class DependencyInjection
             Path.Combine(AppContext.BaseDirectory, "models"),
             Path.Combine(AppContext.BaseDirectory, "models", "v3.6-production"),
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Magen", "models"),
-            Path.Combine("models"),
         };
 
         var baseCandidates = string.IsNullOrWhiteSpace(explicitPath)
@@ -292,7 +292,13 @@ public static class DependencyInjection
             if (!tried.Add(full)) continue;
             try
             {
-                using var dict = BinaryDictionary.Open(full);
+                // [SCR-20261222-06 / HIGH-60] Require pinned Ed25519 signature & reject unsigned v1/v2/v3.
+                using var dict = BinaryDictionary.OpenTrusted(full);
+                if (dict.FormatVersion < 2 || !dict.SignatureVerified)
+                {
+                    lastError = $"Dictionary '{full}' failed Ed25519 signature verification (v{dict.FormatVersion}).";
+                    continue;
+                }
                 if (dict.Count == 0)
                 {
                     lastError = $"Dictionary '{full}' loaded with 0 flagged terms.";

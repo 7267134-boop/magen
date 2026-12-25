@@ -228,12 +228,13 @@ internal sealed class CategorizedDomainIndex
             if (cloudLookup.Contains(parent))
             {
                 // Multi-tenant cloud suffix: propagate ONLY DualUseRequireDeepInspect (never blanket Allow).
-                if (categories == DnsCategory.None &&
+                if ((categories & DnsCategory.ProtectedAllowMask) == 0 &&
                     TryGetExact(parent, out var cloudCat) &&
                     (cloudCat & DnsCategory.DualUseRequireDeepInspect) != 0)
                 {
-                    categories = DnsCategory.DualUseRequireDeepInspect;
-                    matchedStartOffset = nextOffset;
+                    categories |= DnsCategory.DualUseRequireDeepInspect;
+                    if (matchedStartOffset < 0)
+                        matchedStartOffset = nextOffset;
                 }
                 break;
             }
@@ -247,11 +248,19 @@ internal sealed class CategorizedDomainIndex
                     if ((parentCat & (DnsCategory.HardBlockMask | DnsCategory.ProtectedAllowMask)) != 0)
                         return true;
                 }
-                else if ((parentCat & DnsCategory.HardBlockMask) != 0)
+                else if ((parentCat & DnsCategory.AnyBlockOrGrayMask) != 0)
                 {
-                    categories |= parentCat & DnsCategory.HardBlockMask;
+                    // SCR-20261222-08 / HIGH-51 (What/How/Why):
+                    // - What: Propagate ALL tiered parent block/gray flags (Gambling, DrugsViolence, DatingChat,
+                    //   PiracyWarez, ShortFormVideo, SocialMedia, DynDnsShortener, DualUseRequireDeepInspect,
+                    //   AdsTrackers, and HardBlockMask) onto subdomains classified only as non-protected categories.
+                    // - How: ORs parentCat & DnsCategory.AnyBlockOrGrayMask into categories and updates matchedStartOffset;
+                    //   explicit ProtectedAllowMask subdomains already exited early above.
+                    // - Why: Prevents static.casino.com (GlobalClean) from bypassing casino.com (Gambling / DualUse).
+                    categories |= parentCat & DnsCategory.AnyBlockOrGrayMask;
                     matchedStartOffset = nextOffset;
-                    return true;
+                    if ((parentCat & DnsCategory.HardBlockMask) != 0)
+                        return true;
                 }
             }
 

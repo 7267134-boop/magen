@@ -119,6 +119,15 @@ public static class Constants
     /// <summary>Unified base prior log-odds shared by both PipelinePriorFusion and PipelineEvidenceEnvelope.</summary>
     public const double FusionBasePriorLogOdds = -0.85;
 
+    /// <summary>
+    /// What/How/Why (SCR-20261222-05, CRIT-10 / HIGH-33): Single-source-of-truth Pre-Model Bayesian
+    /// block/allow threshold bases on the pre-model log-odds probability scale, strictly separated from
+    /// the L4 8-class Vision severity threshold (0.105..0.880). Prevents clean L3 images (p=0.0..0.05)
+    /// clamped at MultiSpectrumNegativeFloorLogOdds (-1.60 -> 0.1680) from false-blocking at intensity >= 75.
+    /// </summary>
+    public const double FusionPreModelBlockBase = 0.72;
+    public const double FusionPreModelAllowBase = 0.22;
+
     /// <summary>Unified signed domain prior log-odds scale [-1,+1] -> [-2.40,+2.40].</summary>
     public const double FusionDomainPriorScale = 2.40;
 

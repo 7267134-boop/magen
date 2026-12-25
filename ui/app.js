@@ -7,14 +7,9 @@
   let unlockToken = "";
   let calibrationTiers = [];
   let calibrationCurve = [];
-  let currentConfig = {
-    intensity: 50,
-    failsafe: "closed",
-    resources: { historyMb: 32, scoreCacheMb: 64, whitelistKb: 256, blacklistKb: 1024, diskCacheMb: 1024 },
-    updates: { strictZeroOutboundMode: false, autoCheckVersionUpdates: false, autoUpdateDnsDatabases: true, dnsRefreshIntervalHours: 24, autoUpdateDictionariesAndModels: false },
-    whitelist: [],
-    blacklist: []
-  };
+  // SCR-20261222-09 (HIGH-84): Track whether initial GET /api/config succeeded before permitting PUT /api/config.
+  let configLoaded = false;
+  let currentConfig = null;
 
   function apiHeaders(includeUnlock) {
     const h = { "Content-Type": "application/json", "Accept": "application/json" };
@@ -120,6 +115,9 @@
 
     if (cfgRes.ok && cfgRes.data) {
       currentConfig = cfgRes.data;
+      configLoaded = true;
+      const saveBtn = document.getElementById("saveConfigBtn");
+      if (saveBtn) saveBtn.disabled = false;
       document.getElementById("intensitySlider").value = String(currentConfig.intensity ?? 50);
       const diskMb = currentConfig.resources ? (currentConfig.resources.diskCacheMb ?? 1024) : 1024;
       document.getElementById("diskCacheSlider").value = String(diskMb);
@@ -180,6 +178,11 @@
 
   async function saveConfig() {
     const statusEl = document.getElementById("saveStatus");
+    if (!configLoaded || !currentConfig) {
+      statusEl.className = "status-msg err";
+      statusEl.textContent = "יש להמתין לטעינת ההגדרות מהשירות לפני שמירה.";
+      return;
+    }
     const intensity = Number(document.getElementById("intensitySlider").value);
     const diskCacheMb = Number(document.getElementById("diskCacheSlider").value);
     const whitelist = document.getElementById("whitelistInput").value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
@@ -187,9 +190,9 @@
 
     const payload = {
       intensity,
-      failsafe: "closed",
+      failsafe: currentConfig.failsafe || "closed",
       resources: Object.assign({}, currentConfig.resources || { historyMb: 32, scoreCacheMb: 64, whitelistKb: 256, blacklistKb: 1024 }, { diskCacheMb }),
-      updates: currentConfig.updates || { strictZeroOutboundMode: false, autoCheckVersionUpdates: false, autoUpdateDnsDatabases: true, dnsRefreshIntervalHours: 24, autoUpdateDictionariesAndModels: false },
+      updates: currentConfig.updates ? Object.assign({}, currentConfig.updates) : undefined,
       whitelist,
       blacklist
     };
@@ -262,7 +265,11 @@
   document.getElementById("diskCacheSlider").addEventListener("input", (e) => {
     document.getElementById("diskCacheLabel").textContent = `${e.target.value} MB`;
   });
-  document.getElementById("saveConfigBtn").addEventListener("click", saveConfig);
+  const saveConfigBtnEl = document.getElementById("saveConfigBtn");
+  if (saveConfigBtnEl) {
+    saveConfigBtnEl.disabled = true;
+    saveConfigBtnEl.addEventListener("click", saveConfig);
+  }
   document.getElementById("refreshAuditBtn").addEventListener("click", loadAudit);
   document.getElementById("openUnlockBtn").addEventListener("click", openUnlockModal);
   document.getElementById("cancelUnlockBtn").addEventListener("click", closeUnlockModal);

@@ -1,8 +1,10 @@
+extern alias aiworker;
 ﻿using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text.Json;
 using Magen.AI;
-using Magen.AI.Worker;
+using WordPieceTokenizer = aiworker::Magen.AI.Worker.WordPieceTokenizer;
+using OnnxTextScorer = aiworker::OnnxTextScorer; // HIGH-97 (SCR-20261222-10)
 using Magen.Inspect;
 using Magen.Shared;
 using Xunit;
@@ -129,8 +131,8 @@ public sealed class LiveDictaBertEndToEndCalibrationAndSpeedTests
     public void WordPieceTokenizer_WithDoLowerCaseAndStripHebrewNiqqud_ProducesValidClsSepIds(string text)
     {
         Assert.True(File.Exists(VocabPath), $"Missing vocab.txt at {VocabPath}");
-        var tokenizer = new WordPieceTokenizer(VocabPath, doLowerCase: true, stripHebrewNiqqud: true);
-        long[] ids = tokenizer.EncodeToIds(text, maxLength: 128);
+        var tokenizer = WordPieceTokenizer.FromVocabFile(VocabPath, doLowerCase: true, stripHebrewNiqqud: true);
+        long[] ids = tokenizer.Encode(text, maxLength: 128, padToMaxLength: false).InputIds;
 
 
         Assert.NotNull(ids);
@@ -169,8 +171,8 @@ public sealed class LiveDictaBertEndToEndCalibrationAndSpeedTests
         string sentence, bool expectedBlock)
     {
         Assert.True(File.Exists(OnnxPath) && File.Exists(VocabPath), "Assembled DictaBERT model + vocab required for live L4 test.");
-        using var scorer = new DictaBertScorer(OnnxPath, VocabPath);
-        var result = scorer.ScoreText(sentence);
+        using var scorer = new OnnxTextScorer(OnnxPath, VocabPath);
+        var result = scorer.Score(sentence);
         double prob = result.Probability;
 
 
@@ -199,8 +201,8 @@ public sealed class LiveDictaBertEndToEndCalibrationAndSpeedTests
         string probeId, string text, bool expectedBlock)
     {
         Assert.True(File.Exists(OnnxPath) && File.Exists(VocabPath), "Assembled DictaBERT model + vocab required.");
-        using var scorer = new DictaBertScorer(OnnxPath, VocabPath);
-        double prob = scorer.ScoreText(text).Probability;
+        using var scorer = new OnnxTextScorer(OnnxPath, VocabPath);
+        double prob = scorer.Score(text).Probability;
 
 
         Assert.Equal(expectedBlock, prob >= 0.50);
@@ -220,7 +222,7 @@ public sealed class LiveDictaBertEndToEndCalibrationAndSpeedTests
     public void DictaBertLive_CpuLatencyBenchmark_AtTokenLengths64To512(int targetTokens)
     {
         Assert.True(File.Exists(OnnxPath) && File.Exists(VocabPath), "Assembled DictaBERT model + vocab required.");
-        using var scorer = new DictaBertScorer(OnnxPath, VocabPath);
+        using var scorer = new OnnxTextScorer(OnnxPath, VocabPath);
 
 
         string unit = "בדיקת איכות סינון טקסט בעברית ובאנגלית במערכת מגן עבור אורך רצף מבוקר. ";
@@ -228,7 +230,7 @@ public sealed class LiveDictaBertEndToEndCalibrationAndSpeedTests
 
 
         // Warmup
-        _ = scorer.ScoreText(sample);
+        _ = scorer.Score(sample);
 
 
         const int iterations = 15;
@@ -237,7 +239,7 @@ public sealed class LiveDictaBertEndToEndCalibrationAndSpeedTests
         for (int i = 0; i < iterations; i++)
         {
             sw.Restart();
-            var res = scorer.ScoreText(sample);
+            var res = scorer.Score(sample);
             sw.Stop();
             latenciesMs[i] = sw.Elapsed.TotalMilliseconds;
             Assert.InRange(res.Probability, 0.0, 1.0);
@@ -258,7 +260,7 @@ public sealed class LiveDictaBertEndToEndCalibrationAndSpeedTests
     public void DictaBertLive_ComputeExpectedCalibrationError_Below0Point10()
     {
         Assert.True(File.Exists(OnnxPath) && File.Exists(VocabPath), "Assembled DictaBERT model + vocab required.");
-        using var scorer = new DictaBertScorer(OnnxPath, VocabPath);
+        using var scorer = new OnnxTextScorer(OnnxPath, VocabPath);
 
 
         (string Text, int Label)[] evalSet =
@@ -284,7 +286,7 @@ public sealed class LiveDictaBertEndToEndCalibrationAndSpeedTests
 
         foreach (var (text, label) in evalSet)
         {
-            double p = scorer.ScoreText(text).Probability;
+            double p = scorer.Score(text).Probability;
             int pred = p >= 0.5 ? 1 : 0;
             double conf = pred == 1 ? p : 1.0 - p;
             int b = Math.Min(bins - 1, (int)(conf * bins));
@@ -312,13 +314,13 @@ public sealed class LiveDictaBertEndToEndCalibrationAndSpeedTests
     public void WordPieceTokenizer_MeasureHeapAllocationBytesPerCall_ForLab02Opt01Tracking()
     {
         Assert.True(File.Exists(VocabPath), $"Missing vocab.txt at {VocabPath}");
-        var tokenizer = new WordPieceTokenizer(VocabPath, doLowerCase: true, stripHebrewNiqqud: true);
+        var tokenizer = WordPieceTokenizer.FromVocabFile(VocabPath, doLowerCase: true, stripHebrewNiqqud: true);
         const string sample = "בדיקת הקצאות זיכרון בטוקניזר של מערכת מגן כולל ניקוד ו-ASCII";
-        _ = tokenizer.EncodeToIds(sample, 128);
+        _ = tokenizer.Encode(sample, 128);
 
 
         long before = GC.GetAllocatedBytesForCurrentThread();
-        _ = tokenizer.EncodeToIds(sample, 128);
+        _ = tokenizer.Encode(sample, 128);
         long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
 
 
@@ -331,10 +333,10 @@ public sealed class LiveDictaBertEndToEndCalibrationAndSpeedTests
     public void Lab03_ExportRealMeasuredScorecardJson_ToTestOutputDirectory()
     {
         Assert.True(File.Exists(OnnxPath) && File.Exists(VocabPath), "Assembled DictaBERT model + vocab required.");
-        using var scorer = new DictaBertScorer(OnnxPath, VocabPath);
+        using var scorer = new OnnxTextScorer(OnnxPath, VocabPath);
 
 
-        var probe = scorer.ScoreText("מסכת נידה דף ב עמוד א הלכות טהרת המשפחה.");
+        var probe = scorer.Score("מסכת נידה דף ב עמוד א הלכות טהרת המשפחה.");
         var payload = new
         {
             lab = "Lab03_TextQualityAndDictaBertLive",

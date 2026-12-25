@@ -40,6 +40,22 @@
     <MajorUpgrade DowngradeErrorMessage="A newer version of $(var.ProductName) is already installed."
                   Schedule="afterInstallInitialize" />
 
+    <!--
+      CRIT-21 (SCR-20261222-10):
+      What: Declare secure/hidden MSI properties (MAGEN_PASSWORD, MAGEN_TRUSTEE_EMAIL, MAGEN_INTENSITY)
+            and a Launch condition requiring MAGEN_PASSWORD on fresh installs.
+      How:  MAGEN_PASSWORD is marked Hidden="yes" and Secure="yes" so msiexec verbose logs NEVER leak
+            the plaintext password; Launch aborts cleanly before file installation if unseeded.
+      Why:  Previously CA_SeedInstallCredentials ran Magen.Core.exe - -seed-install-credentials with zero
+            STDIN input, causing immediate exit 2 rollback on 100% of MSI installations.
+    -->
+    <Property Id="MAGEN_PASSWORD" Hidden="yes" Secure="yes" />
+    <Property Id="MAGEN_TRUSTEE_EMAIL" Secure="yes" />
+    <Property Id="MAGEN_INTENSITY" Value="50" Secure="yes" />
+    <Property Id="MAGEN_SEED_CONFIRMED" Secure="yes" />
+    <Launch Condition="Installed OR MAGEN_PASSWORD"
+            Message="Magen requires MAGEN_PASSWORD (minimum 8 characters) on initial installation. Pass MAGEN_PASSWORD, MAGEN_TRUSTEE_EMAIL, and MAGEN_INTENSITY via MSI properties (hidden from logs and piped strictly over UTF-8 STDIN)." />
+
     <MediaTemplate EmbedCab="yes" CompressionLevel="medium" />
 
     <Launch Condition="Privileged"
@@ -50,10 +66,7 @@
     <PropertyRef Id="WIX_ACCOUNT_LOCALSYSTEM" />
     <PropertyRef Id="WIX_ACCOUNT_ADMINISTRATORS" />
 
-    <!-- Protected MSI Properties (Hidden="yes" prevents plaintext logging in msiexec /L*v logs) -->
-    <Property Id="MAGEN_INSTALL_PASSWORD" Hidden="yes" Secure="yes" />
-    <Property Id="MAGEN_TRUSTEE_EMAIL" Secure="yes" />
-    <Property Id="MAGEN_INITIAL_INTENSITY" Value="50" Secure="yes" />
+    <!-- Protected MSI Properties are declared in the CRIT-21 block above (zero duplicate symbols) -->
 
     <Property Id="INSTALLFOLDER">
       <RegistrySearch Id="RegSearchInstallDir"
@@ -221,9 +234,23 @@
       Return="check" aborts MSI installation cleanly if seeding fails or is canceled,
       guaranteeing MagenCore NEVER starts unseeded.
     -->
-    <CustomAction Id="CA_SeedInstallCredentials" Directory="INSTALLFOLDER"
-                  ExeCommand="&quot;[INSTALLFOLDER]Magen.Core.exe&quot; --seed-install-credentials"
-                  Execute="deferred" Impersonate="no" Return="check" />
+    <!--
+      CRIT-21 (SCR-20261222-10):
+      What: Pipe MAGEN_PASSWORD, MAGEN_TRUSTEE_EMAIL, and MAGEN_INTENSITY strictly via UTF-8 STDIN
+            to Magen.Core.exe - -seed-install-credentials using HideTarget="yes".
+      How:  CA_SetSeedCredentialsData stages the properties into hidden CustomActionData (redacted in MSI logs),
+            and CA_SeedInstallCredentials writes 3 UTF-8 lines to Magen.Core.exe's redirected StandardInput.
+      Why:  Eliminates guaranteed exit-2 rollback while maintaining zero CLI-argument secret exposure.
+    -->
+    <Binary Id="SeedMsiCredentialsJs" SourceFile="Seed-MsiCredentials.js" />
+    <CustomAction Id="CA_SetSeedCredentialsData"
+                  Property="CA_SeedInstallCredentials"
+                  Value="[INSTALLFOLDER]&#x0A;[MAGEN_PASSWORD]&#x0A;[MAGEN_TRUSTEE_EMAIL]&#x0A;[MAGEN_INTENSITY]"
+                  HideTarget="yes" />
+    <CustomAction Id="CA_SeedInstallCredentials"
+                  BinaryRef="SeedMsiCredentialsJs"
+                  JScriptCall="SeedInstallCredentials"
+                  Execute="deferred" Impersonate="no" Return="check" HideTarget="yes" />
 
     <CustomAction Id="CA_UninstallRootCA" Directory="INSTALLFOLDER"
                   ExeCommand="&quot;[INSTALLFOLDER]Magen.Core.exe&quot; --uninstall-ca"
@@ -248,6 +275,7 @@
       <Custom Action="CA_StopWatchdogFirst" Before="StopServices" Condition="REMOVE=&quot;ALL&quot; OR UPGRADINGPRODUCTCODE" />
       <Custom Action="CA_InstallRootCA" After="InstallFiles" Condition="NOT Installed" />
       <Custom Action="CA_GrantSandboxAcls" After="CA_InstallRootCA" Condition="NOT Installed" />
+      <Custom Action="CA_SetSeedCredentialsData" Before="CA_SeedInstallCredentials" Condition="NOT Installed" />
       <Custom Action="CA_SeedInstallCredentials" After="CA_GrantSandboxAcls" Before="StartServices" Condition="NOT Installed" />
       <Custom Action="CA_UninstallRootCA" After="StopServices" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
     </InstallExecuteSequence>

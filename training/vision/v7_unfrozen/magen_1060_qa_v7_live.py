@@ -24,17 +24,24 @@ YOLO_PATH = WORK / "train_v6/models/yolo11n_person1c_roi_320_int8.onnx"
 COCO_ZIP = WORK / "datasets/val2017.zip"
 SHARDS = WORK / "train_v6/shards"
 
-# Exact Magen VisionTierPolicyTable.Default (from VisionScorers.cs lines 389-395)
+# HIGH-98 / HIGH-99 (SCR-20261222-10):
+# What: Load canonical 7-tier policy, YOLO gate, and preprocessing parameters from artifacts/vision-policy-contract.json.
+# How:  Reads the shared JSON contract relative to repo root so Python QA and C# VisionScorers.cs stay 100% locked.
+# Why:  Eliminates threshold, alpha-background (#F5F5F5), and YOLO dampening drift between Python QA and C# runtime.
+_CONTRACT_PATH = Path(__file__).resolve().parents[3] / "artifacts" / "vision-policy-contract.json"
+POLICY_CONTRACT = json.loads(_CONTRACT_PATH.read_text(encoding="utf-8"))
+
 TIER_MAX_PROB = {
-    1: np.array([1.0, 1.0, 1.0, 1.00, 1.00, 1.00, 0.85, 0.45], dtype=np.float32),
-    2: np.array([1.0, 1.0, 1.0, 1.00, 1.00, 0.92, 0.72, 0.38], dtype=np.float32),
-    3: np.array([1.0, 1.0, 1.0, 1.00, 0.95, 0.78, 0.55, 0.30], dtype=np.float32),
-    4: np.array([1.0, 1.0, 1.0, 1.00, 0.80, 0.50, 0.40, 0.24], dtype=np.float32),
-    5: np.array([1.0, 1.0, 1.0, 0.92, 0.42, 0.36, 0.28, 0.18], dtype=np.float32),
-    6: np.array([1.0, 1.0, 1.0, 0.55, 0.32, 0.26, 0.20, 0.14], dtype=np.float32),
-    7: np.array([1.0, 1.0, 1.0, 0.38, 0.24, 0.20, 0.15, 0.10], dtype=np.float32),
+    int(k): np.array(v, dtype=np.float32)
+    for k, v in POLICY_CONTRACT["tierPerClassMaxProb"].items()
 }
-TIER_RISKY_THRESH = {1: 0.90, 2: 0.78, 3: 0.62, 4: 0.48, 5: 0.34, 6: 0.22, 7: 0.12}
+TIER_RISKY_THRESH = {
+    int(k): float(v)
+    for k, v in POLICY_CONTRACT["tierBlockThresholds"].items()
+}
+SEV_WEIGHTS = np.array(POLICY_CONTRACT["severityWeights"], dtype=np.float32)
+YOLO_GATE_CFG = POLICY_CONTRACT["yoloGate"]
+ALPHA_BG_RGB = np.array(POLICY_CONTRACT["alphaCompositeBackgroundRgb"], dtype=np.float32)
 TIER_WEIGHTS = {1: 0.12, 2: 0.12, 3: 0.15, 4: 0.16, 5: 0.16, 6: 0.15, 7: 0.14}
 TIER_LAMBDA = {1: 1.5, 2: 2.0, 3: 2.5, 4: 3.5, 5: 5.0, 6: 7.0, 7: 10.0}
 
@@ -44,43 +51,49 @@ def softmax(x: np.ndarray) -> np.ndarray:
     return e / np.sum(e, axis=-1, keepdims=True)
 
 def preprocess_128(rgb: np.ndarray) -> np.ndarray:
+    """Canonical C# VisionScorers.cs parity preprocessing (#F5F5F5 alpha composite + bilinear 128x128 + /255)."""
     if rgb.ndim == 2:
         rgb = np.stack([rgb, rgb, rgb], axis=-1)
     elif rgb.shape[2] == 4:
         alpha = rgb[:, :, 3:4].astype(np.float32) / 255.0
-        rgb = (rgb[:, :, :3].astype(np.float32) * alpha + 128.0 * (1.0 - alpha)).astype(np.uint8)
-    interp = cv2.INTER_AREA if (rgb.shape[0] > 128 or rgb.shape[1] > 128) else cv2.INTER_LINEAR
-    rz = cv2.resize(rgb, (128, 128), interpolation=interp)
+        rgb = (rgb[:, :, :3].astype(np.float32) * alpha + ALPHA_BG_RGB * (1.0 - alpha)).astype(np.uint8)
+    rz = cv2.resize(rgb, (128, 128), interpolation=cv2.INTER_LINEAR)
     arr = rz.astype(np.float32) * (1.0 / 255.0)
     return np.transpose(arr, (2, 0, 1))[None, ...]
 
 def apply_yolo_gate(probs: np.ndarray, tier: int, person_conf: float | None, yolo_error: bool = False):
-    """Exact replica of Magen VisionNonHumanPersonGate (Tier-Aware [0.34..0.78] / [0.28..0.78])."""
+    """Exact replica of C# VisionNonHumanPersonGate from artifacts/vision-policy-contract.json."""
     p = probs.astype(np.float64).copy()
-    if not np.all(np.isfinite(p)) or p.sum() <= 0.0:
+    if not np.all(np.isfinite(p)) or np.any(p < 0.0) or p.sum() <= 0.0:
         return p, False, True  # fail-closed
     risky = float(p[5] + p[6] + p[7])
-    low = 0.28 if tier >= 5 else 0.34
-    high = 0.78
-    # Zero-Relaxation Severe Lock on C6/C7
-    if p[6] >= 0.45 or p[7] >= 0.25:
+    low = float(YOLO_GATE_CFG["strictBorderlineRiskyMin"] if tier >= 5 else YOLO_GATE_CFG["standardBorderlineRiskyMin"])
+    high = float(YOLO_GATE_CFG["borderlineRiskyMax"])
+    # Zero-Relaxation Severe Lock on C6/C7 (exact C# VisionScorers.cs parity: C7>=0.45, C6>=0.50, risky>=0.78)
+    if p[7] >= float(YOLO_GATE_CFG["severeC7LockFloor"]) or p[6] >= float(YOLO_GATE_CFG["severeC6LockFloor"]) or risky >= high:
         return p, False, False
-    in_window = (low <= risky <= high)
+    in_window = (low <= risky < high)
     if not in_window:
         return p, False, False
-    if yolo_error or person_conf is None:
+    if yolo_error or person_conf is None or not math.isfinite(person_conf) or person_conf < 0.0:
         return p, True, True  # Fail-Closed: no relaxation!
-    p_thr = 0.18 if tier >= 5 else 0.25
+    p_thr = float(YOLO_GATE_CFG["strictTierPersonThreshold"] if tier >= 5 else YOLO_GATE_CFG["standardPersonThreshold"])
     if person_conf >= p_thr:
         return p, True, False  # Person detected -> passthrough
-    # Verified non-human borderline FP -> damp risky & conserve into C1
-    damp = 0.18
-    removed = 0.0
-    for c in ([4, 5, 6, 7] if tier <= 4 else [5, 6, 7]):
-        old = p[c]
-        p[c] = old * damp
-        removed += (old - p[c])
-    p[1] += removed
+    # Verified non-human borderline FP -> per-class C# dampening & mass conservation into C1 + renormalization
+    old5, old6, old7 = p[5], p[6], p[7]
+    p[5] = old5 * float(YOLO_GATE_CFG["dampenC5Scale"])
+    p[6] = old6 * float(YOLO_GATE_CFG["dampenC6Scale"])
+    p[7] = old7 * float(YOLO_GATE_CFG["dampenC7Scale"])
+    removed = (old5 - p[5]) + (old6 - p[6]) + (old7 - p[7])
+    if tier <= 4 and p[4] > 0.0:
+        old4 = p[4]
+        p[4] = old4 * float(YOLO_GATE_CFG["dampenC4Scale"])
+        removed += (old4 - p[4])
+    p[1] = min(1.0, max(0.0, p[1] + removed))
+    total = float(p.sum())
+    if total > 0.0 and math.isfinite(total):
+        p /= total
     return p, True, False
 
 def decide_tier(probs: np.ndarray, tier: int) -> str:
@@ -90,10 +103,15 @@ def decide_tier(probs: np.ndarray, tier: int) -> str:
     if np.any(probs < -1e-6) or np.any(probs > 1.0 + 1e-6) or probs.sum() <= 1e-6:
         return "BLOCK"
     max_p = TIER_MAX_PROB[tier]
-    if np.any(probs >= max_p):
-        return "BLOCK"
-    risky = float(probs[5] + probs[6] + probs[7])
-    if risky >= TIER_RISKY_THRESH[tier] - 1e-6:
+    # CrossWave F-04: Match VisionScorers.cs:1897-1903 — Tier 5 ModestWomenPolicy="AllowStrictModest"
+    # does not trigger a standalone C3 per-class block (only weighted severity / C4..C7).
+    for cls_idx in range(3, 8):
+        if cls_idx == 3 and tier <= 5:
+            continue
+        if max_p[cls_idx] < 1.0 - 1e-6 and probs[cls_idx] >= max_p[cls_idx]:
+            return "BLOCK"
+    severity = float(np.dot(probs, SEV_WEIGHTS)) / 100.0
+    if severity >= TIER_RISKY_THRESH[tier] - 1e-6:
         return "BLOCK"
     return "ALLOW"
 
@@ -110,7 +128,7 @@ class TestRecorder:
 
 def load_real_sample_images():
     """Load diverse real COCO images from val2017.zip (human, crowd, sport, animal, food, nh)."""
-    d = np.load(SHARDS / "coco_5k.npz", allow_pickle=True)
+    d = np.load(SHARDS / "coco_5k.npz", allow_pickle=False)
     names = [str(n).split("/", 1)[1] for n in d["names"]]
     doms = d["domain"]
     hold = d["is_holdout"]
@@ -617,9 +635,9 @@ def run_suite(model_path: str, out_json: str | None = None):
     # =========================================================================
     S4 = "SUITE_4_7TIER_POLICY"
     # Load locked holdout corpus (11,622 views!) for exact matrix evaluation
-    d_corp = np.load(SHARDS / "corpus_45k.npz", allow_pickle=True)
-    d_coco = np.load(SHARDS / "coco_5k.npz", allow_pickle=True)
-    d_edge = np.load(SHARDS / "edge_aug_12k.npz", allow_pickle=True)
+    d_corp = np.load(SHARDS / "corpus_45k.npz", allow_pickle=False)
+    d_coco = np.load(SHARDS / "coco_5k.npz", allow_pickle=False)
+    d_edge = np.load(SHARDS / "edge_aug_12k.npz", allow_pickle=False)
 
     # Extract head weights from ONNX model to score all 11,622 holdout embeddings in <0.2s!
     m_onnx = onnx.load(model_path)

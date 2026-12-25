@@ -47,9 +47,23 @@ internal sealed class DnsSinkholeResponder : IDnsSinkhole, IDnsFeedbackReporter
     private const int MaxWireCacheTtlSeconds = 300;
     private const int MaxCompressionPointerJumps = 16;
 
+    /// <summary>
+    /// SCR-20261222-08 / HIGH-48 (What/How/Why):
+    /// - What: Composite positive wire-cache key preserving exact wire QNAME, QType, QClass, RD bit, and PolicyEpoch.
+    /// - How: Readonly value-type struct avoids heap allocations on hot-path lookups and guarantees www./case/epoch isolation.
+    /// - Why: Prevents returning mismatched Question QNAMEs (e.g., www.example.com for example.com) and stale pre-epoch hits.
+    /// </summary>
+    private readonly record struct WireCacheKey(
+        string RawWireName,
+        int QType,
+        int QClass,
+        bool RdBit,
+        long PolicyEpoch);
+
     private sealed class WireCacheEntry
     {
         public byte[] Packet = Array.Empty<byte>();
+        public string CanonicalDomain = string.Empty;
         public long ExpiresTicks;
     }
 
@@ -61,7 +75,8 @@ internal sealed class DnsSinkholeResponder : IDnsSinkhole, IDnsFeedbackReporter
     private Task[]? _workers;
 
     private readonly ConcurrentBag<(IPEndPoint Endpoint, UdpClient Client)> _upstreamPool = new();
-    private readonly ConcurrentDictionary<(string Domain, int QType), WireCacheEntry> _wireCache = new();
+    private readonly ConcurrentDictionary<WireCacheKey, WireCacheEntry> _wireCache = new();
+    private long _wireCachePolicyEpoch;
     private int _pooledUpstreamCount;
     private long _droppedPackets;
     private long _wireCacheHits;
@@ -92,7 +107,24 @@ internal sealed class DnsSinkholeResponder : IDnsSinkhole, IDnsFeedbackReporter
         _logger = logger;
         _policyProvider = policyProvider;
         _adaptiveLearning = adaptiveLearning;
+
+        if (_policyProvider is not null)
+            _policyProvider.PolicyChanged += OnPolicyChanged;
     }
+
+    private void OnPolicyChanged(UnifiedPolicySnapshot _) => InvalidateWireCache();
+
+    /// <summary>
+    /// SCR-20261222-08 / HIGH-48: Advances the wire-cache policy epoch and clears cached positive responses.
+    /// </summary>
+    internal void InvalidateWireCache()
+    {
+        Interlocked.Increment(ref _wireCachePolicyEpoch);
+        _wireCache.Clear();
+    }
+
+    private long GetEffectivePolicyEpoch() =>
+        Volatile.Read(ref _wireCachePolicyEpoch) + _engine.CurrentPolicyEpoch;
 
     public long DroppedPackets => Volatile.Read(ref _droppedPackets);
     public long WireCacheHits => Volatile.Read(ref _wireCacheHits);
@@ -235,8 +267,10 @@ internal sealed class DnsSinkholeResponder : IDnsSinkhole, IDnsFeedbackReporter
             // 3. [R10-P2-01] ECH / HTTPS (Type 65) & SVCB (Type 64) Stripping:
             //    Return clean NOERROR empty-answer (NODATA) so browsers never receive ech= keys
             //    and always negotiate standard TLS 1.3 with visible SNI for Magen MITM inspection.
-            bool hasQuestion = TryLocateQuestionEnd(query, out var parsedQType, out var questionEnd);
+            bool hasQuestion = TryLocateQuestionEnd(query, out var parsedQType, out var parsedQClass, out var questionEnd);
             int qType = hasQuestion ? parsedQType : QTypeA;
+            int qClass = hasQuestion ? parsedQClass : 1;
+            bool rdBit = (query[2] & 0x01) != 0;
             if (hasQuestion && (qType == QTypeHttps || qType == QTypeSvcb))
             {
                 Interlocked.Increment(ref _echQueriesStripped);
@@ -245,11 +279,24 @@ internal sealed class DnsSinkholeResponder : IDnsSinkhole, IDnsFeedbackReporter
 
             var dnsOpts = _dns.CurrentValue;
 
-            // 4. Magen 3.2 Positive Wire Response Cache (sub-10us hit for repeated allowed queries).
-            if (_wireCache.TryGetValue((canonical, qType), out var cachedEntry) &&
+            // 4. SCR-20261222-08 / HIGH-48: Positive Wire Response Cache keyed by exact
+            //    (rawWireName, qType, qClass, rdBit, policyEpoch) with live CNAME cloaking re-verification.
+            long effectiveEpoch = GetEffectivePolicyEpoch();
+            var wireKey = new WireCacheKey(domain, qType, qClass, rdBit, effectiveEpoch);
+            if (_wireCache.TryGetValue(wireKey, out var cachedEntry) &&
                 nowTicks < cachedEntry.ExpiresTicks &&
                 cachedEntry.Packet.Length >= MinHeaderBytes)
             {
+                if (HasBlockedCnameTarget(cachedEntry.Packet, out var cachedBlockedTarget))
+                {
+                    _wireCache.TryRemove(wireKey, out _);
+                    Interlocked.Increment(ref _cnameCloakingBlocks);
+                    _logger?.LogInformation(
+                        "DNS CNAME cloaking blocked on wire-cache hit: {Domain} -> {CnameTarget}.",
+                        canonical, cachedBlockedTarget);
+                    return CreateSinkholeResponse(query, activeTtl);
+                }
+
                 Interlocked.Increment(ref _wireCacheHits);
                 var cloned = (byte[])cachedEntry.Packet.Clone();
                 cloned[0] = query[0];
@@ -278,16 +325,37 @@ internal sealed class DnsSinkholeResponder : IDnsSinkhole, IDnsFeedbackReporter
             var healthy = false;
             try
             {
-                // DNS-07: Drain stale late-arriving datagrams on pooled UDP socket before sending.
-                while (upstream.Available > 0)
+                // SCR-20261222-08 / HIGH-53 (What/How/Why):
+                // - What: Drain stale late-arriving datagrams using the socket's matching AddressFamily (IPv6Any vs Any).
+                // - How: Selects IPAddress.IPv6Any for InterNetworkV6 sockets and recreates the client on SocketException.
+                // - Why: Fixes WSAEFAULT on IPv6 upstream sockets that previously caused false 60s sinkholes.
+                var drainAnyAddress = target.AddressFamily == AddressFamily.InterNetworkV6
+                    ? IPAddress.IPv6Any
+                    : IPAddress.Any;
+                try
                 {
-                    var dummy = new IPEndPoint(IPAddress.Any, 0);
-                    _ = upstream.Receive(ref dummy);
+                    int drained = 0;
+                    while (upstream.Available > 0 && drained++ < 64)
+                    {
+                        var dummy = new IPEndPoint(drainAnyAddress, 0);
+                        _ = upstream.Receive(ref dummy);
+                    }
+                }
+                catch (SocketException)
+                {
+                    upstream.Dispose();
+                    upstream = CreateUpstreamClient(target);
+                }
+                catch (ObjectDisposedException)
+                {
+                    upstream = CreateUpstreamClient(target);
                 }
 
                 await upstream.SendAsync(query, upstreamCts.Token).ConfigureAwait(false);
 
-                // DNS-07: Loop on stale/mismatched TXID or non-response packets until timeout.
+                // DNS-07 + SCR-20261222-08 / HIGH-48/HIGH-53 Round-2 (FINDING-R3):
+                // Loop on stale/mismatched TXID, non-response packets, invalid QDCOUNT, or mismatched QNAME
+                // until a valid matching response arrives or upstreamCts expires (fail-closed sinkhole on timeout).
                 UdpReceiveResult res;
                 while (true)
                 {
@@ -298,25 +366,24 @@ internal sealed class DnsSinkholeResponder : IDnsSinkhole, IDnsFeedbackReporter
                     {
                         continue;
                     }
-                    break;
-                }
 
-                // DNS-08: Require QDCOUNT == 1 whenever answers are present (closes QDCOUNT=0 bypass).
-                var respQdCount = (res.Buffer[4] << 8) | res.Buffer[5];
-                var respAnCount = (res.Buffer[6] << 8) | res.Buffer[7];
-                if (respAnCount > 0 && respQdCount != 1)
-                {
-                    return CreateSinkholeResponse(query, activeTtl);
-                }
-
-                if (respQdCount >= 1)
-                {
-                    var respDomain = ParseQueryDomain(res.Buffer, requireSingleQuestion: false);
-                    if (respDomain is null ||
-                        !string.Equals(DomainVerdictEngine.Normalize(respDomain), canonical, StringComparison.Ordinal))
+                    var respQdCount = (res.Buffer[4] << 8) | res.Buffer[5];
+                    var respAnCount = (res.Buffer[6] << 8) | res.Buffer[7];
+                    if (respAnCount > 0 && respQdCount != 1)
                     {
-                        return CreateSinkholeResponse(query, activeTtl);
+                        continue;
                     }
+
+                    if (respQdCount >= 1)
+                    {
+                        var respDomain = ParseQueryDomain(res.Buffer, requireSingleQuestion: false);
+                        if (respDomain is null ||
+                            !string.Equals(respDomain, domain, StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+                    }
+                    break;
                 }
 
                 healthy = true;
@@ -331,10 +398,14 @@ internal sealed class DnsSinkholeResponder : IDnsSinkhole, IDnsFeedbackReporter
                     return CreateSinkholeResponse(query, activeTtl);
                 }
 
-                // 8. Store clean NOERROR response in bounded positive wire cache.
+                // 8. Store clean NOERROR response in bounded positive wire cache under current effective epoch.
                 if ((res.Buffer[3] & 0x0F) == 0)
                 {
-                    CacheWireResponse(canonical, qType, res.Buffer, nowTicks);
+                    long postEpoch = GetEffectivePolicyEpoch();
+                    if (postEpoch == effectiveEpoch)
+                    {
+                        CacheWireResponse(wireKey, canonical, res.Buffer, nowTicks);
+                    }
                 }
 
                 return res.Buffer;
@@ -362,10 +433,22 @@ internal sealed class DnsSinkholeResponder : IDnsSinkhole, IDnsFeedbackReporter
             blockedTarget = "malformed-dns-answer";
             return true; // Fail-closed on malformed/overflow/looping DNS answers
         }
+        var nowTicks = DateTime.UtcNow.Ticks;
         for (var i = 0; i < cnames.Count; i++)
         {
             var target = cnames[i];
-            if (_engine.Evaluate(target) == VerdictKind.Block)
+            var normTarget = DomainVerdictEngine.Normalize(target);
+            if (_dynamicLists is not null && normTarget.Length > 0)
+            {
+                var dynTarget = _dynamicLists.ResolveNormalized(normTarget, nowTicks);
+                if (dynTarget == VerdictKind.Block)
+                {
+                    blockedTarget = target;
+                    return true;
+                }
+            }
+            if (_engine.Evaluate(target) == VerdictKind.Block ||
+                (normTarget.Length > 0 && _feedback.TryGet(normTarget, nowTicks, out var fbTarget) && fbTarget == VerdictKind.Block))
             {
                 blockedTarget = target;
                 return true;
@@ -508,7 +591,7 @@ internal sealed class DnsSinkholeResponder : IDnsSinkhole, IDnsFeedbackReporter
         return null;
     }
 
-    private void CacheWireResponse(string canonical, int qType, byte[] response, long nowTicks)
+    private void CacheWireResponse(WireCacheKey key, string canonicalDomain, byte[] response, long nowTicks)
     {
         if (_wireCache.Count >= MaxWireCacheEntries)
         {
@@ -522,11 +605,19 @@ internal sealed class DnsSinkholeResponder : IDnsSinkhole, IDnsFeedbackReporter
         }
 
         var ttlSec = Math.Clamp(MinWireCacheTtlSeconds, MinWireCacheTtlSeconds, MaxWireCacheTtlSeconds);
-        _wireCache[(canonical, qType)] = new WireCacheEntry
+        _wireCache[key] = new WireCacheEntry
         {
             Packet = (byte[])response.Clone(),
+            CanonicalDomain = canonicalDomain,
             ExpiresTicks = nowTicks + TimeSpan.FromSeconds(ttlSec).Ticks
         };
+    }
+
+    private static UdpClient CreateUpstreamClient(IPEndPoint target)
+    {
+        var client = new UdpClient(target.AddressFamily);
+        client.Connect(target);
+        return client;
     }
 
     private UdpClient RentUpstreamClient(IPEndPoint target)
@@ -539,20 +630,20 @@ internal sealed class DnsSinkholeResponder : IDnsSinkhole, IDnsFeedbackReporter
             pooled.Client.Dispose();
         }
 
-        var client = new UdpClient(target.AddressFamily);
-        client.Connect(target);
-        return client;
+        return CreateUpstreamClient(target);
     }
 
     private void ReturnOrDisposeUpstreamClient(IPEndPoint target, UdpClient client, bool healthy)
     {
-        if (!healthy || Volatile.Read(ref _pooledUpstreamCount) >= MaxPooledUpstreamClients)
+        // SCR-20261222-08 Round-2 (P6): Atomic pool cap check-and-increment.
+        if (!healthy || Interlocked.Increment(ref _pooledUpstreamCount) > MaxPooledUpstreamClients)
         {
+            if (healthy)
+                Interlocked.Decrement(ref _pooledUpstreamCount);
             client.Dispose();
             return;
         }
 
-        Interlocked.Increment(ref _pooledUpstreamCount);
         _upstreamPool.Add((target, client));
     }
 
@@ -597,13 +688,28 @@ internal sealed class DnsSinkholeResponder : IDnsSinkhole, IDnsFeedbackReporter
             pooled.Client.Dispose();
         }
 
+        if (_policyProvider is not null)
+            _policyProvider.PolicyChanged -= OnPolicyChanged;
+
         cts?.Dispose();
     }
 
-    public void Report(string domain, ActionDirective directive)
+    public void Report(string domain, ActionDirective directive) =>
+        Report(domain, directive, observedPath: null);
+
+    /// <summary>
+    /// SCR-20261222-08 / HIGH-54 &amp; HIGH-48 (What/How/Why):
+    /// - What: Explicitly implements IDnsFeedbackReporter's 3-parameter overload to preserve observedPath
+    ///   for distinct-path adaptive quorum promotion and evicts ALL cached QTypes on BlockConnection.
+    /// - How: Passes observedPath to _adaptiveLearning.RecordDownstreamVerdict and removes every _wireCache
+    ///   entry whose normalized QNAME matches canonical across all QTypes/QClasses/RD-bits.
+    /// - Why: Fixes HIGH-54 (dropped observedPath collapsing all blocks to __root__:{window}) and HIGH-48
+    ///   (non-A/AAAA cached entries surviving BlockConnection).
+    /// </summary>
+    public void Report(string domain, ActionDirective directive, string? observedPath)
     {
         if (_adaptiveLearning is not null)
-            _adaptiveLearning.RecordDownstreamVerdict(domain, directive);
+            _adaptiveLearning.RecordDownstreamVerdict(domain, directive, observedPath: observedPath);
         else
             _feedback.Report(domain, directive);
 
@@ -612,8 +718,11 @@ internal sealed class DnsSinkholeResponder : IDnsSinkhole, IDnsFeedbackReporter
             var canonical = DomainVerdictEngine.Normalize(domain);
             if (canonical.Length > 0)
             {
-                _wireCache.TryRemove((canonical, QTypeA), out _);
-                _wireCache.TryRemove((canonical, QTypeAaaa), out _);
+                foreach (var kv in _wireCache)
+                {
+                    if (string.Equals(kv.Value.CanonicalDomain, canonical, StringComparison.Ordinal))
+                        _wireCache.TryRemove(kv.Key, out _);
+                }
             }
         }
     }
@@ -723,9 +832,13 @@ internal sealed class DnsSinkholeResponder : IDnsSinkhole, IDnsFeedbackReporter
         return response;
     }
 
-    private static bool TryLocateQuestionEnd(ReadOnlySpan<byte> request, out int qType, out int questionEnd)
+    private static bool TryLocateQuestionEnd(ReadOnlySpan<byte> request, out int qType, out int questionEnd) =>
+        TryLocateQuestionEnd(request, out qType, out _, out questionEnd);
+
+    private static bool TryLocateQuestionEnd(ReadOnlySpan<byte> request, out int qType, out int qClass, out int questionEnd)
     {
         qType = -1;
+        qClass = 1;
         questionEnd = MinHeaderBytes;
 
         var pos = MinHeaderBytes;
@@ -741,6 +854,7 @@ internal sealed class DnsSinkholeResponder : IDnsSinkhole, IDnsFeedbackReporter
                     return false;
 
                 qType = (request[pos] << 8) | request[pos + 1];
+                qClass = (request[pos + 2] << 8) | request[pos + 3];
                 questionEnd = pos + 4;
                 return true;
             }

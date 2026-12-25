@@ -35,6 +35,7 @@ public sealed class ResourceBudgetOverloadAndBatteryControlTests
 
     private sealed class SimulatedResourceBudgetProvider : IResourceBudgetProvider
     {
+        public void ReportPendingRingJobs(int pendingJobs) { } // HIGH-97 (SCR-20261222-10)
         private SystemResourceSnapshot _current;
 
 

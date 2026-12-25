@@ -107,7 +107,7 @@
                                 </WrapPanel>
                                 <WrapPanel VerticalAlignment="Center" Margin="0,0,0,8">
                                     <TextBlock Text="סיסמת מעבדה אוטומטית (STDIN):" VerticalAlignment="Center" Foreground="#CBD5E1" Margin="0,0,8,0" />
-                                    <TextBox x:Name="TxtLabPassword" Width="170" FlowDirection="LeftToRight" FontFamily="Consolas" Margin="0,0,14,0" />
+                                    <PasswordBox x:Name="PwdLabPassword" Width="170" FlowDirection="LeftToRight" FontFamily="Consolas" Margin="0,0,14,0" />
                                     <CheckBox x:Name="ChkAutoUnlock" Content="Auto-Unlock שקוף לכל שינוי הגדרה (בלי להקליד סיסמה)" IsChecked="True" Foreground="#4ADE80" VerticalAlignment="Center" Checked="ChkAutoUnlock_Changed" Unchecked="ChkAutoUnlock_Changed" />
                                 </WrapPanel>
                                 <TextBox x:Name="TxtDeployLog" IsReadOnly="True" AcceptsReturn="True" Height="115" VerticalScrollBarVisibility="Auto"
@@ -148,7 +148,7 @@
                                     </StackPanel>
                                 </Grid>
                                 <StackPanel Orientation="Horizontal">
-                                    <Button Content="💾 החל הגדרות מיד (בלי סיסמה)" Click="BtnQaSaveConfig_Click" Background="#16A34A" Margin="0,0,8,0" />
+                                    <Button x:Name="BtnQaSaveConfig" IsEnabled="False" Content="💾 החל הגדרות מיד (בלי סיסמה)" Click="BtnQaSaveConfig_Click" Background="#16A34A" Margin="0,0,8,0" />
                                     <Button Content="🔄 טען הגדרות נוכחיות מהשירות" Click="BtnQaReloadConfig_Click" Background="#334155" />
                                 </StackPanel>
                             </StackPanel>

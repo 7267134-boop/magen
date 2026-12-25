@@ -225,6 +225,14 @@ Type: filesandordirs; Name: "{app}\models"
 Type: filesandordirs; Name: "{app}\artifacts"
 Type: filesandordirs; Name: "{app}\ui"
 Type: filesandordirs; Name: "{app}\docs"
+; HIGH-86 (SCR-20261222-10): Clean up secrets/config/cache/logs ONLY after authenticated InitializeUninstall
+; so subsequent clean reinstallations can seed fresh credentials without failing on stale uninstall.hash.bin.
+Type: filesandordirs; Name: "{commonappdata}\Magen\secrets"
+Type: filesandordirs; Name: "{commonappdata}\Magen\config"
+Type: filesandordirs; Name: "{commonappdata}\Magen\cache"
+Type: filesandordirs; Name: "{commonappdata}\Magen\logs"
+Type: filesandordirs; Name: "{commonappdata}\Magen\certs"
+Type: filesandordirs; Name: "{commonappdata}\Magen\bundles"
 
 [Code]
 type
@@ -290,11 +298,68 @@ function GetExitCodeProcess(hProcess: THandle; var lpExitCode: DWORD): BOOL;
   external 'GetExitCodeProcess@kernel32.dll stdcall';
 function CloseHandle(hObject: THandle): BOOL;
   external 'CloseHandle@kernel32.dll stdcall';
+procedure ExitProcess(uExitCode: UINT);
+  external 'ExitProcess@kernel32.dll stdcall';
 
 var
   CredentialsPage: TInputQueryWizardPage;
   CredentialsSeeded: Boolean;
   CredentialsSeedAttempted: Boolean;
+  WasAlreadyInstalled: Boolean;
+
+function IsValidEmailBasic(const Email: String): Boolean;
+var
+  AtPos, DotPos: Integer;
+  Trimmed, DomainPart: String;
+begin
+  Trimmed := Trim(Email);
+  AtPos := Pos('@', Trimmed);
+  DomainPart := Copy(Trimmed, AtPos + 1, MaxInt);
+  DotPos := Pos('.', DomainPart);
+  Result := (Length(Trimmed) >= 5) and (AtPos > 1) and (DotPos > 1) and
+            (Pos('@', DomainPart) = 0) and (Pos('..', Trimmed) = 0) and
+            (Trimmed[Length(Trimmed)] <> '.') and (Pos(' ', Trimmed) = 0);
+end;
+
+
+// HIGH-87 (SCR-20261222-10):
+// What: Pre-validate /SILENT and /VERYSILENT credential parameters before file installation begins.
+// How:  Checks /PASSWORD= (>=8 chars), /EMAIL= (valid format), and /INTENSITY= (0..100) when WizardSilent.
+// Why:  Prevents silent installs from copying files, failing seeding, skipping services, and exiting 0.
+function InitializeSetup: Boolean;
+var
+  SilentPwd, SilentEmail, SilentIntensity: String;
+  IntensityVal: Integer;
+begin
+  // HIGH-86 (SCR-20261222-10): Capture pre-install upgrade state BEFORE [Registry] creates HKLM\SOFTWARE\Magen.
+  WasAlreadyInstalled := RegKeyExists(HKLM, 'SOFTWARE\Magen');
+  Result := True;
+  if WizardSilent then
+  begin
+    SilentPwd := Trim(ExpandConstant('{param:PASSWORD|}'));
+    SilentEmail := Trim(ExpandConstant('{param:EMAIL|}'));
+    SilentIntensity := Trim(ExpandConstant('{param:INTENSITY|50}'));
+    if (Length(SilentPwd) < 8) and (not WasAlreadyInstalled) then
+    begin
+      Log('FATAL: /SILENT install requires /PASSWORD=<at least 8 chars> (or existing HKLM\SOFTWARE\Magen upgrade).');
+      Result := False;
+      Exit;
+    end;
+    if (SilentEmail <> '') and (not IsValidEmailBasic(SilentEmail)) then
+    begin
+      Log('FATAL: /SILENT install received invalid /EMAIL= parameter.');
+      Result := False;
+      Exit;
+    end;
+    IntensityVal := StrToIntDef(SilentIntensity, -1);
+    if (IntensityVal < 0) or (IntensityVal > 100) then
+    begin
+      Log('FATAL: /SILENT install requires /INTENSITY= between 0 and 100.');
+      Result := False;
+      Exit;
+    end;
+  end;
+end;
 
 procedure InitializeWizard;
 begin
@@ -312,17 +377,6 @@ begin
   CredentialsPage.Add(CustomMessage('CredEmailLabel'), False);
   CredentialsPage.Add(CustomMessage('CredIntensityLabel'), False);
   CredentialsPage.Values[3] := '50';
-end;
-
-function IsValidEmailBasic(const Email: String): Boolean;
-var
-  AtPos, DotPos: Integer;
-  Trimmed: String;
-begin
-  Trimmed := Trim(Email);
-  AtPos := Pos('@', Trimmed);
-  DotPos := Pos('.', Copy(Trimmed, AtPos + 1, MaxInt));
-  Result := (Length(Trimmed) >= 5) and (AtPos > 1) and (DotPos > 1) and (Pos(' ', Trimmed) = 0);
 end;
 
 function NextButtonClick(CurPageID: Integer): Boolean;
@@ -435,8 +489,11 @@ begin
     CloseHandle(hInRead);
     CloseHandle(hOutWrite);
 
-    // Write 3 lines strictly to STDIN: password, trusteeEmail, initialIntensity
-    Payload := AnsiString(Password + #13#10 + TrusteeEmail + #13#10 + Intensity + #13#10);
+    // HIGH-88 (SCR-20261222-10):
+    // What: Encode the 3-line STDIN credential payload as UTF-8 instead of AnsiString.
+    // How:  Utf8Encode preserves Hebrew and arbitrary non-ASCII Unicode passwords byte-for-byte.
+    // Why:  AnsiString replaced Hebrew/Unicode characters with '???', corrupting uninstall passwords.
+    Payload := Utf8Encode(Password + #13#10 + TrusteeEmail + #13#10 + Intensity + #13#10);
     WriteFile(hInWrite, Payload, Length(Payload), Written, 0);
     // Wipe sensitive payload from memory immediately
     Payload := '';
@@ -473,9 +530,10 @@ begin
       end;
       Result := True;
     end
-    else if Pos('already configured', LowerCase(StdOutAll)) > 0 then
+    else if (Pos('already configured', LowerCase(StdOutAll)) > 0) and WasAlreadyInstalled then
     begin
-      // Upgrade/re-install over existing installation: keep existing password untouched.
+      // HIGH-86 (SCR-20261222-10): Allow preserving existing credentials ONLY on verified in-place upgrades
+      // where HKLM\SOFTWARE\Magen exists; fresh installs with stale secrets fail closed.
       Result := True;
     end
     else
@@ -505,9 +563,20 @@ begin
   CredentialsSeedAttempted := True;
 
   CorePath := ExpandConstant('{app}\{#CoreExe}');
-  Pwd := Trim(CredentialsPage.Values[0]);
-  Email := Trim(CredentialsPage.Values[2]);
-  Intensity := Trim(CredentialsPage.Values[3]);
+  // HIGH-87 (SCR-20261222-10): In /SILENT mode, read /PASSWORD=, /EMAIL=, /INTENSITY= parameters
+  // (validated before install in InitializeSetup) so unattended installs can seed cleanly or fail non-zero.
+  if WizardSilent then
+  begin
+    Pwd := Trim(ExpandConstant('{param:PASSWORD|}'));
+    Email := Trim(ExpandConstant('{param:EMAIL|}'));
+    Intensity := Trim(ExpandConstant('{param:INTENSITY|50}'));
+  end
+  else
+  begin
+    Pwd := Trim(CredentialsPage.Values[0]);
+    Email := Trim(CredentialsPage.Values[2]);
+    Intensity := Trim(CredentialsPage.Values[3]);
+  end;
 
   // Clear password fields from UI immediately
   CredentialsPage.Values[0] := '';
@@ -524,7 +593,16 @@ begin
   else
   begin
     CredentialsSeeded := False;
-    MsgBox(CustomMessage('CredSeedFailed') + #13#10#13#10 + ErrorDetail, mbCriticalError, MB_OK);
+    if WizardSilent then
+    begin
+      // HIGH-87 (SCR-20261222-10): Fail-Closed in /SILENT mode — never exit 0 with unseeded broken services.
+      Log('FATAL: Silent credential seeding failed: ' + ErrorDetail);
+      ExitProcess(1);
+    end
+    else
+    begin
+      MsgBox(CustomMessage('CredSeedFailed') + #13#10#13#10 + ErrorDetail, mbCriticalError, MB_OK);
+    end;
   end;
 
   Pwd := '';

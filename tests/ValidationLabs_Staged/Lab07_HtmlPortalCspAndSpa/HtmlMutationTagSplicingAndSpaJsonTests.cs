@@ -35,6 +35,7 @@ public sealed class HtmlMutationTagSplicingAndSpaJsonTests
 
     private sealed class InMemoryTestBlockCache : IDomBlockFingerprintCache
     {
+        public void RecordVerdict(ulong fingerprint, ActionDirective directive, byte tier, TimeSpan? ttl = null) => _map[(fingerprint, tier)] = directive; // HIGH-97 (SCR-20261222-10)
         private readonly Dictionary<(ulong fp, byte tier), ActionDirective> _map = new();
         public ulong ComputeBlockFingerprint(ReadOnlySpan<char> block)
         {
@@ -98,7 +99,7 @@ public sealed class HtmlMutationTagSplicingAndSpaJsonTests
 
 
         var filter = new DomTreeSurgicalFilter();
-        DomFilterResult res = filter.FilterHtml(sb.ToString(), new DomElementPolicy { SvgAction = DomElementAction.RemoveElement }, 90.0, HalachicTier.Haredi);
+        DomFilterResult res = filter.FilterHtml(sb.ToString(), new DomElementPolicy { SvgAction = DomElementAction.RemoveElement }, 90.0, HalachicTier.HarediMehadrin);
 
 
         Assert.Equal(1, res.ElementsRemoved);
@@ -154,7 +155,7 @@ public sealed class HtmlMutationTagSplicingAndSpaJsonTests
     [Theory]
     [InlineData("<img alt=\"a > b\" src=\"x.jpg\">", 28)]
     [InlineData("<div x-show='n > 0 && m < 5'>ok</div>", 28)]
-    [InlineData("<img title=\"he said '1 > 0'\" src=\"x.jpg\" />", 41)]
+    [InlineData("<img title=\"he said '1 > 0'\" src=\"x.jpg\" />", 42)]
     [InlineData("<a data-expr=\"x => x > 10\">link</a>", 26)]
     [InlineData("<img alt='a \"quoted > gt\" b' src='x.jpg'>", 40)]
     public void FindTagCloseQuoteAware_HandlesAngleBracketsAndMixedQuotes(string tag, int expectedCloseIdx)
@@ -210,7 +211,7 @@ public sealed class HtmlMutationTagSplicingAndSpaJsonTests
         string html = $"<html><head></head><body><iframe {encodedAttrs}></iframe></body></html>";
 
 
-        DomFilterResult mehadrin = filter.FilterHtml(html, CreateBlurPolicy(), 75.0, HalachicTier.Mehadrin);
+        DomFilterResult mehadrin = filter.FilterHtml(html, CreateBlurPolicy(), 75.0, HalachicTier.ToraniStrict);
         Assert.Equal(1, mehadrin.ElementsBlurred);
 
 

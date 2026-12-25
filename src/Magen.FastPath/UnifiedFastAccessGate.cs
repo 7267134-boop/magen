@@ -214,10 +214,26 @@ internal sealed class UnifiedFastAccessGate : IUnifiedFastAccessGate
         if (canonicalHost.Length == 0)
             return EvaluateDomainFast(host, activeIntensity);
 
-        // 0. DNS-06: L1 DNS Block MUST win before URL-prefix or URL-cache Allow can short-circuit.
-        VerdictKind dnsVerdict = _dnsEngine is DomainVerdictEngine concreteDns
-            ? concreteDns.EvaluateDomain(canonicalHost, activeIntensity)
-            : _dnsEngine.EvaluateDomain(canonicalHost);
+        // 0. DNS-06 & SCR-20261222-08 / HIGH-56 (What/How/Why):
+        // - What: Evaluate detailed L1 DNS categories in EvaluateUrlFast so DualUseRequireDeepInspect is enforced.
+        // - How: Calls EvaluateDetailed(canonicalHost, activeIntensity), capturing isDualUse & dualUseRiskPrior.
+        // - Why: Prevents Dual-Use UGC domains (youtube.com, reddit.com, x.com) from receiving domain-level
+        //   FastAllow from SiteReputationStore or VerdictNamespace.Domain disk cache on uninspected URLs.
+        VerdictKind dnsVerdict;
+        bool isDualUse = false;
+        double dualUseRiskPrior = 0.50;
+        if (_dnsEngine is DomainVerdictEngine concreteDns)
+        {
+            var detailed = concreteDns.EvaluateDetailed(canonicalHost, activeIntensity);
+            dnsVerdict = detailed.Verdict;
+            isDualUse = (detailed.Categories & DnsCategory.DualUseRequireDeepInspect) != 0;
+            dualUseRiskPrior = Math.Max(0.45, detailed.RiskScore);
+        }
+        else
+        {
+            dnsVerdict = _dnsEngine.EvaluateDomain(canonicalHost);
+        }
+
         if (dnsVerdict == VerdictKind.Block)
         {
             return new FastAccessDecision(
@@ -279,7 +295,23 @@ internal sealed class UnifiedFastAccessGate : IUnifiedFastAccessGate
                 SpectrumBand: ClassifyPriorBand(cachedUrl.RiskScore));
         }
 
-        // 3. Fall back to unified domain + reputation evaluation reusing the already-computed dnsVerdict.
+        // 3. SCR-20261222-08 / HIGH-56: For DualUseRequireDeepInspect domains, NEVER fall back to
+        //    domain-level FastAllow (SiteReputationStore or VerdictNamespace.Domain cache) on uninspected URLs.
+        if (isDualUse)
+        {
+            return new FastAccessDecision(
+                IsResolved: false,
+                Directive: ActionDirective.Allow,
+                DomainVerdict: VerdictKind.Unclear,
+                ReputationState: SiteReputationState.Graylist,
+                ConfidenceScore: 0.5,
+                SourceStage: "L1_DualUseRequireDeepInspect",
+                NeedsBackgroundRevalidation: false,
+                ContinuousRiskPrior: dualUseRiskPrior,
+                SpectrumBand: RiskSpectrumBand.AmberSuspicious);
+        }
+
+        // 4. Fall back to unified domain + reputation evaluation reusing the already-computed dnsVerdict.
         return EvaluateDomainFastCore(canonicalHost, activeIntensity, dnsVerdict);
     }
 
@@ -324,10 +356,14 @@ internal sealed class UnifiedFastAccessGate : IUnifiedFastAccessGate
                 riskScore: riskScore);
         }
 
-        // 3. DNS-06: Persist FastBlock at Domain level, restrict FastAllow domain promotion to root paths
-        //    on non-multi-tenant hosts without query strings.
+        // 3. DNS-06 & SCR-20261222-08 / HIGH-58 (What/How/Why):
+        // - What: Require isSafe == true && !isGraylist before promoting FastAllow to VerdictNamespace.Domain.
+        // - How: Gates allowDomainPromote on isSafe && !isGraylist in addition to rep.State == FastAllow.
+        // - Why: Guarantees a homepage block (directive != Allow) can NEVER persist domain-wide ActionDirective.Allow.
         bool isRootPath = string.IsNullOrWhiteSpace(pathAndQuery) || pathAndQuery.Trim() == "/";
-        bool allowDomainPromote = rep.State == SiteReputationState.FastAllow &&
+        bool allowDomainPromote = isSafe &&
+                                  !isGraylist &&
+                                  rep.State == SiteReputationState.FastAllow &&
                                   intensityBucket <= 75 &&
                                   isRootPath &&
                                   !SiteReputationStore.IsMultiTenantSharedHost(canonicalHost);
@@ -392,24 +428,108 @@ internal sealed class UnifiedFastAccessGate : IUnifiedFastAccessGate
         ReadOnlySpan<char> pathPart = qIdx >= 0 ? trimmed[..qIdx] : trimmed;
         ReadOnlySpan<char> queryPart = qIdx >= 0 ? trimmed[(qIdx + 1)..] : ReadOnlySpan<char>.Empty;
 
-        int pos = 0;
-        if (canonicalHost.Length + 1 > destination.Length)
+        // CrossWave FP-01: Reject control chars and backslashes; normalize host (lowercase + trim trailing '.').
+        ReadOnlySpan<char> normHost = canonicalHost.TrimEnd('.');
+        if (normHost.IsEmpty)
             return false;
-
-        canonicalHost.CopyTo(destination);
-        pos += canonicalHost.Length;
-
-        int pathStart = pos;
-        if (pathPart.IsEmpty || pathPart[0] != '/')
+        for (int i = 0; i < normHost.Length; i++)
         {
-            if (pos >= destination.Length) return false;
-            destination[pos++] = '/';
+            char hc = normHost[i];
+            if (hc < 0x20 || hc == 0x7F || hc == '\\')
+                return false;
         }
 
-        for (int i = 0; i < pathPart.Length; i++)
+        int pos = 0;
+        if (normHost.Length + 1 > destination.Length)
+            return false;
+
+        for (int i = 0; i < normHost.Length; i++)
+            destination[pos++] = char.ToLowerInvariant(normHost[i]);
+
+        int pathStart = pos;
+        if (pos >= destination.Length) return false;
+        destination[pos++] = '/';
+
+        // Single-pass path normalization: reject control chars/'\', decode unreserved ASCII %XX,
+        // collapse consecutive '/', and resolve '.' / '..' segments so /%73earch, /./search, //search
+        // cannot bypass IsDynamicSearchPath().
+        int pIdx = (!pathPart.IsEmpty && pathPart[0] == '/') ? 1 : 0;
+        while (pIdx < pathPart.Length)
         {
+            char c = pathPart[pIdx++];
+            if (c < 0x20 || c == 0x7F || c == '\\')
+                return false;
+
+            if (c == '%' && pIdx + 1 < pathPart.Length)
+            {
+                int hi = FromHexDigit(pathPart[pIdx]);
+                int lo = FromHexDigit(pathPart[pIdx + 1]);
+                if (hi >= 0 && lo >= 0)
+                {
+                    int decoded = (hi << 4) | lo;
+                    if (decoded < 0x20 || decoded == 0x7F || decoded == '\\')
+                        return false;
+                    // Decode ASCII letters/digits/unreserved chars ('-', '.', '_', '~') so /%73earch -> /search
+                    if ((decoded >= 'A' && decoded <= 'Z') || (decoded >= 'a' && decoded <= 'z') ||
+                        (decoded >= '0' && decoded <= '9') || decoded == '-' || decoded == '.' || decoded == '_' || decoded == '~')
+                    {
+                        c = (char)decoded;
+                        pIdx += 2;
+                    }
+                }
+            }
+
+            if (c == '/')
+            {
+                if (pos > pathStart && destination[pos - 1] == '/')
+                    continue;
+                // Resolve trailing "/." or "/.."
+                int segStart = pos;
+                while (segStart > pathStart && destination[segStart - 1] != '/')
+                    segStart--;
+                int segLen = pos - segStart;
+                if (segLen == 1 && destination[segStart] == '.')
+                {
+                    pos = segStart;
+                    continue;
+                }
+                if (segLen == 2 && destination[segStart] == '.' && destination[segStart + 1] == '.')
+                {
+                    pos = segStart;
+                    if (pos > pathStart + 1)
+                    {
+                        pos--; // skip previous '/'
+                        while (pos > pathStart + 1 && destination[pos - 1] != '/')
+                            pos--;
+                    }
+                    continue;
+                }
+            }
+
             if (pos >= destination.Length) return false;
-            destination[pos++] = char.ToLowerInvariant(pathPart[i]);
+            destination[pos++] = char.ToLowerInvariant(c);
+        }
+
+        // Handle final segment "." or ".." without trailing '/'
+        {
+            int segStart = pos;
+            while (segStart > pathStart && destination[segStart - 1] != '/')
+                segStart--;
+            int segLen = pos - segStart;
+            if (segLen == 1 && destination[segStart] == '.')
+            {
+                pos = segStart;
+            }
+            else if (segLen == 2 && destination[segStart] == '.' && destination[segStart + 1] == '.')
+            {
+                pos = segStart;
+                if (pos > pathStart + 1)
+                {
+                    pos--;
+                    while (pos > pathStart + 1 && destination[pos - 1] != '/')
+                        pos--;
+                }
+            }
         }
 
         ReadOnlySpan<char> loweredPath = destination[pathStart..pos];
@@ -493,10 +613,19 @@ internal sealed class UnifiedFastAccessGate : IUnifiedFastAccessGate
         }
     }
 
+    private static int FromHexDigit(char ch) => ch switch
+    {
+        >= '0' and <= '9' => ch - '0',
+        >= 'a' and <= 'f' => ch - 'a' + 10,
+        >= 'A' and <= 'F' => ch - 'A' + 10,
+        _ => -1
+    };
+
     private static bool IsTrackingParam(ReadOnlySpan<char> paramName)
     {
+        // CrossWave FP-02: Preserve empty-key query params (e.g. /?=foo) instead of silently collapsing to '/'.
         if (paramName.IsEmpty)
-            return true;
+            return false;
 
         for (int i = 0; i < TrackingQueryParams.Length; i++)
         {

@@ -68,8 +68,8 @@ public static class PipelinePriorFusion
     private static readonly double MinThreshold = 0.05;
     private static readonly double MaxThreshold = 0.95;
     private static readonly double NeutralSignalRef = 0.50;
-    internal static readonly double DefaultPreModelBlockBase = 0.72;
-    private static readonly double DefaultPreModelAllowBase = 0.22;
+    internal static readonly double DefaultPreModelBlockBase = Constants.FusionPreModelBlockBase;
+    private static readonly double DefaultPreModelAllowBase = Constants.FusionPreModelAllowBase;
     /// <summary>Worst-Instance Cross-Modal Anti-Laundering floor: any single channel >= 0.65 forbids FastExitAllow.</summary>
     public static readonly double CrossModalAntiLaunderingThreshold = 0.65;
 
@@ -358,10 +358,17 @@ public static class PipelinePriorFusion
         else
         {
             decision = PriorFusionDecision.EscalateGrayBand;
-            if (antiLaunderingTriggered && fusedProb <= effectiveAllow)
+            // What/How/Why (SCR-20261222-05, HIGH-33): Apply anti-laundering floor smoothly as max(fusedProb, floorProb)
+            // instead of discontinuously gating on (fusedProb <= effectiveAllow), guaranteeing strict monotonicity
+            // of FusedProbability in L3/L2 risk across all domain priors and intensities 0..100.
+            if (antiLaunderingTriggered)
             {
-                fusedProb = Math.Min(effectiveBlock - 0.01, Math.Max(effectiveAllow + 0.02, worstModalRisk * 0.50));
-                fusedLogOdds = ProbToLogOdds(fusedProb);
+                double floorProb = Math.Min(effectiveBlock - 0.01, Math.Max(effectiveAllow + 0.02, worstModalRisk * 0.50));
+                if (fusedProb < floorProb)
+                {
+                    fusedProb = floorProb;
+                    fusedLogOdds = ProbToLogOdds(fusedProb);
+                }
             }
         }
 
@@ -377,6 +384,29 @@ public static class PipelinePriorFusion
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static double ProbToLogOdds(double prob) =>
         Math.Clamp(Logit(Math.Clamp(prob, 0.001, 0.999)), -Constants.FusionMaxTotalLogOdds, Constants.FusionMaxTotalLogOdds);
+
+    /// <summary>
+    /// What/How/Why (SCR-20261222-05, CRIT-10 / HIGH-33): Computes the sensitivity-adjusted pre-model
+    /// block threshold on the unified Bayesian log-odds scale (monotonic ~0.813 at intensity 0 down to
+    /// ~0.603 at intensity 100) so MultiSpectrumPipeline and PipelinePriorFusion share one exact contract.
+    /// </summary>
+    internal static double ComputePreModelBlockThreshold(double policySensitivity)
+    {
+        double safeSens = double.IsFinite(policySensitivity) ? Math.Clamp(policySensitivity, 0.0, 1.0) : 0.50;
+        return ComputeSensitivityOnlyThreshold(DefaultPreModelBlockBase, safeSens);
+    }
+
+    /// <summary>
+    /// What/How/Why (SCR-20261222-05, CRIT-10 / Shabbat Council Hardening):
+    /// Computes the sensitivity-adjusted pre-model allow threshold on the unified Bayesian log-odds scale
+    /// (derived from Constants.FusionPreModelAllowBase = 0.22) so clean neutral-domain images stay in
+    /// FastExitAllow instead of needlessly escalating to L4 at high intensities.
+    /// </summary>
+    internal static double ComputePreModelAllowThreshold(double policySensitivity)
+    {
+        double safeSens = double.IsFinite(policySensitivity) ? Math.Clamp(policySensitivity, 0.0, 1.0) : 0.50;
+        return ComputeSensitivityOnlyThreshold(DefaultPreModelAllowBase, safeSens);
+    }
 
     private static double ComputeSensitivityOnlyThreshold(double baseThreshold, double policySensitivity)
     {
@@ -409,10 +439,24 @@ public static class PipelinePriorFusion
 
         var preModel = FuseLogOdds(in ctx, DefaultPreModelBlockBase, DefaultPreModelAllowBase);
 
+        // What/How/Why (SCR-20261222-05, HIGH-33):
+        // - What: Eliminates scale collision in FuseLogOdds where preModel.FusedProbability (neutral base 0.2994)
+        //   was compared directly against L4 visionThreshold (0.105..0.145 at Haredi/Mehadrin 75..100).
+        // - How: Require BOTH preModel.FusedProbability >= Max(visionThreshold, preModel.EffectiveThreshold)
+        //   AND a genuinely elevated L3 visual heuristic score (>= Max(visionThreshold, CrossModalAntiLaunderingThreshold))
+        //   before promoting a non-FastExitBlock pre-model decision to FastExitBlock.
+        // - Why: Prevents low L3 heuristic scores (e.g., 0.15 -> FusedProbability ~0.121) from triggering
+        //   false FastExitBlock at intensities 75..100 while preserving strict monotonicity across 0..100.
         PriorFusionDecision decision = preModel.Decision;
-        if (preModel.FusedProbability >= visionThreshold && ctx.HasL3Signal)
+        if (decision != PriorFusionDecision.FastExitBlock && ctx.HasL3Signal)
         {
-            decision = PriorFusionDecision.FastExitBlock;
+            double preModelGuard = Math.Max(visionThreshold, preModel.EffectiveThreshold);
+            double l3Score = double.IsFinite(ctx.L3VisualHeuristicScore) ? ctx.L3VisualHeuristicScore : 0.0;
+            if (preModel.FusedProbability >= preModelGuard &&
+                l3Score >= Math.Max(visionThreshold, CrossModalAntiLaunderingThreshold))
+            {
+                decision = PriorFusionDecision.FastExitBlock;
+            }
         }
 
         return preModel with

@@ -23,7 +23,12 @@ internal sealed class MagenWatchdogService : BackgroundService
     public const string CoreProcessName = "Magen.Core";
     public const string WatchdogServiceName = "MagenWatchdog";
 
-    private static readonly TimeSpan GracefulStopTimeout = TimeSpan.FromSeconds(5);
+    internal static readonly TimeSpan GracefulStopTimeout = TimeSpan.FromSeconds(5);
+    // What/How/Why (SCR-20261222-11, MED-19):
+    // Cold boot (793K DNS + WFP init) can exceed 6s; allow 30s initial connect & StartPending grace
+    // to prevent Watchdog from entering a startup Kill-Loop on slower machines.
+    internal static readonly TimeSpan InitialConnectGraceTimeout = TimeSpan.FromSeconds(30);
+    internal static readonly TimeSpan StartPendingGraceTimeout = TimeSpan.FromSeconds(30);
 
     private readonly WatchdogArbiter _arbiter;
     private readonly ILogger<MagenWatchdogService> _logger;
@@ -33,7 +38,7 @@ internal sealed class MagenWatchdogService : BackgroundService
     private int _trackedCorePid;
     private DateTimeOffset _lastDaclAuditUtc = DateTimeOffset.MinValue;
     private readonly object _replayLock = new();
-    private readonly HashSet<string> _seenLeaseNonces = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, DateTimeOffset> _seenLeaseNonces = new(StringComparer.Ordinal);
 
     public MagenWatchdogService(
         ILogger<MagenWatchdogService> logger,
@@ -156,13 +161,40 @@ internal sealed class MagenWatchdogService : BackgroundService
             var nonce = leaseParts[3];
             lock (_replayLock)
             {
+                // CrossWave F-11: Evict ONLY expired nonces first so unexpired upgrade leases can never be replayed.
                 if (_seenLeaseNonces.Count >= 1024)
-                    _seenLeaseNonces.Clear();
-                if (!_seenLeaseNonces.Add(nonce))
+                {
+                    var expired = new List<string>();
+                    foreach (var kv in _seenLeaseNonces)
+                    {
+                        if (kv.Value <= nowUtc)
+                            expired.Add(kv.Key);
+                    }
+                    foreach (var k in expired)
+                        _seenLeaseNonces.Remove(k);
+                }
+                if (_seenLeaseNonces.ContainsKey(nonce))
                 {
                     MagenTelemetry.Tamper("watchdog-control-replayed-upgrade-lease");
                     return "ERR|REPLAYED_LEASE";
                 }
+                if (_seenLeaseNonces.Count >= 4096)
+                {
+                    // Hard cap under active-nonce flood: evict only the earliest-expiring entry, never clear all.
+                    string? oldestKey = null;
+                    DateTimeOffset oldestExp = DateTimeOffset.MaxValue;
+                    foreach (var kv in _seenLeaseNonces)
+                    {
+                        if (kv.Value < oldestExp)
+                        {
+                            oldestExp = kv.Value;
+                            oldestKey = kv.Key;
+                        }
+                    }
+                    if (oldestKey is not null)
+                        _seenLeaseNonces.Remove(oldestKey);
+                }
+                _seenLeaseNonces[nonce] = expiresUtc;
             }
         }
 
@@ -240,7 +272,7 @@ internal sealed class MagenWatchdogService : BackgroundService
         await using (server.ConfigureAwait(false))
         {
             using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            connectCts.CancelAfter(Constants.HeartbeatReadTimeout * 3);
+            connectCts.CancelAfter(InitialConnectGraceTimeout);
             try
             {
                 await server.WaitForConnectionAsync(connectCts.Token).ConfigureAwait(false);
@@ -337,6 +369,53 @@ internal sealed class MagenWatchdogService : BackgroundService
         await Task.Delay(_arbiter.GetNextBackoffDelay(), ct).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// What/How/Why (SCR-20261222-11, MED-19):
+    /// Pure, deterministic SCM stop state-machine that waits for StartPending to settle (up to
+    /// <paramref name="startPendingGrace"/>) before issuing Stop(), avoiding startup Kill-Loops.
+    /// </summary>
+    internal static async Task<bool> EvaluateScmGracefulStopStateMachineAsync(
+        Func<ServiceControllerStatus> getStatus,
+        Action issueStop,
+        TimeSpan startPendingGrace,
+        TimeSpan stopGrace,
+        TimeSpan pollInterval,
+        CancellationToken ct)
+    {
+        var status = getStatus();
+        if (status == ServiceControllerStatus.Stopped)
+            return true;
+
+        if (status == ServiceControllerStatus.StartPending)
+        {
+            var startDeadline = DateTimeOffset.UtcNow + startPendingGrace;
+            while (!ct.IsCancellationRequested && status == ServiceControllerStatus.StartPending && DateTimeOffset.UtcNow < startDeadline)
+            {
+                await Task.Delay(pollInterval, ct).ConfigureAwait(false);
+                status = getStatus();
+            }
+
+            if (status == ServiceControllerStatus.Stopped)
+                return true;
+            if (status == ServiceControllerStatus.StartPending)
+                return false; // Genuinely wedged in StartPending past grace window -> allow ForceKillCore
+        }
+
+        if (status is ServiceControllerStatus.Running or ServiceControllerStatus.Paused)
+            issueStop();
+
+        var deadline = DateTimeOffset.UtcNow + stopGrace;
+        while (!ct.IsCancellationRequested && DateTimeOffset.UtcNow < deadline)
+        {
+            await Task.Delay(pollInterval, ct).ConfigureAwait(false);
+            status = getStatus();
+            if (status == ServiceControllerStatus.Stopped)
+                return true;
+        }
+
+        return false;
+    }
+
     internal async Task<bool> TryStopCoreGracefullyViaScmAsync(CancellationToken ct = default)
     {
         if (!OperatingSystem.IsWindows())
@@ -345,24 +424,17 @@ internal sealed class MagenWatchdogService : BackgroundService
         try
         {
             using var sc = new ServiceController(CoreServiceName);
-            sc.Refresh();
-            if (sc.Status == ServiceControllerStatus.Stopped)
-                return true;
+            var stopped = await EvaluateScmGracefulStopStateMachineAsync(
+                getStatus: () => { sc.Refresh(); return sc.Status; },
+                issueStop: () => sc.Stop(),
+                startPendingGrace: StartPendingGraceTimeout,
+                stopGrace: GracefulStopTimeout,
+                pollInterval: TimeSpan.FromMilliseconds(250),
+                ct: ct).ConfigureAwait(false);
 
-            if (sc.Status is ServiceControllerStatus.Running or ServiceControllerStatus.Paused)
-                sc.Stop();
-
-            var deadline = DateTimeOffset.UtcNow + GracefulStopTimeout;
-            while (!ct.IsCancellationRequested && DateTimeOffset.UtcNow < deadline)
-            {
-                await Task.Delay(250, ct).ConfigureAwait(false);
-                sc.Refresh();
-                if (sc.Status == ServiceControllerStatus.Stopped)
-                {
-                    Volatile.Write(ref _trackedCorePid, 0);
-                    return true;
-                }
-            }
+            if (stopped)
+                Volatile.Write(ref _trackedCorePid, 0);
+            return stopped;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         catch (Exception ex) when (ex is InvalidOperationException or Win32Exception)
@@ -373,29 +445,51 @@ internal sealed class MagenWatchdogService : BackgroundService
         return false;
     }
 
-    internal void ForceKillCore()
+    /// <summary>
+    /// What/How/Why (SCR-20261222-11, MED-20):
+    /// Testable ForceKillCore orchestration: returns early ONLY when trackedPid was actually verified
+    /// and terminated; otherwise falls through to verified process-name scan so a stale/exited/recycled
+    /// PID never leaves a wedged Magen.Core.exe alive.
+    /// </summary>
+    internal int ForceKillCoreWithProbes(Func<int, bool> tryTerminateTrackedPid, Func<int> scanAndTerminateByName)
     {
         var trackedPid = Interlocked.Exchange(ref _trackedCorePid, 0);
-        if (trackedPid > 0)
-        {
-            try
-            {
-                using var trackedProcess = Process.GetProcessById(trackedPid);
-                TryTerminateVerifiedCoreProcess(trackedProcess);
-            }
-            catch (ArgumentException) { }
-            catch (InvalidOperationException) { }
-            return;
-        }
+        if (trackedPid > 0 && tryTerminateTrackedPid(trackedPid))
+            return 1;
 
-        foreach (var p in Process.GetProcessesByName(CoreProcessName))
-        {
-            try { TryTerminateVerifiedCoreProcess(p); }
-            finally { p.Dispose(); }
-        }
+        return scanAndTerminateByName();
     }
 
-    private void TryTerminateVerifiedCoreProcess(Process p)
+    internal void ForceKillCore()
+    {
+        _ = ForceKillCoreWithProbes(
+            tryTerminateTrackedPid: pid =>
+            {
+                try
+                {
+                    using var trackedProcess = Process.GetProcessById(pid);
+                    return TryTerminateVerifiedCoreProcess(trackedProcess);
+                }
+                catch (ArgumentException) { return false; }
+                catch (InvalidOperationException) { return false; }
+            },
+            scanAndTerminateByName: () =>
+            {
+                int killed = 0;
+                foreach (var p in Process.GetProcessesByName(CoreProcessName))
+                {
+                    try
+                    {
+                        if (TryTerminateVerifiedCoreProcess(p))
+                            killed++;
+                    }
+                    finally { p.Dispose(); }
+                }
+                return killed;
+            });
+    }
+
+    private bool TryTerminateVerifiedCoreProcess(Process p)
     {
         try
         {
@@ -404,20 +498,24 @@ internal sealed class MagenWatchdogService : BackgroundService
             catch (Exception ex) when (ex is Win32Exception or InvalidOperationException)
             {
                 _logger.LogWarning(ex, "Skipping process PID {Pid}: unable to verify executable path.", p.Id);
-                return;
+                return false;
             }
 
             if (string.IsNullOrWhiteSpace(actualPath) ||
                 !string.Equals(Path.GetFullPath(actualPath), _expectedCoreExePath, StringComparison.OrdinalIgnoreCase))
             {
                 MagenTelemetry.Tamper("watchdog-skipped-unverified-process");
-                return;
+                return false;
             }
 
             p.Kill(entireProcessTree: true);
             p.WaitForExit(3000);
+            return true;
         }
-        catch (InvalidOperationException) { }
+        catch (InvalidOperationException)
+        {
+            return false;
+        }
     }
 
     internal async Task RestartViaScmAsync(CancellationToken ct = default)

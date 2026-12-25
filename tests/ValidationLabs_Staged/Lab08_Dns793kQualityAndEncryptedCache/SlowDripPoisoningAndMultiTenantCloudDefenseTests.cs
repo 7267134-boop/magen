@@ -19,7 +19,7 @@ public sealed class SlowDripPoisoningAndMultiTenantCloudDefenseTests
     public void SlowDripPoisoning_49CleanThen1BlockAcross5Cycles_ZeroCleanPromotionsAndImmediateRegression()
     {
         var feedback = new DnsFeedbackCache();
-        var dynamicLists = new DynamicListStore();
+        var dynamicLists = new DynamicListStore(new ResourceGovernor(IntensityProfile.FromIntensity(50)));
         var repStore = new SiteReputationStore();
         var policy = new InMemoryUnifiedPolicyProvider(50.0);
         var engine = new DnsAdaptiveLearningEngine(feedback, dynamicLists, policyProvider: policy, reputationStore: repStore);
@@ -68,7 +68,7 @@ public sealed class SlowDripPoisoningAndMultiTenantCloudDefenseTests
     public void AdaptiveLearning_CleanPromotion_NeverWritesToDynamicListStoreWhitelist()
     {
         var feedback = new DnsFeedbackCache();
-        var dynamicLists = new DynamicListStore();
+        var dynamicLists = new DynamicListStore(new ResourceGovernor(IntensityProfile.FromIntensity(50)));
         var repStore = new SiteReputationStore();
         var policy = new InMemoryUnifiedPolicyProvider(50.0);
         var engine = new DnsAdaptiveLearningEngine(feedback, dynamicLists, policyProvider: policy, reputationStore: repStore);
@@ -268,7 +268,7 @@ public sealed class SlowDripPoisoningAndMultiTenantCloudDefenseTests
     public void AdaptiveLearning_MultiTenantBlockedSubdomains_NeverEscalateToParentCloudSuffix()
     {
         var feedback = new DnsFeedbackCache();
-        var dynamicLists = new DynamicListStore();
+        var dynamicLists = new DynamicListStore(new ResourceGovernor(IntensityProfile.FromIntensity(50)));
         var engine = new DnsAdaptiveLearningEngine(feedback, dynamicLists);
         long now = new DateTime(2026, 12, 1, 8, 0, 0, DateTimeKind.Utc).Ticks;
 
@@ -296,7 +296,7 @@ public sealed class SlowDripPoisoningAndMultiTenantCloudDefenseTests
     public void AdaptiveLearning_PrivateDomainWith3BlockedSubdomains_EscalatesParentToBlock()
     {
         var feedback = new DnsFeedbackCache();
-        var dynamicLists = new DynamicListStore();
+        var dynamicLists = new DynamicListStore(new ResourceGovernor(IntensityProfile.FromIntensity(50)));
         var engine = new DnsAdaptiveLearningEngine(feedback, dynamicLists);
         long now = new DateTime(2026, 12, 1, 8, 0, 0, DateTimeKind.Utc).Ticks;
 
@@ -383,6 +383,6 @@ public sealed class SlowDripPoisoningAndMultiTenantCloudDefenseTests
 
         var candidates = repStore.GetIdleRevalidationCandidates(10);
         Assert.Single(candidates);
-        Assert.Equal("gray-hot.example/", candidates[0].SiteKey);
+        Assert.Equal("gray-hot.example/", candidates[0].CanonicalSiteKey);
     }
 }

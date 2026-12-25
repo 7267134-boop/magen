@@ -302,6 +302,9 @@ internal static class WorkerMain
         var candidate = string.IsNullOrWhiteSpace(envValue) ? defaultFileName : envValue.Trim();
 
         if (Path.IsPathRooted(candidate) ||
+            candidate.StartsWith("\\\\", StringComparison.Ordinal) ||
+            candidate.StartsWith("//", StringComparison.Ordinal) ||
+            candidate.IndexOf('\0') >= 0 ||
             candidate.Contains("..", StringComparison.Ordinal) ||
             candidate.IndexOf(':') >= 0)
         {
@@ -618,9 +621,30 @@ internal static class WorkerMain
     }
 
     /// <summary>
-    /// [SCR-20261214-14] Resolves and cryptographically verifies the companion YOLO-1C person detector
-    /// for the lazy non-human false-positive gate. Strictly Fail-Closed: returns null on missing/unsigned/error,
-    /// leaving the primary vision scorer fully active with zero relaxation.
+    /// HIGH-92 (SCR-20261222-10): Explicit observability status for the companion YOLO-1C person gate.
+    /// </summary>
+    internal enum YoloGateStatus
+    {
+        Uninitialized = 0,
+        Active = 1,
+        MissingModel = 2,
+        PathRejected = 3,
+        IntegrityFailure = 4,
+        InitFailed = 5
+    }
+
+    internal static YoloGateStatus LastYoloGateStatus { get; private set; } = YoloGateStatus.Uninitialized;
+    internal static string LastYoloGateDiagnostic { get; private set; } = string.Empty;
+
+    /// <summary>
+    /// [SCR-20261214-14] + HIGH-92 (SCR-20261222-10):
+    /// What: Resolves and cryptographically verifies the companion YOLO-1C person detector with explicit
+    ///       status/diagnostic reporting instead of silent disablement.
+    /// How:  Searches MAGEN_YOLO_MODEL or DefaultYoloModelCandidates under the vision model directory,
+    ///       enforces requireSignature: true (Ed25519 + SHA-256), and records LastYoloGateStatus + stderr warning
+    ///       on any degradation.
+    /// Why:  Prevents silent production degradation of the non-human false-positive gate while keeping
+    ///       Release Fail-Closed with zero unsigned-model bypasses (Rule10).
     /// </summary>
     internal static MagenV34YoloAndMediaEngine? TryCreateVerifiedYoloEngine(string visionModelPath)
     {
@@ -632,7 +656,9 @@ internal static class WorkerMain
             {
                 if (!TryResolveModelPath(envPath, DefaultYoloModelCandidates[0], out var safeYoloPath, out var pathError))
                 {
-                    Console.Error.WriteLine($"[magen-ai] YOLO-1C PATH REJECTED (Fail-Closed): {pathError}");
+                    LastYoloGateStatus = YoloGateStatus.PathRejected;
+                    LastYoloGateDiagnostic = pathError;
+                    Console.Error.WriteLine($"[magen-ai] [CRITICAL-DEGRADATION] YOLO-1C PATH REJECTED (Fail-Closed): {pathError}");
                     return null;
                 }
                 candidatePath = safeYoloPath;
@@ -655,19 +681,31 @@ internal static class WorkerMain
             }
 
             if (string.IsNullOrWhiteSpace(candidatePath) || !File.Exists(candidatePath))
-                return null;
-
-            if (!ModelIntegrity.TryLoadVerifiedModel(candidatePath, out var verifiedYoloBytes, out var error, requireSignature: true))
             {
-                Console.Error.WriteLine($"[magen-ai] YOLO-1C GATE DISABLED (Fail-Closed): '{candidatePath}' failed integrity check: {error}");
+                LastYoloGateStatus = YoloGateStatus.MissingModel;
+                LastYoloGateDiagnostic = $"Companion YOLO-1C model not found near '{visionModelPath}'.";
+                Console.Error.WriteLine($"[magen-ai] [CRITICAL-DEGRADATION] YOLO-1C GATE INACTIVE (Fail-Closed): {LastYoloGateDiagnostic}");
                 return null;
             }
 
-            return new MagenV34YoloAndMediaEngine(verifiedYoloBytes);
+            if (!ModelIntegrity.TryLoadVerifiedModel(candidatePath, out var verifiedYoloBytes, out var error, requireSignature: true))
+            {
+                LastYoloGateStatus = YoloGateStatus.IntegrityFailure;
+                LastYoloGateDiagnostic = $"'{candidatePath}' failed integrity check: {error}";
+                Console.Error.WriteLine($"[magen-ai] [CRITICAL-DEGRADATION] YOLO-1C GATE DISABLED (Fail-Closed): {LastYoloGateDiagnostic}");
+                return null;
+            }
+
+            var engine = new MagenV34YoloAndMediaEngine(verifiedYoloBytes);
+            LastYoloGateStatus = YoloGateStatus.Active;
+            LastYoloGateDiagnostic = $"Verified Ed25519 YOLO-1C active from '{candidatePath}'.";
+            return engine;
         }
         catch (Exception ex)
         {
-            Console.Error.WriteLine($"[magen-ai] YOLO-1C GATE INIT FAILED (Fail-Closed): {ex.Message}");
+            LastYoloGateStatus = YoloGateStatus.InitFailed;
+            LastYoloGateDiagnostic = ex.Message;
+            Console.Error.WriteLine($"[magen-ai] [CRITICAL-DEGRADATION] YOLO-1C GATE INIT FAILED (Fail-Closed): {ex.Message}");
             return null;
         }
     }
@@ -687,10 +725,16 @@ internal static class WorkerMain
     /// Atomically claims a Filled slot via Interlocked.CompareExchange (Filled -> Processing)
     /// directly in shared memory (1C-BUG-06).
     /// </summary>
+    private static int _nextScanSlot;
+
     internal static int FindAndClaimFilledSlot(MemoryMappedViewAccessor acc, int slotCount)
     {
-        for (var i = 0; i < slotCount; i++)
+        if (slotCount <= 0) return -1;
+        // CrossWave IPC-05: Round-robin cursor prevents starvation of high-indexed slots under heavy contention.
+        int start = (int)((uint)Interlocked.Increment(ref _nextScanSlot) % (uint)slotCount);
+        for (var offset = 0; offset < slotCount; offset++)
         {
+            int i = (start + offset) % slotCount;
             if (RingProtocol.ReadStatus(acc, i) != (int)SlotStatus.Filled) continue;
             if (NativeRingAtomics.TryCompareExchangeStatus(
                 acc, i, (int)SlotStatus.Filled, (int)SlotStatus.Processing))
@@ -782,7 +826,7 @@ internal static class WorkerMain
             && mediaLength >= 0
             && mediaLength <= RingProtocol.MaxMediaPayloadBytes
             && combinedLength <= RingProtocol.PayloadCapacity
-            && (totalLength == 0 || combinedLength == totalLength);
+            && combinedLength == totalLength;
 
         InferenceResult result;
         RingStatusCode statusCode = RingStatusCode.Ok;

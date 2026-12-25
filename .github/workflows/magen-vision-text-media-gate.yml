@@ -8,6 +8,16 @@ on:
       - 'src/**'
       - 'tests/**'
       - '.github/workflows/magen-vision-text-media-gate.yml'
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - '.github/workflows/magen-vision-text-media-gate.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read

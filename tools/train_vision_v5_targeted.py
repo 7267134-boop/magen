@@ -118,7 +118,7 @@ def train_and_export(args: argparse.Namespace) -> int:
     model = models.mobilenet_v3_large(weights=models.MobileNet_V3_Large_Weights.DEFAULT)
     model.classifier[3] = nn.Linear(model.classifier[3].in_features, len(CLASS_NAMES))
     if args.resume and Path(args.resume).exists():
-        model.load_state_dict(torch.load(args.resume, map_location=device))
+        model.load_state_dict(torch.load(args.resume, map_location=device, weights_only=True))
     model.to(device)
 
     weights_t = torch.tensor(DEFAULT_CLASS_WEIGHTS, dtype=torch.float32, device=device)
@@ -165,9 +165,9 @@ def train_and_export(args: argparse.Namespace) -> int:
         model,
         dummy,
         str(onnx_fp32),
-        input_names=["images"],
+        input_names=["image"],
         output_names=["logits"],
-        dynamic_axes={"images": {0: "batch"}, "logits": {0: "batch"}},
+        dynamic_axes={"image": {0: "batch"}, "logits": {0: "batch"}},
         opset_version=17,
     )
     sha = hashlib.sha256(onnx_fp32.read_bytes()).hexdigest()

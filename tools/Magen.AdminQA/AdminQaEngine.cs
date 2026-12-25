@@ -114,12 +114,21 @@ internal sealed record UnifiedLogRow(
     string Level,
     string Message);
 
+internal sealed record QaApiUpdatePrefs(
+    bool StrictZeroOutboundMode,
+    bool AutoCheckVersionUpdates,
+    bool AutoUpdateDnsDatabases,
+    int DnsRefreshIntervalHours,
+    bool AutoUpdateDictionariesAndModels,
+    string? RecoveryPortalUrl = null);
+
 internal sealed record QaApiConfig(
     int Intensity,
     QaApiResources Resources,
     string Failsafe,
     string[]? Whitelist,
-    string[]? Blacklist);
+    string[]? Blacklist,
+    QaApiUpdatePrefs? Updates = null);
 
 internal sealed record QaApiResources(
     int HistoryMb,
@@ -132,7 +141,12 @@ internal sealed class AdminQaEngine : IDisposable
 {
     internal const string DefaultInstallDir = @"C:\Program Files\Magen";
     internal const string ProgramDataDir = @"C:\ProgramData\Magen";
-    internal const string QaStateFile = @"C:\ProgramData\Magen\qa-lab\qa-state.json";
+    // SCR-20261222-09 (HIGH-79): Per-user DPAPI-protected QA state file (never plaintext in ProgramData).
+    internal static readonly string QaStateFile = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "Magen-QA-Lab",
+        "qa-state.dpapi");
+    internal const string LegacyQaStateFile = @"C:\ProgramData\Magen\qa-lab\qa-state.json";
     internal const int DnsSinkholePort = 53353;
     internal const int MitmProxyPort = 8080;
     internal const int LoopbackApiPort = 8099;
@@ -159,7 +173,7 @@ internal sealed class AdminQaEngine : IDisposable
     private string? _unlockToken;
     private DateTimeOffset _unlockExpiresUtc = DateTimeOffset.MinValue;
 
-    public string LabPassword { get; set; } = "MagenLab!2026";
+    public string LabPassword { get; set; } = GenerateRandomLabPassword();
     public string OfflineRecoveryKey { get; private set; } = string.Empty;
     public bool AutoUnlockEnabled { get; set; } = true;
     public int ActiveIntensity { get; private set; } = 50;
@@ -190,15 +204,57 @@ internal sealed class AdminQaEngine : IDisposable
         LoadQaState();
     }
 
+    // SCR-20261222-09 (HIGH-79): Cryptographically random per-session QA lab password (no hardcoded defaults).
+    internal static string GenerateRandomLabPassword()
+    {
+        const string alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*";
+        Span<byte> bytes = stackalloc byte[20];
+        RandomNumberGenerator.Fill(bytes);
+        var chars = new char[23];
+        chars[0] = 'M'; chars[1] = 'g'; chars[2] = '!';
+        for (int i = 0; i < 20; i++)
+            chars[i + 3] = alphabet[bytes[i] % alphabet.Length];
+        return new string(chars);
+    }
+
+    // SCR-20261222-09 (HIGH-84): Pure config save builder preserving Updates, Resources, and Failsafe.
+    internal static QaApiConfig BuildSaveConfigPayload(
+        QaApiConfig loadedConfig,
+        int intensity,
+        string[] whitelist,
+        string[] blacklist)
+    {
+        ArgumentNullException.ThrowIfNull(loadedConfig);
+        var resObj = loadedConfig.Resources ?? new QaApiResources(32, 64, 256, 1024, 1024);
+        return new QaApiConfig(
+            Intensity: Math.Clamp(intensity, 0, 100),
+            Resources: resObj,
+            Failsafe: string.IsNullOrWhiteSpace(loadedConfig.Failsafe) ? "closed" : loadedConfig.Failsafe,
+            Whitelist: whitelist ?? Array.Empty<string>(),
+            Blacklist: blacklist ?? Array.Empty<string>(),
+            Updates: loadedConfig.Updates);
+    }
+
     public void LoadQaState()
     {
         try
         {
             if (!File.Exists(QaStateFile)) return;
-            var data = JsonSerializer.Deserialize<QaStateData>(File.ReadAllText(QaStateFile, Encoding.UTF8), JsonOpts);
-            if (data is null) return;
-            if (!string.IsNullOrWhiteSpace(data.LabPassword)) LabPassword = data.LabPassword;
-            if (!string.IsNullOrWhiteSpace(data.OfflineRecoveryKey)) OfflineRecoveryKey = data.OfflineRecoveryKey;
+            var protectedBytes = File.ReadAllBytes(QaStateFile);
+            var plainBytes = DpapiUnprotectCurrentUser(protectedBytes);
+            if (plainBytes is null || plainBytes.Length == 0) return;
+            try
+            {
+                var json = Encoding.UTF8.GetString(plainBytes);
+                var data = JsonSerializer.Deserialize<QaStateData>(json, JsonOpts);
+                if (data is null) return;
+                if (!string.IsNullOrWhiteSpace(data.LabPassword)) LabPassword = data.LabPassword;
+                if (!string.IsNullOrWhiteSpace(data.OfflineRecoveryKey)) OfflineRecoveryKey = data.OfflineRecoveryKey;
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(plainBytes);
+            }
         }
         catch { }
     }
@@ -210,7 +266,19 @@ internal sealed class AdminQaEngine : IDisposable
             var dir = Path.GetDirectoryName(QaStateFile)!;
             Directory.CreateDirectory(dir);
             var data = new QaStateData(LabPassword, "qa-trustee@magen.local", OfflineRecoveryKey, DateTimeOffset.UtcNow.ToString("O"));
-            File.WriteAllText(QaStateFile, JsonSerializer.Serialize(data, JsonOpts), Encoding.UTF8);
+            var plainBytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(data, JsonOpts));
+            try
+            {
+                var protectedBytes = DpapiProtectCurrentUser(plainBytes);
+                if (protectedBytes is not null)
+                {
+                    File.WriteAllBytes(QaStateFile, protectedBytes);
+                }
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(plainBytes);
+            }
         }
         catch { }
     }
@@ -537,7 +605,7 @@ internal sealed class AdminQaEngine : IDisposable
             Emit($"--grant-sandbox-acls (Exit={aclRes.ExitCode}): {aclRes.Output.Trim()}");
 
             // 5. Seed credentials strictly via STDIN pipe (zero CLI passwords!)
-            var pwd = string.IsNullOrWhiteSpace(LabPassword) || LabPassword.Length < 8 ? "MagenLab!2026" : LabPassword;
+            var pwd = string.IsNullOrWhiteSpace(LabPassword) || LabPassword.Length < 8 ? GenerateRandomLabPassword() : LabPassword;
             LabPassword = pwd;
             Emit("זורע סיסמת מעבדה והגדרות MGC2 מוצפנות דרך STDIN (בלי אשף סיסמאות)...");
             var stdinPayload = $"{pwd}\nqa-trustee@magen.local\n{Math.Clamp(initialIntensity, 0, 100)}\n";
@@ -616,11 +684,22 @@ internal sealed class AdminQaEngine : IDisposable
         {
             Emit("מתחיל הסרה נקייה ומבוקרת של מגן 3.7.3...");
             var coreExe = Path.Combine(DefaultInstallDir, "Magen.Core.exe");
+            // SCR-20261222-09 (RED-2): Fail closed if --prepare-uninstall fails or Magen.Core.exe is missing while service exists.
             if (File.Exists(coreExe))
             {
                 var cred = !string.IsNullOrWhiteSpace(LabPassword) ? LabPassword : OfflineRecoveryKey;
                 var prep = await RunProcessAsync(coreExe, "--prepare-uninstall", cred + "\n", 20_000, ct).ConfigureAwait(false);
                 Emit($"--prepare-uninstall (Exit={prep.ExitCode}): {prep.Output.Trim()}");
+                if (prep.ExitCode != 0)
+                {
+                    Emit("❌ אימות --prepare-uninstall נכשל; ההסרה נעצרה (Fail-Closed).");
+                    return (false, log.ToString());
+                }
+            }
+            else if (!string.Equals(GetServiceStatus("MagenCore"), "NotInstalled", StringComparison.OrdinalIgnoreCase))
+            {
+                Emit("❌ Magen.Core.exe לא נמצא אך שירות MagenCore מותקן; ההסרה נעצרה (Fail-Closed).");
+                return (false, log.ToString());
             }
 
             await RunProcessAsync("sc.exe", "config MagenWatchdog start= disabled", null, 15_000, ct).ConfigureAwait(false);
@@ -639,7 +718,9 @@ internal sealed class AdminQaEngine : IDisposable
             }
 
             DisableProxyAllUsers();
-            Emit("✅ פרוקסי מערכת אופס לכל המשתמשים והשירותים הוסרו בהצלחה.");
+            try { if (File.Exists(QaStateFile)) File.Delete(QaStateFile); } catch { }
+            try { if (File.Exists(LegacyQaStateFile)) File.Delete(LegacyQaStateFile); } catch { }
+            Emit("✅ פרוקסי מערכת אופס לכל המשתמשים, נתוני מעבדת QA נמחקו והשירותים הוסרו בהצלחה.");
             return (true, log.ToString());
         }
         catch (Exception ex)
@@ -1122,23 +1203,27 @@ internal sealed class AdminQaEngine : IDisposable
         return candidates.FirstOrDefault(File.Exists);
     }
 
-    private static string DecodeDnsCategoryMask(ushort mask)
+    // SCR-20261222-09 (HIGH-82): 1-to-1 parity with Magen.Shared.DnsCategory (bits 0x0001..0x8000).
+    internal static string DecodeDnsCategoryMask(ushort mask)
     {
         if (mask == 0) return "כללי";
         var labels = new List<string>();
-        if ((mask & (1 << 0)) != 0) labels.Add("תוכן למבוגרים/פורנו");
-        if ((mask & (1 << 1)) != 0) labels.Add("פישינג/נוזקות");
-        if ((mask & (1 << 2)) != 0) labels.Add("הימורים");
-        if ((mask & (1 << 3)) != 0) labels.Add("סמים/אלכוהול");
-        if ((mask & (1 << 4)) != 0) labels.Add("אלימות/נשק");
-        if ((mask & (1 << 5)) != 0) labels.Add("רשתות חברתיות");
-        if ((mask & (1 << 6)) != 0) labels.Add("וידאו/סטרימינג");
-        if ((mask & (1 << 7)) != 0) labels.Add("חדשות/בידור");
-        if ((mask & (1 << 8)) != 0) labels.Add("עקיפת סינון/VPN/DoH");
-        if ((mask & (1 << 9)) != 0) labels.Add("היכרויות/צ׳אט");
-        if ((mask & (1 << 10)) != 0) labels.Add("משחקים");
-        if ((mask & (1 << 11)) != 0) labels.Add("פרסומות/מעקב");
-        if ((mask & (1 << 12)) != 0) labels.Add("חיוני/ממשלה/רפואה");
+        if ((mask & 0x0001) != 0) labels.Add("חיוני/ממשלה/רפואה (IlEssential)");
+        if ((mask & 0x0002) != 0) labels.Add("תורה וחינוך (TorahEdu)");
+        if ((mask & 0x0004) != 0) labels.Add("מסחר ושירותים בישראל (IlCommerceServices)");
+        if ((mask & 0x0008) != 0) labels.Add("גלובלי נקי (GlobalClean)");
+        if ((mask & 0x0010) != 0) labels.Add("תוכן למבוגרים/פורנו (Adult)");
+        if ((mask & 0x0020) != 0) labels.Add("פישינג/נוזקות (MalwarePhishing)");
+        if ((mask & 0x0040) != 0) labels.Add("עקיפת סינון/VPN/DoH (DohVpnBypass)");
+        if ((mask & 0x0080) != 0) labels.Add("הימורים (Gambling)");
+        if ((mask & 0x0100) != 0) labels.Add("פיראטיות/Warez (PiracyWarez)");
+        if ((mask & 0x0200) != 0) labels.Add("פרסומות/מעקב (AdsTrackers)");
+        if ((mask & 0x0400) != 0) labels.Add("רשתות חברתיות (SocialMedia)");
+        if ((mask & 0x0800) != 0) labels.Add("וידאו קצר (ShortFormVideo)");
+        if ((mask & 0x1000) != 0) labels.Add("היכרויות/צ׳אט (DatingChat)");
+        if ((mask & 0x2000) != 0) labels.Add("סמים ואלימות (DrugsViolence)");
+        if ((mask & 0x4000) != 0) labels.Add("DNS דינמי/קיצור קישורים (DynDnsShortener)");
+        if ((mask & 0x8000) != 0) labels.Add("דו-שימושי — דורש בדיקת עומק (DualUseRequireDeepInspect)");
         return labels.Count > 0 ? string.Join(" | ", labels) : $"ביטמסק 0x{mask:X4}";
     }
 
@@ -1404,13 +1489,25 @@ internal sealed class AdminQaEngine : IDisposable
         return "WfpAndSystemProxy";
     }
 
+    private static readonly HashSet<string> AllowedInterceptionModes = new(StringComparer.Ordinal)
+    {
+        "WfpAndSystemProxy", "Auto", "WinDivert"
+    };
+
     public static bool SetInterceptionModeOnDisk(string mode)
     {
+        // SCR-20261222-09 (RED-10): Strict allowlist + structured JsonNode update (no blind Regex.Replace).
+        if (string.IsNullOrWhiteSpace(mode) || !AllowedInterceptionModes.Contains(mode))
+            return false;
         var path = Path.Combine(DefaultInstallDir, "appsettings.json");
         if (!File.Exists(path)) return false;
         var text = File.ReadAllText(path, Encoding.UTF8);
-        var updated = Regex.Replace(text, "\"Mode\"\\s*:\\s*\"[^\"]+\"", $"\"Mode\": \"{mode}\"");
-        File.WriteAllText(path, updated, Encoding.UTF8);
+        var root = System.Text.Json.Nodes.JsonNode.Parse(text)?.AsObject();
+        if (root is null) return false;
+        var ic = root["Interception"]?.AsObject() ?? new System.Text.Json.Nodes.JsonObject();
+        ic["Mode"] = mode;
+        root["Interception"] = ic;
+        File.WriteAllText(path, root.ToJsonString(new JsonSerializerOptions { WriteIndented = true }), Encoding.UTF8);
         return true;
     }
 
@@ -1424,12 +1521,19 @@ internal sealed class AdminQaEngine : IDisposable
     {
         var dir = Path.Combine(ProgramDataDir, "verdict-store");
         if (!Directory.Exists(dir)) return "תיקיית verdict-store לא קיימת.";
-        var removed = 0;
-        foreach (var file in Directory.GetFiles(dir, "*", SearchOption.AllDirectories))
+        try
         {
-            try { File.Delete(file); removed++; } catch { }
+            var removed = 0;
+            foreach (var file in Directory.GetFiles(dir, "*", SearchOption.AllDirectories))
+            {
+                try { File.Delete(file); removed++; } catch { }
+            }
+            return $"נוקו {removed} קבצי מטמון מ-{dir}.";
         }
-        return $"נוקו {removed} קבצי מטמון מ-{dir}.";
+        catch (Exception ex)
+        {
+            return $"לא ניתן לנקות את תיקיית המטמון ({ex.Message}).";
+        }
     }
 
     public static string GetServiceStatus(string serviceName)
@@ -1601,6 +1705,104 @@ internal sealed class AdminQaEngine : IDisposable
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern IntPtr SendMessageTimeoutW(IntPtr hWnd, uint msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DataBlob
+    {
+        public int CbData;
+        public IntPtr PbData;
+    }
+
+    [DllImport("crypt32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CryptProtectData(
+        ref DataBlob pDataIn,
+        string? szDataDescr,
+        IntPtr pOptionalEntropy,
+        IntPtr pvReserved,
+        IntPtr pPromptStruct,
+        int dwFlags,
+        out DataBlob pDataOut);
+
+    [DllImport("crypt32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CryptUnprotectData(
+        ref DataBlob pDataIn,
+        IntPtr ppszDataDescr,
+        IntPtr pOptionalEntropy,
+        IntPtr pvReserved,
+        IntPtr pPromptStruct,
+        int dwFlags,
+        out DataBlob pDataOut);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr LocalFree(IntPtr hMem);
+
+    private static byte[]? DpapiProtectCurrentUser(byte[] plain)
+    {
+        if (plain.Length == 0) return Array.Empty<byte>();
+        var inPtr = Marshal.AllocHGlobal(plain.Length);
+        try
+        {
+            Marshal.Copy(plain, 0, inPtr, plain.Length);
+            var inBlob = new DataBlob { CbData = plain.Length, PbData = inPtr };
+            if (!CryptProtectData(ref inBlob, "Magen-QA-Lab", IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, 0, out var outBlob))
+                return null;
+            try
+            {
+                var result = new byte[outBlob.CbData];
+                Marshal.Copy(outBlob.PbData, result, 0, outBlob.CbData);
+                return result;
+            }
+            finally
+            {
+                if (outBlob.PbData != IntPtr.Zero) LocalFree(outBlob.PbData);
+            }
+        }
+        finally
+        {
+            // SCR-20261222-09 (RED-8): Zero unmanaged plaintext buffer prior to freeing.
+            ZeroUnmanagedBuffer(inPtr, plain.Length);
+            Marshal.FreeHGlobal(inPtr);
+        }
+    }
+
+    private static byte[]? DpapiUnprotectCurrentUser(byte[] cipher)
+    {
+        if (cipher.Length == 0) return Array.Empty<byte>();
+        var inPtr = Marshal.AllocHGlobal(cipher.Length);
+        try
+        {
+            Marshal.Copy(cipher, 0, inPtr, cipher.Length);
+            var inBlob = new DataBlob { CbData = cipher.Length, PbData = inPtr };
+            if (!CryptUnprotectData(ref inBlob, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, 0, out var outBlob))
+                return null;
+            try
+            {
+                var result = new byte[outBlob.CbData];
+                Marshal.Copy(outBlob.PbData, result, 0, outBlob.CbData);
+                return result;
+            }
+            finally
+            {
+                if (outBlob.PbData != IntPtr.Zero)
+                {
+                    ZeroUnmanagedBuffer(outBlob.PbData, outBlob.CbData);
+                    LocalFree(outBlob.PbData);
+                }
+            }
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(inPtr);
+        }
+    }
+
+    private static void ZeroUnmanagedBuffer(IntPtr ptr, int length)
+    {
+        if (ptr == IntPtr.Zero || length <= 0) return;
+        for (int i = 0; i < length; i++) Marshal.WriteByte(ptr, i, 0);
+    }
 
     public void Dispose()
     {

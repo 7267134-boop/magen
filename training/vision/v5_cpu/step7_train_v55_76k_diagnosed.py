@@ -327,7 +327,7 @@ def main():
 
     print("=== [1/3] Loading Unified 75,784-Photo Per-Image Diagnosed Corpus ===", flush=True)
     data = load_unified_76k_corpus(P_v54, ln_eps)
-    wiki = dict(np.load(SHARDS_DIR / "audit_wikimedia_hn.npz", allow_pickle=True))
+    wiki = dict(np.load(SHARDS_DIR / "audit_wikimedia_hn.npz", allow_pickle=False))
     tr_idx, te_idx = stratified_train_test_split(data["corpus_id"], test_frac=0.12, seed=20261214)
 
     dc = data["diag_code"]

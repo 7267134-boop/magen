@@ -168,7 +168,7 @@ public sealed class Http206ByteRangeAndSessionCacheLiveProxyTests
         var cache = new Lab05SessionCacheHarness();
         cache.RecordVerdict(blockedUrl, VideoScanDecision.Block, intensity: 80, etag: "\"etag-1\"");
 
-        bool hit = cache.TryGetDecision(probeUrl, intensity: 80, etag: "\"etag-1\"", out VideoScanDecision decision);
+        bool hit = cache.TryGetDecision(probeUrl, 80, "\"etag-1\"", out VideoScanDecision decision);
         Assert.True(hit, $"Canonical session key must match '{blockedUrl}' and '{probeUrl}'.");
         Assert.Equal(VideoScanDecision.Block, decision);
     }

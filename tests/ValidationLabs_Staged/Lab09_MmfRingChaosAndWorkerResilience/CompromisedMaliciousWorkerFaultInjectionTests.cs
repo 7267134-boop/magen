@@ -58,7 +58,7 @@ public sealed class CompromisedMaliciousWorkerFaultInjectionTests
                     bool hit = false;
                     for (int s = 0; s < Slots && !ct.IsCancellationRequested; s++)
                     {
-                        if (!NativeRingAtomics.TryClaimFilledSlot(acc, s, out Guid jobId))
+                        if (!Lab09RingTestHelpers.TryClaimFilledSlot(acc, s, out Guid jobId))
                             continue;
 
 
@@ -121,7 +121,7 @@ public sealed class CompromisedMaliciousWorkerFaultInjectionTests
             acc.Write(off + RingProtocol.OffCalibratedLogOddsDelta, logOddsDelta);
             acc.Write(off + RingProtocol.OffMaxSeverityScore, maxSeverity);
             acc.Write(off + RingProtocol.OffDirective, (int)ActionDirective.Allow);
-            acc.Write(off + RingProtocol.OffReason, (int)ReasonCode.Clean);
+            acc.Write(off + RingProtocol.OffReason, (int)ReasonCode.None);
             acc.Write(off + RingProtocol.OffStatusCode, (int)RingStatusCode.Ok);
             acc.Write(off + RingProtocol.OffResultJobTag, RingProtocol.ComputeJobTag(jobId));
             Thread.MemoryBarrier();
@@ -129,10 +129,7 @@ public sealed class CompromisedMaliciousWorkerFaultInjectionTests
         }, cts.Token);
 
 
-        var verdict = await channel.InferAsync(new FilteringContextObject
-        {
-            RequestId = Guid.NewGuid(),
-            Url = "https://poison.magen.local/float",
+        var verdict = await channel.InferAsync(new FilteringContextObject(Guid.NewGuid(), 0, "https://poison.magen.local/float", DateTimeOffset.UtcNow, 0.5, false) {
             TextSample = "adversarial-float-test"
         }, CancellationToken.None);
 
@@ -144,7 +141,7 @@ public sealed class CompromisedMaliciousWorkerFaultInjectionTests
         // Fail-closed: either null (upstream fail-closed) or explicit BlockConnection / non-Allow with finite score
         Assert.True(
             verdict is null ||
-            (verdict.Directive != ActionDirective.Allow && double.IsFinite(verdict.Score)),
+            (verdict.Directive != ActionDirective.Allow && double.IsFinite(verdict.ProbabilityScore)),
             $"Malicious float ({score}, {logOddsDelta}, {maxSeverity}) must NEVER yield Allow!");
     }
 
@@ -181,11 +178,11 @@ public sealed class CompromisedMaliciousWorkerFaultInjectionTests
         var worker = StartMaliciousWorkerAsync(ring, (acc, s, jobId) =>
         {
             // Forge ResultJobTag from a different neighboring job
-            ulong forgedTag = RingProtocol.ComputeJobTag(Guid.NewGuid()) ^ (ulong)(xorSeed + 1);
+            long forgedTag = RingProtocol.ComputeJobTag(Guid.NewGuid()) ^ (long)(xorSeed + 1);
             long off = RingProtocol.StatusBase(s);
             acc.Write(off + RingProtocol.OffScore, 0.0f);
             acc.Write(off + RingProtocol.OffDirective, (int)ActionDirective.Allow);
-            acc.Write(off + RingProtocol.OffReason, (int)ReasonCode.Clean);
+            acc.Write(off + RingProtocol.OffReason, (int)ReasonCode.None);
             acc.Write(off + RingProtocol.OffStatusCode, (int)RingStatusCode.Ok);
             acc.Write(off + RingProtocol.OffResultJobTag, forgedTag);
             Thread.MemoryBarrier();
@@ -193,10 +190,7 @@ public sealed class CompromisedMaliciousWorkerFaultInjectionTests
         }, cts.Token);
 
 
-        var verdict = await channel.InferAsync(new FilteringContextObject
-        {
-            RequestId = Guid.NewGuid(),
-            Url = "https://launder.magen.local/forged-tag",
+        var verdict = await channel.InferAsync(new FilteringContextObject(Guid.NewGuid(), 0, "https://launder.magen.local/forged-tag", DateTimeOffset.UtcNow, 0.5, false) {
             TextSample = "laundering-attempt"
         }, CancellationToken.None);
 
@@ -253,10 +247,7 @@ public sealed class CompromisedMaliciousWorkerFaultInjectionTests
         }, cts.Token);
 
 
-        var verdict = await channel.InferAsync(new FilteringContextObject
-        {
-            RequestId = Guid.NewGuid(),
-            Url = "https://corrupt.magen.local/state",
+        var verdict = await channel.InferAsync(new FilteringContextObject(Guid.NewGuid(), 0, "https://corrupt.magen.local/state", DateTimeOffset.UtcNow, 0.5, false) {
             TextSample = "corrupt-state"
         }, CancellationToken.None);
 
@@ -324,6 +315,6 @@ public sealed class CompromisedMaliciousWorkerFaultInjectionTests
         acc.Write(4, badVersion);
 
 
-        Assert.False(RingProtocol.ValidateHeader(acc));
+        Assert.False(Lab09RingTestHelpers.ValidateHeader(acc));
     }
 }

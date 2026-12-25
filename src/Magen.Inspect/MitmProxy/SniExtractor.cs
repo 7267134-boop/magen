@@ -82,10 +82,46 @@ internal static class SniExtractor
         }
     }
 
-    private static async Task<(byte[] Buffer, int Length)> PeekClientHelloCoreAsync(
-        Socket client, byte[] buffer, CancellationToken ct)
+    /// <summary>Maximum number of fragmented TLS handshake records buffered during ClientHello peek (HIGH-12).</summary>
+    internal const int MaxFragmentedHandshakeRecords = 64;
+
+    /// <summary>
+    /// Stream-based ClientHello peek seam sharing the exact production reassembly logic with
+    /// <see cref="PeekClientHelloAsync(Socket, CancellationToken)"/> (SCR-20261221-04 / HIGH-12).
+    /// </summary>
+    internal static async Task<(byte[] Buffer, int Length)> PeekClientHelloFromStreamAsync(
+        Stream stream, CancellationToken ct)
     {
-        var totalRead = await client.ReceiveAsync(buffer.AsMemory(0, MaxPeekBytes), SocketFlags.None, ct)
+        var buffer = ArrayPool<byte>.Shared.Rent(MaxPeekBytes);
+        try
+        {
+            return await PeekClientHelloCoreAsync(
+                (mem, token) => stream.ReadAsync(mem, token), buffer, ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+            throw;
+        }
+    }
+
+    private static Task<(byte[] Buffer, int Length)> PeekClientHelloCoreAsync(
+        Socket client, byte[] buffer, CancellationToken ct)
+        => PeekClientHelloCoreAsync(
+            (mem, token) => client.ReceiveAsync(mem, SocketFlags.None, token), buffer, ct);
+
+    /// <summary>
+    /// SCR-20261221-04 / HIGH-12: Reassembles fragmented TLS ClientHello records even when the
+    /// initial TLS record carries only 1–3 handshake bytes (anti-DPI record splitting), while
+    /// preserving the exact raw wire bytes in <paramref name="buffer"/> for verbatim replay.
+    /// Bounded by <see cref="MaxPeekBytes"/> and <see cref="MaxFragmentedHandshakeRecords"/>.
+    /// </summary>
+    private static async Task<(byte[] Buffer, int Length)> PeekClientHelloCoreAsync(
+        Func<Memory<byte>, CancellationToken, ValueTask<int>> receiveAsync,
+        byte[] buffer,
+        CancellationToken ct)
+    {
+        var totalRead = await receiveAsync(buffer.AsMemory(0, MaxPeekBytes), ct)
             .ConfigureAwait(false);
         if (totalRead <= 0)
             return (buffer, 0);
@@ -97,13 +133,16 @@ internal static class SniExtractor
         // Ensure the 5-byte TLS record header is fully buffered before reading record length.
         while (totalRead < TlsRecordHeaderLength)
         {
-            var n = await client.ReceiveAsync(
-                buffer.AsMemory(totalRead, MaxPeekBytes - totalRead), SocketFlags.None, ct)
+            var n = await receiveAsync(buffer.AsMemory(totalRead, MaxPeekBytes - totalRead), ct)
                 .ConfigureAwait(false);
             if (n <= 0)
                 return (buffer, totalRead);
             totalRead += n;
         }
+
+        // Fail-closed immediately on invalid TLS record legacy version.
+        if (buffer[1] != 0x03 || buffer[2] > 0x04)
+            return (buffer, totalRead);
 
         var recordLength = BinaryPrimitives.ReadUInt16BigEndian(buffer.AsSpan(3, 2));
         if (recordLength == 0 || recordLength > MaxTlsRecordPayload)
@@ -111,52 +150,114 @@ internal static class SniExtractor
 
         var targetLength = Math.Min(TlsRecordHeaderLength + recordLength, MaxPeekBytes);
 
-        // Multi-read loop until the full TLS ClientHello record (capped at MaxPeekBytes) is buffered.
+        // Multi-read loop until the first TLS record (capped at MaxPeekBytes) is buffered.
         while (totalRead < targetLength)
         {
-            var n = await client.ReceiveAsync(
-                buffer.AsMemory(totalRead, targetLength - totalRead), SocketFlags.None, ct)
+            var n = await receiveAsync(buffer.AsMemory(totalRead, targetLength - totalRead), ct)
                 .ConfigureAwait(false);
             if (n <= 0)
-                break;
+                return (buffer, totalRead);
             totalRead += n;
         }
 
-        // BUG-12 fix: if ClientHello handshake spans multiple TLS records (handshakeLen > recordLength - 4),
-        // continue reading subsequent TLS handshake records up to MaxPeekBytes.
-        if (totalRead >= 9 && buffer[5] == 0x01)
+        // Accumulate the 4-byte TLS Handshake header (msg_type[1] + length[3]) across records
+        // so 1–3 byte initial records (anti-DPI splitting) never misread subsequent record headers.
+        byte hs0 = 0, hs1 = 0, hs2 = 0, hs3 = 0;
+        int hsHeaderBytes = 0;
+
+        int firstPayloadAvail = Math.Min(recordLength, Math.Max(0, totalRead - TlsRecordHeaderLength));
+        for (int i = 0; i < firstPayloadAvail && hsHeaderBytes < 4; i++)
         {
-            int handshakeLen = (buffer[6] << 16) | (buffer[7] << 8) | buffer[8];
-            int neededPayload = 4 + handshakeLen;
-            int offset = TlsRecordHeaderLength + recordLength;
-            int collectedPayload = recordLength;
-            while (collectedPayload < neededPayload && totalRead < MaxPeekBytes)
+            byte b = buffer[TlsRecordHeaderLength + i];
+            switch (hsHeaderBytes)
             {
-                while (totalRead < offset + TlsRecordHeaderLength && totalRead < MaxPeekBytes)
-                {
-                    var n = await client.ReceiveAsync(
-                        buffer.AsMemory(totalRead, MaxPeekBytes - totalRead), SocketFlags.None, ct)
-                        .ConfigureAwait(false);
-                    if (n <= 0) return (buffer, totalRead);
-                    totalRead += n;
-                }
-                if (totalRead < offset + TlsRecordHeaderLength || buffer[offset] != TlsHandshakeContentType)
-                    break;
-                int nextRecLen = BinaryPrimitives.ReadUInt16BigEndian(buffer.AsSpan(offset + 3, 2));
-                if (nextRecLen == 0 || nextRecLen > MaxTlsRecordPayload)
-                    break;
-                int nextEnd = Math.Min(offset + TlsRecordHeaderLength + nextRecLen, MaxPeekBytes);
-                while (totalRead < nextEnd)
-                {
-                    var n = await client.ReceiveAsync(
-                        buffer.AsMemory(totalRead, nextEnd - totalRead), SocketFlags.None, ct)
-                        .ConfigureAwait(false);
-                    if (n <= 0) return (buffer, totalRead);
-                    totalRead += n;
-                }
-                collectedPayload += nextRecLen;
-                offset = nextEnd;
+                case 0: hs0 = b; break;
+                case 1: hs1 = b; break;
+                case 2: hs2 = b; break;
+                case 3: hs3 = b; break;
             }
+            hsHeaderBytes++;
+        }
+
+        // If we already have the handshake type byte and it is NOT ClientHello (0x01), stop immediately.
+        if (hsHeaderBytes >= 1 && hs0 != 0x01)
+            return (buffer, totalRead);
+
+        int neededPayload = 0;
+        if (hsHeaderBytes == 4)
+        {
+            int handshakeLen = (hs1 << 16) | (hs2 << 8) | hs3;
+            neededPayload = 4 + handshakeLen;
+            if (neededPayload > MaxTlsRecordPayload)
+                return (buffer, totalRead);
+        }
+
+        int offset = TlsRecordHeaderLength + recordLength;
+        int collectedPayload = recordLength;
+        int recordCount = 1;
+
+        while ((hsHeaderBytes < 4 || collectedPayload < neededPayload) &&
+               totalRead < MaxPeekBytes &&
+               recordCount < MaxFragmentedHandshakeRecords)
+        {
+            while (totalRead < offset + TlsRecordHeaderLength && totalRead < MaxPeekBytes)
+            {
+                var n = await receiveAsync(buffer.AsMemory(totalRead, MaxPeekBytes - totalRead), ct)
+                    .ConfigureAwait(false);
+                if (n <= 0) return (buffer, totalRead);
+                totalRead += n;
+            }
+            if (totalRead < offset + TlsRecordHeaderLength)
+                break;
+
+            // Fail-closed on non-handshake or invalid-version subsequent record headers.
+            if (buffer[offset] != TlsHandshakeContentType ||
+                buffer[offset + 1] != 0x03 ||
+                buffer[offset + 2] > 0x04)
+                break;
+
+            int nextRecLen = BinaryPrimitives.ReadUInt16BigEndian(buffer.AsSpan(offset + 3, 2));
+            if (nextRecLen == 0 || nextRecLen > MaxTlsRecordPayload)
+                break;
+
+            int nextEnd = Math.Min(offset + TlsRecordHeaderLength + nextRecLen, MaxPeekBytes);
+            while (totalRead < nextEnd)
+            {
+                var n = await receiveAsync(buffer.AsMemory(totalRead, nextEnd - totalRead), ct)
+                    .ConfigureAwait(false);
+                if (n <= 0) return (buffer, totalRead);
+                totalRead += n;
+            }
+
+            int payloadStart = offset + TlsRecordHeaderLength;
+            int payloadAvail = Math.Min(nextRecLen, Math.Max(0, totalRead - payloadStart));
+            for (int i = 0; i < payloadAvail && hsHeaderBytes < 4; i++)
+            {
+                byte b = buffer[payloadStart + i];
+                switch (hsHeaderBytes)
+                {
+                    case 0: hs0 = b; break;
+                    case 1: hs1 = b; break;
+                    case 2: hs2 = b; break;
+                    case 3: hs3 = b; break;
+                }
+                hsHeaderBytes++;
+            }
+
+            if (hsHeaderBytes >= 1 && hs0 != 0x01)
+                return (buffer, totalRead);
+
+            if (hsHeaderBytes == 4 && neededPayload == 0)
+            {
+                int handshakeLen = (hs1 << 16) | (hs2 << 8) | hs3;
+                neededPayload = 4 + handshakeLen;
+                if (neededPayload > MaxTlsRecordPayload)
+                    return (buffer, totalRead);
+            }
+
+            collectedPayload += nextRecLen;
+            recordCount++;
+            offset = nextEnd;
         }
 
         return (buffer, totalRead);

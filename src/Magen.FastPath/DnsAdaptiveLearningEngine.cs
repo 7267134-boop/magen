@@ -325,9 +325,49 @@ internal sealed class DnsAdaptiveLearningEngine
                 TryEscalateParentDomain(canonical, intensityBucket, nowTicks, nowUtc, reason);
             }
         }
-        else
+        else if (directive == ActionDirective.RemoveNode || directive == ActionDirective.BlurNode)
         {
-            // Clean downstream pass: ignore static boilerplate assets (.css/.js/favicon.ico/robots.txt).
+            // SCR-20261222-08 / HIGH-50 (What/How/Why):
+            // - What: Treat partial moderation directives (RemoveNode / BlurNode) as negative/gray evidence,
+            //   NEVER as a clean Allow pass.
+            // - How: Resets clean-promotion streaks, increments regression demotions if prior cleans existed,
+            //   removes any stale Allow entry in _feedbackCache (without downgrading an existing Block), and
+            //   records negative observation in SiteReputationStore.
+            // - Why: Prevents sites containing blurred/removed immodest elements from accumulating FastAllow.
+            int priorCleans;
+            lock (state.Sync)
+            {
+                priorCleans = state.CleanHits;
+                state.CleanHits = 0;
+                state.UniqueContentUrlHashes.Clear();
+                state.DistinctTimeWindows.Clear();
+                state.HintPromoted = false;
+            }
+
+            if (priorCleans > 0)
+            {
+                Interlocked.Increment(ref _regressionDemotions);
+            }
+
+            if (_feedbackCache.TryGet(canonical, nowTicks, out var existingFb) && existingFb == VerdictKind.Allow)
+            {
+                _feedbackCache.Remove(canonical);
+            }
+
+            double partialRisk = Math.Clamp(confidence, 0.65, 0.90);
+            if (_reputationStore is SiteReputationStore concreteRep)
+            {
+                concreteRep.RecordObservationForIntensity(
+                    canonical, observedPath ?? "/", isSafe: false, ComputeCostTier.L2DomText, partialRisk, intensityBucket);
+            }
+            else
+            {
+                _reputationStore?.RecordObservation(canonical, observedPath ?? "/", isSafe: false, ComputeCostTier.L2DomText, partialRisk);
+            }
+        }
+        else if (directive == ActionDirective.Allow)
+        {
+            // Clean downstream pass (strictly ActionDirective.Allow only): ignore static boilerplate assets (.css/.js/favicon.ico/robots.txt).
             if (IsIgnoredStaticAssetPath(observedPath))
                 return;
 
