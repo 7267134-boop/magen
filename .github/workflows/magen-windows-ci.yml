@@ -58,7 +58,8 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
-      - name: Setup Node.js 24 (for Lab 10 Crypto & UI checks)
+      # What/How/Why (SCR-20261226-23, LOW-66): Actively required by Wave09 Recovery Portal & QA Admin Kit V8 contract tests.
+      - name: Setup Node.js 24 (required by Wave09 V8 contract tests)
         uses: actions/setup-node@v7
         with:
           node-version: '24'

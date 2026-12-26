@@ -86,3 +86,6 @@ Type: filesandordirs; Name: "{app}\magen-runtime"
 Type: filesandordirs; Name: "{app}\prereqs"
 Type: filesandordirs; Name: "{app}\recovery-portal"
 Type: filesandordirs; Name: "{localappdata}\Magen-QA-Lab"
+; What/How/Why (SCR-20261226-23, LOW-57): Also purge any legacy ProgramData QA lab secret directories on uninstall.
+Type: filesandordirs; Name: "{commonappdata}\Magen\qa-lab"
+Type: filesandordirs; Name: "{commonappdata}\Magen-QA-Lab"

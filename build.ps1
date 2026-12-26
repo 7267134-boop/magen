@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Isolated, hardened build script for Magen 3.2 Unified - AV-Safe Release (.NET 10 LTS, x64).
+    Isolated, hardened build script for Magen 3.7.3 Unified - AV-Safe Release (.NET 10 LTS, x64).
 .DESCRIPTION
     What/How/Why (Round 2 Hardened Fix 03 — [R2-P1-01], [R2-P0-07]):
     - Redirects all .NET SDK state into <repo>\.dotnet_local\ (no %USERPROFILE% writes).
@@ -105,7 +105,7 @@ function Test-IsVirtualMachine {
     return $false
 }
 
-Write-Host "== Magen 3.2 Unified - AV-Safe Release (.NET 10 LTS, x64) ==" -ForegroundColor Cyan
+Write-Host "== Magen 3.7.3 Unified - AV-Safe Release (.NET 10 LTS, x64) ==" -ForegroundColor Cyan
 Write-Host "   command : $Command"
 Write-Host "   config  : $Configuration"
 Write-Host "   project : $Project"

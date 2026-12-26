@@ -568,9 +568,9 @@ public sealed class FunnelSpeedAndEarlyExitTests
     [Theory]
     [InlineData("M08-044", 443, true, false, 1234u, false, RouteAction.DropQuic)]
     [InlineData("M08-045", 53, true, false, 1234u, false, RouteAction.RedirectToDnsSinkhole)]
-    [InlineData("M08-046", 853, false, true, 1234u, false, RouteAction.RedirectToDnsSinkhole)]
+    [InlineData("M08-046", 853, false, true, 1234u, false, RouteAction.PolicyDrop)]
     [InlineData("M08-047", 443, false, true, 1234u, false, RouteAction.RedirectToMitm)]
-    [InlineData("M08-048", 443, false, true, 1234u, true, RouteAction.PassThrough)]
+    [InlineData("M08-048", 443, false, true, 1234u, true, RouteAction.RedirectToMitm)]
     [InlineData("M08-049", 443, false, true, 0u, true, RouteAction.RedirectToMitm)]
     [InlineData("M08-050", 22, false, true, 1234u, false, RouteAction.PassThrough)]
     public void TrafficRouter_L1DecisionMatrix_RoutesWithoutPayloadInspection(

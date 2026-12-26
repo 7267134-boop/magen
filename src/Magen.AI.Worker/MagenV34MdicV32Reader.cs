@@ -16,6 +16,10 @@ namespace Magen.AI.Worker;
 /// - Added authenticated MDIC v3.3 envelope (HMAC-SHA256 verified in constant time before decrypting).
 /// - Enforced word-boundary allowlist matching to prevent substring allowlist bypasses.
 /// </summary>
+/// <remarks>
+/// SCR-20261226-23 (LOW-66): Superseded legacy v3.4 archival reader retained solely for Wave06
+/// regression compatibility; active production runtime uses Magen.Inspect.BinaryDictionary (MDIC v2).
+/// </remarks>
 public sealed class MagenV34MdicV32Reader
 {
     internal static readonly uint MaxMdicPayloadBytes = 64u * 1024u * 1024u;

@@ -1,6 +1,6 @@
-# Magen 3.2 Safety Guard [R21-P2-01]: Defaults to -WhatIf dry-run unless -ConfirmDelete is explicitly supplied.
+﻿# Magen 3.7.3 Safety Guard [R21-P2-01] (SCR-20261226-23, LOW-61): Defaults to dry-run unless -Execute is explicitly supplied.
 # =============================================================================
-# MAGEN 3.2 UNIFIED — WORKSPACE & GOOGLE DRIVE HYGIENE CLEANER
+# MAGEN 3.7.3 UNIFIED — WORKSPACE & GOOGLE DRIVE HYGIENE CLEANER
 # =============================================================================
 # PURPOSE : Safely identifies and removes stray build artifacts, local virtual
 #           environments, duplicate v1/Drive copies, temporary base64 dumps,

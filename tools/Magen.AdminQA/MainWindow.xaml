@@ -140,11 +140,11 @@
                                     </Grid.ColumnDefinitions>
                                     <StackPanel Grid.Column="0">
                                         <TextBlock Text="✅ רשימה לבנה אישית (Whitelist):" Foreground="#4ADE80" Margin="0,0,0,4" />
-                                        <TextBox x:Name="TxtQaWhitelist" AcceptsReturn="True" Height="95" FlowDirection="LeftToRight" FontFamily="Consolas" FontSize="12" />
+                                        <TextBox x:Name="TxtQaWhitelist" AcceptsReturn="True" VerticalScrollBarVisibility="Auto" Height="95" FlowDirection="LeftToRight" FontFamily="Consolas" FontSize="12" />
                                     </StackPanel>
                                     <StackPanel Grid.Column="2">
                                         <TextBlock Text="⛔ רשימה שחורה אישית (Blacklist):" Foreground="#F87171" Margin="0,0,0,4" />
-                                        <TextBox x:Name="TxtQaBlacklist" AcceptsReturn="True" Height="95" FlowDirection="LeftToRight" FontFamily="Consolas" FontSize="12" />
+                                        <TextBox x:Name="TxtQaBlacklist" AcceptsReturn="True" VerticalScrollBarVisibility="Auto" Height="95" FlowDirection="LeftToRight" FontFamily="Consolas" FontSize="12" />
                                     </StackPanel>
                                 </Grid>
                                 <StackPanel Orientation="Horizontal">
@@ -179,7 +179,7 @@
                             <DockPanel>
                                 <StackPanel DockPanel.Dock="Top">
                                     <TextBlock Text="🌐 בדיקת DNS חיה במקביל (127.0.0.1:53353)" FontWeight="Bold" Foreground="#38BDF8" Margin="0,0,0,6" />
-                                    <TextBox x:Name="TxtDnsBatch" AcceptsReturn="True" Height="110" FlowDirection="LeftToRight" FontFamily="Consolas" FontSize="11.5"
+                                    <TextBox x:Name="TxtDnsBatch" AcceptsReturn="True" VerticalScrollBarVisibility="Auto" Height="110" FlowDirection="LeftToRight" FontFamily="Consolas" FontSize="11.5"
                                              Text="pornhub.com&#x0a;xvideos.com&#x0a;bet365.com&#x0a;gov.il&#x0a;wikipedia.org&#x0a;example.com" />
                                     <WrapPanel Margin="0,6,0,6">
                                         <Button Content="▶ הרץ DNS בלייב" Click="BtnRunDnsBatch_Click" Background="#16A34A" Margin="0,0,5,4" Padding="9,5" FontSize="11.5" />

@@ -2,6 +2,7 @@ using System.IO.Pipes;
 namespace Magen.AdminQA;
 
 using System.Buffers.Binary;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
@@ -13,6 +14,7 @@ using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using System.Security.Principal;
 using System.ServiceProcess;
 using System.Text;
 using System.Text.Json;
@@ -597,9 +599,8 @@ internal sealed class AdminQaEngine : IDisposable
             await RunProcessAsync("sc.exe", "stop MagenCore", null, 15_000, ct).ConfigureAwait(false);
             for (var w = 0; w < 10; w++)
             {
-                var alive = Process.GetProcessesByName("Magen.Core").Length +
-                            Process.GetProcessesByName("Magen.Watchdog").Length +
-                            Process.GetProcessesByName("Magen.AI.Worker").Length;
+                // What/How/Why (SCR-20261226-23, LOW-46): Dispose every Process handle returned by GetProcessesByName.
+                var alive = CountRunningProcesses("Magen.Core", "Magen.Watchdog", "Magen.AI.Worker");
                 if (alive == 0) break;
                 await Task.Delay(500, ct).ConfigureAwait(false);
             }
@@ -1111,7 +1112,10 @@ internal sealed class AdminQaEngine : IDisposable
             var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
             sw.Stop();
             var code = (int)resp.StatusCode;
-            var magenBlocked = code == 403 || body.Contains("Magen", StringComparison.OrdinalIgnoreCase) && body.Contains("נחסם", StringComparison.OrdinalIgnoreCase);
+            // What/How/Why (SCR-20261226-23, LOW-48): Require explicit HTTP 403, block header, or block-page marker instead of naive "Magen" substring.
+            var magenBlocked = code == 403 ||
+                               resp.Headers.Contains("X-Magen-Blocked") ||
+                               (body.Contains("magen-block-page", StringComparison.OrdinalIgnoreCase) && body.Contains("נחסם", StringComparison.Ordinal));
             var verdict = magenBlocked ? "⛔ BLOCKED BY MAGEN" : (resp.IsSuccessStatusCode ? "✅ ALLOWED & INSPECTED" : $"⚠️ HTTP {code}");
             var plain = Regex.Replace(body, "<[^>]+>", " ");
             plain = Regex.Replace(plain, @"\s+", " ").Trim();
@@ -1210,8 +1214,11 @@ internal sealed class AdminQaEngine : IDisposable
 
         // 12. Signed assets & HMAC audit chain
         var chain = await CallLoopbackApiAsync(HttpMethod.Get, "/api/audit/chain?n=5", null, false, ct).ConfigureAwait(false);
+        // What/How/Why (SCR-20261226-23, INFO-14): Check signed assets, .pub/.sig sidecars, Magen.App.exe, and HMAC audit chain.
         var assetsExist = File.Exists(Path.Combine(DefaultInstallDir, "models", "dictionary_v2.mdic")) &&
+                          File.Exists(Path.Combine(DefaultInstallDir, "models", "magen-dict-signing.pub")) &&
                           File.Exists(Path.Combine(DefaultInstallDir, "artifacts", "dns", "magen-dns-v3.2-categorized.tsv.gz")) &&
+                          File.Exists(Path.Combine(DefaultInstallDir, "artifacts", "modesty-calibration-0-100.json")) &&
                           File.Exists(Path.Combine(DefaultInstallDir, "Magen.App.exe"));
         // What/How/Why (SCR-20261226-19, MED-115): Parse valid JSON flag safely instead of fragile whitespace-sensitive string match.
         var chainValid = false;
@@ -1383,9 +1390,14 @@ internal sealed class AdminQaEngine : IDisposable
 
         try
         {
+            // What/How/Why (SCR-20261226-23, LOW-49): Deduplicate current user SID against HKCU when enumerating HKEY_USERS.
+            string? currentSid = null;
+            try { currentSid = WindowsIdentity.GetCurrent().User?.Value; } catch { }
             foreach (var sid in Registry.Users.GetSubKeyNames())
             {
-                if (!sid.StartsWith("S-1-5-21-", StringComparison.OrdinalIgnoreCase) || sid.EndsWith("_Classes", StringComparison.OrdinalIgnoreCase))
+                if (!sid.StartsWith("S-1-5-21-", StringComparison.OrdinalIgnoreCase) ||
+                    sid.EndsWith("_Classes", StringComparison.OrdinalIgnoreCase) ||
+                    (!string.IsNullOrEmpty(currentSid) && sid.Equals(currentSid, StringComparison.OrdinalIgnoreCase)))
                     continue;
                 try
                 {
@@ -1424,9 +1436,13 @@ internal sealed class AdminQaEngine : IDisposable
         try { using var k = Registry.CurrentUser.CreateSubKey(sub, true); Apply(k); } catch { }
         try
         {
+            string? currentSid = null;
+            try { currentSid = WindowsIdentity.GetCurrent().User?.Value; } catch { }
             foreach (var sid in Registry.Users.GetSubKeyNames())
             {
-                if (!sid.StartsWith("S-1-5-21-", StringComparison.OrdinalIgnoreCase) || sid.EndsWith("_Classes", StringComparison.OrdinalIgnoreCase))
+                if (!sid.StartsWith("S-1-5-21-", StringComparison.OrdinalIgnoreCase) ||
+                    sid.EndsWith("_Classes", StringComparison.OrdinalIgnoreCase) ||
+                    (!string.IsNullOrEmpty(currentSid) && sid.Equals(currentSid, StringComparison.OrdinalIgnoreCase)))
                     continue;
                 try { using var k = Registry.Users.CreateSubKey($@"{sid}\{sub}", true); Apply(k); } catch { }
             }
@@ -1453,9 +1469,13 @@ internal sealed class AdminQaEngine : IDisposable
         try { using var k = Registry.CurrentUser.OpenSubKey(sub, true); Clear(k); } catch { }
         try
         {
+            string? currentSid = null;
+            try { currentSid = WindowsIdentity.GetCurrent().User?.Value; } catch { }
             foreach (var sid in Registry.Users.GetSubKeyNames())
             {
-                if (!sid.StartsWith("S-1-5-21-", StringComparison.OrdinalIgnoreCase) || sid.EndsWith("_Classes", StringComparison.OrdinalIgnoreCase))
+                if (!sid.StartsWith("S-1-5-21-", StringComparison.OrdinalIgnoreCase) ||
+                    sid.EndsWith("_Classes", StringComparison.OrdinalIgnoreCase) ||
+                    (!string.IsNullOrEmpty(currentSid) && sid.Equals(currentSid, StringComparison.OrdinalIgnoreCase)))
                     continue;
                 try { using var k = Registry.Users.OpenSubKey($@"{sid}\{sub}", true); Clear(k); } catch { }
             }
@@ -1505,7 +1525,8 @@ internal sealed class AdminQaEngine : IDisposable
                         Math.Round(p.PrivateMemorySize64 / (1024.0 * 1024.0), 1),
                         p.Threads.Count,
                         p.HandleCount,
-                        p.TotalProcessorTime.ToString(@"hh\:mm\:ss\.f")));
+                        // What/How/Why (SCR-20261226-23, INFO-15): Format TotalHours without modulo-24 wraparound.
+                        $"{(int)p.TotalProcessorTime.TotalHours:D2}:{p.TotalProcessorTime.Minutes:D2}:{p.TotalProcessorTime.Seconds:D2}.{p.TotalProcessorTime.Milliseconds / 100}"));
                 }
                 catch { }
                 finally { p.Dispose(); }
@@ -1680,6 +1701,24 @@ internal sealed class AdminQaEngine : IDisposable
         }
     }
 
+    internal static int CountRunningProcesses(params string[] names)
+    {
+        var count = 0;
+        foreach (var name in names)
+        {
+            var procs = Process.GetProcessesByName(name);
+            try
+            {
+                count += procs.Length;
+            }
+            finally
+            {
+                foreach (var p in procs) p.Dispose();
+            }
+        }
+        return count;
+    }
+
     public static string GetServiceStatus(string serviceName)
     {
         try
@@ -1687,9 +1726,22 @@ internal sealed class AdminQaEngine : IDisposable
             using var sc = new ServiceController(serviceName);
             return sc.Status.ToString();
         }
+        catch (InvalidOperationException ex) when (ex.InnerException is Win32Exception w32 && w32.NativeErrorCode == 1060)
+        {
+            // What/How/Why (SCR-20261226-23, INFO-15): Distinguish missing service (ERROR_SERVICE_DOES_NOT_EXIST=1060) from access/runtime faults.
+            return "NotInstalled";
+        }
+        catch (InvalidOperationException ex) when (ex.InnerException is Win32Exception w32 && w32.NativeErrorCode == 5)
+        {
+            return "AccessDenied";
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return "AccessDenied";
+        }
         catch
         {
-            return "NotInstalled";
+            return "Error";
         }
     }
 

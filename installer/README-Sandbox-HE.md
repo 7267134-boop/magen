@@ -15,9 +15,14 @@
    Get-Service MagenCore, MagenWatchdog
    Get-ChildItem "C:\Program Files\Magen\models\magen-vision-v7.0-ultra-int8-fast.onnx*"
    ```
-3. אמת את ממשק הבקרה ואבטחת ה-API:
+3. אמת את ממשק הבקרה ואבטחת ה-API (שימו לב: `/api/status` דורש כותרת CSRF `X-Magen-Token` ומחזיר בכוונה `401 Unauthorized` Fail-Closed לבקשות ללא טוקן):
    ```powershell
-   Invoke-WebRequest http://127.0.0.1:8099/api/status -UseBasicParsing
+   # דשבורד ציבורי מקומי (HTTP 200)
+   Invoke-WebRequest http://127.0.0.1:8099/ -UseBasicParsing
+   # /api/status ללא X-Magen-Token חייב להידחות ב-401 Unauthorized:
+   try { Invoke-WebRequest http://127.0.0.1:8099/api/status -UseBasicParsing } catch { $_.Exception.Response.StatusCode }
+   # לאחר קבלת sessionToken מ-POST /api/auth/session-token:
+   # Invoke-WebRequest http://127.0.0.1:8099/api/status -Headers @{ 'X-Magen-Token' = $token } -UseBasicParsing
    ```
    ופתח בדפדפן את `http://127.0.0.1:8099/`.
 4. בדוק התאוששות Watchdog והסרה נקייה דרך *Settings -> Apps* (עם סיסמת ההתקנה / Offline Recovery Key). בסגירת חלון ה-Sandbox הכול נמחק אוטומטית.

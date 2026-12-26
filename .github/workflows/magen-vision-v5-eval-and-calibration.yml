@@ -45,8 +45,11 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Install ONNX Runtime, NumPy & Pytest
-        run: python -m pip install --upgrade pip onnxruntime numpy pytest opencv-python-headless pillow pyyaml cryptography
+      - name: Install ONNX Runtime, NumPy & Pytest (pinned)
+        # What/How/Why (SCR-20261226-23, LOW-63): Pin exact verified dependency versions for reproducible CI builds.
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install onnxruntime==1.32.0 numpy==2.4.6 pytest==9.2.0 opencv-python-headless==5.1.0.95 pillow==13.0.0 pyyaml==6.0.5 cryptography==51.0.1
 
       - name: Run Wave 20 Python Calibration, Normalization, Annotator & Golden Parity Tests
         run: python -m pytest tests/python/ -v

@@ -1,5 +1,5 @@
 <Project>
-  <!-- Magen 2.6.2 - AV-Safe Hardened Release global build settings.
+  <!-- Magen 3.7.3 - AV-Safe Hardened Release global build settings.
        Applies to every project in src\Magen.sln.
        Note: Magen.Shared.csproj explicitly overrides TargetFramework to net10.0.
        AllowUnsafeBlocks is intentionally NOT set globally; it is scoped strictly

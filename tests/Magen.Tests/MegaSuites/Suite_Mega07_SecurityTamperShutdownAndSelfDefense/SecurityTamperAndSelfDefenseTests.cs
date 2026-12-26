@@ -1417,10 +1417,11 @@ public sealed class SecurityTamperAndSelfDefenseTests
         services.AddMagenEnvelope();
         using var sp = services.BuildServiceProvider();
 
-        // Expected: DI container resolves WatchdogArbiter, DpapiMachineSecretStore, and OfflineChallengeResponseVerifier.
+        // Expected: DI container resolves WatchdogArbiter and DpapiMachineSecretStore, while OfflineChallengeResponseVerifier
+        // is NOT registered unkeyed (Wave 21 LOW-11 / SCR-20261226-21 — must be constructed with an explicit Ed25519 public key).
         Assert.NotNull(sp.GetService<WatchdogArbiter>());
         Assert.NotNull(sp.GetService<DpapiMachineSecretStore>());
-        Assert.NotNull(sp.GetService<OfflineChallengeResponseVerifier>());
+        Assert.Null(sp.GetService<OfflineChallengeResponseVerifier>());
     }
 
     [Fact]

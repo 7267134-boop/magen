@@ -12,6 +12,10 @@ namespace Magen.AI.Worker;
 /// 2. Canonical Media Preprocessor: Anti-Decompression-Bomb gate, Texture-Flatness Gate, Extreme-AR 3-Tile coordinates.
 /// 3. Lean Single-Vision Meta-Combiner v3.4 (18 features with explicit Missing Modality flags).
 /// </summary>
+/// <remarks>
+/// SCR-20261226-23 (LOW-66): ACTIVE production YOLO-1C ROI person-gate engine referenced by
+/// VisionScorers.cs and WorkerLoop.cs (retained and NOT archival).
+/// </remarks>
 public sealed class MagenV34YoloAndMediaEngine : IDisposable
 {
     public static readonly int MaxSafeImagePixels = 36_000_000; // 36 MP Anti-Decompression-Bomb cap

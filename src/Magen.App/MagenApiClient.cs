@@ -1,5 +1,6 @@
 namespace Magen.App;
 
+using System.ComponentModel;
 using System.IO;
 using System.Net.Http;
 using System.Runtime.InteropServices;
@@ -540,9 +541,22 @@ internal sealed class MagenApiClient : IDisposable
                 _ => sc.Status.ToString()
             };
         }
+        catch (InvalidOperationException ex) when (ex.InnerException is Win32Exception w32 && w32.NativeErrorCode == 1060)
+        {
+            // What/How/Why (SCR-20261226-23, INFO-15): Distinguish missing service from access denied or SCM faults.
+            return "לא מותקן";
+        }
+        catch (InvalidOperationException ex) when (ex.InnerException is Win32Exception w32 && w32.NativeErrorCode == 5)
+        {
+            return "אין הרשאה";
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return "אין הרשאה";
+        }
         catch
         {
-            return "לא מותקן";
+            return "שגיאה";
         }
     }
 

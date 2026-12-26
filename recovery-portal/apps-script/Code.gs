@@ -15,6 +15,9 @@
  * - HIGH-78: Cryptographic key separation — dedicated MAGEN_RSA_DECRYPT_PRIVATE_KEY_PEM (OAEP)
  *   and MAGEN_RSA_SIGNING_PRIVATE_KEY_PEM (PKCS#1 v1.5 SHA-256) with automatic PKCS#1 -> PKCS#8
  *   ASN.1 wrapping (ensurePkcs8Pem_) so Utilities.computeRsaSha256Signature never crashes.
+ * - INFO-16 (SCR-20261226-23): OAEP padding validation uses branch-minimized uniform-scan checks;
+ *   however JavaScript BigInt modular exponentiation (modPowBigInt_) in Apps Script V8 is NOT
+ *   hardware constant-time (no timing-attack guarantee against co-located side-channel observers).
  *
  * Script Properties (Project Settings -> Script Properties):
  *   1. MAGEN_RSA_DECRYPT_PRIVATE_KEY_PEM (recommended) : RSA private key (PKCS#8 or PKCS#1) for MAGEN-R2 OAEP decryption
@@ -649,9 +652,10 @@ function rsaOaepSha256Decrypt_(ciphertext, key) {
   var dbMask = mgf1Sha256_(seed, k - hLen - 1);
   var db = xorBytes_(maskedDB, dbMask);
 
-  // Constant-time OAEP validation (prevents Manger / padding oracle timing leaks)
+  // INFO-16 (SCR-20261226-23): Branch-minimized, uniform-scan OAEP padding check (no early exits).
+  // Note: JS BigInt modPowBigInt_ above is NOT hardware constant-time under V8.
   var lHash = sha256Bytes_(new Uint8Array(0));
-  var bad = (y !== 0) ? 1 : 0;
+  var bad = (((y | -y) >>> 31) & 1);
   for (var i = 0; i < hLen; i++) {
     bad |= (db[i] ^ lHash[i]);
   }
@@ -660,15 +664,14 @@ function rsaOaepSha256Decrypt_(ciphertext, key) {
   var looking = 1;
   for (var j = hLen; j < db.length; j++) {
     var b = db[j];
-    var isOne = (b === 0x01) ? 1 : 0;
-    var isZero = (b === 0x00) ? 1 : 0;
-    if (looking && isOne) {
-      sepIndex = j;
-      looking = 0;
-    } else if (looking && !isZero) {
-      bad |= 1;
-      looking = 0;
-    }
+    var diffOne = b ^ 0x01;
+    var isOne = 1 ^ (((diffOne | -diffOne) >>> 31) & 1);
+    var isZero = 1 ^ (((b | -b) >>> 31) & 1);
+    var foundSep = looking & isOne;
+    var invalidPad = looking & (isOne ^ 1) & (isZero ^ 1);
+    sepIndex = (foundSep * j) + ((1 - foundSep) * sepIndex);
+    bad |= invalidPad;
+    looking &= (1 ^ isOne) & isZero;
   }
   if (bad !== 0 || sepIndex < hLen) return null;
   return db.subarray(sepIndex + 1);
@@ -726,6 +729,8 @@ function bigIntToBytes_(val, len) {
   return out;
 }
 
+// INFO-16 (SCR-20261226-23): Standard square-and-multiply BigInt modular exponentiation.
+// WARNING: Not hardware constant-time in Google Apps Script V8 (branch and BigInt runtime depend on exponent bits).
 function modPowBigInt_(base, exp, mod) {
   var result = BigInt(1);
   var b = base % mod;

@@ -11,7 +11,7 @@ namespace Magen.Tests.Wave38;
 /// <summary>
 /// [SCR-20261214-14] End-to-End Vision Pipeline Wiring & Anti-Overkill Necessity Audit Tests.
 /// Verifies:
-///  1. WorkerLoop.DefaultVisionModelCandidates places v5.5 INT8-Fast & W8A16 ahead of v4.7 while preserving full fallback ladder.
+///  1. WorkerLoop.DefaultVisionModelCandidates places v7.0 INT8-Fast &amp; FP32 ahead of v6.0/v5.5/v4.7 while preserving full fallback ladder.
 ///  2. WorkerLoop.TryCreateVerifiedYoloEngine fails closed (returns null, zero throw) on missing, empty, or unsigned YOLO files.
 ///  3. VisionNonHumanPersonGate enforces Tier-Aware Anti-Overkill borderline thresholds:
 ///     - Tiers 1-4: [0.34..0.78] (eliminates ~27.4% unnecessary YOLO calls below 0.34)
@@ -21,7 +21,7 @@ namespace Magen.Tests.Wave38;
 public sealed class Wave38_EndToEndVisionPipelineWiringTests
 {
     [Fact]
-    public void ModelLadder_PlacesV55Int8FastFirst_AndPreservesV47Fallback()
+    public void ModelLadder_PlacesV70Int8FastFirst_AndPreservesFallback()
     {
         var ladder = WorkerLoopRef.DefaultVisionModelCandidates;
         Assert.True(ladder.Length >= 9);
@@ -66,7 +66,7 @@ public sealed class Wave38_EndToEndVisionPipelineWiringTests
     {
         string tempDir = Path.Combine(Path.GetTempPath(), "magen_w38_unsigned_" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(tempDir);
-        string fakeVision = Path.Combine(tempDir, "magen-vision-v5.5-ultra-int8-fast.onnx");
+        string fakeVision = Path.Combine(tempDir, "magen-vision-v7.0-ultra-int8-fast.onnx");
         string fakeYolo = Path.Combine(tempDir, "yolo11n_person1c_roi_320_int8.onnx");
         string? prev = Environment.GetEnvironmentVariable("MAGEN_YOLO_MODEL");
         try

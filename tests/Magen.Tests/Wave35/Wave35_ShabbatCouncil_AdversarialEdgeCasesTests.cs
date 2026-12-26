@@ -193,8 +193,11 @@ public sealed class Wave35_ShabbatCouncil_AdversarialEdgeCasesTests
     [Fact]
     public void WorkerMain_ModelFallbackLadders_IncludeAllSignedProductionModels()
     {
+        // What/How/Why (SCR-20261226-23, LOW-64): Also assert active Vision v7.0 and YOLO-1C ladders.
+        Assert.Contains("magen-vision-v7.0-ultra-int8-fast.onnx", WorkerMainRef.DefaultVisionModelCandidates);
         Assert.Contains("magen-vision-v4.7-ultra-fp32.onnx", WorkerMainRef.DefaultVisionModelCandidates);
         Assert.Contains("vision_mobilenetv3_v4_1_qa_int8.onnx", WorkerMainRef.DefaultVisionModelCandidates);
+        Assert.Contains("yolo11n_person1c_roi_320_int8.onnx", WorkerMainRef.DefaultYoloModelCandidates);
         Assert.Contains("text_dictabert_int8.onnx", WorkerMainRef.DefaultTextModelCandidates);
         Assert.Contains("student_4096_v2_int8.onnx", WorkerMainRef.DefaultTextModelCandidates);
     }

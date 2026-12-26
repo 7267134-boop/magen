@@ -152,6 +152,12 @@ class EightClassDatasetStore:
         return None
 
     def recompute_clusters(self) -> Dict[int, str]:
+        """
+        What/How/Why (SCR-20261226-23, LOW-65): Replace O(N^2) pairwise scan with O(N) hash grouping
+        for exact sha256/source_group_id plus 9-band pigeonhole bucketing for 64-bit pHash Hamming <= 8.
+        Disjoint slice widths [8,7,7,7,7,7,7,7,7] sum to 64, guaranteeing >=1 exact band collision
+        whenever Hamming distance <= 8 (zero false negatives).
+        """
         rows = self.conn.execute("SELECT id, sha256, phash_64, source_group_id FROM samples").fetchall()
         n = len(rows)
         parent = list(range(n))
@@ -167,21 +173,58 @@ class EightClassDatasetStore:
             if ra != rb:
                 parent[rb] = ra
 
+        # 1. Exact SHA-256 & source_group_id unions in O(N)
+        by_sha: Dict[str, int] = {}
+        by_grp: Dict[str, int] = {}
+        for i, r in enumerate(rows):
+            sha = r["sha256"]
+            if sha:
+                prev = by_sha.get(sha)
+                if prev is not None:
+                    union(prev, i)
+                else:
+                    by_sha[sha] = i
+            grp = r["source_group_id"]
+            if grp:
+                prev_g = by_grp.get(grp)
+                if prev_g is not None:
+                    union(prev_g, i)
+                else:
+                    by_grp[grp] = i
+
+        # 2. Exact near-duplicate pHash unions via 9 disjoint pigeonhole bands (sum = 64 bits)
         ph_ints = [int(r["phash_64"], 16) for r in rows]
-        for i in range(n):
-            for j in range(i + 1, n):
-                if (
-                    rows[i]["sha256"] == rows[j]["sha256"]
-                    or rows[i]["source_group_id"] == rows[j]["source_group_id"]
-                    or hamming64(ph_ints[i], ph_ints[j]) <= PHASH_LEAKAGE_HAMMING
-                ):
-                    union(i, j)
+        band_specs = (
+            (0, 0xFF),
+            (8, 0x7F),
+            (15, 0x7F),
+            (22, 0x7F),
+            (29, 0x7F),
+            (36, 0x7F),
+            (43, 0x7F),
+            (50, 0x7F),
+            (57, 0x7F),
+        )
+        buckets: Dict[tuple, list[int]] = {}
+        for i, ph in enumerate(ph_ints):
+            for b_idx, (shift, mask) in enumerate(band_specs):
+                key = (b_idx, (ph >> shift) & mask)
+                bucket = buckets.get(key)
+                if bucket is None:
+                    buckets[key] = [i]
+                else:
+                    for j in bucket:
+                        if find(i) != find(j) and hamming64(ph, ph_ints[j]) <= PHASH_LEAKAGE_HAMMING:
+                            union(i, j)
+                    bucket.append(i)
 
         mapping: Dict[int, str] = {}
+        updates = []
         for i, r in enumerate(rows):
             cid = f"cl_{find(i)}"
             mapping[int(r["id"])] = cid
-            self.conn.execute("UPDATE samples SET cluster_id=? WHERE id=?", (cid, r["id"]))
+            updates.append((cid, r["id"]))
+        self.conn.executemany("UPDATE samples SET cluster_id=? WHERE id=?", updates)
         self.conn.commit()
         return mapping
 

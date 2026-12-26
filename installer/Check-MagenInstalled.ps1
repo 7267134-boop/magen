@@ -38,13 +38,21 @@ $coreFiles = @(
     'artifacts\trust-policy.json',
     'artifacts\sni-bypass-il.json',
     'artifacts\modesty-calibration-0-100.json',
+    'artifacts\modesty-calibration-0-100.json.sig',
     'artifacts\dns\magen-dns-v3.2-categorized.tsv.gz',
+    'artifacts\dns\magen-dns-v3.2-categorized.tsv.gz.sig',
+    'artifacts\dns\magen-dns-signing.pub',
     'models\dictionary_v2.mdic',
+    'models\magen-dict-signing.pub',
     'models\vocab.txt',
+    'models\vocab.txt.sig',
     'models\magen-model-signing.pub',
     'models\text_dictabert_int8.onnx',
+    'models\text_dictabert_int8.onnx.sig',
     'models\magen-vision-v7.0-ultra-int8-fast.onnx',
-    'models\vision_mobilenetv3_v4_1_qa_int8.onnx'
+    'models\magen-vision-v7.0-ultra-int8-fast.onnx.sig',
+    'models\vision_mobilenetv3_v4_1_qa_int8.onnx',
+    'models\vision_mobilenetv3_v4_1_qa_int8.onnx.sig'
 )
 $missingFiles = @()
 foreach ($rel in $coreFiles) {
@@ -83,7 +91,8 @@ $ca = Get-ChildItem Cert:\LocalMachine\Root -ErrorAction SilentlyContinue | Wher
 if ($ca) {
     Add-Check 'TLS' 'RootCA' 'PASS' "Found in LocalMachine\Root (Thumbprint=$($ca[0].Thumbprint))"
 } else {
-    Add-Check 'TLS' 'RootCA' 'WARN' 'Magen Local Filtering CA not found in LocalMachine\Root'
+    # What/How/Why (SCR-20261226-23, LOW-62): Missing Root CA MUST FAIL health check (non-zero exit), not WARN.
+    Add-Check 'TLS' 'RootCA' 'FAIL' 'Magen Local Filtering CA not found in LocalMachine\Root'
 }
 
 # 5. Zero SafeBoot keys

@@ -122,11 +122,12 @@
     }
     const cx = pad + (activeVal / 100) * (w - 2 * pad);
     const cy = pad + (1 - lookupThr(activeVal)) * (h - 2 * pad);
+    // What/How/Why (SCR-20261226-23, LOW-51): Explicit LTR anchors prevent RTL clipping and align 0->100 with slider.
     svg.innerHTML =
       `<polyline fill="none" stroke="#0f766e" stroke-width="3" points="${pts.join(" ")}" />` +
       `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="6" fill="#115e59" />` +
-      `<text x="${pad}" y="14" font-size="11" fill="#475569">0 (בסיסי)</text>` +
-      `<text x="${w - 80}" y="14" font-size="11" fill="#475569">100 (מהדרין)</text>`;
+      `<text x="${pad}" y="14" text-anchor="start" font-size="11" fill="#475569">0 (בסיסי)</text>` +
+      `<text x="${w - pad}" y="14" text-anchor="end" font-size="11" fill="#475569">100 (מהדרין)</text>`;
   }
 
   function updateIntensityUI(val) {
@@ -235,50 +236,61 @@
     }
   }
 
+  let isSavingConfig = false;
+
   async function saveConfig() {
     const statusEl = document.getElementById("saveStatus");
+    const saveBtn = document.getElementById("saveConfigBtn");
+    if (isSavingConfig) return;
     if (!configLoaded || !currentConfig) {
       statusEl.className = "status-msg err";
       statusEl.textContent = "יש להמתין לטעינת ההגדרות מהשירות לפני שמירה.";
       return;
     }
-    const intensity = Number(document.getElementById("intensitySlider").value);
-    const diskCacheMb = Number(document.getElementById("diskCacheSlider").value);
-    const whitelist = document.getElementById("whitelistInput").value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
-    const blacklist = document.getElementById("blacklistInput").value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+    isSavingConfig = true;
+    if (saveBtn) saveBtn.disabled = true;
+    try {
+      const intensity = Number(document.getElementById("intensitySlider").value);
+      const diskCacheMb = Number(document.getElementById("diskCacheSlider").value);
+      const whitelist = document.getElementById("whitelistInput").value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+      const blacklist = document.getElementById("blacklistInput").value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
 
-    const payload = {
-      intensity,
-      failsafe: currentConfig.failsafe || "closed",
-      resources: Object.assign({}, currentConfig.resources || { historyMb: 32, scoreCacheMb: 64, whitelistKb: 256, blacklistKb: 1024 }, { diskCacheMb }),
-      updates: currentConfig.updates ? Object.assign({}, currentConfig.updates) : undefined,
-      whitelist,
-      blacklist
-    };
+      const payload = {
+        intensity,
+        failsafe: currentConfig.failsafe || "closed",
+        resources: Object.assign({}, currentConfig.resources || { historyMb: 32, scoreCacheMb: 64, whitelistKb: 256, blacklistKb: 1024 }, { diskCacheMb }),
+        updates: currentConfig.updates ? Object.assign({}, currentConfig.updates) : undefined,
+        whitelist,
+        blacklist
+      };
 
-    const res = await apiFetch("/api/config", {
-      method: "PUT",
-      headers: apiHeaders(true),
-      body: JSON.stringify(payload)
-    });
+      const res = await apiFetch("/api/config", {
+        method: "PUT",
+        headers: apiHeaders(true),
+        body: JSON.stringify(payload)
+      });
 
-    if (res.status === 403 && res.data && res.data.requiresUnlock) {
-      clearUnlockSession("נעול בסיסמה");
-      pendingSaveAfterUnlock = true;
-      statusEl.className = "status-msg err";
-      statusEl.textContent = "נדרש אימות סיסמת מגן להקלת מדיניות.";
-      openUnlockModal();
-      return;
-    }
+      if (res.status === 403 && res.data && res.data.requiresUnlock) {
+        clearUnlockSession("נעול בסיסמה");
+        pendingSaveAfterUnlock = true;
+        statusEl.className = "status-msg err";
+        statusEl.textContent = "נדרש אימות סיסמת מגן להקלת מדיניות.";
+        openUnlockModal();
+        return;
+      }
 
-    if (res.ok) {
-      currentConfig = payload;
-      statusEl.className = "status-msg ok";
-      statusEl.textContent = "המדיניות נשמרה והוצפנה ב-MGC2 בהצלחה!";
-      await loadAudit();
-    } else {
-      statusEl.className = "status-msg err";
-      statusEl.textContent = "שגיאה בשמירה: " + (res.data.error || res.status);
+      if (res.ok) {
+        currentConfig = payload;
+        statusEl.className = "status-msg ok";
+        statusEl.textContent = "המדיניות נשמרה והוצפנה ב-MGC2 בהצלחה!";
+        await loadAudit();
+      } else {
+        statusEl.className = "status-msg err";
+        statusEl.textContent = "שגיאה בשמירה: " + (res.data.error || res.status);
+      }
+    } finally {
+      isSavingConfig = false;
+      if (saveBtn) saveBtn.disabled = !configLoaded;
     }
   }
 
@@ -363,6 +375,16 @@
   document.getElementById("unlockPasswordInput").addEventListener("keydown", (ev) => {
     if (ev.key === "Enter") confirmUnlock();
     else if (ev.key === "Escape") closeUnlockModal();
+  });
+  // What/How/Why (SCR-20261226-23, LOW-55): Allow Escape to close unlock modal regardless of inner focus.
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") {
+      const modal = document.getElementById("unlockModal");
+      if (modal && !modal.classList.contains("hidden")) {
+        pendingSaveAfterUnlock = false;
+        closeUnlockModal();
+      }
+    }
   });
 
   document.getElementById("runDryBtn").addEventListener("click", async () => {

@@ -16,6 +16,9 @@ public partial class MainWindow : Window
     private static readonly SolidColorBrush BannerOkBg = CreateFrozenBrush(20, 83, 45);
     private static readonly SolidColorBrush BannerErrorBorder = CreateFrozenBrush(239, 68, 68);
     private static readonly SolidColorBrush BannerOkBorder = CreateFrozenBrush(34, 197, 94);
+    // What/How/Why (SCR-20261226-23, INFO-15): Reuse frozen brushes instead of allocating on every timer tick.
+    private static readonly SolidColorBrush ApiConnectedBrush = CreateFrozenBrush(22, 101, 52);
+    private static readonly SolidColorBrush ApiDisconnectedBrush = CreateFrozenBrush(127, 29, 29);
 
     private readonly MagenApiClient _api = new();
     private readonly CancellationTokenSource _windowCts = new();
@@ -23,6 +26,7 @@ public partial class MainWindow : Window
     private DashboardConfigDto? _loadedConfig;
     private bool _suppressSliderEvents;
     private bool _isRefreshing;
+    private bool _refreshPending;
 
     private static SolidColorBrush CreateFrozenBrush(byte r, byte g, byte b)
     {
@@ -86,15 +90,20 @@ public partial class MainWindow : Window
 
     private async Task RefreshAllAsync()
     {
-        await RefreshLiveStatusAsync();
+        // What/How/Why (SCR-20261226-23, LOW-53): Load details exactly once on startup/explicit refresh (no duplicate call).
+        await RefreshLiveStatusAsync(loadInitialDetails: false, queueIfBusy: true);
         await LoadConfigIntoUiAsync();
         await RefreshLogsAndAuditAsync();
         await RefreshAuthSummaryAsync();
     }
 
-    private async Task RefreshLiveStatusAsync()
+    private async Task RefreshLiveStatusAsync(bool loadInitialDetails = true, bool queueIfBusy = false)
     {
-        if (_isRefreshing) return;
+        if (_isRefreshing)
+        {
+            if (queueIfBusy) _refreshPending = true;
+            return;
+        }
         _isRefreshing = true;
         try
         {
@@ -146,8 +155,8 @@ public partial class MainWindow : Window
             if (status is not null)
             {
                 TxtApiState.Text = $"מחובר — מגן {status.Version} ({status.Status})";
-                BadgeApi.Background = new SolidColorBrush(Color.FromRgb(22, 101, 52));
-                if (_loadedConfig is null)
+                BadgeApi.Background = ApiConnectedBrush;
+                if (loadInitialDetails && _loadedConfig is null)
                 {
                     await LoadConfigIntoUiAsync();
                     await RefreshLogsAndAuditAsync();
@@ -157,7 +166,7 @@ public partial class MainWindow : Window
             else
             {
                 TxtApiState.Text = "לא מחובר ל-127.0.0.1:8099";
-                BadgeApi.Background = new SolidColorBrush(Color.FromRgb(127, 29, 29));
+                BadgeApi.Background = ApiDisconnectedBrush;
             }
 
             TxtFooterTime.Text = $"עודכן: {DateTime.Now:HH:mm:ss}";
@@ -169,6 +178,11 @@ public partial class MainWindow : Window
         finally
         {
             _isRefreshing = false;
+            if (_refreshPending)
+            {
+                _refreshPending = false;
+                _ = RefreshLiveStatusAsync(loadInitialDetails: true, queueIfBusy: false);
+            }
         }
     }
 
@@ -442,7 +456,8 @@ public partial class MainWindow : Window
     {
         try
         {
-            if (PwdNew.Password.Length < MinPasswordLength)
+            // What/How/Why (SCR-20261226-23, LOW-55): Reject whitespace-only passwords in change flow.
+            if (string.IsNullOrWhiteSpace(PwdNew.Password) || PwdNew.Password.Length < MinPasswordLength)
             {
                 ShowBanner("הסיסמה החדשה חייבת להכיל לפחות 8 תווים.", isError: true);
                 return;
@@ -519,7 +534,8 @@ public partial class MainWindow : Window
     {
         try
         {
-            if (PwdSetupNew.Password.Length < MinPasswordLength)
+            // What/How/Why (SCR-20261226-23, LOW-55): Reject whitespace-only passwords in initial setup flow.
+            if (string.IsNullOrWhiteSpace(PwdSetupNew.Password) || PwdSetupNew.Password.Length < MinPasswordLength)
             {
                 ShowBanner("יש להזין סיסמה חדשה באורך 8 תווים לפחות.", isError: true);
                 return;
@@ -558,7 +574,8 @@ public partial class MainWindow : Window
                 ShowBanner("יש למלא את קוד האתגר MAGEN-R2 ואת טוקן האיפוס.", isError: true);
                 return;
             }
-            if (PwdRecoveryNew.Password.Length < MinPasswordLength)
+            // What/How/Why (SCR-20261226-23, LOW-55): Reject whitespace-only passwords in recovery flows.
+            if (string.IsNullOrWhiteSpace(PwdRecoveryNew.Password) || PwdRecoveryNew.Password.Length < MinPasswordLength)
             {
                 ShowBanner("יש להזין סיסמה חדשה באורך 8 תווים לפחות.", isError: true);
                 return;
@@ -599,7 +616,8 @@ public partial class MainWindow : Window
                 ShowBanner("יש להזין את מפתח השחזור הלא-מקוון.", isError: true);
                 return;
             }
-            if (PwdRecoveryNew.Password.Length < MinPasswordLength)
+            // What/How/Why (SCR-20261226-23, LOW-55): Reject whitespace-only passwords in recovery flows.
+            if (string.IsNullOrWhiteSpace(PwdRecoveryNew.Password) || PwdRecoveryNew.Password.Length < MinPasswordLength)
             {
                 ShowBanner("יש להזין סיסמה חדשה באורך 8 תווים לפחות.", isError: true);
                 return;

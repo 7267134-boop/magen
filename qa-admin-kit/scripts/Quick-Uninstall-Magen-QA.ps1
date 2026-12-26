@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Magen 3.7.3 VM QA Lab - 1-Click Clean Authorized Uninstall (Fail-Closed + Proxy Rescue + Full Cleanup).
 .DESCRIPTION
@@ -96,7 +96,8 @@ if (Test-Path -LiteralPath $labConfigPath) {
         if ($sess.offlineRecoveryKeyProtected) {
             $offlineKey = Unprotect-LabSecret ([string]$sess.offlineRecoveryKeyProtected)
         }
-        if ($sess.installDir -and (Test-Path -LiteralPath $sess.installDir)) {
+        # What/How/Why (SCR-20261226-23, LOW-54): Preserve explicit -InstallDir passed by caller instead of overwriting from session file.
+        if (-not $PSBoundParameters.ContainsKey('InstallDir') -and $sess.installDir -and (Test-Path -LiteralPath $sess.installDir)) {
             $InstallDir = [string]$sess.installDir
         }
     } catch {}

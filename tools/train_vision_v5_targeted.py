@@ -16,7 +16,7 @@ Grounded in Academic Failure-Mode Analysis (SCR-20261213-07):
 
 Execution Modes:
   - CPU VM Safe Mode: `--batch-limit 5000 --checkpoint-exit` (processes 5,000 images per shard,
-    saves atomic checkpoint, and exits cleanly via `os._exit(0)` to prevent RAM creep).
+    saves atomic checkpoint, and flushes buffers before clean return 0 to prevent RAM creep).
   - GPU Full Mode: `--device cuda --epochs 12` (full mixed-precision BF16/FP16 training).
   - Export & Verify: Exports opset-17 ONNX, applies dynamic/static INT8 quantization,
     computes SHA-256 manifest, and validates parity against `VisionTierPolicyTable` (C0..C7).
@@ -174,8 +174,12 @@ def train_and_export(args: argparse.Namespace) -> int:
     (out_dir / "vision_mobilenetv3_v5_fp32.onnx.sha256").write_text(f"{sha}  {onnx_fp32.name}\n", encoding="utf-8")
     print(f"Exported {onnx_fp32} (SHA-256: {sha}), seen={seen} images.")
 
+    # What/How/Why (SCR-20261226-23, LOW-65): Clean return after flushing stdout/stderr (no abrupt os._exit).
     if args.checkpoint_exit:
-        os._exit(0)
+        import sys
+        sys.stdout.flush()
+        sys.stderr.flush()
+        return 0
     return 0
 
 
@@ -191,7 +195,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--batch-limit", type=int, default=5000, help="CPU VM micro-batch cap (0 = unlimited)")
     p.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"])
     p.add_argument("--resume", default="")
-    p.add_argument("--checkpoint-exit", action="store_true", help="Exit immediately with os._exit(0) after checkpoint")
+    p.add_argument("--checkpoint-exit", action="store_true", help="Flush buffers and return exit code 0 cleanly after checkpoint")
     p.add_argument("--dry-run", action="store_true", help="Print validated training plan without running PyTorch")
     return p.parse_args()
 

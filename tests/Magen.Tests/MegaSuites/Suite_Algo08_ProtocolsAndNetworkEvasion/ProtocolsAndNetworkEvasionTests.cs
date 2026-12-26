@@ -370,9 +370,10 @@ public sealed class ProtocolsAndNetworkEvasionTests
         Assert.Equal(RouteAction.RedirectToDnsSinkhole,
             TrafficRouter.Route(new FlowInfo { ProcessId = 1234, IsTcp = true, IsUdp = false, DestPort = 53, IsHeadless = false }));
 
-        Assert.Equal(RouteAction.RedirectToDnsSinkhole,
+        // Wave 21 (LOW-13 / SCR-20261226-21): DoT/DoQ (port 853) fail-closed PolicyDrop (no sinkhole redirect).
+        Assert.Equal(RouteAction.PolicyDrop,
             TrafficRouter.Route(new FlowInfo { ProcessId = 1234, IsTcp = true, IsUdp = false, DestPort = 853, IsHeadless = false }));
-        Assert.Equal(RouteAction.RedirectToDnsSinkhole,
+        Assert.Equal(RouteAction.PolicyDrop,
             TrafficRouter.Route(new FlowInfo { ProcessId = 1234, IsTcp = false, IsUdp = true, DestPort = 853, IsHeadless = false }));
 
         Assert.Equal(RouteAction.RedirectToMitm,

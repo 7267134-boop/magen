@@ -13,6 +13,7 @@
 param(
     [string]$InstallDir = 'C:\Program Files\Magen',
     [string]$LabPassword = '',
+    # What/How/Why (SCR-20261226-23, INFO-14): Keep canonical lab defaults aligned with AdminQaEngine.cs.
     [string]$LabEmail = 'qa-lab@magen.local',
     [int]$InitialIntensity = 50,
     [switch]$SkipStudioLaunch
@@ -104,6 +105,9 @@ if ($needVc -and (Test-Path -LiteralPath $vcExe)) {
         throw "vc_redist.x64.exe failed with exit code $($p.ExitCode)."
     }
     Write-Host "      vc_redist.x64.exe exited with code $($p.ExitCode)." -ForegroundColor Green
+} elseif ($needVc) {
+    # What/How/Why (SCR-20261226-23, LOW-54): Do not print false "already present" when VC++ DLLs and installer are both missing.
+    Write-Warning "[1/6] Visual C++ x64 Runtime DLLs are missing and bundled vc_redist.x64.exe was not found at '$vcExe'."
 } else {
     Write-Host "[1/6] Visual C++ x64 Runtime already present." -ForegroundColor Green
 }

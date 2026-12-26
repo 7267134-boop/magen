@@ -420,6 +420,8 @@ function Search-DnsDatabase([string]$Query, [int]$Limit = 50, [int]$Intensity = 
                             $matches.Add([ordered]@{ domain = $dom; mask = $mask; maskHex = ('0x{0:X4}' -f $mask); categories = @(Decode-DnsCategoryMask $mask $Intensity); exact = $false; parent = $false })
                         }
                     }
+                    # What/How/Why (SCR-20261226-23, LOW-56): Stop scanning 793K rows once Limit is reached on empty search.
+                    if ($matches.Count -ge $Limit) { break }
                     continue
                 }
                 $hitSub = ($line.IndexOf($needleNoWww, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)
@@ -433,7 +435,8 @@ function Search-DnsDatabase([string]$Query, [int]$Limit = 50, [int]$Intensity = 
                     $mask = 0; [void][int]::TryParse($line.Substring($tab + 1), [ref]$mask)
                     $item = [ordered]@{ domain = $dom; mask = $mask; maskHex = ('0x{0:X4}' -f $mask); categories = @(Decode-DnsCategoryMask $mask $Intensity); exact = $isExact; parent = $isParent }
                     if ($isExact) { $exactMatch = $item }
-                    elseif ($isParent -and $null -eq $parentMatch) { $parentMatch = $item }
+                    # What/How/Why (SCR-20261226-23, LOW-56): Prefer longest (most specific) matching parent domain over first alphabetical.
+                    elseif ($isParent -and ($null -eq $parentMatch -or $dom.Length -gt $parentMatch.domain.Length)) { $parentMatch = $item }
                     elseif ($hitSub -and $matches.Count -lt $Limit) { $matches.Add($item) }
                 }
             }
@@ -704,25 +707,32 @@ function Invoke-LiveImageUrlProbe([string]$ImageUrl) {
             $ctype = [string]$resp.ContentType
             # SCR-20261222-09 (RED-7): Hard 2 MiB streaming read cap before buffering in memory.
             $maxProbeBytes = 2097152
+            # What/How/Why (SCR-20261226-23, LOW-46): Dispose MemoryStream and response stream deterministically.
             $ms = New-Object System.IO.MemoryStream
             $srcStream = $resp.GetResponseStream()
-            $chunk = New-Object byte[] 16384
-            while ($ms.Length -lt $maxProbeBytes) {
-                $toRead = [Math]::Min($chunk.Length, [int]($maxProbeBytes - $ms.Length))
-                $read = $srcStream.Read($chunk, 0, $toRead)
-                if ($read -le 0) { break }
-                $ms.Write($chunk, 0, $read)
+            try {
+                $chunk = New-Object byte[] 16384
+                while ($ms.Length -lt $maxProbeBytes) {
+                    $toRead = [Math]::Min($chunk.Length, [int]($maxProbeBytes - $ms.Length))
+                    $read = $srcStream.Read($chunk, 0, $toRead)
+                    if ($read -le 0) { break }
+                    $ms.Write($chunk, 0, $read)
+                }
+                $bytes = $ms.ToArray()
+            } finally {
+                if ($null -ne $srcStream) { $srcStream.Dispose() }
+                $ms.Dispose()
+                $resp.Close()
             }
-            $bytes = $ms.ToArray()
-            $ms.Dispose()
-            $resp.Close()
             $sw.Stop()
 
             $mimeClean = ($ctype -split ';')[0].Trim().ToLowerInvariant()
             # SCR-20261222-09 (CRIT-24): Strict raster image MIME whitelist (blocks image/svg+xml and arbitrary content-type injection).
             $allowedRasterMimes = @('image/png', 'image/jpeg', 'image/gif', 'image/webp')
             $isImage = $mimeClean -in $allowedRasterMimes
-            $isBlocked = ($code -in @(403, 451)) -or (-not $isImage -and $bytes.Length -lt 8192 -and ([System.Text.Encoding]::UTF8.GetString($bytes) -match 'Magen|מגן|נחסם'))
+            # What/How/Why (SCR-20261226-23, LOW-48): Require explicit block status/header/block-page marker instead of naive "Magen" substring.
+            $hasBlockHeader = ($null -ne $resp.Headers['X-Magen-Blocked'])
+            $isBlocked = ($code -in @(403, 451)) -or $hasBlockHeader -or (-not $isImage -and $bytes.Length -lt 8192 -and ([System.Text.Encoding]::UTF8.GetString($bytes) -match 'magen-block-page|X-Magen-Block'))
             $previewDataUri = ''
             if ($isImage -and $bytes.Length -gt 0 -and $bytes.Length -le 2097152) {
                 $previewDataUri = "data:$mimeClean;base64," + [Convert]::ToBase64String($bytes)
@@ -769,9 +779,11 @@ function Analyze-ImagePixelsAndCalibration([byte[]]$ImageBytes) {
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     try {
         Add-Type -AssemblyName System.Drawing -ErrorAction SilentlyContinue
+        # What/How/Why (SCR-20261226-23, LOW-46): Dispose MemoryStream and Bitmap deterministically.
         $ms = New-Object System.IO.MemoryStream(,$ImageBytes)
-        $bmp = [System.Drawing.Bitmap]::FromStream($ms)
+        $bmp = $null
         try {
+            $bmp = [System.Drawing.Bitmap]::FromStream($ms)
             $w = $bmp.Width; $h = $bmp.Height
             $stepX = [Math]::Max(1, [int]($w / 96))
             $stepY = [Math]::Max(1, [int]($h / 96))
@@ -814,7 +826,7 @@ function Analyze-ImagePixelsAndCalibration([byte[]]$ImageBytes) {
                 elapsedMs      = [math]::Round($sw.Elapsed.TotalMilliseconds, 1)
             }
         } finally {
-            $bmp.Dispose()
+            if ($null -ne $bmp) { $bmp.Dispose() }
             $ms.Dispose()
         }
     } catch {
@@ -850,9 +862,14 @@ function New-SyntheticTestImageBytes([string]$Kind) {
                 $g.Clear([System.Drawing.Color]::Teal)
             }
         }
+        # What/How/Why (SCR-20261226-23, LOW-46): Dispose MemoryStream cleanly after PNG save.
         $ms = New-Object System.IO.MemoryStream
-        $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
-        return $ms.ToArray()
+        try {
+            $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
+            return $ms.ToArray()
+        } finally {
+            $ms.Dispose()
+        }
     } finally {
         $g.Dispose()
         $bmp.Dispose()
@@ -870,14 +887,28 @@ function Get-FilterExplanation([string]$Url, [string]$SampleText) {
     $hostClean = ($Url.Trim().ToLowerInvariant() -replace '^https?://', '' -split '/')[0].TrimEnd('.')
     if ($hostClean.StartsWith('www.')) { $hostBare = $hostClean.Substring(4) } else { $hostBare = $hostClean }
 
-    # L0: Check sni-bypass-il.json & interception mode
+    # What/How/Why (SCR-20261226-23, LOW-48): Parse sni-bypass-il.json as structured JSON and match exact domain or .suffix.
     $sniBypassMatched = $false
     $sniPath = Join-Path $sess.installDir 'artifacts\sni-bypass-il.json'
-    if (Test-Path -LiteralPath $sniPath) {
+    if (-not [string]::IsNullOrWhiteSpace($hostBare) -and (Test-Path -LiteralPath $sniPath)) {
         try {
-            $sniRaw = Get-Content -LiteralPath $sniPath -Raw -Encoding UTF8
-            if (-not [string]::IsNullOrWhiteSpace($hostBare) -and $sniRaw.IndexOf($hostBare, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
-                $sniBypassMatched = $true
+            $sniObj = Get-Content -LiteralPath $sniPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            $sniDomains = New-Object System.Collections.Generic.List[string]
+            foreach ($prop in $sniObj.PSObject.Properties) {
+                if ($prop.Value -is [System.Collections.IEnumerable] -and -not ($prop.Value -is [string])) {
+                    foreach ($entry in $prop.Value) {
+                        if ($entry -is [string]) {
+                            $sniDomains.Add($entry.Trim().TrimStart('.').ToLowerInvariant())
+                        } elseif ($null -ne $entry -and $entry.PSObject.Properties['domain']) {
+                            $sniDomains.Add(([string]$entry.domain).Trim().TrimStart('.').ToLowerInvariant())
+                        }
+                    }
+                }
+            }
+            foreach ($sd in $sniDomains) {
+                if (-not [string]::IsNullOrWhiteSpace($sd) -and ($hostBare -eq $sd -or $hostBare.EndsWith(".$sd"))) {
+                    $sniBypassMatched = $true; break
+                }
             }
         } catch {}
     }
@@ -912,14 +943,19 @@ function Get-FilterExplanation([string]$Url, [string]$SampleText) {
     }
 
     # Compute final summary decision
+    # What/How/Why (SCR-20261226-23, LOW-48): Honor ProtectedAllowMask (0x000F) precedence before BLOCK (L1 DNS).
     $finalAction = 'INSPECT (L2-L4)'
     $finalReason = "יעבור סינון עומק L2-L4 לפי עוצמה $intensity"
     if ($inBl) { $finalAction = 'BLOCK'; $finalReason = 'נמצא ברשימה השחורה האישית (L0.5)' }
     elseif ($inWl) { $finalAction = 'ALLOW'; $finalReason = 'נמצא ברשימה הלבנה האישית (L0.5)' }
     elseif ($sniBypassMatched) { $finalAction = 'BYPASS / ALLOW'; $finalReason = 'מופיע ברשימת SNI Bypass החיונית (בנקים/ממשלה — L0)' }
     elseif ($null -ne $dnsHit) {
+        $hasProtectedAllow = (([int]$dnsHit.mask -band 0x0003) -ne 0) -or ((([int]$dnsHit.mask -band 0x000C) -ne 0) -and $intensity -lt 86)
         $acts = @($dnsHit.categories | ForEach-Object { $_.effectiveAction })
-        if ($acts -contains 'BLOCK') {
+        if ($hasProtectedAllow) {
+            $finalAction = 'ALLOW (L1 Protected)'
+            $finalReason = "קטגוריית היתר מוגנת במאגר 793K DNS ($($dnsHit.domain), $($dnsHit.maskHex)) בעוצמה $intensity"
+        } elseif ($acts -contains 'BLOCK') {
             $finalAction = 'BLOCK (L1 DNS)'
             $finalReason = "חסום במאגר 793K DNS ($($dnsHit.domain), $($dnsHit.maskHex)) בעוצמה $intensity"
         } elseif ($acts -contains 'INSPECT') {
@@ -984,11 +1020,17 @@ function Get-UnifiedLogs([string]$Source = 'all', [string]$Level = 'all', [int]$
         foreach ($f in $fileList) {
             try {
                 $lines = Get-Content -LiteralPath $f.FullName -Tail 40 -Encoding UTF8 -ErrorAction SilentlyContinue
+                $fallbackTimeUtc = $f.LastWriteTime.ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss')
                 foreach ($ln in $lines) {
                     if ([string]::IsNullOrWhiteSpace($ln)) { continue }
+                    # What/How/Why (SCR-20261226-23, LOW-47): Preserve embedded per-line timestamp instead of overwriting with file LastWriteTime.
+                    $lineTimeUtc = $fallbackTimeUtc
+                    if ($ln -match '^\s*\[?(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})') {
+                        $lineTimeUtc = "$($Matches[1]) $($Matches[2])"
+                    }
                     $lvl = if ($ln -match 'CRIT|FAIL|ERR|EXCEPTION') { 'ERROR' } elseif ($ln -match 'WARN') { 'WARN' } else { 'INFO' }
                     $entries.Add([ordered]@{
-                        timeUtc = $f.LastWriteTime.ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss')
+                        timeUtc = $lineTimeUtc
                         source  = "File:$($f.Name)"
                         level   = $lvl
                         eventId = 0
@@ -1085,10 +1127,40 @@ function Get-NetworkAndTrafficSnapshot {
         } catch {}
     }
 
+    # What/How/Why (SCR-20261226-23, LOW-49): Enumerate HKEY_USERS hives deduplicating current user SID against HKCU.
+    $allUserProxies = New-Object System.Collections.Generic.List[object]
+    $allUserProxies.Add([ordered]@{ user = 'HKCU'; enabled = ($proxyEnable -eq 1); server = $proxyServer; override = $proxyOverride })
+    try {
+        $currentSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $subKeyPath = 'Software\Microsoft\Windows\CurrentVersion\Internet Settings'
+        $hku = [Microsoft.Win32.Registry]::Users
+        foreach ($sid in $hku.GetSubKeyNames()) {
+            if ($sid -notmatch '^S-1-5-21-' -or $sid -match '_Classes$' -or $sid -eq $currentSid) { continue }
+            $rk = $null
+            try {
+                $rk = $hku.OpenSubKey("$sid\$subKeyPath", $false)
+                if ($null -ne $rk) {
+                    $en = 0
+                    $enObj = $rk.GetValue('ProxyEnable')
+                    if ($null -ne $enObj) { $en = [int]$enObj }
+                    $allUserProxies.Add([ordered]@{
+                        user     = "HKU\$sid"
+                        enabled  = ($en -ne 0)
+                        server   = [string]($rk.GetValue('ProxyServer'))
+                        override = [string]($rk.GetValue('ProxyOverride'))
+                    })
+                }
+            } catch {} finally {
+                if ($null -ne $rk) { $rk.Dispose() }
+            }
+        }
+    } catch {}
+
     return [ordered]@{
         ok                  = $true
         interceptionMode    = $interceptionMode
         winInetProxy        = [ordered]@{ enabled = ($proxyEnable -eq 1); server = $proxyServer; override = $proxyOverride }
+        allUserProxies      = $allUserProxies.ToArray()
         winHttpProxy        = $winHttp.Trim()
         listeners           = @($tcpListeners + $udpListeners)
         activeProxySessions = $estabCount
@@ -1393,7 +1465,8 @@ function Get-SystemHealthSnapshot {
                 name     = $p.ProcessName
                 pid      = $p.Id
                 memoryMb = [math]::Round($p.WorkingSet64 / 1MB, 1)
-                cpuSec   = [math]::Round($p.CPU, 2)
+                # What/How/Why (SCR-20261226-23, LOW-47): Guard $p.CPU null (throws in Math.Round on restricted processes).
+                cpuSec   = if ($null -ne $p.CPU) { [math]::Round([double]$p.CPU, 2) } else { 0.0 }
                 handles  = $p.HandleCount
                 threads  = $p.Threads.Count
             }

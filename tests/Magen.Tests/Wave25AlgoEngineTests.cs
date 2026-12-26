@@ -183,7 +183,18 @@ public class Wave25AlgoEngineTests
         string dictPath = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "artifacts", "dictionary-he-en.json"));
         if (!File.Exists(dictPath))
             dictPath = Path.GetFullPath(Path.Combine(Directory.GetCurrentDirectory(), "artifacts", "dictionary-he-en.json"));
-        if (!File.Exists(dictPath)) return; // skip if run outside repo root
+        if (!File.Exists(dictPath))
+        {
+            var probe = new DirectoryInfo(AppContext.BaseDirectory);
+            while (probe is not null)
+            {
+                string candidate = Path.Combine(probe.FullName, "artifacts", "dictionary-he-en.json");
+                if (File.Exists(candidate)) { dictPath = candidate; break; }
+                probe = probe.Parent;
+            }
+        }
+        // What/How/Why (SCR-20261226-23, LOW-64): Never silently pass when canonical dictionary fixture is missing.
+        Assert.True(File.Exists(dictPath), $"Canonical dictionary missing at '{dictPath}'.");
 
         var res = DictionaryIngestion.LoadAndIngest(dictPath);
         Assert.Contains("classic", res.AllowlistTerms);

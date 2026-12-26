@@ -161,16 +161,16 @@
           <div class="grid-2" style="gap:10px">
             <div>
               <label class="muted">רשימה לבנה (דומיין בשורה)</label>
-              <textarea id="wlBox" rows="4" placeholder="example.co.il"></textarea>
+              <textarea id="wlBox" rows="4" dir="ltr" placeholder="example.co.il"></textarea>
             </div>
             <div>
               <label class="muted">רשימה שחורה (דומיין בשורה)</label>
-              <textarea id="blBox" rows="4" placeholder="test-block.example"></textarea>
+              <textarea id="blBox" rows="4" dir="ltr" placeholder="test-block.example"></textarea>
             </div>
           </div>
           <div style="margin-top:10px;display:flex;gap:12px;align-items:center;flex-wrap:wrap">
             <label class="muted">מטמון דיסק (MB): <strong id="diskMbLbl">1024</strong></label>
-            <input id="diskMb" type="range" min="0" max="4096" step="128" value="1024" style="max-width:200px" oninput="document.getElementById('diskMbLbl').textContent=this.value">
+            <input id="diskMb" type="range" min="0" max="4096" step="1" value="1024" style="max-width:200px" oninput="document.getElementById('diskMbLbl').textContent=this.value">
             <button class="btn btn-primary" onclick="applyPolicyNow()">שמור רשימות ומדיניות</button>
           </div>
         </div>
@@ -302,10 +302,10 @@ dns.google</textarea>
 
       <div class="grid-2">
         <div class="card">
-          <h2>🔬 פירוט החלטת סינון לפי שכבות (`L0` ← `L0.5` ← `L1` ← `L2-L4`)</h2>
+          <h2>🔬 פירוט החלטת סינון לפי שכבות (<code>L0</code> ← <code>L0.5</code> ← <code>L1</code> ← <code>L2-L4</code>)</h2>
           <p class="muted">מציג בצורה ברורה ונקייה <strong>מדוע</strong> כתובת/טקסט נחסם, מותר או עובר בדיקה עמוקה בעוצמה הנוכחית.</p>
           <div style="display:flex;gap:8px">
-            <input id="expUrl" type="text" value="https://www.youtube.com/watch?v=123" placeholder="הזן URL או דומיין...">
+            <input id="expUrl" type="text" dir="ltr" value="https://www.youtube.com/watch?v=123" placeholder="הזן URL או דומיין...">
             <button class="btn btn-primary" style="white-space:nowrap" onclick="runExplainFilter()">נתח החלטת סינון</button>
           </div>
           <textarea id="expText" rows="2" style="margin-top:8px" placeholder="טקסט לדוגמה (אופציונלי)..."></textarea>
@@ -321,10 +321,10 @@ dns.google</textarea>
         </div>
 
         <div class="card">
-          <h2>📡 בדיקת מעבר חיה (`DNS :53353` + `Proxy :8080`)</h2>
+          <h2>📡 בדיקת מעבר חיה (<code>DNS :53353</code> + <code>Proxy :8080</code>)</h2>
           <p class="muted">שולח בקשה אחת מבוקרת דרך שרת ה-DNS המקומי והפרוקסי ומציג תוצאה + זמן תגובה.</p>
           <div style="display:flex;gap:8px">
-            <input id="probeTarget" type="text" value="https://www.gov.il">
+            <input id="probeTarget" type="text" dir="ltr" value="https://www.gov.il">
             <button class="btn btn-blue" style="white-space:nowrap" onclick="runLiveProbe()">בדוק מעבר חי</button>
           </div>
           <div class="btn-row" style="margin-top:8px">
@@ -345,7 +345,7 @@ dns.google</textarea>
         <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
           <div>
             <h2>🚀 מדידת מהירויות וזמני תגובה (מבוקר — בחר כמות חזרות)</h2>
-            <p class="muted">מודד בפועל זמן תגובה (`Min / p50 / p95 / Max ms`) של DNS חסום, DNS מותר, פרוקסי, API, סריקת 793K וצריכת משאבי תהליכים.</p>
+            <p class="muted">מודד בפועל זמן תגובה (<code>Min / p50 / p95 / Max ms</code>) של DNS חסום, DNS מותר, פרוקסי, API, סריקת 793K וצריכת משאבי תהליכים.</p>
           </div>
           <div class="btn-row">
             <select id="benchIters" style="width:140px">
@@ -379,7 +379,7 @@ dns.google</textarea>
         <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
           <div>
             <h2>🌐 מעבר, ניתוב ותקשורת רשת (שליטה וניתוח מלא)</h2>
-            <p class="muted">מציג את הגדרות ה-Proxy, פורטים מאזינים (`:53353`, `:8080`, `:8099`), סשנים פעילים, שרתי DNS וכלי שליטה מיידיים ב-VM.</p>
+            <p class="muted">מציג את הגדרות ה-Proxy, פורטים מאזינים (<code>:53353</code>, <code>:8080</code>, <code>:8099</code>), סשנים פעילים, שרתי DNS וכלי שליטה מיידיים ב-VM.</p>
           </div>
           <button class="btn btn-primary" onclick="loadNetwork()">רענן מצב רשת</button>
         </div>
@@ -397,7 +397,7 @@ dns.google</textarea>
 
         <div class="grid-2" style="margin-top:14px">
           <div>
-            <h3>פורטים מאזינים של מגן (`TCP/UDP Sockets`)</h3>
+            <h3>פורטים מאזינים של מגן (<code>TCP/UDP Sockets</code>)</h3>
             <div class="table-wrap">
               <table>
                 <thead><tr><th>פרוטוקול</th><th>כתובת:פורט</th><th>מצב</th><th>PID</th><th>תהליך</th></tr></thead>
@@ -406,7 +406,7 @@ dns.google</textarea>
             </div>
           </div>
           <div>
-            <h3>שרתי DNS מוגדרים במתאמי הרשת (`IPv4`)</h3>
+            <h3>שרתי DNS מוגדרים במתאמי הרשת (<code>IPv4</code>)</h3>
             <div class="table-wrap">
               <table>
                 <thead><tr><th>מתאם רשת</th><th>שרתי DNS</th></tr></thead>
@@ -426,7 +426,7 @@ dns.google</textarea>
     <section id="tab-logs" class="panel">
       <div class="card">
         <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
-          <h2>📜 מרכז לוגים מאוחד (`Event Log` + `קבצים בדיסק` + `ביקורת חתומה`)</h2>
+          <h2>📜 מרכז לוגים מאוחד (<code>Event Log</code> + <code>קבצים בדיסק</code> + <code>ביקורת חתומה</code>)</h2>
           <div class="btn-row">
             <select id="logSource" style="width:150px" onchange="loadLogs()">
               <option value="all">כל המקורות</option>
@@ -458,7 +458,7 @@ dns.google</textarea>
           </table>
         </div>
 
-        <h3 style="margin-top:16px">דומיינים שנחסמו לאחרונה (`/api/audit/recent`)</h3>
+        <h3 style="margin-top:16px">דומיינים שנחסמו לאחרונה (<code>/api/audit/recent</code>)</h3>
         <div class="table-wrap" style="max-height:220px">
           <table>
             <thead><tr><th>דומיין</th><th>הוראה</th><th>סיבה</th><th>זמן (UTC)</th></tr></thead>
@@ -473,7 +473,7 @@ dns.google</textarea>
       <div class="card">
         <h2>🔍 חיפוש במאגר ה-793,174 דומיינים (כולל הכרעה בעוצמה הנוכחית)</h2>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
-          <input id="dnsQuery" type="text" style="flex:1;min-width:240px" placeholder="הקלד דומיין או מילת חיפוש (למשל gov.il / vpn / bet / porn)" onkeydown="if(event.key==='Enter')searchDns()">
+          <input id="dnsQuery" type="text" dir="ltr" style="flex:1;min-width:240px" placeholder="הקלד דומיין או מילת חיפוש (למשל gov.il / vpn / bet / porn)" onkeydown="if(event.key==='Enter')searchDns()">
           <select id="dnsLimit" style="width:110px">
             <option value="25" selected>25 תוצאות</option>
             <option value="80">80 תוצאות</option>
@@ -500,7 +500,7 @@ dns.google</textarea>
 
       <div class="grid-2">
         <div class="card">
-          <h3>מודלים חתומים בדיסק (`models/`)</h3>
+          <h3>מודלים חתומים בדיסק (<code>models/</code>)</h3>
           <div class="table-wrap" style="max-height:240px">
             <table>
               <thead><tr><th>קובץ</th><th>גודל</th><th>Ed25519</th><th>SHA-256</th></tr></thead>
@@ -508,9 +508,9 @@ dns.google</textarea>
             </table>
           </div>
           <div style="margin-top:12px">
-            <label class="muted"><strong>מפתח שחזור לא-מקוון (`OFFLINE_RECOVERY_KEY`):</strong></label>
+            <label class="muted"><strong>מפתח שחזור לא-מקוון (<code>OFFLINE_RECOVERY_KEY</code>):</strong></label>
             <div style="display:flex;gap:8px;margin-top:4px">
-              <input id="offlineKeyBox" type="text" readonly placeholder="לא נשמר מפתח בסשן זה">
+              <input id="offlineKeyBox" type="text" dir="ltr" readonly placeholder="לא נשמר מפתח בסשן זה">
               <button class="btn" onclick="copyOfflineKey()">העתק</button>
             </div>
           </div>
@@ -1049,8 +1049,14 @@ dns.google</textarea>
     }
 
     function toggleAutoLogs() {
-      clearInterval(autoLogTimer);
-      if (document.getElementById('autoLogChk').checked) autoLogTimer = setInterval(loadLogs, 3000);
+      // What/How/Why (SCR-20261226-23, LOW-50): Eliminate duplicate polling timer; rely solely on globalLiveTimer.
+      if (autoLogTimer !== null) {
+        clearInterval(autoLogTimer);
+        autoLogTimer = null;
+      }
+      if (document.getElementById('autoLogChk')?.checked) {
+        loadLogs();
+      }
     }
 
     function quickDns(q) { document.getElementById('dnsQuery').value = q; searchDns(); }
@@ -1090,16 +1096,20 @@ dns.google</textarea>
       document.getElementById('cfgFilePreview').textContent = latestInspector?.configFiles?.[k] || '(ריק)';
     }
 
-    function copyOfflineKey() {
+    async function copyOfflineKey() {
+      // What/How/Why (SCR-20261226-23, LOW-55): Await navigator.clipboard.writeText cleanly inside try/catch.
       const v = document.getElementById('offlineKeyBox').value;
       if (!v) return;
       if (!navigator.clipboard?.writeText) {
         toast('לא ניתן להעתיק אוטומטית בדפדפן זה', true);
         return;
       }
-      navigator.clipboard.writeText(v)
-        .then(() => toast('מפתח השחזור הועתק!'))
-        .catch(() => toast('העתקה נכשלה — העתק ידנית', true));
+      try {
+        await navigator.clipboard.writeText(v);
+        toast('מפתח השחזור הועתק!');
+      } catch {
+        toast('העתקה נכשלה — העתק ידנית', true);
+      }
     }
 
     refreshAll();

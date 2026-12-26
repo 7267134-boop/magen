@@ -1,0 +1,50 @@
+# SCR-20261226-23 — Wave 23: Final LOW & INFO Remediation (`LOW-46..66`, `INFO-11..16`) & Release Gate (347/347 Closed)
+
+- **Date:** 2026-12-26
+- **Branch:** `ci/wave12-v3-and-sla-gates`
+- **Status:** IMPLEMENTED — Verification in GitHub Actions (11/11 Workflows)
+- **Scope:** 27 Wave 23 items (`LOW-46..LOW-66`, `INFO-11..INFO-16`) + Wave 21/22 CI alignments (`M07_108`, `ADV_PR_018`, `M02_044`, `M02_067`, `M08-046`, `M08-048`, `Rule5` stale whitelist `VisionRulesEngine.cs`).
+
+## Summary of Changes
+
+### Agent A — QA Admin Kit & Recovery Portal
+- **`LOW-46` (PS):** Deterministic `Dispose()` for `MemoryStream`/`Bitmap`/response streams in `qa-admin-kit/scripts/Start-Admin-QA-Server.ps1`.
+- **`LOW-47`:** Guarded `$p.CPU` null in `Get-SystemHealthSnapshot` and preserved embedded per-line timestamps in disk log ingestion (falling back to file `LastWriteTime` only when absent).
+- **`LOW-48` (PS):** Replaced raw substring checks on `sni-bypass-il.json` with structured JSON domain/suffix matching, honored `ProtectedAllowMask` (`0x000F`) precedence before `BLOCK (L1 DNS)`, and tightened image probe block detection to HTTP 403/451, `X-Magen-Blocked`, or explicit block-page markers.
+- **`LOW-49` (PS):** Enumerated `Registry::HKEY_USERS\S-1-5-21-*` deduplicating the current user SID against `HKCU` in `Get-NetworkAndTrafficSnapshot` (`allUserProxies`).
+- **`LOW-50`:** Eliminated duplicate `autoLogTimer` `setInterval` leak in `qa-admin-kit/web/admin-qa.html` (single `globalLiveTimer` ticker).
+- **`LOW-51` (QA/Portal):** Added `dir="ltr"` to `#wlBox`, `#blBox`, `#expUrl`, `#probeTarget`, `#dnsQuery`, `#offlineKeyBox`, and `recovery-portal/index.html` `#challenge`.
+- **`LOW-54`:** Added missing VC++ runtime `Write-Warning` branch in `Quick-Start-Magen-QA.ps1` and respected explicit `-InstallDir` via `$PSBoundParameters.ContainsKey('InstallDir')` in `Quick-Uninstall-Magen-QA.ps1`.
+- **`LOW-55` (QA):** Changed `#diskMb` `step="128"` → `step="1"` and converted `copyOfflineKey()` to `async/await` with `try/catch`.
+- **`LOW-56`:** Added early `break` once `$Limit` is reached on empty DNS search and selected longest (most specific) parent domain match in `Search-DnsDatabase`.
+- **`INFO-13` (QA):** Replaced raw markdown backticks in HTML headings/labels with proper `<code>...</code>` tags.
+- **`INFO-16`:** Replaced constant-time claims on JS `BigInt` modular exponentiation in `recovery-portal/apps-script/Code.gs` with accurate documentation noting V8 `BigInt` is not hardware constant-time, and converted OAEP padding validation to branch-minimized uniform-scan arithmetic.
+
+### Agent B — `Magen.App`, `Magen.AdminQA`, Web UI & Solution
+- **`LOW-46` (C#):** Added `CountRunningProcesses(...)` helper disposing every `Process` handle returned by `GetProcessesByName`.
+- **`LOW-48` (C#):** Tightened `RunLiveWebSearchViaProxyAsync` block detection to HTTP 403, `X-Magen-Blocked`, or explicit `magen-block-page` marker.
+- **`LOW-49` (C#):** Deduplicated current user SID (`WindowsIdentity.GetCurrent().User?.Value`) across `ReadAllUserProxies`, `EnableProxyAllUsers`, and `DisableProxyAllUsers`.
+- **`LOW-51` (UI):** Added `dir="ltr"` to `#intensitySlider`, `#curveSvg`, and URL/domain/token/email inputs in `ui/index.html`, and aligned SVG labels with `text-anchor="start"`/`"end"` in `ui/app.js`.
+- **`LOW-52`:** Updated `UnlockDialog.xaml` to `SizeToContent="Height" MinHeight="250"`, replaced English `"OR"` with Hebrew `"או"`, added `VerticalScrollBarVisibility="Auto"` to multi-line WPF text boxes in both `Magen.App` and `Magen.AdminQA`.
+- **`LOW-53`:** Eliminated double startup config load and added `_refreshPending`/`_pollPending` queuing so explicit refreshes overlapping background ticks are never silently dropped.
+- **`LOW-55` (App/UI):** Rejected whitespace-only passwords in `Magen.App` setup/change/recovery flows, changed `#diskCacheSlider` `step="1"`, added `isSavingConfig` double-submit guard, and added document-level `Escape` handling for `#unlockModal`.
+- **`LOW-57` & `LOW-60`:** Added `tools/Magen.AdminQA/Magen.AdminQA.csproj` to `src/Magen.sln` (12 projects total) and added `{commonappdata}\Magen\qa-lab` and `{commonappdata}\Magen-QA-Lab` to `[UninstallDelete]` in `MagenAdminQA.iss`.
+- **`INFO-14` & `INFO-15`:** Aligned Check-12 signed-asset checks (incl. `magen-dict-signing.pub` and `modesty-calibration-0-100.json`), reused frozen `SolidColorBrush` instances, replaced hardcoded `C:\ProgramData\...` label with `%ProgramData%`, formatted `TotalProcessorTime` with `TotalHours` (no 24h wrap), and mapped SCM exceptions by Win32 error (`1060` → NotInstalled, `5` → AccessDenied, else Error).
+
+### Agent C — CI Workflows, Scripts, Manifests & Install Docs
+- **`LOW-58`:** Added exact 24-chunk, `165,346,425`-byte, and SHA-256 (`0eeb9069...`) verification to `magen-nightly-soak-and-packaging.yml`, `magen-parallel-edge-matrix.yml`, and `magen-vision-text-media-gate.yml`, and fixed Nightly summary `23/23` → `24/24 Publish Staging`.
+- **`LOW-59`:** Updated `models-chunks/dictabert/reassemble_v2.ps1` default output to `src\Magen.AI.Worker\models\text_dictabert_int8.onnx` (with `-OutputPath` override).
+- **`LOW-61`:** Guarded 64-core bit-shift overflow in `scripts/Measure-MagenHardwareLimits.ps1` and fixed `-ConfirmDelete` → `-Execute` comment in `scripts/Clean-DriveHygiene.ps1`.
+- **`LOW-62`:** Changed missing Root CA in `installer/Check-MagenInstalled.ps1` from `WARN` to `FAIL` and expanded `$coreFiles` to verify `.sig`/`.pub` sidecars matching `build.ps1`.
+- **`LOW-63`:** Pinned exact verified Python package versions in `.github/workflows/magen-vision-v5-eval-and-calibration.yml`.
+- **`INFO-11`:** Bumped `app.manifest` versions from `2.6.2.0` → `3.7.3.0` (`Magen.Core`, `Magen.Watchdog`, `Magen.AI.Worker`) and updated banners in `src/Directory.Build.props`, `build.ps1`, and `scripts/Bootstrap-Magen.ps1`.
+- **`INFO-12`:** Updated `installer/README-Sandbox-HE.md` with CSRF `X-Magen-Token` note and expected `401 Unauthorized` behavior for unauthenticated `/api/status`.
+
+### Agent D — Test Hygiene, Python Cleanup & Archival Documentation
+- **`LOW-64`:** Removed silent early return in `Wave25AlgoEngineTests`, expanded `Wave35` to assert Vision v7.0 and YOLO-1C ladders, and updated `Wave38` v7.0 naming/fixture.
+- **`LOW-65`:** Replaced `os._exit(0)` with clean `return 0` (after flushing buffers) across all 5 training scripts; allowed single-character CJK explicit terms in `tools/compile_dictionary.py`; removed erroneous `"026.cake"` and `"014.blimp"` from `CALTECH256_HUMAN_CATS`/`EXACT`; replaced `O(N^2)` clustering in `magen_annotator/dataset_store_v4_2.py` with `O(N)` SHA/group hash maps + 9-band pigeonhole pHash bucketing (`[8,7,7,7,7,7,7,7,7]`, exact equivalence tested in `tests/python/test_wave23_python_hygiene.py`).
+- **`LOW-66`:** Retained `MagenV34*`/`MagenV35*` classes (actively used by `VisionScorers.cs`, `WorkerLoop.cs`, and `Wave06` tests) and Node.js 24 in `magen-windows-ci.yml` (actively used by `Wave09` V8 contract tests), adding explicit archival vs active `<remarks>` and workflow documentation.
+
+### Wave 21/22 CI Alignments
+- Updated `M07_108` (`OfflineChallengeResponseVerifier` not registered unkeyed per `LOW-11`), `ADV_PR_018`, `M02_044`, `M02_067`, `M08-046`, and `M08-048` (`853 → PolicyDrop`, `IsHeadless → RedirectToMitm` per `LOW-13`).
+- Removed stale `VisionRulesEngine.cs` entry from `ArchitectureTests.ConstWhitelist` (`Rule5`).

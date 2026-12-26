@@ -209,7 +209,7 @@
 
                     <Border Grid.Row="2" Background="#1E293B" BorderBrush="#334155" BorderThickness="1" CornerRadius="8" Padding="8">
                         <DockPanel>
-                            <TextBlock DockPanel.Dock="Top" Text="לוג חי של שירות MagenCore (C:\ProgramData\Magen\logs\magen-core.log)" FontWeight="Bold" Foreground="#CBD5E1" Margin="4,0,4,4" />
+                            <TextBlock DockPanel.Dock="Top" Text="לוג חי של שירות MagenCore (%ProgramData%\Magen\logs\magen-core.log)" FontWeight="Bold" Foreground="#CBD5E1" Margin="4,0,4,4" />
                             <TextBox x:Name="TxtCoreLogTail" IsReadOnly="True" AcceptsReturn="True" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
                                      FlowDirection="LeftToRight" FontFamily="Consolas" FontSize="11.5" Background="#020617" Foreground="#94A3B8" />
                         </DockPanel>
@@ -226,7 +226,7 @@
                             <TextBlock Text="כתובת URL או דומיין:" Foreground="#CBD5E1" Margin="0,0,0,4" />
                             <TextBox x:Name="TxtDryRunUrl" Text="https://example.com" FlowDirection="LeftToRight" FontFamily="Consolas" Margin="0,0,0,10" />
                             <TextBlock Text="דוגמת טקסט אופציונלית:" Foreground="#CBD5E1" Margin="0,0,0,4" />
-                            <TextBox x:Name="TxtDryRunSample" Height="80" AcceptsReturn="True" Margin="0,0,0,12" />
+                            <TextBox x:Name="TxtDryRunSample" Height="80" AcceptsReturn="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" Margin="0,0,0,12" />
                             <Button Content="▶ הרץ בדיקת אבחון" Click="BtnRunDryRun_Click" HorizontalAlignment="Right" Background="#0284C7" />
                         </StackPanel>
                     </Border>
@@ -293,9 +293,9 @@
                                         <Button Content="הפק אתגר MAGEN-R2" Click="BtnIssueChallenge_Click" Background="#D97706" Margin="0,0,8,0" />
                                         <Button Content="העתק אתגר" Click="BtnCopyChallenge_Click" Background="#475569" />
                                     </StackPanel>
-                                    <TextBox x:Name="TxtChallengeOut" Height="56" AcceptsReturn="True" TextWrapping="Wrap" FlowDirection="LeftToRight" FontFamily="Consolas" FontSize="11" Margin="0,0,0,10" />
+                                    <TextBox x:Name="TxtChallengeOut" Height="56" AcceptsReturn="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" FlowDirection="LeftToRight" FontFamily="Consolas" FontSize="11" Margin="0,0,0,10" />
 
-                                    <TextBlock Text="טוקן איפוס חתום מהנאמן OR מפתח שחזור לא-מקוון:" Foreground="#CBD5E1" />
+                                    <TextBlock Text="טוקן איפוס חתום מהנאמן או מפתח שחזור לא-מקוון:" Foreground="#CBD5E1" />
                                     <TextBox x:Name="TxtRecoveryToken" FlowDirection="LeftToRight" FontFamily="Consolas" Margin="0,4,0,8" />
                                     <TextBlock Text="סיסמה חדשה לאחר שחזור:" Foreground="#CBD5E1" />
                                     <PasswordBox x:Name="PwdRecoveryNew" Margin="0,4,0,8" />

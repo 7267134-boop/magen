@@ -74,3 +74,12 @@
 ### גל 20 (`SCR-20261226-20`, `MED-123..MED-141` — סגירת 100% מכלל באגי MEDIUM!)
 - תוקנו 19 באגי MEDIUM אחרונים במתקינים, CI, `global.json`, `ModestyCalibrationTable` (7 דרגות קנוניות + `NaN -> 50.0`), `ArchitectureTests` (`Rule5` + `Rule13` anti-tautology), כלי Python/QA, `magen_annotator` Undo, ו-`golden_parity` + בדיקות C# ו-pytest.
 - פירוט מלא: `docs/adr/SCR-20261226-20-Wave20-InstallersCiPythonAndArchGateMedium.md`.
+
+### גלים 21–22 (`SCR-20261226-21`, `SCR-20261226-22`)
+- **גל 21 (`92e1f5b`):** תוקנו 28 פריטי `LOW-01..22` ו-`INFO-01..06` ב-MITM Proxy, Core, Interception, Shared, AI ו-Worker + הסרת נתיבי Holdout קשיחים ב-`magen_1060_qa_v7_live.py`.
+- **גל 22 (`9424235`):** תוקנו 27 פריטי `LOW-23..45` ו-`INFO-07..10` ב-`Magen.FastPath` (DNS + Storage/Caches) וב-`Magen.Inspect` (Text/DOM/Video/Pixel/VisionRules). שער **6-Pillar SLA** עבר בירוק מלא (`52011656080`).
+
+### גל 23 (`SCR-20261226-23`, `LOW-46..66`, `INFO-11..16` — סגירת **347/347**!)
+- תוקנו 27 פריטי `LOW`/`INFO` האחרונים ב-`qa-admin-kit`, `recovery-portal`, `src/Magen.App`, `tools/Magen.AdminQA` (צורף ל-`src/Magen.sln`), `ui/`, 4 Workflows (DictaBERT 24/24 + SHA-256 + Python pinned deps), סקריפטי תשתית/התקנה, `app.manifest` (`3.7.3.0`), `Wave25/35/38`, 5 סקריפטי אימון Python (ללא `os._exit`), אשכולות `O(N)` pHash pigeonhole ב-`dataset_store_v4_2.py`, ותיעוד ארכיוני/פעיל של מנועי v3.4/v3.5 ו-Node.js 24.
+- יושרו טסטי `LOW-11`/`LOW-13` (`M07_108`, `ADV_PR_018`, `M02_044`, `M02_067`, `M08-046/048`) והוסר `VisionRulesEngine.cs` המיושן מ-`ConstWhitelist` (`Rule5`).
+- פירוט מלא: `docs/adr/SCR-20261226-23-wave23-final-low-info-and-release-gate.md`.

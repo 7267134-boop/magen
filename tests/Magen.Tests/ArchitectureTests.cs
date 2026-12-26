@@ -212,7 +212,7 @@ public class ArchitectureTests
         "ImagePhashChannel.cs",
         "PixelHeuristicsEngine.cs",
         "DualScoringEngine.cs",
-        "VisionRulesEngine.cs",
+        // SCR-20261226-23 (LOW-45 cleanup): Removed stale VisionRulesEngine.cs (0 numeric const literals).
         "WfpFailClosedManager.cs",
         "WfpNative.cs",
         "WinDivertNative.cs",

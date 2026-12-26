@@ -31,6 +31,10 @@ public sealed record MediaHeaderProbe(
 /// - SVG Base64 <image> extractor with strict XXE / SSRF external URI blocking
 /// - 32px minimum-resolution DOM/confidence policy + Anti-Decompression-Bomb gate
 /// </summary>
+/// <remarks>
+/// SCR-20261226-23 (LOW-66): Superseded legacy v3.5 archival decoder retained solely for Wave06
+/// regression compatibility; active production runtime uses SkiaSharp + MediaFoundationKeyframeDecoder.
+/// </remarks>
 public static class MagenV35CanonicalMediaDecoder
 {
     public static readonly int MaxSafePixels = 36_000_000;

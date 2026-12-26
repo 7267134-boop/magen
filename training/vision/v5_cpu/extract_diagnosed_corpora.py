@@ -69,16 +69,15 @@ CORPORA = {
     },
 }
 
+# What/How/Why (SCR-20261226-23, LOW-65): Removed erroneously listed non-human categories (026.cake, 014.blimp).
 CALTECH256_HUMAN_CATS = {
     "159.people",
     "253.faces-easy-101",
-    "026.cake", # no
 }
 # Exact verified Caltech-256 categories containing human figures/faces/body parts (to never pollute Non-Human!)
 CALTECH256_HUMAN_EXACT = {
     "159.people",
     "253.faces-easy-101",
-    "014.blimp", # no
 }
 CALTECH256_HUMAN_KEYWORDS = (
     "people", "faces", "head-phones", "boxing", "karate", "mannequin", "clown", "skier", "surfer", "diver", "wrestler", "soldier"

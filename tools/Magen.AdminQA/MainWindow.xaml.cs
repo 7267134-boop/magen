@@ -47,11 +47,24 @@ public partial class MainWindow : Window
         "stackoverflow.com"
     };
 
+    private static readonly SolidColorBrush ModeDeepBrush = CreateFrozenBrush(124, 58, 237);
+    private static readonly SolidColorBrush ModeFocusedBrush = CreateFrozenBrush(79, 70, 229);
+    private static readonly SolidColorBrush LiveOnBrush = CreateFrozenBrush(21, 128, 61);
+    private static readonly SolidColorBrush LivePausedBrush = CreateFrozenBrush(100, 116, 139);
+
     private QaApiConfig? _cachedConfig;
     private bool _deepMode;
     private bool _liveEnabled = true;
     private bool _suppressSlider;
     private bool _polling;
+    private bool _pollPending;
+
+    private static SolidColorBrush CreateFrozenBrush(byte r, byte g, byte b)
+    {
+        var br = new SolidColorBrush(Color.FromRgb(r, g, b));
+        br.Freeze();
+        return br;
+    }
 
     public MainWindow()
     {
@@ -80,7 +93,8 @@ public partial class MainWindow : Window
     {
         try
         {
-            await PollLiveTelemetryAsync();
+            // What/How/Why (SCR-20261226-23, LOW-53): Load config once on startup instead of twice.
+            await PollLiveTelemetryAsync(loadInitialConfig: false, queueIfBusy: true);
             await LoadConfigIntoUiAsync();
             _liveTimer.Start();
         }
@@ -99,9 +113,13 @@ public partial class MainWindow : Window
         _windowCts.Dispose();
     }
 
-    private async Task PollLiveTelemetryAsync()
+    private async Task PollLiveTelemetryAsync(bool loadInitialConfig = true, bool queueIfBusy = false)
     {
-        if (_polling) return;
+        if (_polling)
+        {
+            if (queueIfBusy) _pollPending = true;
+            return;
+        }
         _polling = true;
         try
         {
@@ -130,7 +148,7 @@ public partial class MainWindow : Window
             {
                 PillApi.Text = $"API :8099 OK ({apiRes.LatencyMs:F0} ms)";
                 PillApi.Foreground = Brushes.LightGreen;
-                if (_cachedConfig is null)
+                if (loadInitialConfig && _cachedConfig is null)
                     await LoadConfigIntoUiAsync();
             }
             else
@@ -158,6 +176,11 @@ public partial class MainWindow : Window
         finally
         {
             _polling = false;
+            if (_pollPending)
+            {
+                _pollPending = false;
+                _ = PollLiveTelemetryAsync(loadInitialConfig: true, queueIfBusy: false);
+            }
         }
     }
 
@@ -185,9 +208,7 @@ public partial class MainWindow : Window
     {
         _deepMode = !_deepMode;
         BtnToggleMode.Content = _deepMode ? "🔬 מצב עומק מלא (EventLog+)" : "🎯 מצב ממוקד (לחץ לעומק)";
-        BtnToggleMode.Background = _deepMode
-            ? new SolidColorBrush(Color.FromRgb(124, 58, 237))
-            : new SolidColorBrush(Color.FromRgb(79, 70, 229));
+        BtnToggleMode.Background = _deepMode ? ModeDeepBrush : ModeFocusedBrush;
     }
 
     private void BtnToggleLive_Click(object sender, RoutedEventArgs e)
@@ -197,13 +218,13 @@ public partial class MainWindow : Window
         {
             _liveTimer.Start();
             BtnToggleLive.Content = "🟢 LIVE 2s";
-            BtnToggleLive.Background = new SolidColorBrush(Color.FromRgb(21, 128, 61));
+            BtnToggleLive.Background = LiveOnBrush;
         }
         else
         {
             _liveTimer.Stop();
             BtnToggleLive.Content = "⏸️ מושהה";
-            BtnToggleLive.Background = new SolidColorBrush(Color.FromRgb(100, 116, 139));
+            BtnToggleLive.Background = LivePausedBrush;
         }
     }
 

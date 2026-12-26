@@ -12,6 +12,10 @@ namespace Magen.AI.Worker;
 /// Magen 3.4 Bit-Exact Text Canonicalizer & Fast-Hash 4096 Feature Extractor.
 /// Mirrors Python `magen_v34_text_and_mdic_build.py` (CRC32 + Head/Mid/Tail/ShortTail windowing).
 /// </summary>
+/// <remarks>
+/// SCR-20261226-23 (LOW-66): Superseded legacy v3.4 archival engine retained solely for Wave06
+/// regression compatibility; active production runtime uses DictaBERT INT8 + BinaryDictionary v2.
+/// </remarks>
 public sealed class MagenV34CanonicalTextEngine
 {
     private static readonly uint[] Crc32Table = BuildCrc32Table();
