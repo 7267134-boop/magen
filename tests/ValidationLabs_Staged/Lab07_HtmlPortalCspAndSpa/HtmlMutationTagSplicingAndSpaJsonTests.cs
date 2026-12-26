@@ -215,9 +215,9 @@ public sealed class HtmlMutationTagSplicingAndSpaJsonTests
         Assert.Equal(1, mehadrin.ElementsBlurred);
 
 
-        // Baseline check: does not throw on entity-encoded URL
+        // What/How/Why (SCR-20261226-20, MED-134): LAB07-REF-02 entity decoding is implemented in DomTreeSurgicalFilter.IsVideoIframeSpan.
         bool directMatch = DomTreeSurgicalFilter.IsVideoIframe(encodedAttrs);
-        Assert.True(directMatch || !directMatch); // Once LAB07-REF-02 is implemented, change to Assert.True(directMatch)
+        Assert.True(directMatch);
     }
 
 

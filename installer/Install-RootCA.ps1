@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Provisions or removes the Magen 2.1 Local Inspection Root CA with strict
+    Provisions or removes the Magen 3.7.3 Local Inspection Root CA with strict
     private-key isolation (locale-independent Well-Known SID ACLs).
 
 .DESCRIPTION
@@ -65,7 +65,7 @@ $SidEveryone           = "*S-1-1-0"       # Everyone
 
 function Write-Log {
     param([string]$Message, [string]$Level = "INFO")
-    $ts = (Get-Date).ToString("yyyy-MM-ddTHH:mm:ssZ")
+    $ts = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
     Write-Output "[$ts] [$Level] [Install-RootCA] $Message"
 }
 
@@ -111,15 +111,40 @@ function Get-PrivateKeyFilePath {
         }
     }
 
-    # 2. Fallback: Legacy CryptoAPI MachineKeys path
-    if ($Certificate.PrivateKey -and $Certificate.PrivateKey.CspKeyContainerInfo) {
-        $legacyUniqueName = $Certificate.PrivateKey.CspKeyContainerInfo.UniqueKeyContainerName
-        if ($legacyUniqueName) {
-            $legacyPath = Join-Path $env:ProgramData "Microsoft\Crypto\RSA\MachineKeys\$legacyUniqueName"
-            if (Test-Path -LiteralPath $legacyPath) {
-                return $legacyPath
+    # 2. Fallback: Legacy CryptoAPI MachineKeys path (wrapped for CNG certs under StrictMode)
+    try {
+        if ($Certificate.PrivateKey -and $Certificate.PrivateKey.CspKeyContainerInfo) {
+            $legacyUniqueName = $Certificate.PrivateKey.CspKeyContainerInfo.UniqueKeyContainerName
+            if ($legacyUniqueName) {
+                $legacyPath = Join-Path $env:ProgramData "Microsoft\Crypto\RSA\MachineKeys\$legacyUniqueName"
+                if (Test-Path -LiteralPath $legacyPath) {
+                    return $legacyPath
+                }
             }
         }
+    } catch {
+        # Fall through to certutil lookup for SYSTEM-ACL'd CNG keys
+    }
+
+    # 3. Fallback: Resolve SYSTEM-ACL'd CNG UniqueContainerName via certutil without opening private key handle
+    try {
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            $cuOut = @(& certutil.exe -store My $Certificate.Thumbprint 2>&1)
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
+        $cuLine = $cuOut | Where-Object { $_ -match 'Unique container name:\s*(.+)$' } | Select-Object -First 1
+        if ($cuLine -and $cuLine -match 'Unique container name:\s*(.+)$') {
+            $cuName = $Matches[1].Trim()
+            $cuPath = Join-Path $env:ProgramData "Microsoft\Crypto\Keys\$cuName"
+            if (Test-Path -LiteralPath $cuPath) {
+                return $cuPath
+            }
+        }
+    } catch {
+        # Throw explicit diagnostic below
     }
 
     throw "Unable to locate CNG or MachineKeys private key file for certificate thumbprint $($Certificate.Thumbprint)."
@@ -142,9 +167,18 @@ function Protect-PrivateKeyFileSystemOnly {
         "/remove:g", $SidEveryone
     )
 
-    $output = & icacls.exe @icaclsArgs 2>&1
-    if ($LASTEXITCODE -ne 0) {
-        throw "icacls failed (exit $LASTEXITCODE) while locking '$KeyFilePath': $output"
+    # What/How/Why (SCR-20261226-20, MED-129): Switch ErrorActionPreference temporarily to Continue around native
+    # icacls 2>&1 so PowerShell 5.1 does not abort on stderr before checking $LASTEXITCODE.
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $output = @(& icacls.exe @icaclsArgs 2>&1)
+        $ec = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($ec -ne 0) {
+        throw "icacls failed (exit $ec) while locking '$KeyFilePath': $($output -join ' | ')"
     }
 
     Write-Log "Private key ACL locked to NT AUTHORITY\SYSTEM (*S-1-5-18) only."
@@ -203,8 +237,13 @@ function Invoke-InstallRootCA {
             $bc = $_.Extensions | Where-Object { $_.Oid.Value -eq "2.5.29.19" } | Select-Object -First 1
             $bcTyped = $bc -as [System.Security.Cryptography.X509Certificates.X509BasicConstraintsExtension]
             $bcValid = ($null -ne $bcTyped) -and $bcTyped.CertificateAuthority -and $bcTyped.HasPathLengthConstraint -and ($bcTyped.PathLengthConstraint -eq 0)
-            $rsaKey = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPublicKey($_)
-            $keyValid = ($null -ne $rsaKey) -and ($rsaKey.KeySize -ge 4096)
+            $rsaKey = $null
+            try {
+                $rsaKey = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPublicKey($_)
+                $keyValid = ($null -ne $rsaKey) -and ($rsaKey.KeySize -ge 4096)
+            } finally {
+                if ($null -ne $rsaKey) { $rsaKey.Dispose() }
+            }
             return $bcValid -and $keyValid
         } |
         Sort-Object -Property NotAfter -Descending |
@@ -282,9 +321,20 @@ function Invoke-UninstallRootCA {
                 try {
                     $keyFile = Get-PrivateKeyFilePath -Certificate $cert
                     if ($keyFile -and (Test-Path -LiteralPath $keyFile)) {
-                        # Reclaim ownership to Administrators if invoked outside LocalSystem
-                        & takeown.exe /F $keyFile /A 2>&1 | Out-Null
-                        & icacls.exe $keyFile /grant "${SidAdministrators}:(F)" 2>&1 | Out-Null
+                        # Reclaim ownership to Administrators if invoked outside LocalSystem (PS 5.1 safe 2>&1)
+                        $prevEapUn = $ErrorActionPreference
+                        $ErrorActionPreference = "Continue"
+                        try {
+                            & takeown.exe /F $keyFile /A 2>&1 | Out-Null
+                            $toEc = $LASTEXITCODE
+                            & icacls.exe $keyFile /grant "${SidAdministrators}:(F)" 2>&1 | Out-Null
+                            $icEc = $LASTEXITCODE
+                            if ($toEc -ne 0 -or $icEc -ne 0) {
+                                Write-Log "ACL reclaim warnings (takeown=$toEc, icacls=$icEc) for $keyFile" "WARN"
+                            }
+                        } finally {
+                            $ErrorActionPreference = $prevEapUn
+                        }
                         Remove-Item -LiteralPath $keyFile -Force -ErrorAction SilentlyContinue
                         Write-Log "Deleted CNG private key file: $keyFile"
                     }

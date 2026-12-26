@@ -70,3 +70,7 @@
 ### גל 19 (`SCR-20261226-19`, `MED-102..MED-122`)
 - תוקנו 21 באגי MEDIUM ב-`recovery-portal/`, `qa-admin-kit/`, `src/Magen.App/`, `ui/`, ו-`tools/Magen.AdminQA/` + 4 קובצי טסט תחת `tests/Magen.Tests/Wave19/` + יישור טסט `VerdictCache_BuildKey` ל-`MED-79`.
 - פירוט מלא: `docs/adr/SCR-20261226-19-Wave19-UiWpfQaAndRecoveryPortalMedium.md`.
+
+### גל 20 (`SCR-20261226-20`, `MED-123..MED-141` — סגירת 100% מכלל באגי MEDIUM!)
+- תוקנו 19 באגי MEDIUM אחרונים במתקינים, CI, `global.json`, `ModestyCalibrationTable` (7 דרגות קנוניות + `NaN -> 50.0`), `ArchitectureTests` (`Rule5` + `Rule13` anti-tautology), כלי Python/QA, `magen_annotator` Undo, ו-`golden_parity` + בדיקות C# ו-pytest.
+- פירוט מלא: `docs/adr/SCR-20261226-20-Wave20-InstallersCiPythonAndArchGateMedium.md`.

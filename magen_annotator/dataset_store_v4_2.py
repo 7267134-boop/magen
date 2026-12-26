@@ -111,6 +111,21 @@ class EightClassDatasetStore:
         self.conn.commit()
         return int(cur.lastrowid)
 
+    def get_class_label(self, path: str) -> Optional[int]:
+        row = self.conn.execute("SELECT class_id FROM samples WHERE path=?", (path,)).fetchone()
+        if not row or row["class_id"] is None:
+            return None
+        return int(row["class_id"])
+
+    def clear_class_label(self, path: str, annotator_id: str = "local") -> None:
+        """SCR-20261226-20 (MED-138): Restore an initially unlabeled sample back to NULL during Undo."""
+        now = datetime.now(timezone.utc).isoformat()
+        self.conn.execute(
+            "UPDATE samples SET class_id=NULL, needs_relabel=0, annotator_id=?, updated_at_utc=? WHERE path=?",
+            (annotator_id, now, path),
+        )
+        self.conn.commit()
+
     def set_class_label(self, path: str, class_id: int, annotator_id: str = "local") -> None:
         if class_id not in CLASS_TAXONOMY:
             raise ValueError(f"Invalid class_id {class_id}; expected 0..7.")

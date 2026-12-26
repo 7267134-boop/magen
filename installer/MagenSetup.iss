@@ -214,11 +214,15 @@ Filename: "{app}\{#AppExe}"; Description: "{cm:RunDashboard}"; Flags: postinstal
 [UninstallRun]
 Filename: "{sys}\sc.exe"; Parameters: "config MagenWatchdog start= disabled"; Flags: waituntilterminated; RunOnceId: "DisableWdog"
 Filename: "{sys}\sc.exe"; Parameters: "stop MagenWatchdog"; Flags: waituntilterminated; RunOnceId: "StopWdog"
+Filename: "{sys}\sc.exe"; Parameters: "stop MagenCore"; Flags: waituntilterminated; RunOnceId: "StopCore"
+Filename: "{sys}\cmd.exe"; Parameters: "/c ""for /l %i in (1,1,15) do (sc query MagenWatchdog | findstr /i STOPPED >nul && sc query MagenCore | findstr /i STOPPED >nul && exit /b 0 || ping -n 2 127.0.0.1 >nul)"""; Flags: waituntilterminated runhidden; RunOnceId: "WaitSvcsStopped"
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM Magen.AI.Worker.exe /T"; Flags: waituntilterminated runhidden; RunOnceId: "KillAiWorker"
 Filename: "{sys}\sc.exe"; Parameters: "delete MagenWatchdog"; Flags: waituntilterminated; RunOnceId: "DelWdog"
 Filename: "{sys}\sc.exe"; Parameters: "config MagenCore start= disabled"; Flags: waituntilterminated; RunOnceId: "DisableCore"
-Filename: "{sys}\sc.exe"; Parameters: "stop MagenCore"; Flags: waituntilterminated; RunOnceId: "StopCore"
 Filename: "{sys}\sc.exe"; Parameters: "delete MagenCore"; Flags: waituntilterminated; RunOnceId: "DelCore"
 Filename: "{app}\{#CoreExe}"; Parameters: "--uninstall-ca"; Flags: waituntilterminated; RunOnceId: "RemoveRootCA"
+Filename: "{sys}\cmd.exe"; Parameters: "/c ""reg delete HKLM\SOFTWARE\Magen /f >nul 2>&1 & exit /b 0"""; Flags: waituntilterminated runhidden; RunOnceId: "DelMagenRegKey"
+Filename: "{sys}\CheckNetIsolation.exe"; Parameters: "LoopbackExempt -d -n=MagenAiSandbox"; Flags: waituntilterminated runhidden; RunOnceId: "CleanSandboxLoopback"
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\models"
@@ -658,13 +662,31 @@ begin
   end;
 end;
 
+procedure StopServiceAndWait(const ServiceName: String; MaxWaitSeconds: Integer);
+var
+  ResultCode: Integer;
+  I: Integer;
+  QueryCmd: String;
+begin
+  Exec(ExpandConstant('{sys}\sc.exe'), 'stop ' + ServiceName, '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
+  QueryCmd := '/c "sc query ' + ServiceName + ' | findstr /i STOPPED >nul"';
+  for I := 1 to MaxWaitSeconds do
+  begin
+    if Exec(ExpandConstant('{sys}\cmd.exe'), QueryCmd, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) then
+      Break;
+    Sleep(1000);
+  end;
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   ResultCode: Integer;
 begin
   if CurStep = ssInstall then
   begin
-    Exec(ExpandConstant('{sys}\sc.exe'), 'stop MagenWatchdog', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
-    Exec(ExpandConstant('{sys}\sc.exe'), 'stop MagenCore', '', SW_SHOWMINNOACTIVE, ewWaitUntilTerminated, ResultCode);
+    // What/How/Why (SCR-20261226-20, MED-125): Wait for services & Magen.AI.Worker to exit before overwriting binaries.
+    StopServiceAndWait('MagenWatchdog', 15);
+    StopServiceAndWait('MagenCore', 15);
+    Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM Magen.AI.Worker.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   end;
 end;

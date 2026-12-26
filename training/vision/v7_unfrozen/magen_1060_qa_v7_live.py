@@ -18,8 +18,9 @@ import onnx
 import onnxruntime as ort
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageOps
 
-WORK = Path("/working_dir/c_f1481b96df7d353b/work")
-MAGEN = WORK / "magen"
+# SCR-20261226-20 (MED-133): Portable repo root instead of hardcoded ephemeral sandbox directory.
+MAGEN = Path(os.environ.get("MAGEN_REPO_ROOT", Path(__file__).resolve().parents[3]))
+WORK = Path(os.environ.get("MAGEN_WORK_DIR", MAGEN.parent))
 YOLO_PATH = WORK / "train_v6/models/yolo11n_person1c_roi_320_int8.onnx"
 COCO_ZIP = WORK / "datasets/val2017.zip"
 SHARDS = WORK / "train_v6/shards"
@@ -851,7 +852,7 @@ def run_suite(model_path: str, out_json: str | None = None):
 
     # Check Zero-Relaxation Lock on C6/C7 bias vs v4.7 (0.0, 0.0)
     cb_cur = init_map.get("class_bias")
-    zrl_ok = (cb_cur is not None and float(cb_cur[6]) >= -0.5501 and float(cb_cur[7]) >= -0.5501)
+    zrl_ok = (cb_cur is not None and float(cb_cur[6]) >= 0.0 and float(cb_cur[7]) >= 0.0)
     rec.check(S5, "CON-ZERO-RELAX-C6", zrl_ok)
     rec.check(S5, "CON-ZERO-RELAX-C7", zrl_ok)
 
@@ -882,11 +883,39 @@ def run_suite(model_path: str, out_json: str | None = None):
         ("tests/Magen.Tests/Wave38/Wave38_EndToEndVisionPipelineWiringTests.cs", ["WorkerLoop", "TryCreateVerifiedYoloEngine", "0.34f"]),
     ]
     cs_id = 1
+    def _has_balanced_braces(src_text: str) -> bool:
+        depth = 0
+        in_str = False
+        in_chr = False
+        esc = False
+        for ch in src_text:
+            if esc:
+                esc = False
+                continue
+            if ch == "\\" and (in_str or in_chr):
+                esc = True
+                continue
+            if ch == '"' and not in_chr:
+                in_str = not in_str
+                continue
+            if ch == "'" and not in_str:
+                in_chr = not in_chr
+                continue
+            if in_str or in_chr:
+                continue
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth < 0:
+                    return False
+        return depth == 0 and ("namespace " in src_text)
+
     for rel, needles in cs_checks:
         fpath = MAGEN / rel
         txt = fpath.read_text(encoding="utf-8") if fpath.exists() else ""
         rec.check(S5, f"CS-EXISTS-{cs_id:02d}", fpath.exists(), rel); cs_id += 1
-        rec.check(S5, f"CS-BALANCED-BRACES-{cs_id:02d}", len(txt) > 200 and ("namespace " in txt), rel); cs_id += 1
+        rec.check(S5, f"CS-BALANCED-BRACES-{cs_id:02d}", len(txt) > 200 and _has_balanced_braces(txt), rel); cs_id += 1
         for nd in needles:
             rec.check(S5, f"CS-WIRE-{cs_id:02d}", nd in txt, f"{rel}:{nd}"); cs_id += 1
     # Fill remaining contract checks up to 104 (real per-class probability sum & finite checks on 45 images)

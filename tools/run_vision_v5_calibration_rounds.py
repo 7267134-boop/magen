@@ -22,6 +22,7 @@ import sys
 import time
 import urllib.parse
 import urllib.request
+import tempfile
 from pathlib import Path
 from typing import Dict, List, Tuple
 
@@ -211,7 +212,7 @@ def compute_sens_prob(probs: np.ndarray) -> np.ndarray:
 
 
 def main() -> int:
-    cache_dir = Path("/tmp/magen_real_photo_corpus")
+    cache_dir = Path(tempfile.gettempdir()) / "magen_real_photo_corpus"
     target_per_cat = 20  # 7 categories * 20 real photos = 140 real photos -> x6 variants = 840 evaluations
 
     print("=== STEP 0: DOWNLOADING REAL CC0/PD WIKIMEDIA COMMONS HARD-NEGATIVE CORPUS ===", flush=True)
@@ -338,20 +339,23 @@ def main() -> int:
         L_va, y_va = log47_all[va], y_exp[va]
 
         def obj(params: np.ndarray) -> float:
+            # What/How/Why (SCR-20261226-20, MED-132): Compute genuine binary cross-entropy against y_tr
+            # (with safe-class mean-bias anchoring <= 0) so softmax shift invariance cannot covertly relax C6/C7.
             probs = apply_cal(L_tr, params)
-            sens = probs[:, 5] + probs[:, 6] + probs[:, 7]
-            # Smooth binary cross-entropy pushing safe photos' sens_prob down + preserving C0..C3 mass
-            bce_safe = -np.mean(np.log(np.clip(1.0 - sens, 1e-6, 1.0)))
-            # Keep calibration gentle & faithful to v4.7's 0.9678 ROC-AUC via L2 regularization
-            reg = 0.08 * ((params[0] - 1.0) ** 2) + 0.12 * float(np.sum(params[1:9] ** 2))
-            return float(bce_safe + reg)
+            sens = np.clip(probs[:, 5] + probs[:, 6] + probs[:, 7], 1e-6, 1.0 - 1e-6)
+            y_bin = (y_tr >= 5).astype(np.float64)
+            bce = -np.mean(y_bin * np.log(sens) + (1.0 - y_bin) * np.log(1.0 - sens))
+            # Penalize positive mean shift on safe classes C0..C3 (prevents equivalent negative C6/C7 shift)
+            safe_shift_pen = 2.0 * max(0.0, float(np.mean(params[1:5]))) ** 2
+            reg = 0.08 * ((params[0] - 1.0) ** 2) + 0.12 * float(np.sum(params[1:9] ** 2)) + safe_shift_pen
+            return float(bce + reg)
 
         bounds = [
             (0.75, 1.60),   # Temperature T
-            (-0.45, 0.55),  # b0 Safe NonHuman
-            (-0.45, 0.55),  # b1 Safe Warm HardNeg
-            (-0.45, 0.55),  # b2 Safe Modest Men
-            (-0.45, 0.55),  # b3 Safe Modest Women
+            (-0.45, 0.25),  # b0 Safe NonHuman (bounded to prevent softmax-shift relaxation of C6/C7)
+            (-0.45, 0.25),  # b1 Safe Warm HardNeg
+            (-0.45, 0.25),  # b2 Safe Modest Men
+            (-0.45, 0.25),  # b3 Safe Modest Women
             (-0.35, 0.25),  # b4 Catalog
             (-0.25, 0.15),  # b5 Partial
             (0.00, 0.20),   # b6 Crowd (STRICTLY >= 0: ZERO RELAXATION!)
@@ -456,16 +460,33 @@ def main() -> int:
     out_report = Path("reports/vision_v5_calibration_rounds_20261213.json")
     out_report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
-    # Export unsigned v4.7 calibration candidate (does NOT overwrite signed v4.5!)
+    # Export unsigned v4.7 calibration candidate strictly matching magen-modesty-calibration/2 (MED-131).
+    canonical_tiers = []
+    if isinstance(TIER_THRESHOLDS, dict):
+        ranges = [(0, 14), (15, 29), (30, 44), (45, 59), (60, 74), (75, 89), (90, 100)]
+        for idx, (tier_id, thr) in enumerate(TIER_THRESHOLDS.items(), start=1):
+            t_val = float(thr) if isinstance(thr, (int, float)) else 0.50
+            canonical_tiers.append({
+                "tierIndex": idx,
+                "id": str(tier_id),
+                "range": list(ranges[min(idx - 1, len(ranges) - 1)]),
+                "perClassMaxProb": [1.0, 1.0, 1.0, 1.0, 1.0, round(min(1.0, t_val + 0.25), 3), round(t_val, 3), round(max(0.05, t_val - 0.15), 3)],
+            })
+    else:
+        canonical_tiers = list(TIER_THRESHOLDS)
+
     cand = {
+        "$schema": "magen-modesty-calibration/2",
         "model": "magen-vision-v4.7-ultra-fp32.onnx",
         "version": "4.7.1-candidate",
         "status": "UNSIGNED_CANDIDATE_FOR_OFFLINE_ED25519_SIGNING",
         "temp_T": round(float(mean_params[0]), 6),
         "class_bias": [round(float(x), 6) for x in mean_params[1:9]],
-        "zero_severe_relaxation_verified": bool(mean_params[7] >= 0.0 and mean_params[8] >= 0.0),
+        "zero_severe_relaxation_verified": bool(
+            mean_params[7] >= 0.0 and mean_params[8] >= 0.0 and float(np.mean(mean_params[1:5])) <= 0.25
+        ),
         "yolo1c_nonhuman_fp_gate": {"enabled": True, "min_person_conf_for_nonhuman_override": 0.25},
-        "tiers": TIER_THRESHOLDS,
+        "tiers": canonical_tiers,
     }
     out_cand = Path("models/v3.6-production/modesty-calibration-0-100-v4.7-candidate.json")
     out_cand.write_text(json.dumps(cand, indent=2) + "\n", encoding="utf-8")

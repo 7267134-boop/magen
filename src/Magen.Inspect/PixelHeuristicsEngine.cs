@@ -150,7 +150,8 @@ internal sealed class ModestyCalibrationTable
     /// </summary>
     public PixelCalibrationPoint Lookup(double intensity)
     {
-        var clamped = double.IsNaN(intensity) ? 0.0 : Math.Clamp(intensity, 0.0, 100.0);
+        // What/How/Why (SCR-20261226-20, MED-135): Fail-closed NaN -> DefaultNeutralIntensity (50.0), matching HalachicModestyProfile.
+        var clamped = double.IsNaN(intensity) ? Constants.DefaultNeutralIntensity : Math.Clamp(intensity, 0.0, 100.0);
         var loIdx = (int)Math.Floor(clamped);
         var hiIdx = (int)Math.Ceiling(clamped);
         if (loIdx == hiIdx)
@@ -275,24 +276,27 @@ internal sealed class ModestyCalibrationTable
         return new ModestyCalibrationTable(points);
     }
 
+    // What/How/Why (SCR-20261226-20, MED-135): Canonical 7-tier Halachic spectrum matching artifacts/modesty-calibration-0-100.json.
     private static string ResolveTierId(int intensity) => intensity switch
     {
-        <= 15 => "basic_safe",
-        <= 35 => "traditional_family",
-        <= 55 => "religious_national",
-        <= 75 => "torani_strict",
-        <= 90 => "haredi_mehadrin",
-        _ => "mehadrin_absolute"
+        <= 14 => "basic_clean",
+        <= 29 => "family_protected",
+        <= 44 => "traditional_advanced",
+        <= 59 => "religious_national",
+        <= 74 => "torani_hermetic",
+        <= 89 => "haredi_etrog",
+        _ => "mehadrin_netfree"
     };
 
     private static string ResolveTierHebrew(int intensity) => intensity switch
     {
-        <= 15 => "בסיסי / מוגן-קל",
-        <= 35 => "מסורתי / משפחה",
-        <= 55 => "דתי-לאומי / מאוזן",
-        <= 75 => "תורני / מוקפד",
-        <= 90 => "חרדי / מהדרין",
-        _ => "מהדרין-מוחלט / טקסט-תחילה"
+        <= 14 => "בסיסי / נקי (מקביל לרימון בסיסי)",
+        <= 29 => "מוגן משפחתי (מקביל לרימון בינוני / נטספארק בסיסי)",
+        <= 44 => "מתקדם מסורתי (מקביל לרימון גבוה / נטספארק משפחתי)",
+        <= 59 => "דתי-לאומי מאוזן (מקביל לרימון מוגן+ / נטספארק דתי)",
+        <= 74 => "תורני מוקפד (מקביל לרימון הרמטי)",
+        <= 89 => "חרדי (מקביל לאתרוג — בד\"צ בני ברק)",
+        _ => "מהדרין מוחלט (מקביל לנטפרי / הרמטי-מוחלט)"
     };
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

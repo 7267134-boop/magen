@@ -22,18 +22,24 @@ os.environ["OMP_NUM_THREADS"] = "1"
 os.environ["OPENBLAS_NUM_THREADS"] = "1"
 
 import numpy as np
-from step1_train_v5_numpy import (
-    ADV_VARIANTS,
-    OUT_DIR,
-    SHARDS_DIR,
-    head_backward,
-    head_forward,
-    inject_weights_to_onnx,
-    load_all_shards,
-    load_v47_head_weights,
-    risky_prob,
-    softmax,
-)
+# SCR-20261226-20 (MED-137): Guard missing legacy trainer module with clear actionable ImportError.
+try:
+    from step1_train_v5_numpy import (
+        ADV_VARIANTS,
+        OUT_DIR,
+        SHARDS_DIR,
+        head_backward,
+        head_forward,
+        inject_weights_to_onnx,
+        load_all_shards,
+        load_v47_head_weights,
+        risky_prob,
+        softmax,
+    )
+except ModuleNotFoundError as _exc:
+    raise ModuleNotFoundError(
+        "Missing companion module 'step1_train_v5_numpy.py'. Provide it via PYTHONPATH or run the v7 training pipeline."
+    ) from _exc
 
 
 def stratified_split_human(is_human: np.ndarray, source_id: np.ndarray, seed: int = 42):

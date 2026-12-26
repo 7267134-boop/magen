@@ -19,10 +19,16 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from train_v6_convergence_loop import (
-    WORK, SHARDS, MODELS, V47_ONNX, V60_FP32,
-    MagenNonLinearHead, eval_ucs_fast, export_v60_onnx,
-)
+# SCR-20261226-20 (MED-137): Guard missing legacy loop module with clear actionable ImportError.
+try:
+    from train_v6_convergence_loop import (
+        WORK, SHARDS, MODELS, V47_ONNX, V60_FP32,
+        MagenNonLinearHead, eval_ucs_fast, export_v60_onnx,
+    )
+except ModuleNotFoundError as _exc:
+    raise ModuleNotFoundError(
+        "Missing companion module 'train_v6_convergence_loop.py'. Provide it via PYTHONPATH or run the v7 training pipeline."
+    ) from _exc
 
 torch.set_num_threads(2)
 

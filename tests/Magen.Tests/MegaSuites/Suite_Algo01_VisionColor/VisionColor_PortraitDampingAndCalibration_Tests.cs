@@ -107,18 +107,19 @@ public sealed class VisionColor_PortraitDampingAndCalibration_Tests
     public void VCOL_084_CalibrationTable_ClampsNaNAndOutOfRangeSafely()
     {
         var table = ModestyCalibrationTable.Default;
-        Assert.Equal(0.0, table.Lookup(double.NaN).Intensity);
+        // SCR-20261226-20 (MED-135): Fail-closed NaN -> DefaultNeutralIntensity (50.0).
+        Assert.Equal(Constants.DefaultNeutralIntensity, table.Lookup(double.NaN).Intensity);
         Assert.Equal(0.0, table.Lookup(-25.0).Intensity);
         Assert.Equal(100.0, table.Lookup(250.0).Intensity);
     }
 
     [Theory]
-    [InlineData("VCOL-085", 10.0, "basic_safe")]
-    [InlineData("VCOL-086", 30.0, "traditional_family")]
+    [InlineData("VCOL-085", 10.0, "basic_clean")]
+    [InlineData("VCOL-086", 30.0, "traditional_advanced")]
     [InlineData("VCOL-087", 50.0, "religious_national")]
-    [InlineData("VCOL-088", 70.0, "torani_strict")]
-    [InlineData("VCOL-089", 85.0, "haredi_mehadrin")]
-    [InlineData("VCOL-090", 95.0, "mehadrin_absolute")]
+    [InlineData("VCOL-088", 70.0, "torani_hermetic")]
+    [InlineData("VCOL-089", 85.0, "haredi_etrog")]
+    [InlineData("VCOL-090", 95.0, "mehadrin_netfree")]
     public void CalibrationTable_ResolvesExpectedTierIds(string testId, double intensity, string expectedTier)
     {
         Assert.False(string.IsNullOrEmpty(testId));

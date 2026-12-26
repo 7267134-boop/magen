@@ -6,9 +6,9 @@
 
 ## System Architecture, Diagrams & Governance
 - **Canonical Architecture & Verified Mermaid Diagrams (6 Diagrams):** [`docs/system_design.md`](docs/system_design.md)
-- **Master ADR Index (`SCR-20261129-01` → `SCR-20261226-16`):** [`docs/adr/INDEX.md`](docs/adr/INDEX.md)
-- **Iron Documentation & Governance Rule (`Rule0`–`Rule12`):** [`docs/IRON-DOCUMENTATION-RULE.md`](docs/IRON-DOCUMENTATION-RULE.md)
-- **Latest Wave ADR (Wave 16 — `MED-61..MED-71`):** [`docs/adr/SCR-20261226-16-Wave16-FastPathDnsMedium.md`](docs/adr/SCR-20261226-16-Wave16-FastPathDnsMedium.md)
+- **Master ADR Index (`SCR-20261129-01` → `SCR-20261226-20`):** [`docs/adr/INDEX.md`](docs/adr/INDEX.md)
+- **Iron Documentation & Governance Rule (`Rule0`–`Rule13`):** [`docs/IRON-DOCUMENTATION-RULE.md`](docs/IRON-DOCUMENTATION-RULE.md)
+- **Latest Wave ADR (Wave 20 — `MED-123..MED-141`, 100% MEDIUM Closed!):** [`docs/adr/SCR-20261226-20-Wave20-InstallersCiPythonAndArchGateMedium.md`](docs/adr/SCR-20261226-20-Wave20-InstallersCiPythonAndArchGateMedium.md)
 - **Drive ↔ GitHub Sync & 11-Workflow CI Runbook (HE):** [`docs/DRIVE-GITHUB-SYNC-AND-CI-RUNBOOK-HE.md`](docs/DRIVE-GITHUB-SYNC-AND-CI-RUNBOOK-HE.md)
 - **Release Changelog (`v3.2` → `v3.7.3`):** [`docs/changelog/v3.7.3-drive-sync.md`](docs/changelog/v3.7.3-drive-sync.md)
 
@@ -50,4 +50,4 @@ dotnet exec tests/Magen.Tests/bin/x64/Release/net10.0-windows/Magen.Tests.dll -n
 - **Solution Scope:** `11` projects in `src/Magen.sln` (`212` files in `tests/Magen.Tests/`, `62` files in `tests/ValidationLabs_Staged/`)
 - **Build Gate:** `0 Warnings, 0 Errors` (`TreatWarningsAsErrors=true`, `Version=3.7.3`)
 - **CI Pipeline:** `11` hardened GitHub Actions workflows (including `magen-sla-performance-and-delivery-gate.yml` 6-Pillar SLA Gate), `14,500+` passing xUnit v3 tests, `MED-24` closed (`fail_on_unsigned_calibration: true`).
-- **Completed Hardening Waves:** Waves `01–12 v3` + `MED-24` + Wave `13` (`MED-26..39`) + Wave `14` (`MED-40..53`) + Wave `15` (`MED-54..60, MED-83..88`) + Wave `16` (`MED-61..71`, `yolo11n` `.sig`).
+- **Completed Hardening Waves:** Waves `01–20` (**100% CRIT, 100% HIGH, 100% MEDIUM closed — `0 CRIT, 0 HIGH, 0 MED`**) + `MED-24` + `yolo11n` `.sig` + `Rule13` anti-tautology gate + Wave 20 Python calibration/parity pytest suite.

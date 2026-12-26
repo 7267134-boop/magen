@@ -14,7 +14,7 @@ on:
           - sla-gates
           - build-only
       run_publish_staging:
-        description: 'Run build.ps1 publish & verify 20/20 signed production assets'
+        description: 'Run build.ps1 publish & verify 24/24 signed production assets'
         type: boolean
         required: true
         default: true
@@ -35,7 +35,7 @@ concurrency:
   cancel-in-progress: true
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   MAGEN_VM_VERIFIED: '1'
@@ -748,6 +748,20 @@ jobs:
           $setupShaForQa = Join-Path $env:GITHUB_WORKSPACE 'installer-output\MagenSetup-3.7.3-x64.exe.sha256'
           $qaReadme = Join-Path $env:GITHUB_WORKSPACE 'qa-admin-kit\README-QA-ADMIN-LAB-HE.md'
           $qaTag = 'v3.7.3-admin-qa-lab'
+
+          # SCR-20261226-20 (MED-130 / HIGH-91 parity): Gate QA release installer signature on push to main.
+          $adminSig = Get-AuthenticodeSignature -LiteralPath $adminSetupExe
+          if ($env:MAGEN_REQUIRE_SIGNED_RELEASE -eq '1' -and $adminSig.Status -ne 'Valid') {
+            throw "REFUSING to publish unsigned Admin QA installer ($($adminSig.Status))."
+          }
+          # SCR-20261226-20 (MED-122): Stamp real installer SHA-256 into staged recovery-portal\version.json copy.
+          $vpPath = Join-Path $stageFull 'recovery-portal\version.json'
+          if ((Test-Path -LiteralPath $vpPath) -and (Test-Path -LiteralPath $setupExeForQa)) {
+            $setupHashHex = (Get-FileHash -LiteralPath $setupExeForQa -Algorithm SHA256).Hash.ToLowerInvariant()
+            $vpObj = Get-Content -LiteralPath $vpPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            $vpObj.sha256 = $setupHashHex
+            [System.IO.File]::WriteAllText($vpPath, ($vpObj | ConvertTo-Json -Depth 5), [System.Text.UTF8Encoding]::new($false))
+          }
           $qaNotes = @(
             "## Magen v3.7.3 — Separate Native Admin & Live QA Testing Lab (NOT End-User Production)",
             "",
