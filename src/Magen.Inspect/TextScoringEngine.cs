@@ -1027,7 +1027,7 @@ internal sealed partial class TextScoringEngine
             // plus chained Leet+Depunct ("p.0.r.n", "p-0-r-n", "p_0_r_n")
             if (hasPunct)
             {
-                int wp = BuildDepunctuatedSpan(normSpan, buf);
+                int wp = BuildDepunctuatedSpan(normSpan, buf, allowMixedSpaceAndPunct: false);
                 if (wp > 0)
                 {
                     var depunctSpan = buf.Slice(0, wp);
@@ -1035,33 +1035,21 @@ internal sealed partial class TextScoringEngine
                     DetectObfuscationFlags(depunctSpan, out bool dLeet, out bool dElong, out _);
                     if (hasLeet || hasElong || dLeet || dElong)
                     {
-                        char[]? rentedChain = null;
-                        Span<char> chainBuf = wp <= 1024
-                            ? stackalloc char[wp]
-                            : (rentedChain = ArrayPool<char>.Shared.Rent(wp)).AsSpan(0, wp);
-                        try
-                        {
-                            int wc = BuildCollapsedLeetSpan(depunctSpan, chainBuf, mapOneToL: false, maxRepeatKeep: 1, out bool dHadOne);
-                            if (wc > 0)
-                                newHits += ScanNormalizedSpan(chainBuf.Slice(0, wc), seenBits, carryLen: 0, seenSet);
-                            // SCR-20261225-15 (MED-86): Complete Depunct+Leet chain with maxRepeatKeep=2 & '1'->'l'.
-                            int wc2 = BuildCollapsedLeetSpan(depunctSpan, chainBuf, mapOneToL: false, maxRepeatKeep: 2, out _);
-                            if (wc2 > 0)
-                                newHits += ScanNormalizedSpan(chainBuf.Slice(0, wc2), seenBits, carryLen: 0, seenSet);
-                            if (dHadOne)
-                            {
-                                int wcL1 = BuildCollapsedLeetSpan(depunctSpan, chainBuf, mapOneToL: true, maxRepeatKeep: 1, out _);
-                                if (wcL1 > 0)
-                                    newHits += ScanNormalizedSpan(chainBuf.Slice(0, wcL1), seenBits, carryLen: 0, seenSet);
-                                int wcL2 = BuildCollapsedLeetSpan(depunctSpan, chainBuf, mapOneToL: true, maxRepeatKeep: 2, out _);
-                                if (wcL2 > 0)
-                                    newHits += ScanNormalizedSpan(chainBuf.Slice(0, wcL2), seenBits, carryLen: 0, seenSet);
-                            }
-                        }
-                        finally
-                        {
-                            if (rentedChain is not null) ArrayPool<char>.Shared.Return(rentedChain);
-                        }
+                        newHits += ScanChainedLeetVariant(depunctSpan, wp, seenBits, seenSet);
+                    }
+                }
+
+                // SCR-20261225-15 (MED-86): Secondary pass allowing mixed space+punctuation runs ("p o.r n" -> "porn")
+                // without sacrificing leading space word boundaries ("a d.a.m.n" -> "a damn") in the primary pass.
+                int wpMixed = BuildDepunctuatedSpan(normSpan, buf, allowMixedSpaceAndPunct: true);
+                if (wpMixed > 0)
+                {
+                    var mixedSpan = buf.Slice(0, wpMixed);
+                    newHits += ScanNormalizedSpan(mixedSpan, seenBits, carryLen: 0, seenSet);
+                    DetectObfuscationFlags(mixedSpan, out bool mLeet, out bool mElong, out _);
+                    if (hasLeet || hasElong || mLeet || mElong)
+                    {
+                        newHits += ScanChainedLeetVariant(mixedSpan, wpMixed, seenBits, seenSet);
                     }
                 }
             }
@@ -2274,12 +2262,50 @@ internal sealed partial class TextScoringEngine
         return w;
     }
 
+    private int ScanChainedLeetVariant(
+        ReadOnlySpan<char> depunctSpan,
+        int wp,
+        Span<ulong> seenBits,
+        HashSet<int>? seenSet)
+    {
+        int hits = 0;
+        char[]? rentedChain = null;
+        Span<char> chainBuf = wp <= 1024
+            ? stackalloc char[wp]
+            : (rentedChain = ArrayPool<char>.Shared.Rent(wp)).AsSpan(0, wp);
+        try
+        {
+            int wc = BuildCollapsedLeetSpan(depunctSpan, chainBuf, mapOneToL: false, maxRepeatKeep: 1, out bool dHadOne);
+            if (wc > 0)
+                hits += ScanNormalizedSpan(chainBuf.Slice(0, wc), seenBits, carryLen: 0, seenSet);
+            // SCR-20261225-15 (MED-86): Complete Depunct+Leet chain with maxRepeatKeep=2 & '1'->'l'.
+            int wc2 = BuildCollapsedLeetSpan(depunctSpan, chainBuf, mapOneToL: false, maxRepeatKeep: 2, out _);
+            if (wc2 > 0)
+                hits += ScanNormalizedSpan(chainBuf.Slice(0, wc2), seenBits, carryLen: 0, seenSet);
+            if (dHadOne)
+            {
+                int wcL1 = BuildCollapsedLeetSpan(depunctSpan, chainBuf, mapOneToL: true, maxRepeatKeep: 1, out _);
+                if (wcL1 > 0)
+                    hits += ScanNormalizedSpan(chainBuf.Slice(0, wcL1), seenBits, carryLen: 0, seenSet);
+                int wcL2 = BuildCollapsedLeetSpan(depunctSpan, chainBuf, mapOneToL: true, maxRepeatKeep: 2, out _);
+                if (wcL2 > 0)
+                    hits += ScanNormalizedSpan(chainBuf.Slice(0, wcL2), seenBits, carryLen: 0, seenSet);
+            }
+        }
+        finally
+        {
+            if (rentedChain is not null) ArrayPool<char>.Shared.Return(rentedChain);
+        }
+        return hits;
+    }
+
     /// <summary>
     /// Collapses delimiter- or space-obfuscated sequences including mixed space+punctuation
     /// ("p o.r n" -> "porn"), repeated delimiters ("p..o..r..n" -> "porn"), and 2-char chunks
-    /// ("po.rn" -> "porn") while leaving normal words intact (SCR-20261225-15, MED-86).
+    /// ("po.rn" -> "porn") while preserving leading space word boundaries in primary mode
+    /// (SCR-20261225-15, MED-86).
     /// </summary>
-    private static int BuildDepunctuatedSpan(ReadOnlySpan<char> src, Span<char> dst)
+    private static int BuildDepunctuatedSpan(ReadOnlySpan<char> src, Span<char> dst, bool allowMixedSpaceAndPunct)
     {
         int w = 0;
         int i = 0;
@@ -2288,19 +2314,19 @@ internal sealed partial class TextScoringEngine
         {
             if (IsSplitTokenChar(src[i]) && (i == 0 || !IsSplitTokenChar(src[i - 1])))
             {
-                // 1. Single-char run separated by 1+ mixed space/punctuation delimiters ("p o.r n", "p..o..r..n").
+                // Determine delimiter class for primary mode so "a d.a.m.n" keeps the leading space boundary.
+                bool firstIsSpace = i + 1 < src.Length && src[i + 1] == ' ';
                 int j = i;
                 int charCount = 0;
                 int scanEnd = i;
-                bool sawNonSpaceDelim = false;
                 while (scanEnd < src.Length && IsSplitTokenChar(src[scanEnd]))
                 {
                     charCount++;
                     int dStart = scanEnd + 1;
                     int dEnd = dStart;
-                    while (dEnd < src.Length && IsMixedSplitDelimiter(src[dEnd]))
+                    while (dEnd < src.Length && IsMixedSplitDelimiter(src[dEnd]) &&
+                           (allowMixedSpaceAndPunct || (firstIsSpace ? src[dEnd] == ' ' : src[dEnd] != ' ')))
                     {
-                        if (src[dEnd] != ' ') sawNonSpaceDelim = true;
                         dEnd++;
                     }
                     if (dEnd > dStart && dEnd < src.Length && IsSplitTokenChar(src[dEnd]) &&
@@ -2313,7 +2339,7 @@ internal sealed partial class TextScoringEngine
                         break;
                     }
                 }
-                if (charCount >= 3 && (sawNonSpaceDelim || charCount >= 3))
+                if (charCount >= 3)
                 {
                     while (j <= scanEnd && w < dst.Length)
                     {

@@ -31,3 +31,4 @@
 ## Tests Added / Updated
 - Added `tests/Magen.Tests/Wave15/Wave15_Agent{A,B,C,D}_*.cs`.
 - Updated `tests/Magen.Tests/Wave43/Wave43_01_TextBiDiAndOnFloodHardeningTests.cs` (`MED-86` LRO LTR) and `tests/Magen.Tests/MegaSuites/Suite_Algo04_TextDom/TextDom_MultilingualAndUnicode_Tests.cs` (`MED-87` 30% mixed ratio).
+- Post-CI follow-up (`MED-86`): split `BuildDepunctuatedSpan` into primary (`allowMixedSpaceAndPunct: false`) and secondary (`true`) passes inside `ScanObfuscatedVariants` (via `ScanChainedLeetVariant`) so leading space word boundaries (`"a d.a.m.n"`, `"a p.o-r_n"`) are preserved while mixed space+punctuation runs (`"p o.r n"`) still collapse.
