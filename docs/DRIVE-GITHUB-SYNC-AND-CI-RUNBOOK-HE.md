@@ -62,3 +62,7 @@
 ## 10. גל 17 (`SCR-20261226-17`, `MED-72..MED-82`)
 - בוצע תיקון מלא של 11 ממצאי `MEDIUM` בשכבת האחסון והמטמונים ב-`Magen.FastPath` (`ShardedDiskVerdictStore`, `CacheKeyHierarchy`, `PerceptualHashIndex`, `UnifiedFastAccessGate`, `UrlPrefixRuleStore`, `BloomFilter`, `VerdictCache`, `DynamicListStore`, `DictionaryIngestion`, `StaticListLoader`), בצירוף 4 חבילות בדיקה חדשות תחת `tests/Magen.Tests/Wave17/`.
 - פירוט מלא: `docs/adr/SCR-20261226-17-Wave17-FastPathStorageAndCachesMedium.md`.
+
+### גל 18 (`SCR-20261226-18`, `MED-89..MED-101`)
+- תוקנו 13 באגי MEDIUM ב-`Magen.Inspect` (`VideoStreamExtractor`, `PixelHeuristicsEngine`, `ImagePhashChannel`, `FastVideoFrameScanner`) + 4 קובצי טסט תחת `tests/Magen.Tests/Wave18/`.
+- פירוט מלא: `docs/adr/SCR-20261226-18-Wave18-InspectMediaAndVideoMedium.md`.

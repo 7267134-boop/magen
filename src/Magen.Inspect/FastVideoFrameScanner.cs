@@ -68,6 +68,7 @@ internal sealed class TemporalSkinAccumulator
 {
     private readonly double[] _windowScores;
     private readonly PixelVerdictAction[] _windowActions;
+    private readonly bool[] _windowPortraitDamped;
     private int _writeIndex;
     private int _windowCount;
     private double _emaScore;
@@ -84,6 +85,7 @@ internal sealed class TemporalSkinAccumulator
 
         _windowScores = new double[windowSize];
         _windowActions = new PixelVerdictAction[windowSize];
+        _windowPortraitDamped = new bool[windowSize];
     }
 
     public int WindowSize => _windowScores.Length;
@@ -97,6 +99,7 @@ internal sealed class TemporalSkinAccumulator
     {
         Array.Clear(_windowScores);
         Array.Clear(_windowActions);
+        Array.Clear(_windowPortraitDamped);
         _writeIndex = 0;
         _windowCount = 0;
         _emaScore = 0.0;
@@ -138,10 +141,15 @@ internal sealed class TemporalSkinAccumulator
         var score = frameVerdict.ExposureScore0To100;
         var k = cal.Intensity / 100.0;
 
-        // Track hysteresis PeakScore so single clean flash frames cannot reset accumulated risk
-        if (score > _peakScore)
+        // Track hysteresis PeakScore so single clean flash frames cannot reset accumulated risk.
+        // What/How/Why (SCR-20261226-18, MED-99): Portrait-damped frames escalate to AI via Gray cutoff
+        // without poisoning PeakScore above Block cutoff.
+        double effectivePeakScore = frameVerdict.PortraitDamped
+            ? Math.Min(score, cal.ModestyGrayCutoff0To100)
+            : score;
+        if (effectivePeakScore > _peakScore)
         {
-            _peakScore = score;
+            _peakScore = effectivePeakScore;
         }
 
         if (score >= cal.ModestyGrayCutoff0To100 || frameVerdict.Action != PixelVerdictAction.Allow)
@@ -165,14 +173,18 @@ internal sealed class TemporalSkinAccumulator
         // Ring-buffer update (zero heap allocation)
         _windowScores[_writeIndex] = score;
         _windowActions[_writeIndex] = frameVerdict.Action;
+        _windowPortraitDamped[_writeIndex] = frameVerdict.PortraitDamped;
         _writeIndex = (_writeIndex + 1) % _windowScores.Length;
         if (_windowCount < _windowScores.Length)
             _windowCount++;
         _totalSamples++;
 
-        // Burst tracking: count consecutive frames that reached Block or severe exposure
-        var isSevereFrame = frameVerdict.Action == PixelVerdictAction.Block ||
-                            score >= cal.ModestyBlockCutoff0To100;
+        // Burst tracking: count consecutive frames that reached Block or severe exposure.
+        // What/How/Why (SCR-20261226-18, MED-99): Respect PortraitDamped so close-up portraits
+        // escalate to Vision AI instead of early-blocking inside TemporalSkinAccumulator.
+        var isSevereFrame = !frameVerdict.PortraitDamped &&
+                            (frameVerdict.Action == PixelVerdictAction.Block ||
+                             score >= cal.ModestyBlockCutoff0To100);
         if (isSevereFrame && !frameVerdict.TextureRejected)
             _consecutiveBurstCount++;
         else if (frameVerdict.Action == PixelVerdictAction.Allow)
@@ -187,7 +199,8 @@ internal sealed class TemporalSkinAccumulator
         {
             var s = _windowScores[i];
             var a = _windowActions[i];
-            if (a == PixelVerdictAction.Block || s >= cal.ModestyBlockCutoff0To100)
+            var damped = _windowPortraitDamped[i];
+            if (!damped && (a == PixelVerdictAction.Block || s >= cal.ModestyBlockCutoff0To100))
                 blockHitsInWindow++;
             if (a != PixelVerdictAction.Allow || s >= cal.ModestyGrayCutoff0To100)
                 grayOrBlockHitsInWindow++;
@@ -199,6 +212,7 @@ internal sealed class TemporalSkinAccumulator
         // Haredi/Mehadrin (80..100): 2 frames normal, or 1 frame if extreme margin (+15 pts above cutoff).
         var requiredBurst = cal.Intensity < 40.0 ? 3 : 2;
         var extremeSingleFrameBlock =
+            !frameVerdict.PortraitDamped &&
             !frameVerdict.TextureRejected &&
             score >= cal.ModestyBlockCutoff0To100 + (cal.Intensity >= 80.0 ? 12.0 : 22.0) &&
             frameVerdict.SkinSmoothness >= cal.SkinSmoothnessMin &&
@@ -218,7 +232,7 @@ internal sealed class TemporalSkinAccumulator
         if (_consecutiveBurstCount >= requiredBurst ||
             extremeSingleFrameBlock ||
             hysteresisBlockHold ||
-            (_emaScore >= cal.ModestyBlockCutoff0To100 && grayOrBlockHitsInWindow >= 2) ||
+            (!frameVerdict.PortraitDamped && _emaScore >= cal.ModestyBlockCutoff0To100 && grayOrBlockHitsInWindow >= 2) ||
             (_windowCount >= 3 && blockHitsInWindow * 2 >= _windowCount))
         {
             decision = PixelVerdictAction.Block;
@@ -290,6 +304,7 @@ internal sealed class FastVideoFrameScanner
     private double _anchorChromaRatio;
     private bool _hasAnchorChroma;
     private int _consecutiveFastPathFrames;
+    private double _lastIntensity = double.NaN;
 
     public bool IsTerminated => _terminalBlocked;
 
@@ -326,6 +341,7 @@ internal sealed class FastVideoFrameScanner
         _anchorChromaRatio = 0.0;
         _hasAnchorChroma = false;
         _consecutiveFastPathFrames = 0;
+        _lastIntensity = double.NaN;
         _accumulator.Reset();
     }
 
@@ -496,7 +512,11 @@ internal sealed class FastVideoFrameScanner
         // Check both frame-to-frame and anchor-to-current chroma drift (including Fitzpatrick V-VI tones),
         // require chroma agreement on cached scene pHashes, and bound consecutive fast-path skips.
         bool hasFlashSpike = HasFlashChromaSpike(frame, l1Diff, out double chromaRatio);
-        bool forceReeval = _consecutiveFastPathFrames >= MaxConsecutiveFastPathFrames;
+        // What/How/Why (SCR-20261226-18, MED-99):
+        // Track _lastIntensity so raising intensity on a static stream forces re-evaluation and
+        // never allows staticDuplicate to suppress GrayEscalateToAi back to Allow.
+        bool intensityIncreased = !double.IsNaN(_lastIntensity) && cal.Intensity > _lastIntensity + 1e-6;
+        bool forceReeval = _consecutiveFastPathFrames >= MaxConsecutiveFastPathFrames || intensityIncreased;
         bool staticDuplicate = isStaticFrame && !hasFlashSpike && !forceReeval && _hasLastHeuristics;
         if (staticDuplicate)
         {
@@ -537,10 +557,11 @@ internal sealed class FastVideoFrameScanner
             out var emaScore,
             out var burstCount,
             out var windowHighRiskCount);
-        if (staticDuplicate && finalAction == PixelVerdictAction.GrayEscalateToAi && _lastFinalAction == PixelVerdictAction.Allow)
+        if (staticDuplicate && !intensityIncreased && finalAction == PixelVerdictAction.GrayEscalateToAi && _lastFinalAction == PixelVerdictAction.Allow)
         {
             finalAction = PixelVerdictAction.Allow;
         }
+        _lastIntensity = cal.Intensity;
         // What/How/Why (SCR-20261222-07, HIGH-73):
         // Sticky session-level block: once _terminalBlocked latches true, NEVER reset it on subsequent clean scene cuts
         // (only explicit ResetStream() clears IsTerminated).

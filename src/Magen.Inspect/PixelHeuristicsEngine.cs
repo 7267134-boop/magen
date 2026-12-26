@@ -668,9 +668,11 @@ internal sealed class PixelHeuristicsEngine
             // Pass 4 (Magen 3.3 P0): Production-wired overlapping 16x16 Peak-Cell border-dilution & C6 crowd guard
             var peakCellSkinRatio = ComputePeak4x4CellSkinRatio(rgba64x64, in cal);
 
-            // Guard 0a/0b (SCR-20261214-17): Early-Allow pure solid color tiles & bimodal B&W documents (0 AI leakage).
-            bool isPureSolidTile = lumEntropy < 0.25 && skinRatio < 0.02;
-            bool isBimodalDocument = lumEntropy < 1.65 && skinRatio < 0.015 && anomalyRatio < 0.02;
+            // Guard 0a/0b (SCR-20261214-17) + SCR-20261226-18 (MED-95):
+            // Never allow pure-solid or bimodal early-Allow guards to bypass peakCellSkinRatio concentration protection.
+            double peakCellGuardThreshold = Math.Max(0.35, cal.SkinRatioBlock);
+            bool isPureSolidTile = lumEntropy < 0.25 && skinRatio < 0.02 && peakCellSkinRatio < peakCellGuardThreshold;
+            bool isBimodalDocument = lumEntropy < 1.65 && skinRatio < 0.015 && anomalyRatio < 0.02 && peakCellSkinRatio < peakCellGuardThreshold;
 
             // Guard 1: Flat-shaded warm cartoon zero-Laplacian guard
             var flatCartoonRejected = interiorSkinCount >= 16
@@ -862,7 +864,11 @@ internal sealed class PixelHeuristicsEngine
             using var small = source.Resize(targetInfo, FastHeuristicSampling);
             if (small is null) return false;
 
-            var pixelBytes = small.GetPixelSpan();
+            // What/How/Why (SCR-20261226-18, MED-97):
+            // Apply EXIF EncodedOrigin strictly on the tiny 64x64 downscaled bitmap so UpperThirdRows
+            // portrait damping and pHash never misorient rotated photos or spike memory.
+            using var oriented = ApplyExifOrientation(small, codec.EncodedOrigin, out bool ownsOriented);
+            var pixelBytes = (ownsOriented ? oriented : small).GetPixelSpan();
             if (pixelBytes.Length < TotalPixels * 4)
                 return false;
 
@@ -927,19 +933,104 @@ internal sealed class PixelHeuristicsEngine
             return (bytes[20] & 0x02) != 0 ||
                    bytes.Slice(16, Math.Min(48, bytes.Length - 16)).IndexOf("ANIM"u8) >= 0;
         }
-        // APNG: PNG signature + "acTL" chunk within first 128 bytes
-        if (bytes.Length >= 36 &&
-            bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47)
+        // What/How/Why (SCR-20261226-18, MED-96):
+        // Walk PNG chunk headers from offset 8 until acTL (APNG) or IDAT/IEND instead of a fixed 128-byte scan,
+        // so APNGs carrying large iCCP/tEXt/eXIf metadata chunks before acTL are detected properly.
+        if (bytes.Length >= 33 &&
+            bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47 &&
+            bytes[4] == 0x0D && bytes[5] == 0x0A && bytes[6] == 0x1A && bytes[7] == 0x0A)
         {
-            int limit = Math.Min(bytes.Length - 4, 128);
-            for (int i = 8; i <= limit; i++)
+            int offset = 8;
+            for (int chunks = 0; chunks < 256 && offset + 12 <= bytes.Length; chunks++)
             {
-                if (bytes[i] == (byte)'a' && bytes[i + 1] == (byte)'c' &&
-                    bytes[i + 2] == (byte)'T' && bytes[i + 3] == (byte)'L')
+                uint chunkLen = System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(bytes.Slice(offset, 4));
+                byte t0 = bytes[offset + 4];
+                byte t1 = bytes[offset + 5];
+                byte t2 = bytes[offset + 6];
+                byte t3 = bytes[offset + 7];
+
+                if (t0 == (byte)'a' && t1 == (byte)'c' && t2 == (byte)'T' && t3 == (byte)'L')
                     return true;
+                if ((t0 == (byte)'I' && t1 == (byte)'D' && t2 == (byte)'A' && t3 == (byte)'T') ||
+                    (t0 == (byte)'I' && t1 == (byte)'E' && t2 == (byte)'N' && t3 == (byte)'D'))
+                    return false;
+
+                long next = (long)offset + 12L + chunkLen;
+                if (next <= offset || next > bytes.Length)
+                    return false;
+                offset = (int)next;
             }
         }
         return false;
+    }
+
+    /// <summary>
+    /// What/How/Why (SCR-20261226-18, MED-97):
+    /// Applies all 8 EXIF <see cref="SKEncodedOrigin"/> orientations onto an already-downscaled small bitmap
+    /// (zero large-frame allocation risk). Returns the original bitmap with <paramref name="ownsReturned"/>=false
+    /// when origin is <see cref="SKEncodedOrigin.TopLeft"/> or <see cref="SKEncodedOrigin.Default"/>.
+    /// </summary>
+    internal static SKBitmap ApplyExifOrientation(SKBitmap source, SKEncodedOrigin origin, out bool ownsReturned)
+    {
+        if (origin is SKEncodedOrigin.Default or SKEncodedOrigin.TopLeft)
+        {
+            ownsReturned = false;
+            return source;
+        }
+
+        int w = source.Width;
+        int h = source.Height;
+        bool swap = origin is SKEncodedOrigin.LeftTop or SKEncodedOrigin.RightTop or
+            SKEncodedOrigin.RightBottom or SKEncodedOrigin.LeftBottom;
+        int dstW = swap ? h : w;
+        int dstH = swap ? w : h;
+
+        var info = new SKImageInfo(dstW, dstH, source.ColorType, source.AlphaType);
+        var target = new SKBitmap(info);
+        using (var canvas = new SKCanvas(target))
+        {
+            canvas.Clear(SKColors.Transparent);
+            switch (origin)
+            {
+                case SKEncodedOrigin.TopRight:
+                    canvas.Translate(dstW, 0);
+                    canvas.Scale(-1, 1);
+                    break;
+                case SKEncodedOrigin.BottomRight:
+                    canvas.Translate(dstW, dstH);
+                    canvas.RotateDegrees(180);
+                    break;
+                case SKEncodedOrigin.BottomLeft:
+                    canvas.Translate(0, dstH);
+                    canvas.Scale(1, -1);
+                    break;
+                case SKEncodedOrigin.LeftTop:
+                    canvas.Translate(dstW, 0);
+                    canvas.RotateDegrees(90);
+                    canvas.Translate(0, h);
+                    canvas.Scale(1, -1);
+                    break;
+                case SKEncodedOrigin.RightTop:
+                    canvas.Translate(dstW, 0);
+                    canvas.RotateDegrees(90);
+                    break;
+                case SKEncodedOrigin.RightBottom:
+                    canvas.Translate(0, dstH);
+                    canvas.RotateDegrees(270);
+                    canvas.Translate(0, h);
+                    canvas.Scale(1, -1);
+                    break;
+                case SKEncodedOrigin.LeftBottom:
+                    canvas.Translate(0, dstH);
+                    canvas.RotateDegrees(270);
+                    break;
+            }
+            using var sourceImg = SKImage.FromBitmap(source);
+            canvas.DrawImage(sourceImg, 0, 0, FastHeuristicSampling);
+        }
+
+        ownsReturned = true;
+        return target;
     }
 
     /// <summary>
@@ -1547,7 +1638,8 @@ internal sealed class PixelHeuristicsEngine
                         return FailClosedAnimated(intensity, "animated-resize-failed");
                     }
 
-                    var span = small.GetPixelSpan();
+                    using var oriented = ApplyExifOrientation(small, codec.EncodedOrigin, out _);
+                    var span = oriented.GetPixelSpan();
                     if (span.Length < TotalPixels * 4)
                     {
                         return FailClosedAnimated(intensity, "animated-resize-failed");
@@ -1879,7 +1971,8 @@ internal sealed class PixelHeuristicsEngine
             using var resized = srcBmp.Resize(dstInfo, Rgb384Sampling);
             if (resized is null) return false;
 
-            var rgba = resized.GetPixelSpan();
+            using var oriented = ApplyExifOrientation(resized, codec.EncodedOrigin, out _);
+            var rgba = oriented.GetPixelSpan();
             if (rgba.Length < Rgb384Dimension * Rgb384Dimension * 4) return false;
 
             int dst = 0;

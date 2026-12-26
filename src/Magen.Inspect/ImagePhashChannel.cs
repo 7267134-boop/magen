@@ -225,10 +225,23 @@ internal sealed class ImagePhashChannel
         Span<float> dct = stackalloc float[64];
         ComputeDct8x8SimdSpan(luma, dct);
         ulong hash = PackDct64Hash(dct);
+        ulong mirrorHash = ComputeHorizontalMirrorHash(dct);
 
-        if (IsNearMatch(hash))
+        // What/How/Why (SCR-20261226-18, MED-100):
+        // Check BOTH canonical and horizontal-mirror hashes strictly at Constants.MihDefaultMaxHamming (4)
+        // against both local known hashes and the encrypted L0.5 MIH index.
+        if (IsNearMatch(hash, Constants.MihDefaultMaxHamming) ||
+            IsNearMatch(mirrorHash, Constants.MihDefaultMaxHamming))
             return new FunnelDecision(ActionDirective.BlockConnection,
                 ReasonCode.DecisiveBlock, 1.0, GrayBand.No);
+
+        if (_perceptualHashIndex is not null &&
+            TryLookupMirrorInvariant(hash, mirrorHash, activeIntensity: 100, out var idxVerdict, out _))
+        {
+            if (idxVerdict == ActionDirective.BlockConnection)
+                return new FunnelDecision(ActionDirective.BlockConnection,
+                    ReasonCode.DecisiveBlock, 1.0, GrayBand.No);
+        }
 
         return new FunnelDecision(null, ReasonCode.GrayEscalation,
             0.5, GrayBand.Yes);
@@ -379,9 +392,15 @@ internal sealed class ImagePhashChannel
             int decW = Math.Clamp(scaledSize.Width, 1, info.Width);
             int decH = Math.Clamp(scaledSize.Height, 1, info.Height);
 
+            // What/How/Why (SCR-20261226-18, MED-98):
+            // Non-scalable PNG/BMP images between 8.4 MP and 30 MP are valid (not decompression bombs).
+            // Stream via low-memory scanline sampling into 64x64; if unsupported (e.g. interlaced PNG),
+            // return rejectedAsOversizedOrBomb=false so Decide() escalates to Vision AI instead of false-blocking.
             if ((long)decW * decH > MaxDecodedBufferPixels)
             {
-                rejectedAsOversizedOrBomb = true;
+                if (TryDecodeLargeViaScanlinesToLuma32(codec, info, out luma))
+                    return true;
+                rejectedAsOversizedOrBomb = false;
                 return false;
             }
 
@@ -393,24 +412,117 @@ internal sealed class ImagePhashChannel
             if (codec.GetPixels(decodeInfo, pixelPtr) is not (SKCodecResult.Success or SKCodecResult.IncompleteInput))
                 return false;
 
-            var smallInfo = new SKImageInfo(GridSize, GridSize, SKColorType.Rgba8888, SKAlphaType.Unpremul);
-            using var small = bmp.Resize(smallInfo, FastHeuristicSampling);
-            if (small is null) return false;
+            // What/How/Why (SCR-20261226-18, MED-97 & MED-101):
+            // Resize to 64x64, apply EXIF EncodedOrigin, and run the exact same 2x2 white-composited box
+            // downsampler as TryComputeHashAndMirrorFromRgba64x64 for 100% bit-exact pHash parity.
+            var info64 = new SKImageInfo(PixelHeuristicsEngine.Grid, PixelHeuristicsEngine.Grid,
+                SKColorType.Rgba8888, SKAlphaType.Unpremul);
+            using var small64 = bmp.Resize(info64, FastHeuristicSampling);
+            if (small64 is null) return false;
 
-            var px = small.GetPixelSpan();
-            if (px.Length < GridSize * GridSize * 4) return false;
+            using var oriented64 = PixelHeuristicsEngine.ApplyExifOrientation(small64, codec.EncodedOrigin, out _);
+            var px64 = oriented64.GetPixelSpan();
+            if (px64.Length < PixelHeuristicsEngine.TotalPixels * 4) return false;
 
             luma = new float[GridSize * GridSize];
-            for (int i = 0; i < luma.Length; i++)
-            {
-                int off = i << 2;
-                luma[i] = AlphaCompositedLuminanceF(px[off], px[off + 1], px[off + 2], px[off + 3]);
-            }
+            DownsampleRgba64ToLuma32(px64, luma);
             return true;
         }
         catch
         {
             return false;
+        }
+    }
+
+    private static bool TryDecodeLargeViaScanlinesToLuma32(SKCodec codec, SKImageInfo info, out float[] luma)
+    {
+        luma = Array.Empty<float>();
+        var rowInfo = new SKImageInfo(info.Width, info.Height, SKColorType.Rgba8888, SKAlphaType.Unpremul);
+        var startResult = codec.StartScanlineDecode(rowInfo);
+        if (startResult != SKCodecResult.Success || codec.ScanlineOrder != SKCodecScanlineOrder.TopDown)
+            return false;
+
+        int rowBytes = info.Width * 4;
+        var rowInfoSingle = new SKImageInfo(info.Width, 1, SKColorType.Rgba8888, SKAlphaType.Unpremul);
+        using var rowBmp = new SKBitmap(rowInfoSingle);
+        IntPtr rowPtr = rowBmp.GetPixels();
+        if (rowPtr == IntPtr.Zero) return false;
+        Span<byte> rgba64 = stackalloc byte[PixelHeuristicsEngine.TotalPixels * 4];
+        try
+        {
+            int targetRow = 0;
+            int nextSampleY = 0;
+            int y = 0;
+            while (targetRow < PixelHeuristicsEngine.Grid && y < info.Height)
+            {
+                if (y < nextSampleY)
+                {
+                    if (!codec.SkipScanlines(nextSampleY - y))
+                        return false;
+                    y = nextSampleY;
+                }
+
+                int read = codec.GetScanlines(rowPtr, 1, rowBytes);
+                if (read <= 0) return false;
+                y++;
+
+                var rowSpan = rowBmp.GetPixelSpan();
+                int dstRowOff = targetRow * PixelHeuristicsEngine.Grid * 4;
+                for (int tx = 0; tx < PixelHeuristicsEngine.Grid; tx++)
+                {
+                    int sx = (int)((long)tx * info.Width / PixelHeuristicsEngine.Grid);
+                    int sOff = sx * 4;
+                    int dOff = dstRowOff + tx * 4;
+                    rgba64[dOff] = rowSpan[sOff];
+                    rgba64[dOff + 1] = rowSpan[sOff + 1];
+                    rgba64[dOff + 2] = rowSpan[sOff + 2];
+                    rgba64[dOff + 3] = rowSpan[sOff + 3];
+                }
+
+                targetRow++;
+                nextSampleY = (int)((long)targetRow * info.Height / PixelHeuristicsEngine.Grid);
+            }
+
+            if (codec.EncodedOrigin is not (SKEncodedOrigin.Default or SKEncodedOrigin.TopLeft))
+            {
+                using var tmp = new SKBitmap(new SKImageInfo(
+                    PixelHeuristicsEngine.Grid, PixelHeuristicsEngine.Grid, SKColorType.Rgba8888, SKAlphaType.Unpremul));
+                rgba64.CopyTo(tmp.GetPixelSpan());
+                using var oriented = PixelHeuristicsEngine.ApplyExifOrientation(tmp, codec.EncodedOrigin, out _);
+                luma = new float[GridSize * GridSize];
+                DownsampleRgba64ToLuma32(oriented.GetPixelSpan(), luma);
+                return true;
+            }
+
+            luma = new float[GridSize * GridSize];
+            DownsampleRgba64ToLuma32(rgba64, luma);
+            return true;
+        }
+        finally
+        {
+        }
+    }
+
+    private static void DownsampleRgba64ToLuma32(ReadOnlySpan<byte> rgba64x64, Span<float> luma)
+    {
+        for (int y = 0; y < GridSize; y++)
+        {
+            int sy = y << 1;
+            int rowA = sy * 256;
+            int rowB = (sy + 1) * 256;
+            int outRow = y << 5;
+            for (int x = 0; x < GridSize; x++)
+            {
+                int o0 = rowA + (x << 3);
+                int o1 = o0 + 4;
+                int o2 = rowB + (x << 3);
+                int o3 = o2 + 4;
+                luma[outRow + x] = 0.25f * (
+                    AlphaCompositedLuminanceF(rgba64x64[o0], rgba64x64[o0 + 1], rgba64x64[o0 + 2], rgba64x64[o0 + 3]) +
+                    AlphaCompositedLuminanceF(rgba64x64[o1], rgba64x64[o1 + 1], rgba64x64[o1 + 2], rgba64x64[o1 + 3]) +
+                    AlphaCompositedLuminanceF(rgba64x64[o2], rgba64x64[o2 + 1], rgba64x64[o2 + 2], rgba64x64[o2 + 3]) +
+                    AlphaCompositedLuminanceF(rgba64x64[o3], rgba64x64[o3 + 1], rgba64x64[o3 + 2], rgba64x64[o3 + 3]));
+            }
         }
     }
 
@@ -440,11 +552,14 @@ internal sealed class ImagePhashChannel
         ac.Sort();
         float median = ac[31];
         ulong bits = 0UL;
+        // What/How/Why (SCR-20261226-18, MED-101):
+        // Both ac[] and v are already deadbanded by eps; compare strictly against median (not median + eps)
+        // so double-deadbanding never collapses hashes to sparse PopCount <= 2 vectors.
         for (int i = 1; i < 64; i++)
         {
             float v = dct[i];
             if (MathF.Abs(v) <= eps) v = 0f;
-            if (v > median + eps)
+            if (v > median)
                 bits |= 1UL << i;
         }
         return bits;
@@ -488,25 +603,7 @@ internal sealed class ImagePhashChannel
             return false;
 
         Span<float> luma = stackalloc float[GridSize * GridSize];
-        for (int y = 0; y < GridSize; y++)
-        {
-            int sy = y << 1;
-            int rowA = sy * 256;
-            int rowB = (sy + 1) * 256;
-            int outRow = y << 5;
-            for (int x = 0; x < GridSize; x++)
-            {
-                int o0 = rowA + (x << 3);
-                int o1 = o0 + 4;
-                int o2 = rowB + (x << 3);
-                int o3 = o2 + 4;
-                luma[outRow + x] = 0.25f * (
-                    AlphaCompositedLuminanceF(rgba64x64[o0], rgba64x64[o0 + 1], rgba64x64[o0 + 2], rgba64x64[o0 + 3]) +
-                    AlphaCompositedLuminanceF(rgba64x64[o1], rgba64x64[o1 + 1], rgba64x64[o1 + 2], rgba64x64[o1 + 3]) +
-                    AlphaCompositedLuminanceF(rgba64x64[o2], rgba64x64[o2 + 1], rgba64x64[o2 + 2], rgba64x64[o2 + 3]) +
-                    AlphaCompositedLuminanceF(rgba64x64[o3], rgba64x64[o3 + 1], rgba64x64[o3 + 2], rgba64x64[o3 + 3]));
-            }
-        }
+        DownsampleRgba64ToLuma32(rgba64x64, luma);
 
         Span<float> dct = stackalloc float[64];
         ComputeDct8x8SimdSpan(luma, dct);
@@ -583,6 +680,94 @@ internal sealed class ImagePhashChannel
     /// (default 4) against the encrypted L0.5 <see cref="IPerceptualHashIndex"/> (and local known-hash set) BEFORE Vision AI.
     /// Block verdicts always dominate Allow verdicts if both orientations match.
     /// </summary>
+    private bool TryFindLocalKnownNearMatch(ulong hash, int threshold, out int minDistance)
+    {
+        minDistance = int.MaxValue;
+        if (threshold < 0 || _knownArray.Length == 0)
+            return false;
+
+        if (_knownHashes.Contains(hash))
+        {
+            minDistance = 0;
+            return true;
+        }
+
+        if (threshold == 0)
+            return false;
+
+        int best = int.MaxValue;
+        if (threshold <= 4 && _mihOffsets is not null && _mihValues is not null && _mihBitmaps is not null)
+        {
+            for (int t = 0; t < 4; t++)
+            {
+                ushort key = (ushort)((hash >> (t * 16)) & 0xFFFFUL);
+                if ((_mihBitmaps[t][key >> 6] & (1UL << (key & 63))) == 0)
+                    continue;
+                int start = _mihOffsets[t][key];
+                int end = _mihOffsets[t][key + 1];
+                ulong[] vals = _mihValues[t];
+                for (int i = start; i < end; i++)
+                {
+                    int d = BitOperations.PopCount(vals[i] ^ hash);
+                    if (d <= threshold && d < best)
+                    {
+                        best = d;
+                        if (best == 0) { minDistance = 0; return true; }
+                    }
+                }
+            }
+
+            if (threshold == 4)
+            {
+                ushort p0 = (ushort)(hash & 0xFFFFUL);
+                int[] off0 = _mihOffsets[0];
+                ulong[] vals0 = _mihValues[0];
+                ulong[] bmp0 = _mihBitmaps[0];
+                for (int bit = 0; bit < 16; bit++)
+                {
+                    ushort neighbor = (ushort)(p0 ^ (1 << bit));
+                    if ((bmp0[neighbor >> 6] & (1UL << (neighbor & 63))) == 0)
+                        continue;
+                    int start = off0[neighbor];
+                    int end = off0[neighbor + 1];
+                    for (int i = start; i < end; i++)
+                    {
+                        int d = BitOperations.PopCount(vals0[i] ^ hash);
+                        if (d <= 4 && d < best)
+                        {
+                            best = d;
+                            if (best == 0) { minDistance = 0; return true; }
+                        }
+                    }
+                }
+            }
+
+            if (best != int.MaxValue)
+            {
+                minDistance = best;
+                return true;
+            }
+            return false;
+        }
+
+        var arr = _knownArray;
+        for (int i = 0; i < arr.Length; i++)
+        {
+            int d = BitOperations.PopCount(arr[i] ^ hash);
+            if (d <= threshold && d < best)
+            {
+                best = d;
+                if (best == 0) { minDistance = 0; return true; }
+            }
+        }
+        if (best != int.MaxValue)
+        {
+            minDistance = best;
+            return true;
+        }
+        return false;
+    }
+
     public bool TryLookupMirrorInvariant(
         ulong hash,
         ulong mirrorHash,
@@ -595,12 +780,22 @@ internal sealed class ImagePhashChannel
         verdict = ActionDirective.Allow;
         matchedDistance = int.MaxValue;
 
-        // 1. Check local known-bad hash set (both orientations).
-        if (HasKnownHashes && (IsNearMatch(hash, maxHammingDistance) || IsNearMatch(mirrorHash, maxHammingDistance)))
+        // 1. Check local known-bad hash set (both orientations) and return the TRUE minimum Hamming distance.
+        // What/How/Why (SCR-20261226-18, MED-100): Never hardcode matchedDistance = 0 on distance 1..4 matches.
+        if (HasKnownHashes)
         {
-            verdict = ActionDirective.BlockConnection;
-            matchedDistance = 0;
-            return true;
+            int localDistMirror = int.MaxValue;
+            bool localOrig = TryFindLocalKnownNearMatch(hash, maxHammingDistance, out int localDistOrig);
+            bool localMirror = mirrorHash != hash &&
+                TryFindLocalKnownNearMatch(mirrorHash, maxHammingDistance, out localDistMirror);
+            if (localOrig || localMirror)
+            {
+                verdict = ActionDirective.BlockConnection;
+                matchedDistance = localOrig && localMirror
+                    ? Math.Min(localDistOrig, localDistMirror)
+                    : (localOrig ? localDistOrig : localDistMirror);
+                return true;
+            }
         }
 
         var idx = indexOverride ?? _perceptualHashIndex;
