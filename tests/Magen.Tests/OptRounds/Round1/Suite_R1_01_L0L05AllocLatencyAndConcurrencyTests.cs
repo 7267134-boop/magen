@@ -607,9 +607,11 @@ public sealed class Suite_R1_01_L0L05AllocLatencyAndConcurrencyTests
     [Fact]
     public void VerdictCache_BuildKey_ProducesDeterministicNormalizedKey()
     {
+        // SCR-20261226-17 (MED-79): Canonical DomainVerdictEngine.Normalize strips leading 'www.'
+        // so 'www.example.com' and 'example.com' share a single cache entry (no bypass/fragmentation).
         string k1 = VerdictCache.BuildKey(false, "WWW.Example.COM.", "abc", 42u);
         string k2 = VerdictCache.BuildKey(false, "  www.example.com  ", "abc", 42u);
-        Assert.Equal("42|False|www.example.com|abc", k1);
+        Assert.Equal("42|False|example.com|abc", k1);
         Assert.Equal(k1, k2);
     }
 

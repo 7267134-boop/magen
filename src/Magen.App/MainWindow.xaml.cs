@@ -12,11 +12,24 @@ public partial class MainWindow : Window
     private static readonly int PollIntervalSeconds = 3;
     private static readonly int MinPasswordLength = 8;
 
+    private static readonly SolidColorBrush BannerErrorBg = CreateFrozenBrush(127, 29, 29);
+    private static readonly SolidColorBrush BannerOkBg = CreateFrozenBrush(20, 83, 45);
+    private static readonly SolidColorBrush BannerErrorBorder = CreateFrozenBrush(239, 68, 68);
+    private static readonly SolidColorBrush BannerOkBorder = CreateFrozenBrush(34, 197, 94);
+
     private readonly MagenApiClient _api = new();
+    private readonly CancellationTokenSource _windowCts = new();
     private readonly DispatcherTimer _pollTimer;
     private DashboardConfigDto? _loadedConfig;
     private bool _suppressSliderEvents;
     private bool _isRefreshing;
+
+    private static SolidColorBrush CreateFrozenBrush(byte r, byte g, byte b)
+    {
+        var br = new SolidColorBrush(Color.FromRgb(r, g, b));
+        br.Freeze();
+        return br;
+    }
 
     public MainWindow()
     {
@@ -65,7 +78,10 @@ public partial class MainWindow : Window
     private void MainWindow_Closed(object? sender, EventArgs e)
     {
         _pollTimer.Stop();
+        // What/How/Why (SCR-20261226-19, MED-104): Cancel in-flight window operations before disposing HttpClient.
+        _windowCts.Cancel();
         _api.Dispose();
+        _windowCts.Dispose();
     }
 
     private async Task RefreshAllAsync()
@@ -82,9 +98,14 @@ public partial class MainWindow : Window
         _isRefreshing = true;
         try
         {
-            var coreSvc = MagenApiClient.QueryServiceState("MagenCore");
-            var watchdogSvc = MagenApiClient.QueryServiceState("MagenWatchdog");
-            var (proxyOn, proxySrv) = MagenApiClient.ReadCurrentUserProxy();
+            // What/How/Why (SCR-20261226-19, MED-105): Offload synchronous SCM/Registry RPCs from the UI thread.
+            var (coreSvc, watchdogSvc, proxyOn, proxySrv) = await Task.Run(() =>
+            {
+                var c = MagenApiClient.QueryServiceState("MagenCore");
+                var w = MagenApiClient.QueryServiceState("MagenWatchdog");
+                var (pOn, pSrv) = MagenApiClient.ReadCurrentUserProxy();
+                return (c, w, pOn, pSrv);
+            }, _windowCts.Token);
 
             TxtCoreSvc.Text = $"שירות ליבה: {coreSvc}";
             TxtCoreSvc.Foreground = coreSvc == "פעיל" ? Brushes.LightGreen : Brushes.Salmon;
@@ -205,8 +226,11 @@ public partial class MainWindow : Window
 
         var email = string.IsNullOrWhiteSpace(auth.MaskedRecoveryEmail) ? "לא הוגדר" : auth.MaskedRecoveryEmail;
         var lockText = auth.IsLockedOut ? $"נעול זמנית ({auth.LockoutRemainingSeconds} שנ׳)" : "פעיל (ללא נעילה)";
+        var hasPwd = auth.HasPassword;
+        if (SetupPasswordCard is not null)
+            SetupPasswordCard.Visibility = hasPwd ? Visibility.Collapsed : Visibility.Visible;
         TxtAuthSummary.Text =
-            $"סיסמה מוגדרת: {(auth.HasPassword ? "כן ✅" : "לא")}  |  " +
+            $"סיסמה מוגדרת: {(hasPwd ? "כן ✅" : "לא")}  |  " +
             $"הצפנת הגדרות MGC2: {(auth.ConfigEncrypted ? "פעילה ✅" : "לא")}  |  " +
             $"אימייל נאמן: {email}  |  " +
             $"סטטוס נעילה: {lockText}";
@@ -491,20 +515,68 @@ public partial class MainWindow : Window
         }
     }
 
+    private async void BtnSetupPassword_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            if (PwdSetupNew.Password.Length < MinPasswordLength)
+            {
+                ShowBanner("יש להזין סיסמה חדשה באורך 8 תווים לפחות.", isError: true);
+                return;
+            }
+            if (PwdSetupNew.Password != PwdSetupConfirm.Password)
+            {
+                ShowBanner("אימות הסיסמה אינו תואם.", isError: true);
+                return;
+            }
+            var res = await _api.SetupPasswordAsync(PwdSetupNew.Password, TxtSetupTrusteeEmail.Text.Trim(), _windowCts.Token);
+            if (res.Ok)
+            {
+                PwdSetupNew.Clear();
+                PwdSetupConfirm.Clear();
+                SetupPasswordCard.Visibility = Visibility.Collapsed;
+                await RefreshAuthSummaryAsync();
+                ShowBanner("✅ סיסמת הניהול הראשונית הוגדרה בהצלחה.", isError: false);
+            }
+            else
+            {
+                ShowBanner($"הגדרת הסיסמה הראשונית נכשלה: {res.Error}", isError: true);
+            }
+        }
+        catch (Exception ex)
+        {
+            ShowBanner($"שגיאה בהגדרת סיסמה ראשונית: {ex.Message}", isError: true);
+        }
+    }
+
     private async void BtnVerifyToken_Click(object sender, RoutedEventArgs e)
     {
         try
         {
+            if (string.IsNullOrWhiteSpace(TxtChallengeOut.Text) || string.IsNullOrWhiteSpace(TxtRecoveryToken.Text))
+            {
+                ShowBanner("יש למלא את קוד האתגר MAGEN-R2 ואת טוקן האיפוס.", isError: true);
+                return;
+            }
             if (PwdRecoveryNew.Password.Length < MinPasswordLength)
             {
                 ShowBanner("יש להזין סיסמה חדשה באורך 8 תווים לפחות.", isError: true);
                 return;
             }
-            var res = await _api.VerifyRecoveryTokenAsync(TxtChallengeOut.Text.Trim(), TxtRecoveryToken.Text.Trim(), PwdRecoveryNew.Password);
+            if (PwdRecoveryNew.Password != PwdRecoveryNewConfirm.Password)
+            {
+                ShowBanner("הסיסמה החדשה ואימות הסיסמה אינם תואמים.", isError: true);
+                return;
+            }
+            var res = await _api.VerifyRecoveryTokenAsync(TxtChallengeOut.Text.Trim(), TxtRecoveryToken.Text.Trim(), PwdRecoveryNew.Password, _windowCts.Token);
             if (res.Ok)
             {
                 PwdRecoveryNew.Clear();
+                PwdRecoveryNewConfirm.Clear();
                 TxtRecoveryToken.Clear();
+                _api.LockSession();
+                await RefreshAuthSummaryAsync();
+                await RefreshLiveStatusAsync();
                 ShowBanner("✅ הסיסמה אופסה בהצלחה באמצעות טוקן הנאמן.", isError: false);
             }
             else
@@ -522,16 +594,30 @@ public partial class MainWindow : Window
     {
         try
         {
+            if (string.IsNullOrWhiteSpace(TxtRecoveryToken.Text))
+            {
+                ShowBanner("יש להזין את מפתח השחזור הלא-מקוון.", isError: true);
+                return;
+            }
             if (PwdRecoveryNew.Password.Length < MinPasswordLength)
             {
                 ShowBanner("יש להזין סיסמה חדשה באורך 8 תווים לפחות.", isError: true);
                 return;
             }
-            var res = await _api.ResetWithOfflineKeyAsync(TxtRecoveryToken.Text.Trim(), PwdRecoveryNew.Password);
+            if (PwdRecoveryNew.Password != PwdRecoveryNewConfirm.Password)
+            {
+                ShowBanner("הסיסמה החדשה ואימות הסיסמה אינם תואמים.", isError: true);
+                return;
+            }
+            var res = await _api.ResetWithOfflineKeyAsync(TxtRecoveryToken.Text.Trim(), PwdRecoveryNew.Password, _windowCts.Token);
             if (res.Ok)
             {
                 PwdRecoveryNew.Clear();
+                PwdRecoveryNewConfirm.Clear();
                 TxtRecoveryToken.Clear();
+                _api.LockSession();
+                await RefreshAuthSummaryAsync();
+                await RefreshLiveStatusAsync();
                 ShowBanner("✅ הסיסמה אופסה בהצלחה באמצעות מפתח השחזור הלא-מקוון.", isError: false);
             }
             else
@@ -555,12 +641,8 @@ public partial class MainWindow : Window
     private void ShowBanner(string message, bool isError)
     {
         BannerText.Text = message;
-        BannerBox.Background = isError
-            ? new SolidColorBrush(Color.FromRgb(127, 29, 29))
-            : new SolidColorBrush(Color.FromRgb(20, 83, 45));
-        BannerBox.BorderBrush = isError
-            ? new SolidColorBrush(Color.FromRgb(239, 68, 68))
-            : new SolidColorBrush(Color.FromRgb(34, 197, 94));
+        BannerBox.Background = isError ? BannerErrorBg : BannerOkBg;
+        BannerBox.BorderBrush = isError ? BannerErrorBorder : BannerOkBorder;
         BannerBox.Visibility = Visibility.Visible;
     }
 }

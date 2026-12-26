@@ -774,24 +774,33 @@ dns.google</textarea>
         }
       }
       options.headers = headers;
-      const r = await fetch(url, options);
-      const data = await r.json().catch(() => ({}));
-      return { ok: r.ok, status: r.status, data };
+      // What/How/Why (SCR-20261226-19, MED-120): Catch network errors so callers never hit unhandled rejections.
+      try {
+        const r = await fetch(url, options);
+        const data = await r.json().catch(() => ({}));
+        return { ok: r.ok, status: r.status, data };
+      } catch (err) {
+        return { ok: false, status: 0, data: { error: err?.message || 'שגיאת תקשורת' } };
+      }
     }
 
     async function exportQaReport() {
       const token = getQaCsrfToken();
-      const r = await fetch('/qa/export-report', { headers: token ? { 'X-Magen-QA-Token': token } : {} });
-      if (!r.ok) { toast('שגיאה בייצוא הדוח: HTTP ' + r.status, true); return; }
-      const blob = await r.blob();
-      const dlUrl = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = dlUrl;
-      a.download = 'magen-qa-report.json';
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(dlUrl);
+      try {
+        const r = await fetch('/qa/export-report', { headers: token ? { 'X-Magen-QA-Token': token } : {} });
+        if (!r.ok) { toast('שגיאה בייצוא הדוח: HTTP ' + r.status, true); return; }
+        const blob = await r.blob();
+        const dlUrl = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = dlUrl;
+        a.download = 'magen-qa-report.json';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(dlUrl);
+      } catch (err) {
+        toast('שגיאת תקשורת בייצוא הדוח: ' + (err?.message || ''), true);
+      }
     }
 
     function onSliderMove(v) {
@@ -972,18 +981,18 @@ dns.google</textarea>
         ['L2 MITM Proxy (127.0.0.1:8080)', d.proxyLoop8080]
       ];
       document.getElementById('speedKpis').innerHTML = [
-        ['DNS חסום (p50)', `${d.dnsBlocked53?.p50Ms ?? '-'} ms`],
-        ['DNS מותר (p50)', `${d.dnsAllowed53?.p50Ms ?? '-'} ms`],
+        ['DNS חסום (p50)', `${(d.dnsBlocked53353 || d.dnsBlocked53)?.p50Ms ?? '-'} ms`],
+        ['DNS מותר (p50)', `${(d.dnsAllowed53353 || d.dnsAllowed53)?.p50Ms ?? '-'} ms`],
         ['API בקרה (p50)', `${d.apiStatus8099?.p50Ms ?? '-'} ms`],
         ['סריקת 793K דומיינים', `${d.dns793kScanMs ?? '-'} ms`]
       ].map(([k,v]) => `<div class="kpi"><div class="k-label">${esc(k)}</div><div class="k-val">${esc(v)}</div></div>`).join('');
 
       document.getElementById('speedTableBody').innerHTML = rows.map(([lbl, s]) =>
-        `<tr><td><strong>${esc(lbl)}</strong></td><td>${s?.count ?? 0}</td><td>${s?.minMs ?? '-'}</td><td><strong>${s?.p50Ms ?? '-'}</strong></td><td>${s?.p95Ms ?? '-'}</td><td>${s?.maxMs ?? '-'}</td><td>${s?.avgMs ?? '-'}</td></tr>`
+        `<tr><td><strong>${esc(lbl)}</strong></td><td>${esc(s?.count ?? 0)}</td><td>${esc(s?.minMs ?? '-')}</td><td><strong>${esc(s?.p50Ms ?? '-')}</strong></td><td>${esc(s?.p95Ms ?? '-')}</td><td>${esc(s?.maxMs ?? '-')}</td><td>${esc(s?.avgMs ?? '-')}</td></tr>`
       ).join('');
 
       document.getElementById('speedProcBody').innerHTML = (d.processes || []).map(p =>
-        `<tr><td><strong>${esc(p.name)}</strong></td><td>${p.pid}</td><td>${p.ramMb} MB</td><td>${p.privateMb} MB</td><td>${p.cpuSec}s</td><td>${p.handles}</td><td>${p.threads}</td></tr>`
+        `<tr><td><strong>${esc(p.name)}</strong></td><td>${esc(p.pid)}</td><td>${esc(p.ramMb)} MB</td><td>${esc(p.privateMb)} MB</td><td>${esc(p.cpuSec)}s</td><td>${esc(p.handles)}</td><td>${esc(p.threads)}</td></tr>`
       ).join('') || '<tr><td colspan="7" class="muted">אין תהליכים פעילים.</td></tr>';
       toast('מדידת המהירויות הסתיימה!');
     }
@@ -1000,7 +1009,7 @@ dns.google</textarea>
       ].map(([k,v]) => `<div class="kpi"><div class="k-label">${esc(k)}</div><div class="k-val">${esc(v)}</div></div>`).join('');
 
       document.getElementById('socketsBody').innerHTML = (d.listeners || []).map(s =>
-        `<tr><td><code>${esc(s.proto)}</code></td><td dir="ltr"><code>${esc(s.local)}</code></td><td>${esc(s.state)}</td><td>${s.pid}</td><td>${esc(s.process)}</td></tr>`
+        `<tr><td><code>${esc(s.proto)}</code></td><td dir="ltr"><code>${esc(s.local)}</code></td><td>${esc(s.state)}</td><td>${esc(s.pid)}</td><td>${esc(s.process)}</td></tr>`
       ).join('') || '<tr><td colspan="5" class="muted">לא זוהו פורטים מאזינים.</td></tr>';
 
       document.getElementById('dnsIfacesBody').innerHTML = (d.dnsServers || []).map(i =>
@@ -1053,7 +1062,7 @@ dns.google</textarea>
       const res = await api(`/qa/dns-search?q=${encodeURIComponent(q)}&limit=${encodeURIComponent(lim)}`);
       const d = res.data || {};
       if (!d.ok) { document.getElementById('dnsStats').textContent = 'שגיאה: ' + (d.error || ''); return; }
-      document.getElementById('dnsStats').textContent = `נסרקו ${d.totalDomains.toLocaleString()} דומיינים ב-${d.elapsedMs}ms · נמצאו ${d.matchCount} התאמות`;
+      document.getElementById('dnsStats').textContent = `נסרקו ${Number(d.totalDomains ?? 0).toLocaleString()} דומיינים ב-${esc(d.elapsedMs)}ms · נמצאו ${esc(d.matchCount)} התאמות`;
       document.getElementById('dnsBody').innerHTML = (d.results || []).map(item => {
         const cats = (item.categories || []).map(c => {
           const cls = c.effectiveAction === 'ALLOW' ? 'tag-allow' : (c.effectiveAction === 'INSPECT' ? 'tag-inspect' : 'tag-block');
@@ -1068,7 +1077,7 @@ dns.google</textarea>
       if (!res.ok) return;
       latestInspector = res.data;
       document.getElementById('modelsBody').innerHTML = (res.data.models || []).map(m =>
-        `<tr><td dir="ltr">${esc(m.file)}</td><td>${m.sizeMb} MB</td><td>${m.hasSig ? '✅' : '—'}</td><td>${m.hasSha ? '✅' : '—'}</td></tr>`
+        `<tr><td dir="ltr">${esc(m.file)}</td><td>${esc(m.sizeMb)} MB</td><td>${m.hasSig ? '✅' : '—'}</td><td>${m.hasSha ? '✅' : '—'}</td></tr>`
       ).join('') || '<tr><td colspan="4" class="muted">לא נמצאו מודלים.</td></tr>';
       const sel = document.getElementById('cfgFileSelect');
       const keys = Object.keys(res.data.configFiles || {});
@@ -1084,8 +1093,13 @@ dns.google</textarea>
     function copyOfflineKey() {
       const v = document.getElementById('offlineKeyBox').value;
       if (!v) return;
-      navigator.clipboard?.writeText(v);
-      toast('מפתח השחזור הועתק!');
+      if (!navigator.clipboard?.writeText) {
+        toast('לא ניתן להעתיק אוטומטית בדפדפן זה', true);
+        return;
+      }
+      navigator.clipboard.writeText(v)
+        .then(() => toast('מפתח השחזור הועתק!'))
+        .catch(() => toast('העתקה נכשלה — העתק ידנית', true));
     }
 
     refreshAll();

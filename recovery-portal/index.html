@@ -3,6 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src https://script.google.com https://script.googleusercontent.com; base-uri 'none'; frame-ancestors 'none'" />
+  <meta name="referrer" content="no-referrer" />
   <title>מגן 3.7.3 — פורטל שחזור סיסמה מאובטח (MAGEN-R2)</title>
   <style>
     :root { --bg:#0f172a; --card:#1e293b; --accent:#0ea5e9; --ok:#22c55e; --err:#ef4444; --txt:#f8fafc; --muted:#94a3b8; }
@@ -19,6 +21,7 @@
     .btn-secondary { background:#334155; color:var(--txt); }
     .msg { margin-top:16px; padding:12px; border-radius:10px; display:none; font-size:.92rem; line-height:1.5; }
     .msg.ok { display:block; background:rgba(34,197,94,.15); border:1px solid var(--ok); color:#bbf7d0; }
+    .msg.info { display:block; background:rgba(14,165,233,.15); border:1px solid var(--accent); color:#bae6fd; }
     .msg.err { display:block; background:rgba(239,68,68,.15); border:1px solid var(--err); color:#fecaca; }
     .box { margin-top:18px; padding:12px; border-radius:10px; background:#0f172a; border:1px solid #334155; font-size:.86rem; color:var(--muted); line-height:1.55; }
     .foot { margin-top:16px; font-size:.82rem; color:var(--muted); border-top:1px solid #334155; padding-top:12px; line-height:1.5; }
@@ -97,7 +100,14 @@
           show("err", "הזן תחילה קוד אתגר תקין המתחיל ב-MAGEN-R2.");
           return;
         }
-        mailtoBtn.href = "mailto:" + encodeURIComponent(RECOVERY_INBOX_EMAIL) +
+        // SCR-20261226-19 (MED-114): Keep '@' unencoded in mailto recipient per RFC 6068.
+        const safeInbox = RECOVERY_INBOX_EMAIL.trim();
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(safeInbox)) {
+          ev.preventDefault();
+          show("err", "כתובת תיבת השחזור (RECOVERY_INBOX_EMAIL) אינה תקינה.");
+          return;
+        }
+        mailtoBtn.href = "mailto:" + safeInbox +
           "?subject=" + encodeURIComponent("MAGEN-R2 Recovery Request") +
           "&body=" + encodeURIComponent(ch);
       });
@@ -126,10 +136,22 @@
         show("err", "הפורטל טרם חובר לכתובת Apps Script Web App. השתמש במצב מייל יזום (pollRecoveryInbox) או הגדר APPS_SCRIPT_WEB_APP_URL.");
         return;
       }
+      if (PORTAL_AUTH_MODE === "turnstile" && !turnstileToken) {
+        show("err", "נא להזין טוקן אימות אנושי (Cloudflare Turnstile) לפני השליחה.");
+        return;
+      }
+      if (PORTAL_AUTH_MODE === "hmac" && !deviceProof) {
+        show("err", "נא להזין אישור התקן (HMAC deviceProof) לפני השליחה.");
+        return;
+      }
 
       btn.disabled = true;
-      show("ok", "מאמת את קוד ה-MAGEN-R2 ושולח קוד איפוס חתום לנאמן...");
+      show("info", "מאמת את קוד ה-MAGEN-R2 ושולח קוד איפוס חתום לכתובת הנאמן המוצפנת באתגר...");
 
+      const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+      const timer = controller && typeof setTimeout !== "undefined"
+        ? setTimeout(() => controller.abort(), 20000)
+        : null;
       try {
         const payload = { challengeCode };
         if (turnstileToken) payload.turnstileToken = turnstileToken;
@@ -138,17 +160,24 @@
         const resp = await fetch(APPS_SCRIPT_WEB_APP_URL, {
           method: "POST",
           headers: { "Content-Type": "text/plain;charset=utf-8" },
-          body: JSON.stringify(payload)
+          body: JSON.stringify(payload),
+          signal: controller ? controller.signal : undefined
         });
+        if (!resp.ok) {
+          show("err", "❌ שרת השחזור החזיר שגיאת HTTP " + resp.status + ".");
+          return;
+        }
         const data = await resp.json();
-        if (data.ok) {
-          show("ok", "✅ קוד האיפוס החתום נשלח בהצלחה לכתובת האימייל של הנאמן המוצפנת באתגר.");
+        if (data && data.ok) {
+          show("ok", "✅ קוד האיפוס החתום נשלח בהצלחה לכתובת האימייל של הנאמן המוצפנת במעטפת MAGEN-R2.");
         } else {
-          show("err", "❌ השחזור נדחה: " + (data.error || "שגיאה לא ידועה"));
+          show("err", "❌ השחזור נדחה: " + ((data && data.error) || "שגיאה לא ידועה"));
         }
       } catch (err) {
-        show("err", "❌ שגיאת תקשורת מול שרת השחזור: " + err.message);
+        const detail = err && err.name === "AbortError" ? "פג זמן ההמתנה לשרת השחזור" : (err ? err.message : String(err));
+        show("err", "❌ שגיאת תקשורת מול שרת השחזור: " + detail);
       } finally {
+        if (timer && typeof clearTimeout !== "undefined") clearTimeout(timer);
         btn.disabled = false;
       }
     });

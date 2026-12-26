@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Magen 3.7.3 VM QA Lab - 1-Click Instant Deploy, Auto-Seed (STDIN) & Launch Admin QA Studio.
 .DESCRIPTION
@@ -119,7 +119,11 @@ if (Test-Path -LiteralPath (Join-Path $bundledRuntime 'Magen.Core.exe')) {
         $svc = Get-Service -Name $svcName -ErrorAction SilentlyContinue
         if ($svc -and $svc.Status -ne 'Stopped') {
             Stop-Service -Name $svcName -Force -ErrorAction SilentlyContinue
-            Start-Sleep -Milliseconds 600
+            for ($w = 0; $w -lt 30; $w++) {
+                $svc = Get-Service -Name $svcName -ErrorAction SilentlyContinue
+                if (-not $svc -or $svc.Status -eq 'Stopped') { break }
+                Start-Sleep -Milliseconds 500
+            }
         }
     }
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
@@ -158,20 +162,27 @@ $offlineKey = if ($existingSession -and $existingSession.offlineRecoveryKeyProte
     Unprotect-LabSecret ([string]$existingSession.offlineRecoveryKeyProtected)
 } else { '' }
 
+# What/How/Why (SCR-20261226-19, MED-102): Test-Path returns $false on SYSTEM-ACL'd secrets\,
+# so treat "already configured" from --seed-install-credentials as non-fatal idempotent success.
 if (-not (Test-Path -LiteralPath $secretsHash)) {
     Write-Host "[4/6] Seeding VM Lab credentials via STDIN pipe (zero CLI passwords)..." -ForegroundColor Yellow
     $ErrorActionPreference = 'Continue'
     $seedOut = @("$LabPassword`n$LabEmail`n$InitialIntensity`n" | & $coreExe --seed-install-credentials 2>&1)
     $seedEc = $LASTEXITCODE
     $ErrorActionPreference = 'Stop'
+    $seedJoined = ($seedOut -join ' | ')
+    if ($seedEc -ne 0 -and $seedJoined -notmatch '(?i)already configured') {
+        throw "Credential seeding failed (exit=$seedEc): $seedJoined"
+    }
     if ($seedEc -ne 0) {
-        throw "Credential seeding failed (exit=$seedEc): $($seedOut -join ' | ')"
+        Write-Host "      Existing credentials detected ('already configured' — continuing cleanly)." -ForegroundColor Green
+    } else {
+        $keyLine = $seedOut | Where-Object { $_ -match '^OFFLINE_RECOVERY_KEY=' } | Select-Object -First 1
+        if ($keyLine) {
+            $offlineKey = ($keyLine -replace '^OFFLINE_RECOVERY_KEY=', '').Trim()
+        }
+        Write-Host "      Credentials seeded (Intensity=$InitialIntensity). Secrets DPAPI-encrypted in $labConfigPath." -ForegroundColor Green
     }
-    $keyLine = $seedOut | Where-Object { $_ -match '^OFFLINE_RECOVERY_KEY=' } | Select-Object -First 1
-    if ($keyLine) {
-        $offlineKey = ($keyLine -replace '^OFFLINE_RECOVERY_KEY=', '').Trim()
-    }
-    Write-Host "      Credentials seeded (Intensity=$InitialIntensity). Secrets DPAPI-encrypted in $labConfigPath." -ForegroundColor Green
 } else {
     Write-Host "[4/6] Existing Magen credentials detected (skipping re-seed)." -ForegroundColor Green
 }
@@ -186,7 +197,7 @@ $sessionObj = [ordered]@{
     qaStudioUrl                 = 'http://127.0.0.1:8199'
     updatedUtc                  = (Get-Date).ToUniversalTime().ToString('o')
 }
-$sessionObj | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $labConfigPath -Encoding UTF8
+$sessionObj | ConvertTo-Json -Depth 4 | ForEach-Object { [System.IO.File]::WriteAllText($labConfigPath, $_, [System.Text.UTF8Encoding]::new($false)) }
 
 # 5. Register & start Windows Services
 Write-Host "[5/6] Registering and starting MagenCore & MagenWatchdog services..." -ForegroundColor Yellow
@@ -204,12 +215,19 @@ Start-Sleep -Seconds 2
 & sc.exe start MagenWatchdog | Out-Null
 $ErrorActionPreference = 'Stop'
 
-# Wait briefly for LoopbackConfigApi (:8099)
+# Wait briefly for LoopbackConfigApi (:8099) — bypass WinINET system proxy on loopback (MED-116).
 $ready = $false
 for ($i = 0; $i -lt 15; $i++) {
     try {
-        $r = Invoke-WebRequest -Uri 'http://127.0.0.1:8099/' -UseBasicParsing -TimeoutSec 2
-        if ($r.StatusCode -eq 200) { $ready = $true; break }
+        $req = [System.Net.WebRequest]::Create('http://127.0.0.1:8099/')
+        $req.Proxy = $null
+        $req.Timeout = 2000
+        $resp = $req.GetResponse()
+        try {
+            if ([int]$resp.StatusCode -eq 200) { $ready = $true; break }
+        } finally {
+            $resp.Dispose()
+        }
     } catch {}
     Start-Sleep -Milliseconds 600
 }

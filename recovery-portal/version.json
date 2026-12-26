@@ -3,5 +3,6 @@
   "releasedAtUtc": "2026-12-13T00:00:00Z",
   "downloadUrl": "https://github.com/7267134-boop/magen/releases/latest",
   "sha256": "",
+  "sha256Source": "ci-release-artifact",
   "notesHe": "מגן 3.7.3: מנוע סינון רב-שכבתי (L0-L4), כיול 7 דרגות צניעות, שחזור MAGEN-R2 (RSA-2048), הצפנת MGC2 AES-256-GCM ואימות QA מלא."
 }

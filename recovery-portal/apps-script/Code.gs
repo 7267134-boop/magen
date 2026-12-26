@@ -104,20 +104,32 @@ function pollRecoveryInbox() {
         continue;
       }
 
-      var match = combinedText.match(/MAGEN-R2\.[A-Za-z0-9_-]{80,}/);
-      if (!match) {
+      var match = combinedText.match(/MAGEN-R2\.[A-Za-z0-9_-]{80,}/g);
+      if (!match || match.length === 0) {
         msg.markRead();
         continue;
       }
 
-      var challengeCode = match[0].trim();
-      var res = processRecoveryRequest_(challengeCode, senderEmail, '', '', true);
-      if (res.ok && res.signedToken && res.verifiedTrusteeEmail) {
-        // Strictly send ONLY to the RSA-OAEP verified trustee email inside MAGEN-R2.
-        sendResetEmail_(res.verifiedTrusteeEmail, res.signedToken, challengeCode);
-        msg.markRead();
-      } else if (!res.transient) {
-        // Preserve unread on transient lock/quota failures so legitimate recovery emails are not dropped (RED-6).
+      // What/How/Why (SCR-20261226-19, MED-113):
+      // Scan ALL MAGEN-R2 challenges in the message, wrap each in try/catch so one MailApp error
+      // cannot abort inbox polling, and pass skipSend=false so processRecoveryRequestLocked_
+      // sends the reset email BEFORE committing nonce/rate-limit/quota.
+      var seenChallenges = {};
+      var shouldMarkRead = true;
+      for (var cIdx = 0; cIdx < match.length; cIdx++) {
+        var challengeCode = match[cIdx].trim();
+        if (seenChallenges[challengeCode]) continue;
+        seenChallenges[challengeCode] = true;
+        try {
+          var res = processRecoveryRequest_(challengeCode, senderEmail, '', '', false);
+          if (!res.ok && res.transient) {
+            shouldMarkRead = false;
+          }
+        } catch (err) {
+          shouldMarkRead = false;
+        }
+      }
+      if (shouldMarkRead) {
         msg.markRead();
       }
     }
@@ -788,9 +800,44 @@ function base64UrlToUint8_(b64url) {
 
 function extractEmailAddress_(fromHeader) {
   var raw = String(fromHeader || '').trim();
+  if (!raw) return '';
+  // What/How/Why (SCR-20261226-19, MED-113):
+  // Strip RFC 5322 quoted display names ("...") and parenthetical comments (...) before matching <addr>,
+  // reject unquoted multi-address headers (commas), and preserve LAST <addr> wins against display-name spoofing.
+  var stripped = '';
+  var inQuotes = false;
+  var commentDepth = 0;
+  for (var i = 0; i < raw.length; i++) {
+    var ch = raw.charAt(i);
+    if (ch === '\\' && (inQuotes || commentDepth > 0) && i + 1 < raw.length) {
+      i++;
+      continue;
+    }
+    if (ch === '"' && commentDepth === 0) {
+      inQuotes = !inQuotes;
+      continue;
+    }
+    if (ch === '(' && !inQuotes) {
+      commentDepth++;
+      continue;
+    }
+    if (ch === ')' && !inQuotes && commentDepth > 0) {
+      commentDepth--;
+      continue;
+    }
+    if (!inQuotes && commentDepth === 0) {
+      stripped += ch;
+    }
+  }
+  stripped = stripped.trim();
+  if (!stripped || stripped.indexOf(',') !== -1) return '';
   // Take the LAST <addr> token so spoofed display names like '"x <victim@org>" <attacker@evil>' resolve to attacker@evil (RED-6).
-  var m = raw.match(/<([^<>]+)>[^<]*$/);
-  return (m ? m[1] : raw).trim().toLowerCase();
+  var m = stripped.match(/<([^<>]+)>[^<]*$/);
+  var addr = (m ? m[1] : stripped).trim().toLowerCase();
+  if (!addr || /\s/.test(addr) || addr.indexOf('@') <= 0 || addr.indexOf('@') !== addr.lastIndexOf('@')) {
+    return '';
+  }
+  return addr;
 }
 
 function jsonOut_(obj) {

@@ -66,3 +66,7 @@
 ### גל 18 (`SCR-20261226-18`, `MED-89..MED-101`)
 - תוקנו 13 באגי MEDIUM ב-`Magen.Inspect` (`VideoStreamExtractor`, `PixelHeuristicsEngine`, `ImagePhashChannel`, `FastVideoFrameScanner`) + 4 קובצי טסט תחת `tests/Magen.Tests/Wave18/`.
 - פירוט מלא: `docs/adr/SCR-20261226-18-Wave18-InspectMediaAndVideoMedium.md`.
+
+### גל 19 (`SCR-20261226-19`, `MED-102..MED-122`)
+- תוקנו 21 באגי MEDIUM ב-`recovery-portal/`, `qa-admin-kit/`, `src/Magen.App/`, `ui/`, ו-`tools/Magen.AdminQA/` + 4 קובצי טסט תחת `tests/Magen.Tests/Wave19/` + יישור טסט `VerdictCache_BuildKey` ל-`MED-79`.
+- פירוט מלא: `docs/adr/SCR-20261226-19-Wave19-UiWpfQaAndRecoveryPortalMedium.md`.

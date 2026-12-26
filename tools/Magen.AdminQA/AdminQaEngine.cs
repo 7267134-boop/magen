@@ -169,9 +169,30 @@ internal sealed class AdminQaEngine : IDisposable
 
     private readonly HttpClient _loopbackHttp;
     private readonly HttpClient _proxyHttp;
+    private readonly object _authLock = new();
     private string? _csrfToken;
     private string? _unlockToken;
     private DateTimeOffset _unlockExpiresUtc = DateTimeOffset.MinValue;
+
+    private string? GetCsrfToken() { lock (_authLock) { return _csrfToken; } }
+    private void SetCsrfToken(string? v) { lock (_authLock) { _csrfToken = v; } }
+    private string? GetActiveUnlockToken()
+    {
+        lock (_authLock)
+        {
+            return !string.IsNullOrEmpty(_unlockToken) && DateTimeOffset.UtcNow < _unlockExpiresUtc
+                ? _unlockToken : null;
+        }
+    }
+    private void ClearAuthTokens()
+    {
+        lock (_authLock)
+        {
+            _csrfToken = null;
+            _unlockToken = null;
+            _unlockExpiresUtc = DateTimeOffset.MinValue;
+        }
+    }
 
     public string LabPassword { get; set; } = GenerateRandomLabPassword();
     public string OfflineRecoveryKey { get; private set; } = string.Empty;
@@ -327,20 +348,23 @@ internal sealed class AdminQaEngine : IDisposable
     {
         try
         {
+            using var pipeTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            pipeTimeoutCts.CancelAfter(TimeSpan.FromSeconds(5));
+            var pct = pipeTimeoutCts.Token;
             using var client = new NamedPipeClientStream(".", CommandPipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
-            await client.ConnectAsync(2000, ct).ConfigureAwait(false);
+            await client.ConnectAsync(2000, pct).ConfigureAwait(false);
 
             var lenBuf = new byte[4];
             BinaryPrimitives.WriteInt32BigEndian(lenBuf, GetUiSessionTokenFrame.Length);
-            await client.WriteAsync(lenBuf, ct).ConfigureAwait(false);
-            await client.WriteAsync(GetUiSessionTokenFrame, ct).ConfigureAwait(false);
-            await client.FlushAsync(ct).ConfigureAwait(false);
+            await client.WriteAsync(lenBuf, pct).ConfigureAwait(false);
+            await client.WriteAsync(GetUiSessionTokenFrame, pct).ConfigureAwait(false);
+            await client.FlushAsync(pct).ConfigureAwait(false);
 
             var respLenBuf = new byte[4];
             int lenRead = 0;
             while (lenRead < 4)
             {
-                int r = await client.ReadAsync(respLenBuf.AsMemory(lenRead), ct).ConfigureAwait(false);
+                int r = await client.ReadAsync(respLenBuf.AsMemory(lenRead), pct).ConfigureAwait(false);
                 if (r <= 0) break;
                 lenRead += r;
             }
@@ -353,13 +377,13 @@ internal sealed class AdminQaEngine : IDisposable
                     int total = 0;
                     while (total < respLen)
                     {
-                        int n = await client.ReadAsync(respBuf.AsMemory(total), ct).ConfigureAwait(false);
+                        int n = await client.ReadAsync(respBuf.AsMemory(total), pct).ConfigureAwait(false);
                         if (n <= 0) break;
                         total += n;
                     }
                     if (total == respLen && TryParseIpcResponseFrame(respBuf, out var ok, out var tok) && ok && !string.IsNullOrWhiteSpace(tok))
                     {
-                        _csrfToken = tok.Trim();
+                        SetCsrfToken(tok.Trim());
                         return true;
                     }
                 }
@@ -384,7 +408,7 @@ internal sealed class AdminQaEngine : IDisposable
                         var tok = tokEl.GetString();
                         if (!string.IsNullOrWhiteSpace(tok))
                         {
-                            _csrfToken = tok.Trim();
+                            SetCsrfToken(tok.Trim());
                             return true;
                         }
                     }
@@ -400,7 +424,7 @@ internal sealed class AdminQaEngine : IDisposable
         HttpMethod method, string path, object? bodyObj = null, bool allowAutoUnlock = true, CancellationToken ct = default)
     {
         var sw = Stopwatch.StartNew();
-        if (string.IsNullOrEmpty(_csrfToken))
+        if (string.IsNullOrEmpty(GetCsrfToken()))
             await RefreshCsrfAsync(ct).ConfigureAwait(false);
 
         var first = await SendLoopbackOnceAsync(method, path, bodyObj, ct).ConfigureAwait(false);
@@ -430,10 +454,12 @@ internal sealed class AdminQaEngine : IDisposable
         {
             using var req = new HttpRequestMessage(method, $"http://127.0.0.1:{LoopbackApiPort}{path}");
             req.Headers.ConnectionClose = true;
-            if (!string.IsNullOrEmpty(_csrfToken))
-                req.Headers.TryAddWithoutValidation("X-Magen-Token", _csrfToken);
-            if (!string.IsNullOrEmpty(_unlockToken) && DateTimeOffset.UtcNow < _unlockExpiresUtc)
-                req.Headers.TryAddWithoutValidation("X-Magen-Unlock", _unlockToken);
+            var csrf = GetCsrfToken();
+            if (!string.IsNullOrEmpty(csrf))
+                req.Headers.TryAddWithoutValidation("X-Magen-Token", csrf);
+            var unlock = GetActiveUnlockToken();
+            if (!string.IsNullOrEmpty(unlock))
+                req.Headers.TryAddWithoutValidation("X-Magen-Unlock", unlock);
 
             if (bodyObj is not null)
             {
@@ -461,11 +487,15 @@ internal sealed class AdminQaEngine : IDisposable
         try
         {
             using var doc = JsonDocument.Parse(res.Body);
-            if (doc.RootElement.TryGetProperty("unlockToken", out var tok))
-                _unlockToken = tok.GetString();
+            var tok = doc.RootElement.TryGetProperty("unlockToken", out var tokEl) ? tokEl.GetString() : null;
+            if (string.IsNullOrWhiteSpace(tok)) return false;
             var ttl = doc.RootElement.TryGetProperty("expiresInSeconds", out var exp) ? exp.GetInt32() : 300;
-            _unlockExpiresUtc = DateTimeOffset.UtcNow.AddSeconds(ttl);
-            return !string.IsNullOrEmpty(_unlockToken);
+            lock (_authLock)
+            {
+                _unlockToken = tok;
+                _unlockExpiresUtc = DateTimeOffset.UtcNow.AddSeconds(Math.Max(0, ttl - 5));
+            }
+            return true;
         }
         catch
         {
@@ -473,7 +503,7 @@ internal sealed class AdminQaEngine : IDisposable
         }
     }
 
-    public bool IsUnlocked => !string.IsNullOrEmpty(_unlockToken) && DateTimeOffset.UtcNow < _unlockExpiresUtc;
+    public bool IsUnlocked => GetActiveUnlockToken() is not null;
 
     public async Task<QaApiConfig?> GetConfigAsync(CancellationToken ct = default)
     {
@@ -742,10 +772,12 @@ internal sealed class AdminQaEngine : IDisposable
         {
             await RunProcessAsync("sc.exe", "stop MagenWatchdog", null, 15_000, ct).ConfigureAwait(false);
             await RunProcessAsync("sc.exe", "stop MagenCore", null, 15_000, ct).ConfigureAwait(false);
+            ClearAuthTokens();
             return "נשלחה פקודת עצירה ל-MagenWatchdog ו-MagenCore.";
         }
         await RunProcessAsync("sc.exe", "stop MagenWatchdog", null, 15_000, ct).ConfigureAwait(false);
         await RunProcessAsync("sc.exe", "stop MagenCore", null, 15_000, ct).ConfigureAwait(false);
+        ClearAuthTokens();
         await Task.Delay(1200, ct).ConfigureAwait(false);
         await RunProcessAsync("sc.exe", "start MagenCore", null, 15_000, ct).ConfigureAwait(false);
         await RunProcessAsync("sc.exe", "start MagenWatchdog", null, 15_000, ct).ConfigureAwait(false);
@@ -789,10 +821,18 @@ internal sealed class AdminQaEngine : IDisposable
 
     // ── Live Raw HTTP CONNECT Probe Against 127.0.0.1:8080 ──
 
+    // What/How/Why (SCR-20261226-19, MED-118): Reject CRLF/control/whitespace to block HTTP CONNECT header injection.
     public async Task<(bool Connected, int HttpStatus, string StatusLine, double LatencyMs)> ProbeProxyConnectAsync(
         string host, int targetPort = 443, CancellationToken ct = default)
     {
         var sw = Stopwatch.StartNew();
+        var cleanHost = NormalizeProbeHost(host);
+        if (cleanHost is null || targetPort is < 1 or > 65535)
+        {
+            sw.Stop();
+            return (false, 0, "Invalid host or port (CRLF/control/whitespace rejected).", Math.Round(sw.Elapsed.TotalMilliseconds, 2));
+        }
+
         try
         {
             using var tcp = new TcpClient();
@@ -800,13 +840,17 @@ internal sealed class AdminQaEngine : IDisposable
             tCts.CancelAfter(3000);
             await tcp.ConnectAsync(IPAddress.Loopback, MitmProxyPort, tCts.Token).ConfigureAwait(false);
             await using var stream = tcp.GetStream();
-            var reqBytes = Encoding.ASCII.GetBytes($"CONNECT {host}:{targetPort} HTTP/1.1\r\nHost: {host}:{targetPort}\r\n\r\n");
+            var reqBytes = Encoding.ASCII.GetBytes($"CONNECT {cleanHost}:{targetPort} HTTP/1.1\r\nHost: {cleanHost}:{targetPort}\r\n\r\n");
             await stream.WriteAsync(reqBytes, tCts.Token).ConfigureAwait(false);
             await stream.FlushAsync(tCts.Token).ConfigureAwait(false);
 
             var buf = new byte[1024];
             var n = await stream.ReadAsync(buf, tCts.Token).ConfigureAwait(false);
             sw.Stop();
+            if (n <= 0)
+            {
+                return (false, 0, "Proxy closed connection with 0 bytes.", Math.Round(sw.Elapsed.TotalMilliseconds, 2));
+            }
             var text = Encoding.ASCII.GetString(buf, 0, n);
             var firstLine = text.Split("\r\n")[0].Trim();
             var parts = firstLine.Split(' ');
@@ -817,6 +861,43 @@ internal sealed class AdminQaEngine : IDisposable
         {
             sw.Stop();
             return (false, 0, ex.Message, Math.Round(sw.Elapsed.TotalMilliseconds, 2));
+        }
+    }
+
+    internal static string? NormalizeProbeHost(string? rawHost)
+    {
+        if (string.IsNullOrWhiteSpace(rawHost)) return null;
+        var s = rawHost.Trim();
+        foreach (var ch in s)
+        {
+            if (ch is '\r' or '\n' or '\t' || char.IsControl(ch) || char.IsWhiteSpace(ch))
+                return null;
+        }
+        if (s.StartsWith("http://", StringComparison.OrdinalIgnoreCase)) s = s[7..];
+        else if (s.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) s = s[8..];
+        var atIdx = s.LastIndexOf('@');
+        if (atIdx >= 0) s = s[(atIdx + 1)..];
+        var slashIdx = s.IndexOfAny(['/', '?', '#']);
+        if (slashIdx >= 0) s = s[..slashIdx];
+        var colonIdx = s.IndexOf(':');
+        if (colonIdx >= 0 && !s.StartsWith('[')) s = s[..colonIdx];
+        s = s.TrimEnd('.').ToLowerInvariant();
+        if (s.Length == 0) return null;
+        try
+        {
+            var idn = new System.Globalization.IdnMapping();
+            var ascii = idn.GetAscii(s);
+            var labels = ascii.Split('.');
+            if (labels.Length == 0) return null;
+            foreach (var lbl in labels)
+            {
+                if (lbl.Length is < 1 or > 63) return null;
+            }
+            return ascii.Length <= 253 ? ascii : null;
+        }
+        catch
+        {
+            return null;
         }
     }
 
@@ -871,9 +952,15 @@ internal sealed class AdminQaEngine : IDisposable
             w, h, pixels, pixels.Length, "LOCAL-SYNTH", sw.Elapsed.TotalMilliseconds, bmp);
     }
 
+    private static readonly long MaxQaImageBytes = 10L * 1024 * 1024;
+    private static readonly long MaxQaImagePixels = 30_000_000L;
+
     public ImageAnalysisResult AnalyzeLocalImageFile(string filePath)
     {
         var sw = Stopwatch.StartNew();
+        var fi = new FileInfo(filePath);
+        if (fi.Length > MaxQaImageBytes)
+            throw new InvalidOperationException($"Image file exceeds {MaxQaImageBytes / (1024 * 1024)} MiB QA limit.");
         var bytes = File.ReadAllBytes(filePath);
         return AnalyzeImageBytes(Path.GetFileName(filePath), bytes, "LOCAL-FILE", sw);
     }
@@ -883,9 +970,16 @@ internal sealed class AdminQaEngine : IDisposable
         var sw = Stopwatch.StartNew();
         try
         {
-            using var resp = await _proxyHttp.GetAsync(url, ct).ConfigureAwait(false);
+            using var resp = await _proxyHttp.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
             var code = (int)resp.StatusCode;
-            var bytes = await resp.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
+            var contentLen = resp.Content.Headers.ContentLength;
+            if (contentLen.HasValue && contentLen.Value > MaxQaImageBytes)
+            {
+                sw.Stop();
+                return new ImageAnalysisResult(url, 0, 0, contentLen.Value, 0, ComputeSkinThresholdPercent(ActiveIntensity),
+                    $"⚠️ קובץ חורג ממגבלת {MaxQaImageBytes / (1024 * 1024)} MiB", $"HTTP {code}", Math.Round(sw.Elapsed.TotalMilliseconds, 2), null);
+            }
+            var bytes = await ReadBoundedBytesAsync(resp.Content, MaxQaImageBytes, ct).ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode)
             {
                 sw.Stop();
@@ -917,6 +1011,23 @@ internal sealed class AdminQaEngine : IDisposable
         }
     }
 
+    private static async Task<byte[]> ReadBoundedBytesAsync(HttpContent content, long maxBytes, CancellationToken ct)
+    {
+        await using var stream = await content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        using var ms = new MemoryStream();
+        var buf = new byte[16_384];
+        long total = 0;
+        int n;
+        while ((n = await stream.ReadAsync(buf, ct).ConfigureAwait(false)) > 0)
+        {
+            total += n;
+            if (total > maxBytes)
+                throw new InvalidOperationException($"Response body exceeded {maxBytes} bytes limit.");
+            ms.Write(buf, 0, n);
+        }
+        return ms.ToArray();
+    }
+
     private ImageAnalysisResult AnalyzeImageBytes(string label, byte[] bytes, string httpStatus, Stopwatch sw)
     {
         using var ms = new MemoryStream(bytes);
@@ -927,8 +1038,12 @@ internal sealed class AdminQaEngine : IDisposable
 
         var w = converted.PixelWidth;
         var h = converted.PixelHeight;
-        var stride = w * 4;
-        var pixels = new byte[h * stride];
+        // What/How/Why (SCR-20261226-19, MED-106): Guard pixel math with checked long to prevent int overflow / OOM.
+        if (w <= 0 || h <= 0 || (long)w * h > MaxQaImagePixels)
+            throw new InvalidOperationException($"Image dimensions {w}x{h} exceed safe pixel limit ({MaxQaImagePixels}).");
+        var stride = checked(w * 4);
+        var totalBytes = checked((long)h * stride);
+        var pixels = new byte[totalBytes];
         converted.CopyPixels(pixels, stride, 0);
         sw.Stop();
 
@@ -958,15 +1073,23 @@ internal sealed class AdminQaEngine : IDisposable
 
         var skinPct = totalSampled > 0 ? Math.Round(100.0 * skinPixels / totalSampled, 1) : 0;
         var thresholdPct = ComputeSkinThresholdPercent(ActiveIntensity);
+        // What/How/Why (SCR-20261226-19, MED-110): Clearly label local pixel preview vs live :8080 proxy verdict.
+        var isLiveProxy = httpStatus.Contains("127.0.0.1:8080", StringComparison.Ordinal);
+        var prefix = isLiveProxy ? "תצוגה מקדימה מקומית לאחר מעבר בפרוקסי" : "תצוגה מקדימה מקומית (ללא אינפרנס AI)";
         var verdict = skinPct >= thresholdPct
-            ? $"⛔ ייחסם / יטושטש בשכבות L3–L4 (עור {skinPct}% >= סף {thresholdPct}%)"
-            : $"✅ תקין — מאושר (עור {skinPct}% < סף {thresholdPct}%)";
+            ? $"⚠️ {prefix} — חשוד לצניעות (עור {skinPct}% >= סף {thresholdPct}%)"
+            : $"✅ {prefix} — נקי היוריסטית (עור {skinPct}% < סף {thresholdPct}%)";
 
         return new ImageAnalysisResult(label, w, h, rawLen, skinPct, thresholdPct, verdict, httpStatus, Math.Round(latencyMs, 2), preview);
     }
 
     private static double ComputeSkinThresholdPercent(int intensity)
-        => Math.Round(Math.Clamp(42.0 - (intensity * 0.32), 8.0, 42.0), 1);
+    {
+        // Canonical curve aligned with HalachicModestyProfile / PixelHeuristicsEngine (k^0.90: 45% -> 8%).
+        var k = Math.Clamp(intensity, 0, 100) / 100.0;
+        var kp = Math.Pow(k, 0.90);
+        return Math.Round((0.45 - 0.37 * kp) * 100.0, 1);
+    }
 
     // ── Live Internet Search Probe Through Proxy :8080 ──
 
@@ -1090,7 +1213,17 @@ internal sealed class AdminQaEngine : IDisposable
         var assetsExist = File.Exists(Path.Combine(DefaultInstallDir, "models", "dictionary_v2.mdic")) &&
                           File.Exists(Path.Combine(DefaultInstallDir, "artifacts", "dns", "magen-dns-v3.2-categorized.tsv.gz")) &&
                           File.Exists(Path.Combine(DefaultInstallDir, "Magen.App.exe"));
-        var chainValid = chain.Ok && chain.Body.Contains("\"valid\": true", StringComparison.OrdinalIgnoreCase);
+        // What/How/Why (SCR-20261226-19, MED-115): Parse valid JSON flag safely instead of fragile whitespace-sensitive string match.
+        var chainValid = false;
+        if (chain.Ok)
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(chain.Body);
+                chainValid = doc.RootElement.TryGetProperty("valid", out var v) && v.ValueKind == JsonValueKind.True;
+            }
+            catch { chainValid = false; }
+        }
         list.Add(new(12, "נכסים חתומים + Magen.App.exe + שרשרת HMAC", assetsExist && chainValid ? "PASS" : "WARN",
             $"Assets={assetsExist}, AuditChainValid={chainValid}", chain.LatencyMs));
 
@@ -1385,17 +1518,25 @@ internal sealed class AdminQaEngine : IDisposable
     {
         var rows = new List<UnifiedLogRow>();
 
-        // 1. Core file log (magen-core.log)
+        // 1. Core file log (magen-core.log) — seek directly to last 64 KiB tail (MED-105).
         var coreLog = Path.Combine(ProgramDataDir, "logs", "magen-core.log");
         if (File.Exists(coreLog))
         {
             try
             {
+                const long maxTailBytes = 65_536;
                 using var fs = new FileStream(coreLog, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                bool truncated = false;
+                if (fs.Length > maxTailBytes)
+                {
+                    fs.Seek(-maxTailBytes, SeekOrigin.End);
+                    truncated = true;
+                }
                 using var sr = new StreamReader(fs, Encoding.UTF8);
+                if (truncated) _ = await sr.ReadLineAsync(ct).ConfigureAwait(false);
                 var maxFileLines = deepMode ? 120 : 40;
                 var q = new Queue<string>(maxFileLines + 2);
-                while (sr.ReadLine() is { } line)
+                while (await sr.ReadLineAsync(ct).ConfigureAwait(false) is { } line)
                 {
                     q.Enqueue(line);
                     if (q.Count > maxFileLines) q.Dequeue();
@@ -1507,7 +1648,10 @@ internal sealed class AdminQaEngine : IDisposable
         var ic = root["Interception"]?.AsObject() ?? new System.Text.Json.Nodes.JsonObject();
         ic["Mode"] = mode;
         root["Interception"] = ic;
-        File.WriteAllText(path, root.ToJsonString(new JsonSerializerOptions { WriteIndented = true }), Encoding.UTF8);
+        var tmpPath = path + ".tmp";
+        var updatedJson = root.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
+        File.WriteAllText(tmpPath, updatedJson, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+        File.Move(tmpPath, path, overwrite: true);
         return true;
     }
 
@@ -1567,9 +1711,11 @@ internal sealed class AdminQaEngine : IDisposable
 
     // ── Helpers ──
 
-    private static (byte[] Packet, ushort TxId) BuildDnsAQuery(string host)
+    internal static (byte[] Packet, ushort TxId) BuildDnsAQuery(string host)
     {
-        var labels = host.Split('.', StringSplitOptions.RemoveEmptyEntries);
+        var normalized = NormalizeProbeHost(host)
+            ?? throw new ArgumentException("Invalid DNS hostname (empty, IDN failure, control chars, or label > 63 bytes).", nameof(host));
+        var labels = normalized.Split('.', StringSplitOptions.RemoveEmptyEntries);
         var nameLen = 1 + labels.Sum(l => 1 + l.Length);
         var buf = new byte[12 + nameLen + 4];
         Span<byte> txBytes = stackalloc byte[2];
@@ -1581,7 +1727,7 @@ internal sealed class AdminQaEngine : IDisposable
         var pos = 12;
         foreach (var label in labels)
         {
-            buf[pos++] = (byte)label.Length;
+            buf[pos++] = checked((byte)label.Length);
             foreach (var ch in label) buf[pos++] = (byte)ch;
         }
         buf[pos++] = 0;
@@ -1653,11 +1799,12 @@ internal sealed class AdminQaEngine : IDisposable
             await proc.StandardInput.FlushAsync(ct).ConfigureAwait(false);
             proc.StandardInput.Close();
         }
-        var outTask = proc.StandardOutput.ReadToEndAsync(ct);
-        var errTask = proc.StandardError.ReadToEndAsync(ct);
-
+        // What/How/Why (SCR-20261226-19, MED-111): Bind stdout/stderr reads to tCts.Token so timed-out
+        // child processes inheriting open pipes can never deadlock RunProcessAsync indefinitely.
         using var tCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         tCts.CancelAfter(timeoutMs);
+        var outTask = proc.StandardOutput.ReadToEndAsync(tCts.Token);
+        var errTask = proc.StandardError.ReadToEndAsync(tCts.Token);
         try { await proc.WaitForExitAsync(tCts.Token).ConfigureAwait(false); }
         catch { try { proc.Kill(true); } catch { } }
 

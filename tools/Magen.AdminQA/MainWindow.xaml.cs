@@ -16,6 +16,7 @@ using Microsoft.Win32;
 public partial class MainWindow : Window
 {
     private readonly AdminQaEngine _engine = new();
+    private readonly CancellationTokenSource _windowCts = new();
     private readonly DispatcherTimer _liveTimer;
     private readonly ObservableCollection<ExperimentFeedRow> _feed = new();
     private readonly Random _rng = new();
@@ -92,7 +93,10 @@ public partial class MainWindow : Window
     private void MainWindow_Closed(object? sender, EventArgs e)
     {
         _liveTimer.Stop();
+        // What/How/Why (SCR-20261226-19, MED-104): Cancel pending UI operations before disposing HttpClient.
+        _windowCts.Cancel();
         _engine.Dispose();
+        _windowCts.Dispose();
     }
 
     private async Task PollLiveTelemetryAsync()
@@ -230,17 +234,21 @@ public partial class MainWindow : Window
         try
         {
             BtnDeployInstant.IsEnabled = false;
-            _engine.LabPassword = PwdLabPassword.Password.Trim();
+            var enteredPwd = PwdLabPassword.Password.Trim();
+            if (!string.IsNullOrWhiteSpace(enteredPwd))
+                _engine.LabPassword = enteredPwd;
             TxtDeployLog.Clear();
             var intensity = (int)Math.Round(SliderQaIntensity.Value);
             var (ok, _) = await _engine.DeployMagenInstantAsync(intensity, line =>
             {
-                Dispatcher.Invoke(() =>
+                if (_windowCts.IsCancellationRequested) return;
+                Dispatcher.BeginInvoke(() =>
                 {
+                    if (_windowCts.IsCancellationRequested) return;
                     TxtDeployLog.AppendText(line + Environment.NewLine);
                     TxtDeployLog.ScrollToEnd();
                 });
-            });
+            }, _windowCts.Token);
 
             ShowBanner(ok ? "✅ מגן 3.7.3 + Magen.App.exe הותקנו והופעלו במיידי!" : "⚠️ ההתקנה הסתיימה עם אזהרות — ראה לוג למעלה.", !ok);
             await PollLiveTelemetryAsync();
@@ -261,16 +269,20 @@ public partial class MainWindow : Window
         try
         {
             BtnCleanUninstall.IsEnabled = false;
-            _engine.LabPassword = PwdLabPassword.Password.Trim();
+            var enteredPwd = PwdLabPassword.Password.Trim();
+            if (!string.IsNullOrWhiteSpace(enteredPwd))
+                _engine.LabPassword = enteredPwd;
             TxtDeployLog.Clear();
             var (ok, _) = await _engine.UninstallMagenCleanAsync(line =>
             {
-                Dispatcher.Invoke(() =>
+                if (_windowCts.IsCancellationRequested) return;
+                Dispatcher.BeginInvoke(() =>
                 {
+                    if (_windowCts.IsCancellationRequested) return;
                     TxtDeployLog.AppendText(line + Environment.NewLine);
                     TxtDeployLog.ScrollToEnd();
                 });
-            });
+            }, _windowCts.Token);
             ShowBanner(ok ? "✅ השירותים הוסרו והפרוקסי אופס באופן נקי." : "⚠️ שגיאה בהסרה.", !ok);
             await PollLiveTelemetryAsync();
         }

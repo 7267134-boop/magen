@@ -234,7 +234,7 @@
                     <Border Background="#1E293B" BorderBrush="#334155" BorderThickness="1" CornerRadius="10" Padding="16" Margin="0,12,0,0">
                         <StackPanel>
                             <TextBlock Text="תוצאת ניתוח השכבות (L0–L4):" FontWeight="Bold" Foreground="#F8FAFC" Margin="0,0,0,8" />
-                            <TextBox x:Name="TxtDryRunResult" IsReadOnly="True" AcceptsReturn="True" Height="220" FlowDirection="LeftToRight" FontFamily="Consolas" FontSize="12" Background="#020617" Foreground="#A7F3D0" />
+                            <TextBox x:Name="TxtDryRunResult" IsReadOnly="True" AcceptsReturn="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" Height="220" FlowDirection="LeftToRight" FontFamily="Consolas" FontSize="12" Background="#020617" Foreground="#A7F3D0" />
                         </StackPanel>
                     </Border>
                 </StackPanel>
@@ -246,6 +246,20 @@
                     <StackPanel>
                         <Border Background="#1E293B" BorderBrush="#334155" BorderThickness="1" CornerRadius="10" Padding="14" Margin="0,0,0,12">
                             <TextBlock x:Name="TxtAuthSummary" Text="טוען מצב סיסמה ונאמן..." FontSize="13" Foreground="#E2E8F0" TextWrapping="Wrap" />
+                        </Border>
+
+                        <!-- Initial Password Setup (/api/auth/setup) — shown when password not yet configured (MED-108) -->
+                        <Border x:Name="SetupPasswordCard" Visibility="Collapsed" Background="#1E293B" BorderBrush="#38BDF8" BorderThickness="1" CornerRadius="10" Padding="16" Margin="0,0,0,12">
+                            <StackPanel>
+                                <TextBlock Text="הגדרת סיסמת ניהול ראשונית" FontSize="15" FontWeight="Bold" Foreground="#38BDF8" Margin="0,0,0,10" />
+                                <TextBlock Text="סיסמה חדשה (לפחות 8 תווים):" Foreground="#CBD5E1" />
+                                <PasswordBox x:Name="PwdSetupNew" Margin="0,4,0,8" />
+                                <TextBlock Text="אימות סיסמה חדשה:" Foreground="#CBD5E1" />
+                                <PasswordBox x:Name="PwdSetupConfirm" Margin="0,4,0,8" />
+                                <TextBlock Text="אימייל נאמן לשחזור:" Foreground="#CBD5E1" />
+                                <TextBox x:Name="TxtSetupTrusteeEmail" FlowDirection="LeftToRight" Margin="0,4,0,12" />
+                                <Button Content="הגדר סיסמה ראשונית" Click="BtnSetupPassword_Click" Background="#0284C7" HorizontalAlignment="Right" />
+                            </StackPanel>
                         </Border>
 
                         <Grid>
@@ -279,12 +293,14 @@
                                         <Button Content="הפק אתגר MAGEN-R2" Click="BtnIssueChallenge_Click" Background="#D97706" Margin="0,0,8,0" />
                                         <Button Content="העתק אתגר" Click="BtnCopyChallenge_Click" Background="#475569" />
                                     </StackPanel>
-                                    <TextBox x:Name="TxtChallengeOut" IsReadOnly="True" Height="56" AcceptsReturn="True" TextWrapping="Wrap" FlowDirection="LeftToRight" FontFamily="Consolas" FontSize="11" Margin="0,0,0,10" />
+                                    <TextBox x:Name="TxtChallengeOut" Height="56" AcceptsReturn="True" TextWrapping="Wrap" FlowDirection="LeftToRight" FontFamily="Consolas" FontSize="11" Margin="0,0,0,10" />
 
                                     <TextBlock Text="טוקן איפוס חתום מהנאמן OR מפתח שחזור לא-מקוון:" Foreground="#CBD5E1" />
                                     <TextBox x:Name="TxtRecoveryToken" FlowDirection="LeftToRight" FontFamily="Consolas" Margin="0,4,0,8" />
                                     <TextBlock Text="סיסמה חדשה לאחר שחזור:" Foreground="#CBD5E1" />
-                                    <PasswordBox x:Name="PwdRecoveryNew" Margin="0,4,0,12" />
+                                    <PasswordBox x:Name="PwdRecoveryNew" Margin="0,4,0,8" />
+                                    <TextBlock Text="אימות סיסמה חדשה לאחר שחזור:" Foreground="#CBD5E1" />
+                                    <PasswordBox x:Name="PwdRecoveryNewConfirm" Margin="0,4,0,12" />
                                     <StackPanel Orientation="Horizontal">
                                         <Button Content="אפס באמצעות טוקן נאמן" Click="BtnVerifyToken_Click" Background="#16A34A" Margin="0,0,8,0" />
                                         <Button Content="אפס באמצעות מפתח אופליין" Click="BtnOfflineKeyReset_Click" Background="#7C3AED" />
