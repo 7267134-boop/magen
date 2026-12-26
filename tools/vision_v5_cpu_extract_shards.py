@@ -246,7 +246,7 @@ def main() -> int:
         np.savez_compressed(shards_dir / "shard_imagewoof_b.npz", **d)
 
     gc.collect()
-    # What/How/Why (SCR-20261226-23, LOW-65): Return cleanly so buffers/handles flush (avoid os._exit(0)).
+    # What/How/Why (SCR-20261226-23, LOW-65): Return cleanly so buffers and handles flush before exit.
     return 0
 
 

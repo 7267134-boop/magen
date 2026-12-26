@@ -521,7 +521,7 @@ def main() -> int:
     print("[STEP1-NP] HELD-OUT TEST:", json.dumps({k: round(v, 4) if isinstance(v, float) else v for k, v in test_metrics.items()}, indent=2), flush=True)
     print("[STEP1-NP] WIKIMEDIA HN AUDIT:", json.dumps(wiki_audit, indent=2), flush=True)
     gc.collect()
-    # What/How/Why (SCR-20261226-23, LOW-65): Return cleanly so buffers/handles flush (avoid os._exit(0)).
+    # What/How/Why (SCR-20261226-23, LOW-65): Return cleanly so buffers and handles flush before exit.
     return 0
 
 

@@ -174,7 +174,7 @@ def train_and_export(args: argparse.Namespace) -> int:
     (out_dir / "vision_mobilenetv3_v5_fp32.onnx.sha256").write_text(f"{sha}  {onnx_fp32.name}\n", encoding="utf-8")
     print(f"Exported {onnx_fp32} (SHA-256: {sha}), seen={seen} images.")
 
-    # What/How/Why (SCR-20261226-23, LOW-65): Clean return after flushing stdout/stderr (no abrupt os._exit).
+    # What/How/Why (SCR-20261226-23, LOW-65): Clean return after flushing stdout/stderr (no abrupt process abort).
     if args.checkpoint_exit:
         import sys
         sys.stdout.flush()

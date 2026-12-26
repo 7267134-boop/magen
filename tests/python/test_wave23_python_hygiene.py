@@ -40,7 +40,7 @@ def test_recompute_clusters_matches_bruteforce_exact():
         try:
             for path, sha, grp, ph in items:
                 store.conn.execute(
-                    "INSERT INTO samples (path, sha256, phash_64, source_group_id, split) VALUES (?, ?, ?, ?, 'unassigned')",
+                    "INSERT INTO samples (path, sha256, phash_64, source_group_id, split, updated_at_utc) VALUES (?, ?, ?, ?, 'unassigned', '2026-12-26T00:00:00+00:00')",
                     (path, sha, ph, grp),
                 )
             store.conn.commit()
