@@ -419,6 +419,25 @@ internal sealed class PerceptualHashIndex : IPerceptualHashIndex, IDisposable
         byte[] plain;
         int writtenCount = 0;
 
+        // SCR-20261226-17 (MED-72): Synchronize _lastEpoch & reset stale ring BEFORE saving snapshot
+        // so persisted snapshots never carry an obsolete epoch that fails LoadEncryptedSnapshot on boot.
+        if (_verdictStore is not null && _verdictStore.CurrentPolicyEpoch != Volatile.Read(ref _lastEpoch))
+        {
+            _lock.EnterWriteLock();
+            try
+            {
+                if (_verdictStore.CurrentPolicyEpoch != _lastEpoch)
+                {
+                    ResetRingLocked();
+                    _lastEpoch = _verdictStore.CurrentPolicyEpoch;
+                }
+            }
+            finally
+            {
+                _lock.ExitWriteLock();
+            }
+        }
+
         _lock.EnterReadLock();
         try
         {
@@ -707,7 +726,23 @@ internal sealed class PerceptualHashIndex : IPerceptualHashIndex, IDisposable
         }
 
         if (epochStale)
-            return false;
+        {
+            // SCR-20261226-17 (MED-72): Reset stale ring and advance _lastEpoch, then fall through to
+            // _verdictStore.TryGet so persisted current-epoch verdicts are served immediately.
+            _lock.EnterWriteLock();
+            try
+            {
+                if (_verdictStore is not null && _verdictStore.CurrentPolicyEpoch != _lastEpoch)
+                {
+                    ResetRingLocked();
+                    _lastEpoch = _verdictStore.CurrentPolicyEpoch;
+                }
+            }
+            finally
+            {
+                _lock.ExitWriteLock();
+            }
+        }
 
         if (foundBlock)
         {

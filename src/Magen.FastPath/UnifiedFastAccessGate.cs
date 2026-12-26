@@ -360,7 +360,7 @@ internal sealed class UnifiedFastAccessGate : IUnifiedFastAccessGate
         // - What: Require isSafe == true && !isGraylist before promoting FastAllow to VerdictNamespace.Domain.
         // - How: Gates allowDomainPromote on isSafe && !isGraylist in addition to rep.State == FastAllow.
         // - Why: Guarantees a homepage block (directive != Allow) can NEVER persist domain-wide ActionDirective.Allow.
-        bool isRootPath = string.IsNullOrWhiteSpace(pathAndQuery) || pathAndQuery.Trim() == "/";
+        bool isRootPath = normUrlKey.Length == canonicalHost.Length + 1 && normUrlKey[^1] == '/';
         bool allowDomainPromote = isSafe &&
                                   !isGraylist &&
                                   rep.State == SiteReputationState.FastAllow &&
@@ -450,9 +450,9 @@ internal sealed class UnifiedFastAccessGate : IUnifiedFastAccessGate
         if (pos >= destination.Length) return false;
         destination[pos++] = '/';
 
-        // Single-pass path normalization: reject control chars/'\', decode unreserved ASCII %XX,
-        // collapse consecutive '/', and resolve '.' / '..' segments so /%73earch, /./search, //search
-        // cannot bypass IsDynamicSearchPath().
+        // Single-pass path normalization: reject control chars/'\', decode unreserved ASCII, '/', and
+        // double-encoded %25XX (up to 2 passes), strip matrix params (;...), collapse '//', and resolve
+        // '.'/'..' segments (SCR-20261226-17, MED-76).
         int pIdx = (!pathPart.IsEmpty && pathPart[0] == '/') ? 1 : 0;
         while (pIdx < pathPart.Length)
         {
@@ -467,16 +467,38 @@ internal sealed class UnifiedFastAccessGate : IUnifiedFastAccessGate
                 if (hi >= 0 && lo >= 0)
                 {
                     int decoded = (hi << 4) | lo;
+                    int consumed = 2;
+                    // Handle single double-encoding pass (%25XX -> %XX -> decoded ASCII).
+                    if (decoded == '%' && pIdx + 3 < pathPart.Length)
+                    {
+                        int hi2 = FromHexDigit(pathPart[pIdx + 2]);
+                        int lo2 = FromHexDigit(pathPart[pIdx + 3]);
+                        if (hi2 >= 0 && lo2 >= 0)
+                        {
+                            decoded = (hi2 << 4) | lo2;
+                            consumed = 4;
+                        }
+                    }
+
                     if (decoded < 0x20 || decoded == 0x7F || decoded == '\\')
                         return false;
-                    // Decode ASCII letters/digits/unreserved chars ('-', '.', '_', '~') so /%73earch -> /search
+
                     if ((decoded >= 'A' && decoded <= 'Z') || (decoded >= 'a' && decoded <= 'z') ||
-                        (decoded >= '0' && decoded <= '9') || decoded == '-' || decoded == '.' || decoded == '_' || decoded == '~')
+                        (decoded >= '0' && decoded <= '9') || decoded == '-' || decoded == '.' ||
+                        decoded == '_' || decoded == '~' || decoded == '/')
                     {
                         c = (char)decoded;
-                        pIdx += 2;
+                        pIdx += consumed;
                     }
                 }
+            }
+
+            // Strip RFC 3986 path matrix parameters (e.g. /search;jsessionid=123 -> /search).
+            if (c == ';')
+            {
+                while (pIdx < pathPart.Length && pathPart[pIdx] != '/')
+                    pIdx++;
+                continue;
             }
 
             if (c == '/')

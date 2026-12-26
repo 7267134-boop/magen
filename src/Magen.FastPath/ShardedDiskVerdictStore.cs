@@ -291,6 +291,9 @@ internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
     private readonly ConcurrentDictionary<HotKey, CachedVerdictEntry> _ramOnlyMap = new();
     private readonly ConcurrentQueue<HotKey> _ramOnlyOrder = new();
 
+    private static readonly int MetaV2BodyBytes = 20;
+    private int _persistedShardCount;
+    private long _persistedPagesPerShard;
     private long _activeQuotaBytes;
     private int _shardCount;
     private long _pagesPerShard;
@@ -488,13 +491,18 @@ internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
             if (_shards.Length > 0)
             {
                 HarvestProtectedVerdictsLocked(protectedVerdicts, epoch, now);
-                // STOR-03: Always delete retired shard files on topology change so shrunk quotas
-                // reclaim disk space and new (shardIdx, pageIdx) mappings never read stale pages.
+                // STOR-03 / SCR-20261226-17 (MED-78): Always delete or truncate retired shard files on topology change
+                // so shrunk quotas reclaim disk space and new (shardIdx, pageIdx) mappings never read stale pages.
                 for (int i = 0; i < _shards.Length; i++)
                 {
                     string oldPath = _shards[i].FilePath;
                     _shards[i].Dispose();
-                    try { File.Delete(oldPath); } catch (Exception) { }
+                    try { File.Delete(oldPath); }
+                    catch (Exception)
+                    {
+                        try { using var _ = new FileStream(oldPath, FileMode.Truncate, FileAccess.Write, FileShare.ReadWrite); }
+                        catch (Exception) { }
+                    }
                 }
                 _shards = Array.Empty<ShardState>();
             }
@@ -556,6 +564,8 @@ internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
             }
 
             InitializeDiskShardsLocked(clampedNew);
+            // SCR-20261226-17 (MED-78): Persist updated (ShardCount, PagesPerShard) topology in store_meta.mgdb.
+            SaveMetadataEpoch(Volatile.Read(ref _policyEpoch));
 
             // Re-insert harvested L4 AI / Block verdicts into the resized encrypted topology.
             for (int i = 0; i < protectedVerdicts.Count; i++)
@@ -922,14 +932,99 @@ internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
         int perShardHot = Math.Max(16, _hotLruCapacity / _shardCount);
         long entriesPerShard = _pagesPerShard * Constants.EncryptedPageSlotsPerPage;
         int perShardCuckooCap = (int)Math.Clamp(entriesPerShard, 256L, 2_097_152L);
-        _shards = new ShardState[_shardCount];
 
+        // SCR-20261226-17 (MED-78): Detect disk topology changes (quota / shardCount / pagesPerShard)
+        // between restarts, harvest live protected entries under the old geometry, clear stale shard
+        // files, and re-insert cleanly under the new geometry.
+        bool topologyChanged = false;
+        long maxShardBytes = _pagesPerShard * Constants.VerdictPageSizeBytes;
+        try
+        {
+            if (Directory.Exists(_directory))
+            {
+                if (_persistedShardCount > 0 && _persistedPagesPerShard > 0 &&
+                    (_persistedShardCount != _shardCount || _persistedPagesPerShard != _pagesPerShard))
+                {
+                    topologyChanged = true;
+                }
+                else
+                {
+                    foreach (var existingFile in Directory.EnumerateFiles(_directory, "verdict_shard_*.mgdb"))
+                    {
+                        var fileName = Path.GetFileNameWithoutExtension(existingFile);
+                        if (fileName.Length > 14 &&
+                            int.TryParse(fileName[14..], out int idx) &&
+                            idx >= _shardCount)
+                        {
+                            topologyChanged = true;
+                            break;
+                        }
+                        if (new FileInfo(existingFile).Length > maxShardBytes)
+                        {
+                            topologyChanged = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        catch (Exception) { }
+
+        List<CachedVerdictEntry>? migratedVerdicts = null;
+        uint epoch = Volatile.Read(ref _policyEpoch);
+        uint now = _nowUnixSeconds();
+        if (topologyChanged)
+        {
+            if (_persistedShardCount > 0 && _persistedPagesPerShard > 0)
+            {
+                migratedVerdicts = new List<CachedVerdictEntry>();
+                int oldShardCount = _persistedShardCount;
+                long oldPagesPerShard = _persistedPagesPerShard;
+                var tempShards = new List<ShardState>(oldShardCount);
+                try
+                {
+                    for (int i = 0; i < oldShardCount; i++)
+                    {
+                        string oldPath = Path.Combine(_directory, $"verdict_shard_{i:D2}.mgdb");
+                        if (!File.Exists(oldPath)) continue;
+                        var h = File.OpenHandle(oldPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, FileOptions.RandomAccess);
+                        long oldPages = RandomAccess.GetLength(h) / Constants.VerdictPageSizeBytes;
+                        tempShards.Add(new ShardState((ushort)i, oldPath, h, 16, oldPages, 256));
+                    }
+
+                    int savedShardCount = _shardCount;
+                    long savedPagesPerShard = _pagesPerShard;
+                    _shards = tempShards.ToArray();
+                    _pagesPerShard = oldPagesPerShard;
+                    try
+                    {
+                        HarvestProtectedVerdictsLocked(migratedVerdicts, epoch, now);
+                    }
+                    finally
+                    {
+                        _shardCount = savedShardCount;
+                        _pagesPerShard = savedPagesPerShard;
+                        _shards = Array.Empty<ShardState>();
+                    }
+                }
+                catch (Exception) { }
+                finally
+                {
+                    for (int i = 0; i < tempShards.Count; i++)
+                        tempShards[i].Dispose();
+                }
+            }
+
+            WipeExistingShardFilesBestEffort();
+        }
+
+        _shards = new ShardState[_shardCount];
         for (int i = 0; i < _shardCount; i++)
         {
             string shardPath = Path.Combine(_directory, $"verdict_shard_{i:D2}.mgdb");
             var handle = File.OpenHandle(
                 shardPath,
-                FileMode.OpenOrCreate,
+                topologyChanged ? FileMode.Create : FileMode.OpenOrCreate,
                 FileAccess.ReadWrite,
                 FileShare.Read,
                 FileOptions.RandomAccess);
@@ -938,12 +1033,26 @@ internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
             _shards[i] = new ShardState((ushort)i, shardPath, handle, perShardHot, existingPages, perShardCuckooCap);
         }
 
-        // STOR-04: Persist initial authenticated epoch metadata so first-session shards are bound on disk.
-        if (_enableEncryption && !File.Exists(Path.Combine(_directory, "store_meta.mgdb")))
-            SaveMetadataEpoch(Volatile.Read(ref _policyEpoch));
+        // STOR-04 / MED-78: Persist authenticated epoch + topology metadata on first boot, legacy upgrade, or migration.
+        if (topologyChanged || _persistedShardCount == 0 || !File.Exists(Path.Combine(_directory, "store_meta.mgdb")))
+            SaveMetadataEpoch(epoch);
 
-        // Rebuild Per-Shard Cuckoo Filters from existing on-disk pages (crash-safe: 0 False Negatives!).
-        RebuildCuckooFiltersFromExistingShardsLocked();
+        if (migratedVerdicts is { Count: > 0 })
+        {
+            for (int i = 0; i < migratedVerdicts.Count; i++)
+            {
+                var entry = migratedVerdicts[i];
+                var ttl = entry.TtlExpiryUnix > now
+                    ? TimeSpan.FromSeconds(entry.TtlExpiryUnix - now)
+                    : TimeSpan.FromMinutes(1);
+                WriteEntryToShardLocked(entry, ttl);
+            }
+        }
+        else
+        {
+            // Rebuild Per-Shard Cuckoo Filters from existing on-disk pages (crash-safe: 0 False Negatives!).
+            RebuildCuckooFiltersFromExistingShardsLocked();
+        }
     }
 
     private void WriteEntry(CachedVerdictEntry newEntry, TimeSpan ttl)
@@ -1048,7 +1157,11 @@ internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
                         if (firstFreeOrStaleSlot < 0)
                         {
                             firstFreeOrStaleSlot = s;
-                            staleSlotComposite = ComputeCompositeKey(existing.VerdictNamespace, existing.KeyHash64, existing.SecondaryHash64);
+                            // SCR-20261226-17 (MED-74): Only delete from Cuckoo if the stale slot belonged to
+                            // the current epoch (and was therefore indexed during RebuildCuckooFiltersFromExistingShardsLocked).
+                            staleSlotComposite = existing.PolicyEpoch == epoch
+                                ? ComputeCompositeKey(existing.VerdictNamespace, existing.KeyHash64, existing.SecondaryHash64)
+                                : null;
                         }
                         continue;
                     }
@@ -1327,8 +1440,10 @@ internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
                     for (int s = 0; s < slotLimit; s++)
                     {
                         int off = headerBytes + s * Constants.VerdictSlotSizeBytes;
+                        // SCR-20261226-17 (MED-74): Index ALL current-epoch slots (including expired) so lazy
+                        // overwrite Cuckoo.Delete maintains strict 1:1 parity without colliding live Blocks.
                         if (CachedVerdictEntry.TryRead(payload.Slice(off, Constants.VerdictSlotSizeBytes), out var e) &&
-                            e.IsLive(epoch, now))
+                            e.PolicyEpoch == epoch)
                         {
                             shard.Cuckoo.Add(ComputeCompositeKey(e.VerdictNamespace, e.KeyHash64, e.SecondaryHash64));
                         }
@@ -1516,30 +1631,44 @@ internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
     {
         lock (_metaIoLock)
         {
+            _persistedShardCount = 0;
+            _persistedPagesPerShard = 0;
             string metaPath = Path.Combine(_directory, "store_meta.mgdb");
             try
             {
                 if (!File.Exists(metaPath))
                     return 1u;
                 byte[] bytes = File.ReadAllBytes(metaPath);
-                // Format: 8B body (Magic 4B + Epoch 4B) + optional 32B HMAC-SHA256 tag.
+                // SCR-20261226-17 (MED-78): Supports legacy 8B/40B and v2 20B/52B (with ShardCount + PagesPerShard).
                 if (bytes.Length >= 8)
                 {
                     uint magic = BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(0, 4));
                     if (magic == Constants.EncryptedPageMagic && bytes.Length >= 40)
                     {
-                        if (!_keys.VerifyManifestHmac(bytes.AsSpan(0, 8), bytes.AsSpan(8, 32)))
+                        bool isV2 = bytes.Length >= MetaV2BodyBytes + 32;
+                        int bodyLen = isV2 ? MetaV2BodyBytes : 8;
+                        if (!_keys.VerifyManifestHmac(bytes.AsSpan(0, bodyLen), bytes.AsSpan(bodyLen, 32)))
                         {
                             Interlocked.Increment(ref _tamperDetectedCount);
                             WipeExistingShardFilesBestEffort();
                             return 1u;
                         }
                         uint epoch = BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(4, 4));
+                        if (isV2)
+                        {
+                            _persistedShardCount = BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(8, 4));
+                            _persistedPagesPerShard = BinaryPrimitives.ReadInt64LittleEndian(bytes.AsSpan(12, 8));
+                        }
                         return epoch == 0u ? 1u : epoch;
                     }
                     if (!_enableEncryption && magic == Constants.VerdictPageMagic)
                     {
                         uint epoch = BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(4, 4));
+                        if (bytes.Length >= MetaV2BodyBytes)
+                        {
+                            _persistedShardCount = BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(8, 4));
+                            _persistedPagesPerShard = BinaryPrimitives.ReadInt64LittleEndian(bytes.AsSpan(12, 8));
+                        }
                         return epoch == 0u ? 1u : epoch;
                     }
                     if (_enableEncryption)
@@ -1563,10 +1692,15 @@ internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
             string metaPath = Path.Combine(_directory, "store_meta.mgdb");
             try
             {
-                byte[] full = new byte[40];
-                BinaryPrimitives.WriteUInt32LittleEndian(full.AsSpan(0, 4), Constants.EncryptedPageMagic);
+                byte[] full = new byte[_enableEncryption ? MetaV2BodyBytes + 32 : MetaV2BodyBytes];
+                BinaryPrimitives.WriteUInt32LittleEndian(
+                    full.AsSpan(0, 4),
+                    _enableEncryption ? Constants.EncryptedPageMagic : Constants.VerdictPageMagic);
                 BinaryPrimitives.WriteUInt32LittleEndian(full.AsSpan(4, 4), epoch);
-                _keys.ComputeManifestHmac(full.AsSpan(0, 8), full.AsSpan(8, 32));
+                BinaryPrimitives.WriteInt32LittleEndian(full.AsSpan(8, 4), _shardCount);
+                BinaryPrimitives.WriteInt64LittleEndian(full.AsSpan(12, 8), _pagesPerShard);
+                if (_enableEncryption)
+                    _keys.ComputeManifestHmac(full.AsSpan(0, MetaV2BodyBytes), full.AsSpan(MetaV2BodyBytes, 32));
                 string tmp = $"{metaPath}.{Guid.NewGuid():N}.tmp";
                 try
                 {
@@ -1576,6 +1710,8 @@ internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
                         fs.Flush(flushToDisk: true);
                     }
                     File.Move(tmp, metaPath, overwrite: true);
+                    _persistedShardCount = _shardCount;
+                    _persistedPagesPerShard = _pagesPerShard;
                 }
                 catch
                 {
@@ -1595,7 +1731,12 @@ internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
                 return;
             foreach (var shardFile in Directory.EnumerateFiles(_directory, "verdict_shard_*.mgdb"))
             {
-                try { File.Delete(shardFile); } catch (Exception) { }
+                try { File.Delete(shardFile); }
+                catch (Exception)
+                {
+                    try { using var _ = new FileStream(shardFile, FileMode.Truncate, FileAccess.Write, FileShare.ReadWrite); }
+                    catch (Exception) { }
+                }
             }
         }
         catch (Exception) { }

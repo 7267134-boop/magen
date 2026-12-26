@@ -317,28 +317,7 @@ internal sealed class VerdictCache : IDisposable
 
     public void Dispose() => _rwLock.Dispose();
 
-    private static string NormalizeHost(string host)
-    {
-        if (string.IsNullOrEmpty(host))
-            return string.Empty;
-
-        int len = host.Length;
-        if (host[0] > ' ' && host[len - 1] > ' ' && host[len - 1] != '.')
-        {
-            bool fastClean = true;
-            for (int i = 0; i < len; i++)
-            {
-                char ch = host[i];
-                if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '-'))
-                {
-                    fastClean = false;
-                    break;
-                }
-            }
-            if (fastClean)
-                return host;
-        }
-
-        return string.IsNullOrWhiteSpace(host) ? string.Empty : host.Trim().TrimEnd('.').ToLowerInvariant();
-    }
+    // SCR-20261226-17 (MED-79): Delegate host canonicalization to DomainVerdictEngine.Normalize
+    // so www., UTS-46 dots, and IDN Punycode strictly match DNS fast-path keys.
+    private static string NormalizeHost(string host) => DomainVerdictEngine.Normalize(host);
 }

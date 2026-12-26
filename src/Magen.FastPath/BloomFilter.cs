@@ -47,7 +47,7 @@ internal sealed class BloomFilter : IMembershipFilter
     {
         if (string.IsNullOrWhiteSpace(key)) return;
 
-        var normalized = key.Trim().TrimEnd('.').ToLowerInvariant();
+        var normalized = NormalizeKey(key);
         if (normalized.Length == 0) return;
         var (h1, h2) = ComputeBaseHashes(normalized);
         for (var i = 0; i < _hashCount; i++)
@@ -65,18 +65,30 @@ internal sealed class BloomFilter : IMembershipFilter
     public bool MayContain(ReadOnlySpan<char> key)
     {
         if (Count == 0) return false;
-        key = key.Trim().TrimEnd('.');
+        key = key.Trim();
         if (key.IsEmpty) return false;
 
-        char[]? rented = null;
-        Span<char> lowerBuf = key.Length <= 256
-            ? stackalloc char[key.Length]
-            : (rented = System.Buffers.ArrayPool<char>.Shared.Rent(key.Length)).AsSpan(0, key.Length);
-        try
+        // SCR-20261226-17 (MED-79): Zero-alloc fast path for already-canonical lowercase ASCII keys
+        // without www., leading/trailing/double dots, or spaces.
+        bool fastCanonical = key.Length <= 255 && key[0] != '.' && key[^1] != '.' &&
+                             !(key.Length > 4 && key[0] == 'w' && key[1] == 'w' && key[2] == 'w' && key[3] == '.');
+        if (fastCanonical)
         {
-            int written = key.ToLowerInvariant(lowerBuf);
-            if (written <= 0) return false;
-            var (h1, h2) = ComputeBaseHashes(lowerBuf.Slice(0, written));
+            for (int i = 0; i < key.Length; i++)
+            {
+                char ch = key[i];
+                if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '-') ||
+                    (ch == '.' && i > 0 && key[i - 1] == '.'))
+                {
+                    fastCanonical = false;
+                    break;
+                }
+            }
+        }
+
+        if (fastCanonical)
+        {
+            var (h1, h2) = ComputeBaseHashes(key);
             for (var i = 0; i < _hashCount; i++)
             {
                 var idx = BitIndex(h1, h2, i);
@@ -85,10 +97,44 @@ internal sealed class BloomFilter : IMembershipFilter
             }
             return true;
         }
-        finally
+
+        string normalized = NormalizeKey(key.ToString());
+        if (normalized.Length == 0) return false;
+        var (nh1, nh2) = ComputeBaseHashes(normalized.AsSpan());
+        for (var i = 0; i < _hashCount; i++)
         {
-            if (rented is not null) System.Buffers.ArrayPool<char>.Shared.Return(rented);
+            var idx = BitIndex(nh1, nh2, i);
+            if ((Volatile.Read(ref _bits[idx >> 6]) & (1UL << (idx & 63))) == 0)
+                return false;
         }
+        return true;
+    }
+
+    private static string NormalizeKey(string key)
+    {
+        string trimmed = key.Trim();
+        if (trimmed.Length == 0) return string.Empty;
+
+        // SCR-20261226-17 (MED-79): Delegate domain-shaped keys to DomainVerdictEngine.Normalize
+        // (www., UTS-46 dots, IDN Punycode), while preserving non-domain text phrases for DictionaryIngestion.
+        bool isPhrase = false;
+        for (int i = 0; i < trimmed.Length; i++)
+        {
+            char c = trimmed[i];
+            if (char.IsWhiteSpace(c) || c == '_')
+            {
+                isPhrase = true;
+                break;
+            }
+        }
+
+        if (isPhrase)
+            return trimmed.TrimEnd('.').ToLowerInvariant();
+
+        if (!trimmed.Contains('.') && !trimmed.Contains('\u3002') && !trimmed.Contains('\uFF0E') && !trimmed.Contains('\uFF61'))
+            return trimmed.ToLowerInvariant();
+
+        return DomainVerdictEngine.Normalize(trimmed);
     }
 
     private int BitIndex(ulong h1, ulong h2, int i)

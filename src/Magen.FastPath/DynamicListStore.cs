@@ -62,7 +62,8 @@ internal sealed class DynamicListStore : IDisposable
         // Canonicalize domain consistently with DomainVerdictEngine.Normalize
         // so "www.example.com" / "example.com." entries always match DNS queries.
         var canonical = DomainVerdictEngine.Normalize(entry.Domain);
-        if (canonical.Length == 0) return false;
+        if (canonical.Length == 0 || !canonical.Contains('.') || UrlPrefixRuleStore.IsBarePublicSuffix(canonical.AsSpan()))
+            return false; // SCR-20261226-17 (MED-80): Reject bare TLDs & public suffixes (e.g. co.il).
         string? clampedReason = entry.Reason is { Length: > 0 } r && r.Length > MaxReasonLength
             ? r[..MaxReasonLength]
             : entry.Reason;
@@ -83,6 +84,32 @@ internal sealed class DynamicListStore : IDisposable
             // so a single oversized update can never wipe the entire list.
             var bytes = entry.EstimateBytes;
             if ((long)bytes + ResourceGovernor.EntryOverheadBytes > _governor.Budget(ns))
+            {
+                _governor.CountOverflow(ns);
+                return false;
+            }
+
+            // SCR-20261226-17 (MED-80): Prevent lower-priority entries from overwriting live higher-priority entries
+            // (e.g. PriorityUser cannot overwrite PriorityAdmin).
+            if (map.TryGetValue(canonical, out var existingLive) &&
+                existingLive.ExpiresUtc.UtcTicks > nowTicks &&
+                entry.Priority < existingLive.Priority)
+            {
+                return false;
+            }
+
+            // Pre-check total reclaimable capacity BEFORE removing old or evicting anything so a failed
+            // insert leaves the store completely untouched.
+            long reclaimable = existingLive is not null ? existingLive.EstimateBytes + ResourceGovernor.EntryOverheadBytes : 0L;
+            foreach (var kv in map)
+            {
+                if (string.Equals(kv.Key, canonical, StringComparison.Ordinal))
+                    continue;
+                if (kv.Value.ExpiresUtc.UtcTicks <= nowTicks || kv.Value.Priority <= entry.Priority)
+                    reclaimable += kv.Value.EstimateBytes + ResourceGovernor.EntryOverheadBytes;
+            }
+            long available = _governor.Budget(ns) - _governor.Used(ns) + reclaimable;
+            if (available < (long)bytes + ResourceGovernor.EntryOverheadBytes)
             {
                 _governor.CountOverflow(ns);
                 return false;
@@ -204,8 +231,8 @@ internal sealed class DynamicListStore : IDisposable
         while (dot > 0 && dot + 1 < domain.Length)
         {
             string parentDomain = domain[(dot + 1)..];
-            if (!parentDomain.Contains('.'))
-                break; // never match bare TLD
+            if (!parentDomain.Contains('.') || UrlPrefixRuleStore.IsBarePublicSuffix(parentDomain.AsSpan()))
+                break; // never match bare TLD or public suffix (MED-80)
             if (map.TryGetValue(parentDomain, out var parentEntry) && parentEntry.ExpiresUtc.UtcTicks > nowTicks)
                 return parentEntry;
             dot = domain.IndexOf('.', dot + 1);

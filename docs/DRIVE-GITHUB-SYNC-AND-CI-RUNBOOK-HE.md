@@ -58,3 +58,7 @@
 - נסגר באג ייצור נסתר: `models/v3.6-production/yolo11n_person1c_roi_320_int8.onnx` נחתם מחדש ב-Ed25519 (`.sig` באורך 64 בתים מול `PinnedReleasePublicKeys32[0]`, מפתח ה-scratch אופס ונמחק מיד).
 - רועננו כל 6 דיאגרמות Mermaid ב-`docs/system_design.md`, `README.md`, ונוסף `docs/adr/INDEX.md`.
 - פירוט מלא: `docs/adr/SCR-20261226-16-Wave16-FastPathDnsMedium.md`.
+
+## 10. גל 17 (`SCR-20261226-17`, `MED-72..MED-82`)
+- בוצע תיקון מלא של 11 ממצאי `MEDIUM` בשכבת האחסון והמטמונים ב-`Magen.FastPath` (`ShardedDiskVerdictStore`, `CacheKeyHierarchy`, `PerceptualHashIndex`, `UnifiedFastAccessGate`, `UrlPrefixRuleStore`, `BloomFilter`, `VerdictCache`, `DynamicListStore`, `DictionaryIngestion`, `StaticListLoader`), בצירוף 4 חבילות בדיקה חדשות תחת `tests/Magen.Tests/Wave17/`.
+- פירוט מלא: `docs/adr/SCR-20261226-17-Wave17-FastPathStorageAndCachesMedium.md`.
