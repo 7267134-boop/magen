@@ -20,7 +20,8 @@ using Magen.Shared;
 internal sealed class SystemResourceGovernor : IResourceBudgetProvider
 {
     private readonly object _cpuLock = new();
-    private DateTimeOffset _lastCpuSampleUtc = DateTimeOffset.UtcNow;
+    // LOW-05 (SCR-20261226-21): Use monotonic Stopwatch ticks so backward NTP clock jumps never freeze CPU sampling.
+    private long _lastCpuSampleTimestamp = Stopwatch.GetTimestamp();
     private TimeSpan _lastTotalProcessorTime = GetCurrentProcessTotalProcessorTime();
     private double _lastCpuPercent;
     private int _pendingRingJobs;
@@ -32,7 +33,7 @@ internal sealed class SystemResourceGovernor : IResourceBudgetProvider
     {
         var now = DateTimeOffset.UtcNow;
         var (onBattery, batteryPct, batterySaver) = QueryPowerStatus();
-        double cpuPct = SampleCpuPercent(now);
+        double cpuPct = SampleCpuPercent();
         double memLoad = SampleMemoryLoadRatio();
         int pendingJobs = Volatile.Read(ref _pendingRingJobs);
 
@@ -84,17 +85,18 @@ internal sealed class SystemResourceGovernor : IResourceBudgetProvider
         return ResourcePressureLevel.Nominal;
     }
 
-    private double SampleCpuPercent(DateTimeOffset now)
+    private double SampleCpuPercent()
     {
         lock (_cpuLock)
         {
-            var elapsedMs = (now - _lastCpuSampleUtc).TotalMilliseconds;
+            var currentTimestamp = Stopwatch.GetTimestamp();
+            var elapsedMs = Stopwatch.GetElapsedTime(_lastCpuSampleTimestamp, currentTimestamp).TotalMilliseconds;
             if (elapsedMs < 250.0)
                 return _lastCpuPercent;
 
             var currentCpu = GetCurrentProcessTotalProcessorTime();
             var cpuDeltaMs = (currentCpu - _lastTotalProcessorTime).TotalMilliseconds;
-            _lastCpuSampleUtc = now;
+            _lastCpuSampleTimestamp = currentTimestamp;
             _lastTotalProcessorTime = currentCpu;
 
             double raw = (cpuDeltaMs / (elapsedMs * Math.Max(1, Environment.ProcessorCount))) * 100.0;

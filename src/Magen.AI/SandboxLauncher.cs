@@ -95,18 +95,19 @@ internal sealed class SandboxLauncher : IDisposable
         if (string.IsNullOrWhiteSpace(workerDir) || !Directory.Exists(workerDir))
             return false;
 
-        var ok = TryGrantReadExecuteAcl(workerDir, sid);
+        var ok = TryGrantReadExecuteAcl(workerDir, sid, recursive: false);
         var effectiveModelsDir = !string.IsNullOrWhiteSpace(modelsDirectory)
             ? modelsDirectory
             : Path.Combine(workerDir, "models");
 
         if (Directory.Exists(effectiveModelsDir))
-            ok &= TryGrantReadExecuteAcl(effectiveModelsDir, sid);
+            ok &= TryGrantReadExecuteAcl(effectiveModelsDir, sid, recursive: true);
 
         return ok;
     }
 
-    private bool TryGrantReadExecuteAcl(string directoryPath, SecurityIdentifier appContainerSid)
+    // LOW-17 (SCR-20261226-21): Never grant recursive ReadAndExecute on workerDir (protects appsettings.json / config/).
+    private bool TryGrantReadExecuteAcl(string directoryPath, SecurityIdentifier appContainerSid, bool recursive = true)
     {
         if (!OperatingSystem.IsWindows())
             return true;
@@ -115,10 +116,13 @@ internal sealed class SandboxLauncher : IDisposable
         {
             var dirInfo = new DirectoryInfo(directoryPath);
             var security = dirInfo.GetAccessControl();
+            var inheritance = recursive
+                ? (InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit)
+                : InheritanceFlags.None;
             var rule = new FileSystemAccessRule(
                 appContainerSid,
                 FileSystemRights.ReadAndExecute,
-                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                inheritance,
                 PropagationFlags.None,
                 AccessControlType.Allow);
 

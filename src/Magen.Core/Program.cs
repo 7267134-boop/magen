@@ -360,6 +360,12 @@ internal static class Program
                 if (n <= 0) break;
                 total += n;
             }
+            // LOW-08 (SCR-20261226-21): Fail closed when IPC reply stream truncates mid-frame.
+            if (total < respLen)
+            {
+                Console.Error.WriteLine($"ERROR: Truncated IPC reply ({total}/{respLen} bytes).");
+                return 1;
+            }
 
             var resp = MessagePackSerializer.Deserialize<ResponseFrame>(respBuf, options);
             if (resp.Ok)
@@ -679,8 +685,9 @@ internal static class Program
     {
         if (reader is null && !Console.IsInputRedirected)
             Console.Write("Enter the Magen uninstall password: ");
+        // INFO-02 (SCR-20261226-21): Preserve password whitespace consistently (only strip line terminator/BOM, never Trim()).
         var password = reader is not null
-            ? (reader.ReadLine()?.Trim() ?? string.Empty)
+            ? (reader.ReadLine()?.TrimEnd('\r', '\n') ?? string.Empty)
             : ReadMaskedPassword();
         if (string.IsNullOrWhiteSpace(password) || password.Length < DpapiMachineSecretStore.MinPasswordLength)
         {

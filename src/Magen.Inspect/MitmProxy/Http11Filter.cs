@@ -1034,8 +1034,11 @@ internal static class Http11
     public static bool TryGetContentEncoding(ReadOnlySpan<byte> headPart, out string encoding)
     {
         List<string>? encodings = null;
+        bool isFirstLine = true;
         ForEachLine(headPart, line =>
         {
+            // LOW-04 (SCR-20261226-21): Skip request/status start line so paths/phrases cannot masquerade as headers.
+            if (isFirstLine) { isFirstLine = false; return; }
             var clean = TrimCrLf(line);
             if (LineIs(clean, "content-encoding:"u8))
             {
@@ -1226,12 +1229,47 @@ internal static class Http11
         }
     }
 
+    /// <summary>
+    /// LOW-02 (SCR-20261226-21): Determines whether a client connection should be closed after the response.
+    /// HTTP/1.0 defaults to close unless an explicit <c>Connection: keep-alive</c> header is present;
+    /// HTTP/1.1 defaults to keep-alive unless <c>Connection: close</c> is present.
+    /// </summary>
+    public static bool ShouldCloseForClientRequest(ReadOnlySpan<byte> reqHeadPart)
+    {
+        if (HasConnectionClose(reqHeadPart))
+            return true;
+
+        int lineEnd = reqHeadPart.IndexOf((byte)'\n');
+        var startLine = TrimCrLf(lineEnd >= 0 ? reqHeadPart[..lineEnd] : reqHeadPart);
+        bool isHttp10 = startLine.EndsWith("HTTP/1.0"u8);
+        if (!isHttp10)
+            return false;
+
+        bool hasKeepAlive = false;
+        bool first = true;
+        ForEachLine(reqHeadPart, line =>
+        {
+            if (first) { first = false; return; }
+            if (hasKeepAlive) return;
+            var clean = TrimCrLf(line);
+            if (!LineIs(clean, "connection:"u8)) return;
+            var colon = clean.IndexOf((byte)':');
+            if (colon < 0 || colon + 1 >= clean.Length) return;
+            var val = Encoding.ASCII.GetString(clean[(colon + 1)..]);
+            if (val.Contains("keep-alive", StringComparison.OrdinalIgnoreCase))
+                hasKeepAlive = true;
+        });
+        return !hasKeepAlive;
+    }
+
     public static byte[] RewriteRequestHeaders(ReadOnlySpan<byte> headPart)
         => RewriteRequestHeaders(headPart, preserveKeepAlive: false);
 
     public static byte[] RewriteRequestHeaders(ReadOnlySpan<byte> headPart, bool preserveKeepAlive)
     {
         bool isUpgrade = IsWebSocketUpgradeRequest(headPart);
+        bool isHttp10Close = ShouldCloseForClientRequest(headPart);
+        bool effectiveKeepAlive = preserveKeepAlive && !isHttp10Close;
         using var ms = new MemoryStream(headPart.Length + 64);
         ForEachLine(headPart, line =>
         {
@@ -1250,7 +1288,7 @@ internal static class Http11
         });
         if (isUpgrade)
             ms.Write("Accept-Encoding: identity\r\n\r\n"u8);
-        else if (preserveKeepAlive)
+        else if (effectiveKeepAlive)
             ms.Write("Accept-Encoding: identity\r\nConnection: keep-alive\r\n\r\n"u8);
         else
             ms.Write("Accept-Encoding: identity\r\nConnection: close\r\n\r\n"u8);
@@ -1655,7 +1693,8 @@ internal static class Http11
         bool stripContentEncoding = true,
         int? exactContentLength = null,
         string? cspNonce = null,
-        bool forceUtf8Charset = false)
+        bool forceUtf8Charset = false,
+        bool preserveKeepAlive = true)
     {
         bool rewriteCsp = !string.IsNullOrWhiteSpace(cspNonce);
         using var ms = new MemoryStream(headPart.Length + (rewriteCsp ? 160 : 64));
@@ -1708,7 +1747,10 @@ internal static class Http11
         });
         if (exactContentLength.HasValue)
         {
-            ms.Write(Encoding.Latin1.GetBytes($"Content-Length: {exactContentLength.Value}\r\nConnection: keep-alive\r\n\r\n"));
+            ms.Write(Encoding.Latin1.GetBytes(
+                preserveKeepAlive
+                    ? $"Content-Length: {exactContentLength.Value}\r\nConnection: keep-alive\r\n\r\n"
+                    : $"Content-Length: {exactContentLength.Value}\r\nConnection: close\r\n\r\n"));
         }
         else
         {

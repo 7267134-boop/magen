@@ -36,13 +36,11 @@ internal static class UninstallVerifier
                 protect(salt, DataProtectionScope.LocalMachine));
     }
 
-    /// <summary>Timing-safe verification. Never throws on bad input — returns false.</summary>
+    /// <summary>Timing-safe verification. Never throws on bad input — returns false. (LOW-10: dead unprotect/applyAcl params removed.)</summary>
     public static bool Verify(
         string password,
         byte[] storedHash,
-        byte[] salt,
-        Func<byte[], DataProtectionScope, byte[]>? unprotect = null,
-        bool applyAcl = true)
+        byte[] salt)
     {
         try
         {
@@ -590,7 +588,7 @@ internal sealed class DpapiMachineSecretStore
                 {
                     var hash = _unprotect(File.ReadAllBytes(hashPath), DataProtectionScope.LocalMachine);
                     var salt = _unprotect(File.ReadAllBytes(saltPath), DataProtectionScope.LocalMachine);
-                    matched = UninstallVerifier.Verify(normalizedKey, hash, salt, (d, _) => d);
+                    matched = UninstallVerifier.Verify(normalizedKey, hash, salt);
                 }
             }
             catch (Exception ex) when (ex is IOException or CryptographicException or UnauthorizedAccessException)
@@ -661,7 +659,7 @@ internal sealed class DpapiMachineSecretStore
                 var salt = _unprotect(
                     File.ReadAllBytes(Path.Combine(_dir, SaltFileName)),
                     DataProtectionScope.LocalMachine);
-                matched = UninstallVerifier.Verify(password, hash, salt, (d, _) => d);
+                matched = UninstallVerifier.Verify(password, hash, salt);
             }
             catch (Exception ex) when (ex is IOException or CryptographicException
                                            or UnauthorizedAccessException)
@@ -740,7 +738,7 @@ internal sealed class DpapiMachineSecretStore
                 {
                     var hash = _unprotect(File.ReadAllBytes(hashPath), DataProtectionScope.LocalMachine);
                     var salt = _unprotect(File.ReadAllBytes(saltPath), DataProtectionScope.LocalMachine);
-                    passwordMatched = UninstallVerifier.Verify(secret, hash, salt, (d, _) => d);
+                    passwordMatched = UninstallVerifier.Verify(secret, hash, salt);
                 }
             }
             catch (Exception ex) when (ex is IOException or CryptographicException or UnauthorizedAccessException)
@@ -778,7 +776,7 @@ internal sealed class DpapiMachineSecretStore
                         var recHash = _unprotect(File.ReadAllBytes(recHashPath), DataProtectionScope.LocalMachine);
                         var recSalt = _unprotect(File.ReadAllBytes(recSaltPath), DataProtectionScope.LocalMachine);
                         var normalizedKey = secret.Trim().ToUpperInvariant();
-                        recoveryMatched = UninstallVerifier.Verify(normalizedKey, recHash, recSalt, (d, _) => d);
+                        recoveryMatched = UninstallVerifier.Verify(normalizedKey, recHash, recSalt);
                     }
                 }
                 catch (Exception ex) when (ex is IOException or CryptographicException or UnauthorizedAccessException)

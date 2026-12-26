@@ -38,19 +38,16 @@ internal static partial class TrafficRouter
         if (flow.IsUdp && flow.DestPort == QuicPort)
             return RouteAction.DropQuic;
 
-        // ── 2. DNS / DoT forcing over BOTH UDP and TCP (:53 and :853).
-        if ((flow.IsUdp || flow.IsTcp) && flow.DestPort is DnsPort or DotPort)
+        // ── 2. DNS forcing (:53 UDP/TCP -> sinkhole) & DoT/DoQ (:853 -> PolicyDrop, LOW-13 SCR-20261226-21).
+        if ((flow.IsUdp || flow.IsTcp) && flow.DestPort == DotPort)
+            return RouteAction.PolicyDrop;
+        if ((flow.IsUdp || flow.IsTcp) && flow.DestPort == DnsPort)
             return RouteAction.RedirectToDnsSinkhole;
 
-        // ── 3./4./5. Web traffic of classified processes.
+        // ── 3./4./5. Web traffic (fail-closed: unverified headless processes MUST be inspected unless TrustedSystem via RouteWithTrust).
         if (flow.IsTcp && flow.DestPort is HttpPort or HttpsPort)
         {
-            if (flow.ProcessId == 0)
-                return RouteAction.RedirectToMitm; // unknown PID => fail-safe toward filtering
-
-            return flow.IsHeadless
-                ? RouteAction.PassThrough // headless fast-path
-                : RouteAction.RedirectToMitm; // GUI process
+            return RouteAction.RedirectToMitm;
         }
 
         // ── 6. Everything else passes untouched.

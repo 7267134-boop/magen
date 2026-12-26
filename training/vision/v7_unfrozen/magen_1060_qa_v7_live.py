@@ -671,8 +671,9 @@ def run_suite(model_path: str, out_json: str | None = None):
 
     # [SCR-20261214-16] 100% LIVE ONNX Evaluation on 3,791 real locked holdout images (v7_holdout_rgb.npy)
     # Zero stale v4.7 frozen-embedding shortcuts — supports unfrozen backbones (v7.0+) & INT8 directly!
-    h_rgb = np.load("/working_dir/c_f1481b96df7d353b/work/train_v7/cache/v7_holdout_rgb.npy", mmap_mode="r")
-    h_grp = np.load("/working_dir/c_f1481b96df7d353b/work/train_v7/cache/v7_holdout_grp.npy")
+    _holdout_dir = Path(os.environ.get("MAGEN_V7_HOLDOUT_DIR", str(Path(__file__).resolve().parent / "cache")))
+    h_rgb = np.load(_holdout_dir / "v7_holdout_rgb.npy", mmap_mode="r")
+    h_grp = np.load(_holdout_dir / "v7_holdout_grp.npy")
     h_logits_list = []
     for s_idx in range(0, len(h_rgb), 32):
         xb = (h_rgb[s_idx : s_idx + 32].astype(np.float32).transpose(0, 3, 1, 2) / 255.0)

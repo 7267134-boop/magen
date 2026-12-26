@@ -219,11 +219,11 @@ public class SandboxRestartPolicyTests
         var p = new Magen.AI.SandboxRestartPolicy();
         var t = DateTimeOffset.UtcNow;
 
-        for (var i = 0; i < Magen.AI.SandboxRestartPolicy.MaxLaunchesPerWindow; i++)
+        for (var i = 0; i < Magen.AI.SandboxRestartPolicy.MaxLaunchesPerWindow - 1; i++)
             Assert.True(p.OnLaunchFailed(t.AddSeconds(i)));
 
         Assert.False(p.OnLaunchFailed(t.AddSeconds(10)),
-            "6th attempt inside window must be denied");
+            "5th failure inside window must trigger lockdown");
     }
 
     [Fact]
@@ -232,7 +232,7 @@ public class SandboxRestartPolicyTests
         var p = new Magen.AI.SandboxRestartPolicy();
         var t = DateTimeOffset.UtcNow;
         var lastFailureAt = t;
-        for (var i = 0; i <= Magen.AI.SandboxRestartPolicy.MaxLaunchesPerWindow; i++)
+        for (var i = 0; i < Magen.AI.SandboxRestartPolicy.MaxLaunchesPerWindow; i++)
         {
             lastFailureAt = t.AddSeconds(i);
             p.OnLaunchFailed(lastFailureAt);

@@ -69,6 +69,7 @@ internal sealed class WinDivertBoundary : IInterceptionEngine, ITrafficSteeringE
     private readonly TrustClassifier _trust;
     private readonly ReverseNatTable _reverseNat;
     private readonly SocketContextCapture _socketCapture;
+    private readonly bool _ownsSocketCapture;
     private readonly ILogger<WinDivertBoundary> _logger;
     private readonly InterceptionMode _configuredMode;
     private readonly Func<string, bool>? _nativeLibraryProbe;
@@ -106,7 +107,26 @@ internal sealed class WinDivertBoundary : IInterceptionEngine, ITrafficSteeringE
         int? dnsSinkholePort = null,
         Func<int, CancellationToken, Task<bool>>? tcpProbeOverride = null,
         Func<int, CancellationToken, Task<bool>>? udpProbeOverride = null)
+        : this(correlation, trust, reverseNat, socketCapture, logger, options, nativeLibraryProbe, systemProxyConfigurer, mitmProxyPort, dnsSinkholePort, tcpProbeOverride, udpProbeOverride, ownsSocketCapture: false)
     {
+    }
+
+    private WinDivertBoundary(
+        ProcessCorrelationTable correlation,
+        TrustClassifier trust,
+        ReverseNatTable reverseNat,
+        SocketContextCapture socketCapture,
+        ILogger<WinDivertBoundary> logger,
+        InterceptionOptions? options,
+        Func<string, bool>? nativeLibraryProbe,
+        SystemProxyConfigurer? systemProxyConfigurer,
+        int? mitmProxyPort,
+        int? dnsSinkholePort,
+        Func<int, CancellationToken, Task<bool>>? tcpProbeOverride,
+        Func<int, CancellationToken, Task<bool>>? udpProbeOverride,
+        bool ownsSocketCapture)
+    {
+        _ownsSocketCapture = ownsSocketCapture;
         _correlation = correlation ?? throw new ArgumentNullException(nameof(correlation));
         _trust = trust ?? throw new ArgumentNullException(nameof(trust));
         _reverseNat = reverseNat ?? throw new ArgumentNullException(nameof(reverseNat));
@@ -136,7 +156,13 @@ internal sealed class WinDivertBoundary : IInterceptionEngine, ITrafficSteeringE
             new SocketContextCapture(correlation, trust, NullLogger<SocketContextCapture>.Instance, reverseNat: reverseNat),
             logger,
             options,
-            nativeLibraryProbe)
+            nativeLibraryProbe,
+            systemProxyConfigurer: null,
+            mitmProxyPort: null,
+            dnsSinkholePort: null,
+            tcpProbeOverride: null,
+            udpProbeOverride: null,
+            ownsSocketCapture: true)
     {
     }
 
@@ -857,6 +883,8 @@ internal sealed class WinDivertBoundary : IInterceptionEngine, ITrafficSteeringE
 
         ShutdownAndDispose(ref _networkHandle);
         _socketCapture.Stop();
+        if (_ownsSocketCapture)
+            _socketCapture.Dispose();
         ShutdownAndDispose(ref _quicDropHandle);
 
         try { captureTask?.Wait(TimeSpan.FromSeconds(2)); } catch { }

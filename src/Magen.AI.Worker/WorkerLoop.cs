@@ -118,11 +118,11 @@ internal static class WorkerMain
     };
 
     public static Task<int> RunAsync(string[] args) =>
-        Task.Factory.StartNew(() => RunCoreAsync(args), CancellationToken.None,
-            TaskCreationOptions.LongRunning, TaskScheduler.Default)
-            .Unwrap();
+        Task.Factory.StartNew(() => RunCoreSync(args), CancellationToken.None,
+            TaskCreationOptions.LongRunning, TaskScheduler.Default);
 
-    private static async Task<int> RunCoreAsync(string[] args)
+    // LOW-22 (SCR-20261226-21): Keep LongRunning worker on its dedicated OS thread instead of hopping onto ThreadPool after Task.Delay.
+    private static int RunCoreSync(string[] args)
     {
         var ringName = RingProtocol.RingName;
         for (var i = 0; i < args.Length - 1; i++)
@@ -132,7 +132,7 @@ internal static class WorkerMain
         for (var attempt = 0; attempt < 50 && mmf is null; attempt++)
         {
             try { mmf = MemoryMappedFile.OpenExisting(ringName, MemoryMappedFileRights.ReadWrite); }
-            catch (FileNotFoundException) { await Task.Delay(200).ConfigureAwait(false); }
+            catch (FileNotFoundException) { Thread.Sleep(200); }
         }
         if (mmf is null) return 2; // no ring => nothing to serve
 
@@ -337,6 +337,26 @@ internal static class WorkerMain
 
         try
         {
+            // LOW-22 (SCR-20261226-21): Reject reparse points / symlinks on ANY intermediate directory segment from modelsRoot to target.
+            string curCheck = Path.GetDirectoryName(fullPath) ?? modelsRoot;
+            while (!string.IsNullOrEmpty(curCheck) &&
+                   curCheck.Length >= modelsRoot.Length &&
+                   curCheck.StartsWith(modelsRoot, StringComparison.OrdinalIgnoreCase))
+            {
+                if (Directory.Exists(curCheck) &&
+                    (File.GetAttributes(curCheck) & FileAttributes.ReparsePoint) != 0)
+                {
+                    error = $"model path '{candidate}' traverses a reparse-point directory";
+                    return false;
+                }
+                if (string.Equals(curCheck.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                                  modelsRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                                  StringComparison.OrdinalIgnoreCase))
+                {
+                    break;
+                }
+                curCheck = Path.GetDirectoryName(curCheck) ?? string.Empty;
+            }
             if (File.Exists(fullPath) &&
                 (File.GetAttributes(fullPath) & FileAttributes.ReparsePoint) != 0)
             {
@@ -894,7 +914,10 @@ internal static class WorkerMain
         float calibratedDelta = float.IsFinite(posteriorLogOdds - safePriorLogOdds)
             ? Math.Clamp(posteriorLogOdds - safePriorLogOdds, -10.0f, 10.0f)
             : 0f;
-        uint classBitmask = result.Directive == ActionDirective.BlockConnection ? 1u << 7 : 0u;
+        // LOW-22 (SCR-20261226-21): Preserve genuine predicted ClassBitmask when provided by scorer.
+        uint classBitmask = result.ClassBitmask != 0u
+            ? result.ClassBitmask
+            : (result.Directive == ActionDirective.BlockConnection ? (1u << 7) : 0u);
         float maxSeverityScore = clampedProb * 100.0f;
 
         // RingProtocol v2 atomic commit: verifies JobId twice and writes OffResultJobTag at offset 104.
@@ -1110,7 +1133,11 @@ internal static class WorkerMain
                 out int decH,
                 out _))
             {
-                return visionScorer.ScoreRgb24(decodedRgb24!, decW, decH, effectiveThreshold, tierIndex);
+                var rgbRes = visionScorer.ScoreRgb24(decodedRgb24!, decW, decH, effectiveThreshold, tierIndex);
+                // LOW-22 (SCR-20261226-21): Propagate DecodeFailed on FailClosedError matching ScoreRgb384Region.
+                if (rgbRes.Reason == ReasonCode.FailClosedError)
+                    statusCode = RingStatusCode.DecodeFailed;
+                return rgbRes;
             }
 
             // Fallback: still-frame JPEG/PNG/WebP keyframe if not raw H.264/HEVC NALU
@@ -1181,9 +1208,10 @@ internal static class WorkerMain
                     name,
                     EventWaitHandleRights.Modify | EventWaitHandleRights.Synchronize);
             }
-            catch (WaitHandleCannotBeOpenedException)
+            catch (WaitHandleCannotBeOpenedException) when (Environment.GetEnvironmentVariable("MAGEN_ALLOW_STANDALONE_EVENTS") == "1")
             {
-                // Standalone/unit-test fallback when host has not pre-created ACL'd events.
+                // Explicit opt-in standalone/unit-test fallback only; AppContainer must fail closed instead of creating an isolated event (LOW-22).
+                return new EventWaitHandle(false, EventResetMode.AutoReset, name);
             }
         }
         return new EventWaitHandle(false, EventResetMode.AutoReset, name);

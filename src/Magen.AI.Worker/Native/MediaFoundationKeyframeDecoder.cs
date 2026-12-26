@@ -208,7 +208,13 @@ internal static unsafe class MediaFoundationKeyframeDecoder
                 return false;
             }
 
-            _ = MftProcessMessage(mftPtr, MftMessageNotifyBeginStreaming, IntPtr.Zero);
+            // LOW-21 (SCR-20261226-21): Check all MediaFoundation HRESULT returns strictly.
+            hr = MftProcessMessage(mftPtr, MftMessageNotifyBeginStreaming, IntPtr.Zero);
+            if (hr < 0)
+            {
+                error = $"IMFTransform.ProcessMessage(BeginStreaming) failed (HRESULT 0x{hr:X8}).";
+                return false;
+            }
 
             hr = MFCreateMemoryBuffer((uint)annexB.Length, out bufferPtr);
             if (hr < 0 || bufferPtr == IntPtr.Zero)
@@ -236,7 +242,12 @@ internal static unsafe class MediaFoundationKeyframeDecoder
                 _ = MediaBufferUnlock(bufferPtr);
             }
 
-            _ = MediaBufferSetCurrentLength(bufferPtr, (uint)annexB.Length);
+            hr = MediaBufferSetCurrentLength(bufferPtr, (uint)annexB.Length);
+            if (hr < 0)
+            {
+                error = $"IMFMediaBuffer.SetCurrentLength failed (HRESULT 0x{hr:X8}).";
+                return false;
+            }
 
             hr = MFCreateSample(out samplePtr);
             if (hr < 0 || samplePtr == IntPtr.Zero)
@@ -245,7 +256,12 @@ internal static unsafe class MediaFoundationKeyframeDecoder
                 return false;
             }
 
-            _ = SampleAddBuffer(samplePtr, bufferPtr);
+            hr = SampleAddBuffer(samplePtr, bufferPtr);
+            if (hr < 0)
+            {
+                error = $"IMFSample.AddBuffer failed (HRESULT 0x{hr:X8}).";
+                return false;
+            }
             _ = SampleSetSampleTime(samplePtr, 0L);
             _ = SampleSetSampleDuration(samplePtr, 333_333L);
 
@@ -257,7 +273,12 @@ internal static unsafe class MediaFoundationKeyframeDecoder
             }
 
             // Issue DRAIN so single-frame I-Frame decoder flushes immediately without waiting for B-frames.
-            _ = MftProcessMessage(mftPtr, MftMessageCommandDrain, IntPtr.Zero);
+            hr = MftProcessMessage(mftPtr, MftMessageCommandDrain, IntPtr.Zero);
+            if (hr < 0)
+            {
+                error = $"IMFTransform.ProcessMessage(Drain) failed (HRESULT 0x{hr:X8}).";
+                return false;
+            }
 
             for (int attempt = 0; attempt < 4; attempt++)
             {
@@ -279,7 +300,8 @@ internal static unsafe class MediaFoundationKeyframeDecoder
                     if (hr < 0) break;
                     hr = MFCreateMemoryBuffer(allocSize, out outBufferPtr);
                     if (hr < 0) break;
-                    _ = SampleAddBuffer(outSamplePtr, outBufferPtr);
+                    hr = SampleAddBuffer(outSamplePtr, outBufferPtr);
+                    if (hr < 0) break;
                 }
 
                 var outDataBuffer = new MftOutputDataBuffer
@@ -485,7 +507,8 @@ internal static unsafe class MediaFoundationKeyframeDecoder
             naluLengthSize = (extradata[21] & 0x03) + 1;
             int numArrays = extradata[22];
             int pos = 23;
-            for (int a = 0; a < numArrays && pos + 3 <= extradata.Length; a++)
+            bool truncated = false;
+            for (int a = 0; a < numArrays && !truncated && pos + 3 <= extradata.Length; a++)
             {
                 pos++; // array_completeness + NAL_unit_type
                 int numNalus = BinaryPrimitives.ReadUInt16BigEndian(extradata.Slice(pos, 2));
@@ -494,7 +517,11 @@ internal static unsafe class MediaFoundationKeyframeDecoder
                 {
                     int nLen = BinaryPrimitives.ReadUInt16BigEndian(extradata.Slice(pos, 2));
                     pos += 2;
-                    if (nLen <= 0 || pos + nLen > extradata.Length) break;
+                    if (nLen <= 0 || pos + nLen > extradata.Length)
+                    {
+                        truncated = true;
+                        break;
+                    }
                     AppendStartCode(output);
                     AppendSpan(output, extradata.Slice(pos, nLen));
                     pos += nLen;

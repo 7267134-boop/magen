@@ -56,8 +56,9 @@ public sealed class DnsOptions
 /// </summary>
 public sealed class IngestionOptions
 {
+    // LOW-16 (SCR-20261226-21): Align default DictionaryPath with canonical signed models/dictionary_v2.mdic.
     public string DictionaryPath { get; set; } =
-        "artifacts/dictionary-he-en.mdic";
+        "models/dictionary_v2.mdic";
     public string CalibrationProfilePath { get; set; } = "artifacts/modesty-calibration-0-100.json";
     public string SniBypassPath { get; set; } = "artifacts/sni-bypass-il.json";
     public string TrustPolicyPath { get; set; } = "artifacts/trust-policy.json";

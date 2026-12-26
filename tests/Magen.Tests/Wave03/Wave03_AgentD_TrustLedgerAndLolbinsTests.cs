@@ -348,7 +348,7 @@ public sealed class Wave03_AgentD_TrustLedgerAndLolbinsTests
     }
 
     [Theory]
-    [InlineData(@"C:\ProgramData\Microsoft\Windows Defender Platform\4.18.2409\MsMpEng.exe", true, TrafficTrust.TrustedSystem, TrustAction.BypassDeepInspection)]
+    [InlineData(@"C:\ProgramData\Microsoft\Windows Defender\Platform\4.18.2409\MsMpEng.exe", true, TrafficTrust.TrustedSystem, TrustAction.BypassDeepInspection)]
     [InlineData(@"C:\Windows\servicing\TrustedInstaller.exe", true, TrafficTrust.TrustedSystem, TrustAction.BypassDeepInspection)]
     [InlineData(@"C:\Windows\System32\UsoClient.exe", true, TrafficTrust.TrustedSystem, TrustAction.BypassDeepInspection)]
     [InlineData(@"C:\Windows\System32\MoUsoCoreWorker.exe", true, TrafficTrust.TrustedSystem, TrustAction.BypassDeepInspection)]

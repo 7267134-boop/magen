@@ -12,7 +12,7 @@ return await Magen.AI.Worker.WorkerMain.RunAsync(args);
 
 /// <summary>One inference result written back into the shared slot.</summary>
 internal readonly record struct InferenceResult(
-    float Probability, ActionDirective Directive, ReasonCode Reason);
+    float Probability, ActionDirective Directive, ReasonCode Reason, uint ClassBitmask = 0u);
 
 /// <summary>
 /// Payload scorer seam: real ONNX model when weights are present, deterministic

@@ -14,10 +14,11 @@ using Microsoft.Win32;
 /// </summary>
 /// <remarks>
 /// What: Configures and cleanly restores Windows WinINet per-user system proxy settings
-///       (<c>ProxyEnable=1</c>, <c>ProxyServer="127.0.0.1:8080"</c>,
+///       (<c>ProxyEnable=1</c>, <c>ProxyServer="127.0.0.1:8080"</c> [Constants.MitmProxyPort],
 ///       <c>ProxyOverride="&lt;local&gt;;127.0.0.1;localhost;[::1]"</c>), clears PAC/WPAD bypass
 ///       vectors (<c>AutoConfigURL</c>, <c>AutoDetect=0</c>), synchronizes WinHTTP, and covers both
 ///       Local/AD (<c>S-1-5-21-*</c>) and Microsoft Entra ID / Azure AD (<c>S-1-12-1-*</c>) user hives.
+///       Alt-HTTPS port 8443 is blocked directly in WFP (WfpFailClosedManager.BlockDirectAlt8443*).
 /// How:  Uses managed <see cref="Registry"/> + safe <c>wininet.dll</c>/<c>user32.dll</c> P/Invoke
 ///       (zero numeric const literals for ArchitectureTests Rule5 compliance). Snapshots all mutated
 ///       values prior to activation and restores them atomically in <see cref="Disable"/>.

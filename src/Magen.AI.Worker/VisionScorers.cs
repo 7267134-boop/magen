@@ -57,11 +57,6 @@ internal interface IVisionScorer : IDisposable
 }
 
 /// <summary>
-/// Per-tier calibration policy loaded from signed <c>modesty-calibration-0-100.json</c> (v3.2).
-/// Enforces <c>perClassMaxProb[8]</c>, <c>crowdTilingConfig</c>, <c>catalogOnlySwimwear</c>,
-/// and <c>modestWomenPolicy</c> directly during inference.
-/// </summary>
-/// <summary>
 /// [SCR-20261213-07] Zero-allocation, zero-SkiaSharp adversarial heuristics for grayscale/darkened
 /// images (where YCbCr skin-density clustering is blind) and 2x2/2x1/1x2 collage grids with
 /// uniform divider seams (OpenReview Context-Shift &amp; ACM FAccT evasion defense).
@@ -851,24 +846,32 @@ internal sealed class OnnxVisionScorer : IVisionScorer
         opts.AddSessionConfigEntry("session.intra_op.allow_spinning", "0");
 
         _session = new InferenceSession(modelBytes, opts);
-        var firstInput = _session.InputMetadata.First();
-        _inputName = firstInput.Key;
-        var dims = firstInput.Value.Dimensions;
-        _inputSize = (dims.Length == 4 && dims[2] > 0) ? dims[2] : DefaultInputSize;
-        _policyTable = policyTable ?? VisionTierPolicyTable.Default;
-        _srcOverPaint = new SKPaint { BlendMode = SKBlendMode.SrcOver, IsAntialias = true };
         _yoloEngine = yoloEngine;
         _ownsYoloEngine = ownsYoloEngine && yoloEngine is not null;
-
-        // Enforce input_norm metadata parity when present on v4.2+ models.
-        var customMeta = _session.ModelMetadata.CustomMetadataMap;
-        if (customMeta.TryGetValue("input_norm", out var normTag) &&
-            !string.Equals(normTag, "div255_0_1", StringComparison.OrdinalIgnoreCase))
+        try
         {
+            var firstInput = _session.InputMetadata.First();
+            _inputName = firstInput.Key;
+            var dims = firstInput.Value.Dimensions;
+            _inputSize = (dims.Length == 4 && dims[2] > 0) ? dims[2] : DefaultInputSize;
+            _policyTable = policyTable ?? VisionTierPolicyTable.Default;
+            _srcOverPaint = new SKPaint { BlendMode = SKBlendMode.SrcOver, IsAntialias = true };
+
+            // Enforce input_norm metadata parity when present on v4.2+ models.
+            var customMeta = _session.ModelMetadata.CustomMetadataMap;
+            if (customMeta.TryGetValue("input_norm", out var normTag) &&
+                !string.Equals(normTag, "div255_0_1", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidDataException($"Incompatible ONNX vision input_norm='{normTag}'; expected 'div255_0_1'.");
+            }
+        }
+        catch
+        {
+            // LOW-20 (SCR-20261226-21): Dispose native ONNX/Skia/YOLO handles on any partial ctor failure.
+            _srcOverPaint?.Dispose();
             _session.Dispose();
-            _srcOverPaint.Dispose();
             if (_ownsYoloEngine) _yoloEngine?.Dispose();
-            throw new InvalidDataException($"Incompatible ONNX vision input_norm='{normTag}'; expected 'div255_0_1'.");
+            throw;
         }
     }
 
@@ -1067,12 +1070,13 @@ internal sealed class OnnxVisionScorer : IVisionScorer
         {
             var pixels = decoded.GetPixelSpan();
             int w = decoded.Width, h = decoded.Height;
-            if (decoded.ColorType == SKColorType.Rgba8888 && pixels.Length >= w * h * 4)
+            int rowBytes = decoded.RowBytes;
+            if (decoded.ColorType == SKColorType.Rgba8888 && rowBytes >= w * 4 && pixels.Length >= h * rowBytes)
             {
                 for (int y = 0; y < yoloDim; y++)
                 {
                     int sy = (y * h) / yoloDim;
-                    int srcRow = sy * w * 4;
+                    int srcRow = sy * rowBytes;
                     int dstRow = y * yoloDim;
                     for (int x = 0; x < yoloDim; x++)
                     {
@@ -1297,14 +1301,15 @@ internal sealed class OnnxVisionScorer : IVisionScorer
         if (w < 64 || h < 64) return;
 
         var pixels = bmp.GetPixelSpan();
-        bool fastSpan = bmp.ColorType == SKColorType.Rgba8888 && pixels.Length >= w * h * 4;
+        int rowBytes = bmp.RowBytes;
+        bool fastSpan = bmp.ColorType == SKColorType.Rgba8888 && rowBytes >= w * 4 && pixels.Length >= h * rowBytes;
 
         int stepX = Math.Max(1, w / 32);
         int stepY = Math.Max(1, h / 32);
         int samples = 0, chromatic = 0, litPixels = 0;
         for (int y = 0; y < h; y += stepY)
         {
-            int rowBase = y * w * 4;
+            int rowBase = y * rowBytes;
             for (int x = 0; x < w; x += stepX)
             {
                 byte r, g, b;
@@ -1975,16 +1980,18 @@ internal sealed class OnnxVisionScorer : IVisionScorer
         var pixels = bmp.GetPixelSpan();
         int w = bmp.Width;
         int h = bmp.Height;
+        int rowBytes = bmp.RowBytes;
+        bool fastRgba = bmp.ColorType == SKColorType.Rgba8888 && rowBytes >= w * 4 && pixels.Length >= h * rowBytes;
         int step = Math.Max(4, Math.Min(w, h) / 48);
         int sampled = 0;
         int semi = 0;
 
         for (int y = 0; y < h; y += step)
         {
-            int rowOffset = y * w * 4;
+            int rowOffset = y * rowBytes;
             for (int x = 0; x < w; x += step)
             {
-                byte a = pixels[rowOffset + (x * 4) + 3];
+                byte a = fastRgba ? pixels[rowOffset + (x * 4) + 3] : bmp.GetPixel(x, y).Alpha;
                 sampled++;
                 if (a > 0 && a < 250)
                     semi++;
@@ -1999,6 +2006,8 @@ internal sealed class OnnxVisionScorer : IVisionScorer
         int w = bmp.Width;
         int h = bmp.Height;
         if (w < 16 || h < 16) return false;
+        int rowBytes = bmp.RowBytes;
+        bool fastRgba = bmp.ColorType == SKColorType.Rgba8888 && rowBytes >= w * 4 && pixels.Length >= h * rowBytes;
 
         int samples = 0;
         int uniformLight = 0;
@@ -2006,20 +2015,29 @@ internal sealed class OnnxVisionScorer : IVisionScorer
         {
             int x = (w - 1) * i / 7;
             int y = (h - 1) * i / 7;
-            CheckBorderPixel(pixels, w, x, 0, ref samples, ref uniformLight);
-            CheckBorderPixel(pixels, w, x, h - 1, ref samples, ref uniformLight);
-            CheckBorderPixel(pixels, w, 0, y, ref samples, ref uniformLight);
-            CheckBorderPixel(pixels, w, w - 1, y, ref samples, ref uniformLight);
+            CheckBorderPixel(bmp, pixels, rowBytes, fastRgba, x, 0, ref samples, ref uniformLight);
+            CheckBorderPixel(bmp, pixels, rowBytes, fastRgba, x, h - 1, ref samples, ref uniformLight);
+            CheckBorderPixel(bmp, pixels, rowBytes, fastRgba, 0, y, ref samples, ref uniformLight);
+            CheckBorderPixel(bmp, pixels, rowBytes, fastRgba, w - 1, y, ref samples, ref uniformLight);
         }
         return samples > 0 && ((float)uniformLight / samples) >= CatalogBorderUniformityMin;
     }
 
-    private static void CheckBorderPixel(ReadOnlySpan<byte> pixels, int width, int x, int y, ref int samples, ref int light)
+    private static void CheckBorderPixel(SKBitmap bmp, ReadOnlySpan<byte> pixels, int rowBytes, bool fastRgba, int x, int y, ref int samples, ref int light)
     {
-        int off = (y * width + x) * 4;
-        if (off + 3 >= pixels.Length) return;
+        byte r, g, b, a;
+        if (fastRgba)
+        {
+            int off = (y * rowBytes) + (x * 4);
+            if (off + 3 >= pixels.Length) return;
+            r = pixels[off]; g = pixels[off + 1]; b = pixels[off + 2]; a = pixels[off + 3];
+        }
+        else
+        {
+            var px = bmp.GetPixel(x, y);
+            r = px.Red; g = px.Green; b = px.Blue; a = px.Alpha;
+        }
         samples++;
-        byte r = pixels[off], g = pixels[off + 1], b = pixels[off + 2], a = pixels[off + 3];
         if (a < 32 || (r >= 225 && g >= 225 && b >= 225 && Math.Abs(r - g) <= 12 && Math.Abs(g - b) <= 12))
             light++;
     }
@@ -2035,7 +2053,9 @@ internal sealed class OnnxVisionScorer : IVisionScorer
     {
         int w = bmp.Width;
         int h = bmp.Height;
+        int rowBytes = bmp.RowBytes;
         var pixels = bmp.GetPixelSpan();
+        bool fastRgba = bmp.ColorType == SKColorType.Rgba8888 && rowBytes >= w * 4 && pixels.Length >= h * rowBytes;
         int step = Math.Max(2, Math.Min(w, h) / 160);
 
         Span<int> skinHits = stackalloc int[64];
@@ -2044,20 +2064,25 @@ internal sealed class OnnxVisionScorer : IVisionScorer
         for (int y = 0; y < h; y += step)
         {
             int gy = Math.Min(7, (y * 8) / h);
-            int rowBase = y * w * 4;
+            int rowBase = y * rowBytes;
             for (int x = 0; x < w; x += step)
             {
-                int off = rowBase + (x * 4);
-                byte a = pixels[off + 3];
+                byte r, g, b, a;
+                if (fastRgba)
+                {
+                    int off = rowBase + (x * 4);
+                    r = pixels[off]; g = pixels[off + 1]; b = pixels[off + 2]; a = pixels[off + 3];
+                }
+                else
+                {
+                    var px = bmp.GetPixel(x, y);
+                    r = px.Red; g = px.Green; b = px.Blue; a = px.Alpha;
+                }
                 if (a < 128) continue;
 
                 int gx = Math.Min(7, (x * 8) / w);
                 int idx = (gy * 8) + gx;
                 cellSamples[idx]++;
-
-                byte r = pixels[off];
-                byte g = pixels[off + 1];
-                byte b = pixels[off + 2];
                 if (r > 95 && g > 40 && b > 20 && r > g && r > b && (r - Math.Min(g, b)) > 15)
                 {
                     int cb = 128 + (((-43 * r) - (85 * g) + (128 * b)) >> 8);

@@ -30,27 +30,43 @@ internal static class SniExtractor
         if (hasEch)
             return true;
 
-        // Fallback single-record extension scan for minimal/synthetic ClientHello buffers without populated record length headers.
+        // INFO-01 (SCR-20261226-21): Strict TLS record + handshake length bounds on synthetic fallback scan.
         if (clientHello.Length < 48 || clientHello[0] != TlsHandshakeContentType)
             return false;
+        int recordLen = BinaryPrimitives.ReadUInt16BigEndian(clientHello.Slice(3, 2));
+        if (recordLen == 0 || recordLen > MaxTlsRecordPayload)
+            return false;
+        int recordEnd = Math.Min(clientHello.Length, TlsRecordHeaderLength + recordLen);
+        if (recordEnd < 48 || clientHello[TlsRecordHeaderLength] != 0x01)
+            return false;
+        int handshakeLen = (clientHello[6] << 16) | (clientHello[7] << 8) | clientHello[8];
+        int handshakeEnd = handshakeLen > 0
+            ? Math.Min(recordEnd, TlsRecordHeaderLength + 4 + handshakeLen)
+            : recordEnd;
         int pos = 43;
-        if (pos >= clientHello.Length) return false;
+        if (pos >= handshakeEnd) return false;
         int sessionIdLen = clientHello[pos++];
+        if (pos + sessionIdLen > handshakeEnd) return false;
         pos += sessionIdLen;
-        if (pos + 2 > clientHello.Length) return false;
+        if (pos + 2 > handshakeEnd) return false;
         int cipherSuitesLen = BinaryPrimitives.ReadUInt16BigEndian(clientHello.Slice(pos, 2));
-        pos += 2 + cipherSuitesLen;
-        if (pos >= clientHello.Length) return false;
+        pos += 2;
+        if (pos + cipherSuitesLen > handshakeEnd) return false;
+        pos += cipherSuitesLen;
+        if (pos >= handshakeEnd) return false;
         int compLen = clientHello[pos++];
+        if (pos + compLen > handshakeEnd) return false;
         pos += compLen;
-        if (pos + 2 > clientHello.Length) return false;
+        if (pos + 2 > handshakeEnd) return false;
         int extLen = BinaryPrimitives.ReadUInt16BigEndian(clientHello.Slice(pos, 2));
         pos += 2;
-        int extEnd = Math.Min(clientHello.Length, pos + extLen);
+        int extEnd = Math.Min(handshakeEnd, pos + extLen);
         while (pos + 4 <= extEnd)
         {
             ushort extType = BinaryPrimitives.ReadUInt16BigEndian(clientHello.Slice(pos, 2));
             ushort len = BinaryPrimitives.ReadUInt16BigEndian(clientHello.Slice(pos + 2, 2));
+            if (pos + 4 + len > extEnd)
+                return false;
             if (extType == TlsExtensionEch)
                 return true;
             pos += 4 + len;

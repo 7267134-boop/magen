@@ -540,10 +540,18 @@ internal static class ProcessAuthenticator
             hProc = OpenProcess(ProcessQueryLimitedInformation, false, pid);
             if (hProc == IntPtr.Zero) return null;
 
-            uint size = 1024;
-            var buf = new char[size];
-            if (QueryFullProcessImageNameW(hProc, 0, buf, ref size) && size > 0)
-                return new string(buf, 0, (int)size);
+            // LOW-15 (SCR-20261226-21): Grow buffer dynamically on ERROR_INSUFFICIENT_BUFFER (122) for long Windows paths.
+            int cap = 1024;
+            while (cap <= 32768)
+            {
+                uint size = (uint)cap;
+                var buf = new char[cap];
+                if (QueryFullProcessImageNameW(hProc, 0, buf, ref size) && size > 0)
+                    return new string(buf, 0, (int)size);
+                if (Marshal.GetLastWin32Error() != 122)
+                    break;
+                cap = cap < 4096 ? 4096 : (cap < 32768 ? 32768 : cap + 1);
+            }
             return null;
         }
         catch

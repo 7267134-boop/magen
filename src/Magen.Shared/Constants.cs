@@ -259,7 +259,7 @@ public static class Constants
     public const uint EncryptedPageMagic = 0x4D474535u;
     /// <summary>Encrypted 4 KB SSD page wire format version.</summary>
     public const byte EncryptedPageFormatVersion = 2;
-    /// <summary>Plaintext prefix bytes before AES-GCM nonce (Magic 2B + Ver 1B + Flags 1B).</summary>
+    /// <summary>Plaintext prefix bytes before AES-GCM nonce (Magic 4B 'MGE5').</summary>
     public const int EncryptedPagePrefixBytes = 4;
     /// <summary>AES-256-GCM 96-bit nonce size in bytes.</summary>
     public const int EncryptedPageNonceBytes = 12;
@@ -418,7 +418,8 @@ public static class Constants
     public const double SkinCrMin = 133, SkinCrMax = 173;
     public const double SkinHueMinLow = 0.0, SkinHueMaxLow = 25.0;
     public const double SkinHueMinHigh = 335.0, SkinHueMaxHigh = 360.0;
-    public const double SkinSatMin = 0.20, SkinSatMax = 0.60;
+    // LOW-16 (SCR-20261226-21): Unified with canonical HalachicModestyProfile / PixelHeuristicsEngine saturation bounds.
+    public const double SkinSatMin = 0.14, SkinSatMax = 0.68;
 
     // ── Config search paths ──────────────────────────────────────────
     // Wave 44: Include AppContext.BaseDirectory\artifacts\ so Windows Services (CWD=System32)

@@ -66,7 +66,29 @@ public static class DependencyInjection
 
         // Single authoritative WINDIVERT_LAYER_SOCKET listener feeding ProcessCorrelationTable.
         // Shared with WinDivertBoundary so only one SOCKET kernel handle is ever opened.
-        services.AddSingleton<SocketContextCapture>();
+        // LOW-15 (SCR-20261226-21): Wire explicit headless classifier (fail-closed false when path unavailable).
+        services.AddSingleton<SocketContextCapture>(sp => new SocketContextCapture(
+            sp.GetRequiredService<ProcessCorrelationTable>(),
+            sp.GetRequiredService<TrustClassifier>(),
+            sp.GetRequiredService<ILogger<SocketContextCapture>>(),
+            classifyHeadless: pid =>
+            {
+                try
+                {
+                    var path = ProcessAuthenticator.GetImagePath(pid);
+                    if (string.IsNullOrWhiteSpace(path)) return false;
+                    var name = Path.GetFileName(path);
+                    return name.Equals("svchost.exe", StringComparison.OrdinalIgnoreCase)
+                        || name.Equals("MsMpEng.exe", StringComparison.OrdinalIgnoreCase)
+                        || name.Equals("TiWorker.exe", StringComparison.OrdinalIgnoreCase)
+                        || name.Equals("TrustedInstaller.exe", StringComparison.OrdinalIgnoreCase);
+                }
+                catch
+                {
+                    return false;
+                }
+            },
+            reverseNat: sp.GetService<ReverseNatTable>()));
 
         // Single WinDivertBoundary singleton instance shared across both frozen contracts
         // (supports AV-safe driverless WfpAndSystemProxy default with SystemProxyConfigurer and Auto fallback).

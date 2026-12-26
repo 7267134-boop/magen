@@ -43,6 +43,7 @@ internal sealed class PersistentSignedProcessTrustLedger : IPersistentProcessTru
     private readonly object _ioLock = new();
     private int _dirty;
     private int _disposed;
+    private readonly Timer? _periodicFlushTimer;
 
     public PersistentSignedProcessTrustLedger(
         string? ledgerFilePath = null,
@@ -64,6 +65,17 @@ internal sealed class PersistentSignedProcessTrustLedger : IPersistentProcessTru
         _nowUtcTicks = nowUtcTicks ?? (() => DateTime.UtcNow.Ticks);
 
         LoadFromDiskFailClosed();
+        // INFO-03 (SCR-20261226-21): Periodic flush every 30s so learned trusted entries survive unexpected crashes.
+        _periodicFlushTimer = new Timer(
+            static state =>
+            {
+                var self = (PersistentSignedProcessTrustLedger)state!;
+                if (Volatile.Read(ref self._disposed) == 0 && Volatile.Read(ref self._dirty) != 0)
+                    self.Flush();
+            },
+            this,
+            TimeSpan.FromSeconds(30),
+            TimeSpan.FromSeconds(30));
     }
 
     public int Count => _entries.Count;
@@ -234,6 +246,7 @@ internal sealed class PersistentSignedProcessTrustLedger : IPersistentProcessTru
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
             return;
+        _periodicFlushTimer?.Dispose();
         Flush();
     }
 

@@ -70,12 +70,12 @@ internal sealed class WordPieceTokenizer
         _stripHebrewNiqqud = stripHebrewNiqqud;
         _maxInputCharsPerWord = maxInputCharsPerWord;
 
-        // Resolve special token IDs dynamically from vocab.txt (DictaBERT vocab.txt uses
+        // Resolve special token IDs dynamically from vocab.txt (INFO-06 SCR-20261226-21: fallback matches DictaBERT order:
         // [UNK]=0, [CLS]=1, [SEP]=2, [PAD]=3, [MASK]=4; mBERT uses 0, 100, 101, 102, 103).
-        PadId = ResolveSpecialToken(DefaultPadToken, fallbackId: 0);
-        UnkId = ResolveSpecialToken(DefaultUnkToken, fallbackId: 1);
-        ClsId = ResolveSpecialToken(DefaultClsToken, fallbackId: 2);
-        SepId = ResolveSpecialToken(DefaultSepToken, fallbackId: 3);
+        UnkId = ResolveSpecialToken(DefaultUnkToken, fallbackId: 0);
+        ClsId = ResolveSpecialToken(DefaultClsToken, fallbackId: 1);
+        SepId = ResolveSpecialToken(DefaultSepToken, fallbackId: 2);
+        PadId = ResolveSpecialToken(DefaultPadToken, fallbackId: 3);
         MaskId = ResolveSpecialToken(DefaultMaskToken, fallbackId: 4);
     }
 

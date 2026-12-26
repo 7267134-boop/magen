@@ -78,7 +78,13 @@ internal sealed class MmfRingBufferChannel : IAiInferenceChannel, IDisposable
         _slotCount = slotCount;
         // AI-10: Clamp slow-path budget to [10ms, 60s] so grace/stale tick multiplication never overflows Int64.
         _deadline = TimeSpan.FromMilliseconds(Math.Clamp(slowPathBudgetMs, MinSlowPathBudgetMs, MaxSlowPathBudgetMs));
-        var name = string.IsNullOrWhiteSpace(ringName) ? RingProtocol.RingName : ringName;
+        var name = string.IsNullOrWhiteSpace(ringName) ? RingProtocol.RingName : ringName.Trim();
+        // LOW-16 (SCR-20261226-21): Reject malformed/traversal kernel ring names.
+        if (name.Length > 128 || name.Contains("..", StringComparison.Ordinal) ||
+            name.IndexOfAny(['\\', '/', '\0', '\r', '\n']) >= 0)
+        {
+            throw new ArgumentException($"Invalid ring name '{name}'.", nameof(ringName));
+        }
         _ringName = name;
         _rgb384Decoder = rgb384Decoder;
         _slotActive = new bool[slotCount];
@@ -311,11 +317,16 @@ internal sealed class MmfRingBufferChannel : IAiInferenceChannel, IDisposable
     }
 
     internal static bool HasEncodedImageMagic(ReadOnlySpan<byte> b) =>
-        b.Length >= 12 && (
-            (b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF) ||
-            (b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47) ||
-            (b[0] == (byte)'R' && b[1] == (byte)'I' && b[2] == (byte)'F' && b[3] == (byte)'F' && b[8] == (byte)'W' && b[9] == (byte)'E') ||
-            (b[0] == (byte)'G' && b[1] == (byte)'I' && b[2] == (byte)'F' && b[3] == (byte)'8'));
+        (b.Length >= 2 && b[0] == 0x42 && b[1] == 0x4D) || // BMP (INFO-04 SCR-20261226-21)
+        (b.Length >= 4 && (
+            (b[0] == 0x49 && b[1] == 0x49 && b[2] == 0x2A && b[3] == 0x00) || // TIFF LE
+            (b[0] == 0x4D && b[1] == 0x4D && b[2] == 0x00 && b[3] == 0x2A) || // TIFF BE
+            (b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF) ||                 // JPEG
+            (b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47) || // PNG
+            (b[0] == (byte)'G' && b[1] == (byte)'I' && b[2] == (byte)'F' && b[3] == (byte)'8'))) || // GIF
+        (b.Length >= 12 && (
+            (b[0] == (byte)'R' && b[1] == (byte)'I' && b[2] == (byte)'F' && b[3] == (byte)'F' && b[8] == (byte)'W' && b[9] == (byte)'E') || // WebP
+            (b[4] == (byte)'f' && b[5] == (byte)'t' && b[6] == (byte)'y' && b[7] == (byte)'p'))); // AVIF/HEIF ISO BMFF
 
     private async Task<UnifiedVerdict?> InferOversizedImageAsRgb384Async(
         Guid requestId,
@@ -540,8 +551,12 @@ internal sealed class MmfRingBufferChannel : IAiInferenceChannel, IDisposable
                 var wait = remaining < WaitSlice ? remaining : WaitSlice;
                 try
                 {
-                    await WaitAnyAsync(_slotEvents[slot], _resultReady, wait, ct)
-                        .ConfigureAwait(false);
+                    // INFO-04 (SCR-20261226-21): Wait strictly on the per-slot event when available to avoid spurious wakeups.
+                    var slotEvent = _slotEvents[slot];
+                    if (slotEvent is not null)
+                        await WaitSingleAsync(slotEvent, wait, ct).ConfigureAwait(false);
+                    else
+                        await WaitSingleAsync(_resultReady, wait, ct).ConfigureAwait(false);
                 }
                 catch (ObjectDisposedException) when (Volatile.Read(ref _disposed) != 0)
                 {
@@ -844,6 +859,43 @@ internal sealed class MmfRingBufferChannel : IAiInferenceChannel, IDisposable
     /// Non-blocking wait on two kernel EventWaitHandles using ThreadPool.RegisterWaitForSingleObject
     /// + TaskCompletionSource (zero ThreadPool thread starvation).
     /// </summary>
+    private static async Task<bool> WaitSingleAsync(
+        WaitHandle handle,
+        TimeSpan timeout,
+        CancellationToken ct)
+    {
+        if (timeout <= TimeSpan.Zero)
+            return false;
+
+        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        RegisteredWaitHandle? reg = null;
+        CancellationTokenRegistration ctr = default;
+
+        try
+        {
+            reg = ThreadPool.RegisterWaitForSingleObject(
+                handle,
+                static (state, timedOut) => ((TaskCompletionSource<bool>)state!).TrySetResult(!timedOut),
+                tcs,
+                timeout,
+                executeOnlyOnce: true);
+
+            if (ct.CanBeCanceled)
+            {
+                ctr = ct.Register(
+                    static state => ((TaskCompletionSource<bool>)state!).TrySetCanceled(),
+                    tcs);
+            }
+
+            return await tcs.Task.ConfigureAwait(false);
+        }
+        finally
+        {
+            ctr.Dispose();
+            reg?.Unregister(null);
+        }
+    }
+
     private static async Task<bool> WaitAnyAsync(
         WaitHandle first,
         WaitHandle second,
@@ -1070,7 +1122,8 @@ internal sealed class MmfRingBufferChannel : IAiInferenceChannel, IDisposable
         var dacl = new DiscretionaryAcl(isContainer: false, isDS: false, capacity: 4);
         dacl.AddAccess(AccessControlType.Allow, systemSid, FileMapAllAccess, InheritanceFlags.None, PropagationFlags.None);
 
-        var currentUser = WindowsIdentity.GetCurrent().User;
+        using var currentIdentity = WindowsIdentity.GetCurrent();
+        var currentUser = currentIdentity.User;
         if (currentUser is not null && currentUser != systemSid)
         {
             dacl.AddAccess(AccessControlType.Allow, currentUser, FileMapAllAccess, InheritanceFlags.None, PropagationFlags.None);
@@ -1213,7 +1266,8 @@ internal sealed class MmfRingBufferChannel : IAiInferenceChannel, IDisposable
             EventWaitHandleRights.FullControl,
             AccessControlType.Allow));
 
-        var currentUser = WindowsIdentity.GetCurrent().User;
+        using var currentIdentity = WindowsIdentity.GetCurrent();
+        var currentUser = currentIdentity.User;
         if (currentUser is not null && currentUser != systemSid)
         {
             security.AddAccessRule(new EventWaitHandleAccessRule(

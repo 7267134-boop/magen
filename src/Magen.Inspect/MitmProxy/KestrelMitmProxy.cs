@@ -84,9 +84,7 @@ internal sealed class MitmProxyCore : IDisposable
     private readonly PixelHeuristicsEngine? _pixelHeuristics;
     private readonly CoreCounters? _counters;
     private readonly DomTreeSurgicalFilter? _domFilter;
-    private readonly CssInjector? _cssInjector;
-    private readonly DualScoringEngine? _dualScoring;
-    private readonly TextAnalysisRouter? _textRouter;
+    // LOW-01 (SCR-20261226-21): Retained optional ctor parameters for ABI compatibility; dead unread fields removed.
     private readonly Func<MagenInspectV3Bridge>? _videoBridgeFactory;
     private readonly Func<UnifiedPolicySnapshot>? _policyProvider;
     private readonly IAiInferenceChannel? _aiChannel;
@@ -112,6 +110,7 @@ internal sealed class MitmProxyCore : IDisposable
     private readonly int _protectedConfigApiPort;
     private readonly bool _allowLoopbackUpstreamForTesting;
     private readonly UpstreamConnectionPool _upstreamPool = new();
+    private static readonly VideoExtractorOptions _videoExtractorOptions = new();
     private CancellationTokenSource? _cts;
     private Task? _acceptTask;
     private Task? _acceptTaskV6;
@@ -156,9 +155,9 @@ internal sealed class MitmProxyCore : IDisposable
         _pixelHeuristics = pixelHeuristics;
         _counters = counters;
         _domFilter = domFilter;
-        _cssInjector = cssInjector;
-        _dualScoring = dualScoring;
-        _textRouter = textRouter;
+        _ = cssInjector;
+        _ = dualScoring;
+        _ = textRouter;
         _videoBridgeFactory = videoBridgeFactory;
         _policyProvider = policyProvider;
         _aiChannel = aiChannel;
@@ -179,6 +178,7 @@ internal sealed class MitmProxyCore : IDisposable
 
     public void Start()
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         if (_cts != null) return;
         var cts = new CancellationTokenSource();
         try
@@ -219,11 +219,16 @@ internal sealed class MitmProxyCore : IDisposable
 
     public void Stop()
     {
-        _cts?.Cancel();
+        var cts = Interlocked.Exchange(ref _cts, null);
+        try { cts?.Cancel(); } catch { }
         try { _listener.Dispose(); } catch { }
         try { _listenerV6?.Dispose(); } catch { }
         try { _acceptTask?.Wait(TimeSpan.FromSeconds(2)); } catch { }
         try { _acceptTaskV6?.Wait(TimeSpan.FromSeconds(2)); } catch { }
+        _acceptTask = null;
+        _acceptTaskV6 = null;
+        _listenerV6 = null;
+        cts?.Dispose();
         _upstreamPool.Dispose();
     }
 
@@ -1372,6 +1377,28 @@ internal sealed class MitmProxyCore : IDisposable
                 // fc00::/7 (IPv6 ULA private), fe80::/10 (link-local), ff00::/8 (multicast)
                 if ((b6[0] & 0xFE) == 0xFC || (b6[0] == 0xFE && (b6[1] & 0xC0) == 0x80) || b6[0] == 0xFF)
                     return true;
+
+                // LOW-04 (SCR-20261226-21): Block IPv6 transition prefixes to prevent SSRF bypasses.
+                // 1) IPv4-compatible ::/96 (deprecated RFC 4291)
+                bool isIpv4Compat = true;
+                for (int i = 0; i < 12; i++)
+                {
+                    if (b6[i] != 0) { isIpv4Compat = false; break; }
+                }
+                if (isIpv4Compat)
+                    return true;
+
+                // 2) 6to4 prefix 2002::/16 (embeds IPv4 in bytes 2..5)
+                if (b6[0] == 0x20 && b6[1] == 0x02)
+                    return true;
+
+                // 3) NAT64 well-known prefix 64:ff9b::/96 (embeds IPv4 in bytes 12..15)
+                if (b6[0] == 0x00 && b6[1] == 0x64 && b6[2] == 0xFF && b6[3] == 0x9B &&
+                    b6[4] == 0 && b6[5] == 0 && b6[6] == 0 && b6[7] == 0 &&
+                    b6[8] == 0 && b6[9] == 0 && b6[10] == 0 && b6[11] == 0)
+                {
+                    return true;
+                }
             }
         }
 
@@ -1674,7 +1701,8 @@ internal sealed class MitmProxyCore : IDisposable
                 Http11.TryGetRequestTarget(reqHeadSpan, out var requestMethod, out var requestTarget);
                 var isUpgradeReq = Http11.IsWebSocketUpgradeRequest(reqHeadSpan);
                 var clientWsKey = isUpgradeReq ? TryExtractHeaderValue(reqHeadSpan, "Sec-WebSocket-Key") : null;
-                var clientWantsClose = Http11.HasConnectionClose(reqHeadSpan);
+                // LOW-02 (SCR-20261226-21): Honor HTTP/1.0 default-close unless client explicitly requests Connection: keep-alive.
+                var clientWantsClose = Http11.ShouldCloseForClientRequest(reqHeadSpan);
 
                 // Block DNS-over-HTTPS (DoH) tunneling attempts inside HTTP/HTTPS proxy.
                 if (Http11.IsDohRequest(reqHeadSpan, requestTarget) || IsBlockedDohHost(host))
@@ -2100,7 +2128,9 @@ internal sealed class MitmProxyCore : IDisposable
         }
 
         // ── IMAGE INSPECTION PATH (BUG-01 + BUG-04 + BUG-11 + PERF-01 + [R11-P0-04]) ──
-        if (isImage && (_imagePhash is not null || _pixelHeuristics is not null))
+        // INFO-01 (SCR-20261226-21): Also enter RelayImageResponseAsync when AI channel is configured
+        // so images are never silently skipped if _pixelHeuristics is null.
+        if (isImage && (_imagePhash is not null || _pixelHeuristics is not null || _aiChannel is not null))
         {
             var canReuse = await RelayImageResponseAsync(
                 host, browser, upstream, headCopy, head, headerEnd, bodyInBuf,
@@ -2781,7 +2811,8 @@ internal sealed class MitmProxyCore : IDisposable
         }
 
         byte[]? extractedFrameBytes = null;
-        using (var extractorResult = new VideoStreamExtractor().ExtractFromSpan(span, ct))
+        // LOW-03 (SCR-20261226-21): Honor configured VideoExtractorOptions instead of hardcoded parameterless ctor.
+        using (var extractorResult = new VideoStreamExtractor(_videoExtractorOptions).ExtractFromSpan(span, ct))
         {
             if (!string.IsNullOrEmpty(extractorResult.Metadata.VideoCodec))
             {
@@ -4123,6 +4154,24 @@ internal sealed class MitmProxyCore : IDisposable
 
                                     // MITM-04: Never poison L0.5 cache with Allow when AI escalation faulted.
                                     if (!aiErrored)
+                                        RecordImageVerdictL05(assetHash64, hasDHash, dHash64, hasPhashPair, phashOrig, phashMirror, ActionDirective.Allow, activeIntensityByte);
+                                }
+                                // INFO-01 (SCR-20261226-21): When _pixelHeuristics is null, fall back to AI inspection / fail-closed policy.
+                                else if (_aiChannel is not null)
+                                {
+                                    var imageBytes = decompressedImage is not null
+                                        ? decompressedImage.AsMemory()
+                                        : inspectStream.GetBuffer().AsMemory(0, (int)inspectStream.Length);
+                                    double domainPrior = ResolveDomainReputationPrior(host);
+                                    var fallbackPx = new PixelHeuristicVerdict(PixelVerdictAction.GrayEscalateToAi, 50.0, 0, 0, 0, 0, 0, 0, activeIntensity, "pixel_heuristics_null", false, false);
+                                    var aiOutcome = await EscalateGrayImageToAiWithOutcomeAsync(imageBytes, fallbackPx, snap, ct, domainPrior).ConfigureAwait(false);
+                                    if (aiOutcome != AiImageOutcome.Allow && (aiOutcome == AiImageOutcome.Block || snap?.Ai.DenyBiasOnGrayZone == true))
+                                    {
+                                        await WriteWithTimeoutAsync(browser, BlockPage.RenderImageBlock(), ct).ConfigureAwait(false);
+                                        await browser.FlushAsync(ct).ConfigureAwait(false);
+                                        return false;
+                                    }
+                                    if (aiOutcome == AiImageOutcome.Allow)
                                         RecordImageVerdictL05(assetHash64, hasDHash, dHash64, hasPhashPair, phashOrig, phashMirror, ActionDirective.Allow, activeIntensityByte);
                                 }
                             }

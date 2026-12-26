@@ -14,7 +14,6 @@ internal static class Phase4Envelope
     {
         services.TryAddSingleton<WatchdogArbiter>();
         services.TryAddSingleton<DpapiMachineSecretStore>();
-        services.TryAddSingleton<OfflineChallengeResponseVerifier>();
         services.AddHostedService<HeartbeatEmitterService>();
         services.AddHostedService<AdminAuditApi>();
         return services;

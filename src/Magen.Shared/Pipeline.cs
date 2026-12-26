@@ -118,12 +118,16 @@ public static class TrustPolicyLoader
                         ? idProp.GetString() ?? Guid.NewGuid().ToString()
                         : Guid.NewGuid().ToString();
 
+                    // INFO-05 (SCR-20261226-21): TrustedSystem bypass rules MUST ALWAYS require Authenticode signature verification.
+                    bool requireSig = granted == TrafficTrust.TrustedSystem
+                        || !r.TryGetProperty("requireSignature", out var rs)
+                        || rs.GetBoolean();
                     rules.Add(new TrustRule(
                         Id: id,
                         MatchType: matchType,
                         Pattern: pattern,
                         GrantedTrust: granted,
-                        RequireSignature: !r.TryGetProperty("requireSignature", out var rs) || rs.GetBoolean()));
+                        RequireSignature: requireSig));
                 }
             }
             return new TrustPolicyDocument(rules, enabled);

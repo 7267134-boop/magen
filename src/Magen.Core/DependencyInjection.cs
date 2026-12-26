@@ -35,7 +35,7 @@ public static class DependencyInjection
                 "Magen", "state", "audit-chain.jsonl");
             return new TamperEvidentAuditChain(secrets.TryGetOrCreateAuditHmacKey32(), auditPath);
         });
-        services.TryAddSingleton<OfflineChallengeResponseVerifier>();
+        // LOW-11 (SCR-20261226-21): Removed dead unkeyed OfflineChallengeResponseVerifier DI registration (constructed directly with trusted key where used).
         services.TryAddSingleton<RsaRecoveryChallengeVerifier>();
         services.TryAddSingleton<RuntimeUpdatePolicyGate>();
 

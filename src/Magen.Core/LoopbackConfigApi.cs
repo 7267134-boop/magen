@@ -61,7 +61,8 @@ internal sealed class LoopbackConfigApi : BackgroundService
     private readonly object _writeLock = new();
     private readonly object _listenerGate = new();
     private readonly TamperEvidentAuditChain _auditChain;
-    private readonly ConcurrentDictionary<string, DateTimeOffset> _unlockSessions = new(StringComparer.Ordinal);
+    // LOW-07 (SCR-20261226-21): Store SHA-256 token hashes and verify via CryptographicOperations.FixedTimeEquals.
+    private readonly ConcurrentDictionary<string, (byte[] Hash, DateTimeOffset ExpiresUtc)> _unlockSessions = new(StringComparer.Ordinal);
     private static readonly TimeSpan UnlockSessionTtl = TimeSpan.FromMinutes(5);
     private static readonly int MaxUnlockSessions = 64;
     private readonly ConcurrentDictionary<int, Task> _activeHandlers = new();
@@ -212,8 +213,9 @@ internal sealed class LoopbackConfigApi : BackgroundService
                 return;
 
             var clampedIntensity = Math.Clamp(cfg.Intensity, 0, 100);
-            var (wlOk, wlNorm, _) = SanitizeDomainList(cfg.Whitelist, "whitelist");
-            var (blOk, blNorm, _) = SanitizeDomainList(cfg.Blacklist, "blacklist");
+            // LOW-09 (SCR-20261226-21): Preserve valid persisted domains when a single entry is corrupt or list exceeds cap.
+            var wlNorm = SanitizePersistedDomainListLenient(cfg.Whitelist, "whitelist");
+            var blNorm = SanitizePersistedDomainListLenient(cfg.Blacklist, "blacklist");
             var normalized = cfg with
             {
                 Intensity = clampedIntensity,
@@ -226,8 +228,8 @@ internal sealed class LoopbackConfigApi : BackgroundService
                     BlacklistKb = Math.Clamp(cfg.Resources.BlacklistKb, 1, 65536),
                     DiskCacheMb = Math.Clamp(cfg.Resources.DiskCacheMb, 0, 4096)
                 },
-                Whitelist = wlOk ? wlNorm : Array.Empty<string>(),
-                Blacklist = blOk ? blNorm : Array.Empty<string>()
+                Whitelist = wlNorm,
+                Blacklist = blNorm
             };
 
             SyncRuntimeStores(normalized);
@@ -876,7 +878,10 @@ internal sealed class LoopbackConfigApi : BackgroundService
 
         while (rawHead.Length < MaxHeaderBytes)
         {
-            var n = await stream.ReadAsync(buf.AsMemory(0, buf.Length), ct).ConfigureAwait(false);
+            // LOW-06 (SCR-20261226-21): Cap socket read strictly to remaining MaxHeaderBytes budget so headers cannot overshoot to ~20 KB.
+            int remaining = MaxHeaderBytes - (int)rawHead.Length;
+            int toRead = Math.Min(buf.Length, remaining);
+            var n = await stream.ReadAsync(buf.AsMemory(0, toRead), ct).ConfigureAwait(false);
             if (n <= 0) break;
             rawHead.Write(buf, 0, n);
 
@@ -960,8 +965,8 @@ internal sealed class LoopbackConfigApi : BackgroundService
             }
             else if (name.Equals("Content-Length", StringComparison.OrdinalIgnoreCase))
             {
-                // CORE-13 + Wave43 F2: reject duplicate or malformed Content-Length.
-                if (seenContentLength || !int.TryParse(value, out contentLength))
+                // CORE-13 + Wave43 F2 + LOW-06 (SCR-20261226-21): Strict NumberStyles.None + InvariantCulture (rejects '+10', spaces, signs).
+                if (seenContentLength || !int.TryParse(value, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out contentLength))
                     return null;
                 seenContentLength = true;
             }
@@ -984,6 +989,9 @@ internal sealed class LoopbackConfigApi : BackgroundService
         string? body = null;
         if (method is "PUT" or "POST")
         {
+            // LOW-06 (SCR-20261226-21): Require explicit Content-Length header on PUT/POST requests.
+            if (!seenContentLength)
+                return null;
             if (!contentType.StartsWith("application/json", StringComparison.OrdinalIgnoreCase))
                 return null;
 
@@ -1130,6 +1138,39 @@ internal sealed class LoopbackConfigApi : BackgroundService
         }
 
         return (true, clean.ToArray(), null);
+    }
+
+    private string[] SanitizePersistedDomainListLenient(string[]? items, string listName)
+    {
+        if (items is null || items.Length == 0)
+            return Array.Empty<string>();
+
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var clean = new List<string>(Math.Min(items.Length, MaxDomainListItems));
+        int dropped = 0;
+        foreach (var raw in items)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+                continue;
+
+            var domain = raw.Trim().ToLowerInvariant();
+            if (domain.Length > MaxDomainLength || domain.Any(c => char.IsWhiteSpace(c) || char.IsControl(c)))
+            {
+                dropped++;
+                continue;
+            }
+            if (clean.Count >= MaxDomainListItems)
+            {
+                dropped++;
+                continue;
+            }
+            if (seen.Add(domain))
+                clean.Add(domain);
+        }
+
+        if (dropped > 0)
+            _logger.LogWarning("HydratePersistedConfig dropped {Count} invalid/overflow entries from persisted {List}.", dropped, listName);
+        return clean.ToArray();
     }
 
     private void SyncRuntimeStores(DashboardConfig normalized)
@@ -1594,9 +1635,25 @@ internal sealed class LoopbackConfigApi : BackgroundService
     internal string IssueUnlockToken()
     {
         PruneExpiredUnlockTokens();
-        OfflineChallengeResponseVerifier.EvictOldestIfAtCapacity(_unlockSessions, MaxUnlockSessions);
+        while (_unlockSessions.Count >= MaxUnlockSessions)
+        {
+            string? oldestKey = null;
+            DateTimeOffset oldestExp = DateTimeOffset.MaxValue;
+            foreach (var kv in _unlockSessions)
+            {
+                if (kv.Value.ExpiresUtc < oldestExp)
+                {
+                    oldestExp = kv.Value.ExpiresUtc;
+                    oldestKey = kv.Key;
+                }
+            }
+            if (oldestKey is null) break;
+            _unlockSessions.TryRemove(oldestKey, out _);
+        }
         var tok = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
-        _unlockSessions[tok] = DateTimeOffset.UtcNow.Add(UnlockSessionTtl);
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(tok));
+        var hashKey = Convert.ToHexString(hash);
+        _unlockSessions[hashKey] = (hash, DateTimeOffset.UtcNow.Add(UnlockSessionTtl));
         return tok;
     }
 
@@ -1605,8 +1662,11 @@ internal sealed class LoopbackConfigApi : BackgroundService
         if (string.IsNullOrWhiteSpace(candidate))
             return false;
         PruneExpiredUnlockTokens();
-        var clean = candidate.Trim();
-        return _unlockSessions.TryGetValue(clean, out var exp) && DateTimeOffset.UtcNow <= exp;
+        var candidateHash = SHA256.HashData(Encoding.UTF8.GetBytes(candidate.Trim()));
+        var hashKey = Convert.ToHexString(candidateHash);
+        if (!_unlockSessions.TryGetValue(hashKey, out var entry))
+            return false;
+        return CryptographicOperations.FixedTimeEquals(entry.Hash, candidateHash) && DateTimeOffset.UtcNow <= entry.ExpiresUtc;
     }
 
     private void PruneExpiredUnlockTokens()
@@ -1614,7 +1674,7 @@ internal sealed class LoopbackConfigApi : BackgroundService
         var now = DateTimeOffset.UtcNow;
         foreach (var kv in _unlockSessions)
         {
-            if (now > kv.Value)
+            if (now > kv.Value.ExpiresUtc)
                 _unlockSessions.TryRemove(kv.Key, out _);
         }
     }
