@@ -198,7 +198,11 @@ internal sealed class ModestyCalibrationTable
 
         foreach (var item in curveEl.EnumerateArray())
         {
-            var idx = item.GetProperty("intensity").GetInt32();
+            // INFO-10 (SCR-20261226-22): Accept decimal JSON intensity values (e.g., 50.0) without throwing.
+            var intEl = item.GetProperty("intensity");
+            int idx = intEl.TryGetInt32(out var exactIdx)
+                ? exactIdx
+                : (int)Math.Round(intEl.GetDouble());
             if ((uint)idx > 100u)
                 continue;
 
@@ -1095,7 +1099,11 @@ internal sealed class PixelHeuristicsEngine
 
         if (y < 75.0)
         {
+            // LOW-41 (SCR-20261226-22): Apply HSV hue separation guard on dark skin path too (rejects olive/brown foliage & purple shadows).
             if (r <= g || g < b || (r - b) < 8)
+                return false;
+            int gbDark = (int)g - b;
+            if (chroma > 0 && gbDark >= 0 && 6 * gbDark > 5 * chroma)
                 return false;
 
             var darkSat = (double)chroma / Math.Max((int)max, 64);
@@ -1105,7 +1113,11 @@ internal sealed class PixelHeuristicsEngine
 
         if (y >= 215.0)
         {
+            // LOW-41 (SCR-20261226-22): Apply HSV hue separation guard on bright skin path too.
             if (r <= g || g < b || (r - b) < 10)
+                return false;
+            int gbBright = (int)g - b;
+            if (chroma > 0 && gbBright >= 0 && 6 * gbBright > 5 * chroma)
                 return false;
 
             var brightSat = (double)chroma / max;
@@ -1819,8 +1831,8 @@ internal sealed class PixelHeuristicsEngine
         TryAddTo(dest, ref count, frameCount, 1);
         TryAddTo(dest, ref count, frameCount, frameCount - 1);
 
-        // Fill remaining slots uniformly across [0, frameCount - 1].
-        int interiorSlots = maxSamples - 2;
+        // LOW-42 (SCR-20261226-22): 3 anchor frames (0, 1, N-1) are already placed, so interior slots = maxSamples - 3.
+        int interiorSlots = maxSamples - 3;
         if (interiorSlots > 0)
         {
             for (int k = 1; k <= interiorSlots && count < maxSamples; k++)

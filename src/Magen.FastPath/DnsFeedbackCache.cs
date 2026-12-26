@@ -169,34 +169,34 @@ internal sealed class DnsFeedbackCache : IDnsFeedbackReporter, IDisposable
             if (_map.Count <= _capacity) return;
 
             var target = Math.Max(1, (int)(_capacity * 0.9)); // trim to 90%
-            var expired = new List<string>();
-            var survivors = new List<(string Key, long Ticks)>();
+            var expired = new List<KeyValuePair<string, Entry>>();
+            var survivors = new List<KeyValuePair<string, Entry>>();
 
             foreach (var kv in _map)
             {
                 if (kv.Value.ExpiresTicks <= nowTicks)
-                    expired.Add(kv.Key);
+                    expired.Add(kv);
                 else
-                    survivors.Add((kv.Key, kv.Value.ExpiresTicks));
+                    survivors.Add(kv);
             }
 
             long evicted = 0;
 
-            // Remove expired first (free memory without counting against cap).
-            foreach (var k in expired)
+            // LOW-27 (SCR-20261226-22): Value-checked TryRemove avoids deleting a concurrently refreshed entry.
+            foreach (var kv in expired)
             {
-                if (_map.TryRemove(k, out _))
+                if (_map.TryRemove(kv))
                     evicted++;
             }
 
             // If still over, remove enough OLDEST to reach target.
             if (_map.Count > target)
             {
-                survivors.Sort(static (a, b) => a.Ticks.CompareTo(b.Ticks));
+                survivors.Sort(static (a, b) => a.Value.ExpiresTicks.CompareTo(b.Value.ExpiresTicks));
                 var excess = _map.Count - target;
                 for (var i = 0; i < excess && i < survivors.Count; i++)
                 {
-                    if (_map.TryRemove(survivors[i].Key, out _))
+                    if (_map.TryRemove(survivors[i]))
                         evicted++;
                 }
             }

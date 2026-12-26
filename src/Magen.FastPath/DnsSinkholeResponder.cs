@@ -639,7 +639,8 @@ internal sealed class DnsSinkholeResponder : IDnsSinkhole, IDnsFeedbackReporter
         int anCount = (packet[6] << 8) | packet[7];
         if (anCount == 0)
             return true;
-        if (anCount > 64)
+        // LOW-26 (SCR-20261226-22): Allow legitimate large DNS answers up to 256 RRs instead of false-blocking >64.
+        if (anCount > 256)
             return false;
 
         int offset = MinHeaderBytes;
@@ -727,7 +728,7 @@ internal sealed class DnsSinkholeResponder : IDnsSinkhole, IDnsFeedbackReporter
         {
             var len = packet[pos];
             if (len == 0)
-                return charLen > 0 ? new string(chars[..charLen]) : null;
+                return charLen > 0 ? new string(chars[..charLen]) : (pos == startOffset ? "." : null);
 
             if ((len & 0xC0) == 0xC0)
             {
@@ -862,13 +863,51 @@ internal sealed class DnsSinkholeResponder : IDnsSinkhole, IDnsFeedbackReporter
                 _wireCache.Clear();
         }
 
-        var ttlSec = Math.Clamp(MinWireCacheTtlSeconds, MinWireCacheTtlSeconds, MaxWireCacheTtlSeconds);
+        // LOW-30 (SCR-20261226-22): Honor actual minimum Answer RR TTL clamped to [MinWireCacheTtlSeconds, MaxWireCacheTtlSeconds].
+        int rrTtl = ExtractMinAnswerTtlSeconds(response, out bool foundTtl);
+        var ttlSec = foundTtl
+            ? Math.Clamp(rrTtl, MinWireCacheTtlSeconds, MaxWireCacheTtlSeconds)
+            : MinWireCacheTtlSeconds;
         _wireCache[key] = new WireCacheEntry
         {
             Packet = (byte[])response.Clone(),
             CanonicalDomain = canonicalDomain,
             ExpiresTicks = nowTicks + TimeSpan.FromSeconds(ttlSec).Ticks
         };
+    }
+
+    private static int ExtractMinAnswerTtlSeconds(ReadOnlySpan<byte> packet, out bool found)
+    {
+        found = false;
+        if (packet.Length < MinHeaderBytes) return MinWireCacheTtlSeconds;
+        int qdCount = (packet[4] << 8) | packet[5];
+        int anCount = (packet[6] << 8) | packet[7];
+        if (anCount <= 0 || anCount > 256) return MinWireCacheTtlSeconds;
+
+        int offset = MinHeaderBytes;
+        for (int q = 0; q < qdCount; q++)
+        {
+            if (!TrySkipWireName(packet, ref offset) || offset + 4 > packet.Length)
+                return MinWireCacheTtlSeconds;
+            offset += 4;
+        }
+
+        int minTtl = int.MaxValue;
+        for (int a = 0; a < anCount; a++)
+        {
+            if (!TrySkipWireName(packet, ref offset) || offset + 10 > packet.Length)
+                break;
+            int ttl = BinaryPrimitives.ReadInt32BigEndian(packet.Slice(offset + 4, 4));
+            int rdLen = BinaryPrimitives.ReadUInt16BigEndian(packet.Slice(offset + 8, 2));
+            offset += 10 + rdLen;
+            if (offset > packet.Length) break;
+            if (ttl >= 0 && ttl < minTtl)
+            {
+                minTtl = ttl;
+                found = true;
+            }
+        }
+        return found ? minTtl : MinWireCacheTtlSeconds;
     }
 
     private static UdpClient CreateUpstreamClient(IPEndPoint target)
@@ -1083,17 +1122,24 @@ internal sealed class DnsSinkholeResponder : IDnsSinkhole, IDnsFeedbackReporter
 
     public static byte[] CreateSinkholeResponse(ReadOnlySpan<byte> request, int ttlSeconds)
     {
+        // LOW-24 (SCR-20261226-22): Return a valid 12-byte FORMERR (QR=1, RCODE=1) for truncated packets instead of echoing QR=0.
         if (request.Length < MinHeaderBytes)
-            return request.ToArray();
+        {
+            var formErr = new byte[MinHeaderBytes];
+            request.CopyTo(formErr);
+            formErr[2] = 0x80; // QR=1
+            formErr[3] = 0x01; // RCODE=1 (FORMERR)
+            return formErr;
+        }
 
-        if (!TryLocateQuestionEnd(request, out var qType, out var questionEnd))
+        if (!TryLocateQuestionEnd(request, out var qType, out var qClass, out var questionEnd))
             return BuildNxDomain(request);
 
         var clampedTtl = Math.Clamp(ttlSeconds, 1, 86400);
         return qType switch
         {
-            QTypeA => BuildAnswer(request, questionEnd, isAaaa: false, clampedTtl),
-            QTypeAaaa => BuildAnswer(request, questionEnd, isAaaa: true, clampedTtl),
+            QTypeA => BuildAnswer(request, questionEnd, isAaaa: false, clampedTtl, qClass),
+            QTypeAaaa => BuildAnswer(request, questionEnd, isAaaa: true, clampedTtl, qClass),
             _ => BuildNxDomain(request, questionEnd)
         };
     }
@@ -1160,23 +1206,26 @@ internal sealed class DnsSinkholeResponder : IDnsSinkhole, IDnsFeedbackReporter
         return false;
     }
 
-    private static byte[] BuildAnswer(ReadOnlySpan<byte> request, int questionEnd, bool isAaaa, int ttlSeconds)
+    private static byte[] BuildAnswer(ReadOnlySpan<byte> request, int questionEnd, bool isAaaa, int ttlSeconds, int qClass = 1)
     {
-        var tailLen = isAaaa ? 28 : 16;
+        // LOW-24 (SCR-20261226-22): Echo client RD bit, preserve QCLASS, and append EDNS0 OPT if ARCOUNT > 0.
+        bool hasEdns = request.Length >= MinHeaderBytes && ((request[10] << 8) | request[11]) > 0;
+        var tailLen = (isAaaa ? 28 : 16) + (hasEdns ? 11 : 0);
         var response = new byte[questionEnd + tailLen];
         request[..questionEnd].CopyTo(response);
 
-        response[2] = 0x81;
-        response[3] = 0x80;
+        byte rdBit = (byte)(request[2] & 0x01);
+        response[2] = (byte)(0x80 | rdBit);
+        response[3] = 0x80; // RA=1, RCODE=0
         response[4] = 0x00; response[5] = 0x01;
         response[6] = 0x00; response[7] = 0x01;
         response[8] = 0x00; response[9] = 0x00;
-        response[10] = 0x00; response[11] = 0x00;
+        response[10] = 0x00; response[11] = (byte)(hasEdns ? 1 : 0);
 
         var o = questionEnd;
         response[o++] = 0xC0; response[o++] = 0x0C;
         response[o++] = 0x00; response[o++] = (byte)(isAaaa ? QTypeAaaa : QTypeA);
-        response[o++] = 0x00; response[o++] = 0x01;
+        response[o++] = (byte)((qClass >> 8) & 0xFF); response[o++] = (byte)(qClass & 0xFF);
 
         BinaryPrimitives.WriteInt32BigEndian(response.AsSpan(o, 4), ttlSeconds);
         o += 4;
@@ -1184,10 +1233,21 @@ internal sealed class DnsSinkholeResponder : IDnsSinkhole, IDnsFeedbackReporter
         if (isAaaa)
         {
             response[o++] = 0x00; response[o++] = 0x10;
+            o += 16;
         }
         else
         {
             response[o++] = 0x00; response[o++] = 0x04;
+            o += 4;
+        }
+
+        if (hasEdns)
+        {
+            // Minimal RFC 6891 EDNS0 OPT RR (root '.', type 41, UDP payload 1232, extRCODE/ver/flags=0, RDLEN=0).
+            response[o++] = 0x00;
+            response[o++] = 0x00; response[o++] = 41;
+            response[o++] = 0x04; response[o++] = 0xD0;
+            o += 6;
         }
 
         return response;
@@ -1196,7 +1256,13 @@ internal sealed class DnsSinkholeResponder : IDnsSinkhole, IDnsFeedbackReporter
     private static byte[] BuildNxDomain(ReadOnlySpan<byte> request)
     {
         if (request.Length < MinHeaderBytes)
-            return request.ToArray();
+        {
+            var formErr = new byte[MinHeaderBytes];
+            request.CopyTo(formErr);
+            formErr[2] = 0x80;
+            formErr[3] = 0x01;
+            return formErr;
+        }
 
         var copyLen = TryLocateQuestionEnd(request, out _, out var questionEnd)
             ? questionEnd
@@ -1209,7 +1275,8 @@ internal sealed class DnsSinkholeResponder : IDnsSinkhole, IDnsFeedbackReporter
         var response = new byte[copyLen];
         request[..copyLen].CopyTo(response);
 
-        response[2] = 0x81;
+        byte rdBit = (byte)(request[2] & 0x01);
+        response[2] = (byte)(0x80 | rdBit);
         response[3] = 0x83;
         response[4] = 0x00; response[5] = (byte)(copyLen > MinHeaderBytes ? 1 : 0);
         response[6] = 0x00; response[7] = 0x00;

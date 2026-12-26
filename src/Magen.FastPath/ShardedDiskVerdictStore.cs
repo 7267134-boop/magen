@@ -10,7 +10,7 @@ using Magen.Shared;
 using Microsoft.Win32.SafeHandles;
 
 /// <summary>
-/// Magen 2.5 Layer L0.5 Encrypted Sharded Disk-Backed O(1) Verdict Store (0 GB Disabled up to 20 GB Max).
+/// Magen 2.5 Layer L0.5 Encrypted Sharded Disk-Backed O(1) Verdict Store (0 GB Disabled up to 4 GB Max).
 /// </summary>
 /// <remarks>
 /// Iron Documentation Rule (What/How/Why):
@@ -501,7 +501,12 @@ internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
                     catch (Exception)
                     {
                         try { using var _ = new FileStream(oldPath, FileMode.Truncate, FileAccess.Write, FileShare.ReadWrite); }
-                        catch (Exception) { }
+                        catch (Exception ex)
+            {
+                // LOW-34 (SCR-20261226-22): Surface metadata epoch persistence failures instead of silently swallowing.
+                Interlocked.Increment(ref _tamperDetectedCount);
+                System.Diagnostics.Trace.TraceWarning($"ShardedDiskVerdictStore.SaveMetadataEpoch failed: {ex.Message}");
+            }
                     }
                 }
                 _shards = Array.Empty<ShardState>();
@@ -1007,7 +1012,12 @@ internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
                         _shards = Array.Empty<ShardState>();
                     }
                 }
-                catch (Exception) { }
+                catch (Exception ex)
+            {
+                // LOW-34 (SCR-20261226-22): Surface metadata epoch persistence failures instead of silently swallowing.
+                Interlocked.Increment(ref _tamperDetectedCount);
+                System.Diagnostics.Trace.TraceWarning($"ShardedDiskVerdictStore.SaveMetadataEpoch failed: {ex.Message}");
+            }
                 finally
                 {
                     for (int i = 0; i < tempShards.Count; i++)
@@ -1224,7 +1234,8 @@ internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(pageBuf);
+            // LOW-37 (SCR-20261226-22): Zero pageBuf on return to ArrayPool.
+            ArrayPool<byte>.Shared.Return(pageBuf, clearArray: true);
             ArrayPool<byte>.Shared.Return(plainBuf, clearArray: true);
         }
     }
@@ -1453,7 +1464,8 @@ internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(pageBuf);
+            // LOW-37 (SCR-20261226-22): Zero pageBuf on return to ArrayPool.
+            ArrayPool<byte>.Shared.Return(pageBuf, clearArray: true);
             ArrayPool<byte>.Shared.Return(plainBuf, clearArray: true);
         }
     }
@@ -1509,7 +1521,8 @@ internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(pageBuf);
+            // LOW-37 (SCR-20261226-22): Zero pageBuf on return to ArrayPool.
+            ArrayPool<byte>.Shared.Return(pageBuf, clearArray: true);
             ArrayPool<byte>.Shared.Return(plainBuf, clearArray: true);
         }
     }
@@ -1680,7 +1693,12 @@ internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
                     }
                 }
             }
-            catch (Exception) { }
+            catch (Exception ex)
+            {
+                // LOW-34 (SCR-20261226-22): Surface metadata epoch persistence failures instead of silently swallowing.
+                Interlocked.Increment(ref _tamperDetectedCount);
+                System.Diagnostics.Trace.TraceWarning($"ShardedDiskVerdictStore.SaveMetadataEpoch failed: {ex.Message}");
+            }
             return 1u;
         }
     }
@@ -1719,7 +1737,12 @@ internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
                     throw;
                 }
             }
-            catch (Exception) { }
+            catch (Exception ex)
+            {
+                // LOW-34 (SCR-20261226-22): Surface metadata epoch persistence failures instead of silently swallowing.
+                Interlocked.Increment(ref _tamperDetectedCount);
+                System.Diagnostics.Trace.TraceWarning($"ShardedDiskVerdictStore.SaveMetadataEpoch failed: {ex.Message}");
+            }
         }
     }
 
@@ -1735,7 +1758,12 @@ internal sealed class ShardedDiskVerdictStore : IShardedVerdictStore
                 catch (Exception)
                 {
                     try { using var _ = new FileStream(shardFile, FileMode.Truncate, FileAccess.Write, FileShare.ReadWrite); }
-                    catch (Exception) { }
+                    catch (Exception ex)
+            {
+                // LOW-34 (SCR-20261226-22): Surface metadata epoch persistence failures instead of silently swallowing.
+                Interlocked.Increment(ref _tamperDetectedCount);
+                System.Diagnostics.Trace.TraceWarning($"ShardedDiskVerdictStore.SaveMetadataEpoch failed: {ex.Message}");
+            }
                 }
             }
         }

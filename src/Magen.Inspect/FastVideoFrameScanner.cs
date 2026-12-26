@@ -803,11 +803,13 @@ internal sealed class FastVideoFrameScanner
         }
 
         // Exclude DC coefficient (0,0) and threshold all 63 AC coefficients against AC mean
+        // LOW-43 (SCR-20261226-22): Deadband prevents spurious bit flips / scene cuts on flat uniform frames.
         acMean /= 63.0f;
+        float deadband = 0.05f;
         var hash = 0UL;
         for (var i = 1; i < 64; i++)
         {
-            if (dct[i] > acMean)
+            if (dct[i] > acMean + deadband)
                 hash |= 1UL << i;
         }
 

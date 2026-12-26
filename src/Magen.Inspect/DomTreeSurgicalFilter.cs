@@ -2118,12 +2118,21 @@ internal sealed class DomTreeSurgicalFilter
             $".{hideClassName}{{display:none!important;visibility:hidden!important;}}" +
             "</style>";
 
+        // LOW-40 (SCR-20261226-22): Never inject <style> before <!DOCTYPE ...> (preserves standards mode rendering).
         int headIdx = html.IndexOf("<head", StringComparison.OrdinalIgnoreCase);
         if (headIdx >= 0)
         {
             int gt = html.IndexOf('>', headIdx);
             if (gt >= 0)
                 return html.Insert(gt + 1, sheet);
+        }
+
+        int docTypeIdx = html.IndexOf("<!doctype", StringComparison.OrdinalIgnoreCase);
+        if (docTypeIdx >= 0)
+        {
+            int docGt = html.IndexOf('>', docTypeIdx);
+            if (docGt >= 0)
+                return html.Insert(docGt + 1, sheet);
         }
 
         return sheet + html;

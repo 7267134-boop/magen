@@ -95,8 +95,8 @@ internal sealed class PerceptualHashIndex : IPerceptualHashIndex, IDisposable
         Span<int> grid = stackalloc int[Constants.DHashWidth * Constants.DHashHeight];
         for (int gy = 0; gy < Constants.DHashHeight; gy++)
         {
-            int y0 = gy * height / Constants.DHashHeight;
-            int y1 = Math.Max(y0 + 1, (gy + 1) * height / Constants.DHashHeight);
+            int y0 = (int)((long)gy * height / Constants.DHashHeight);
+            int y1 = Math.Max(y0 + 1, (int)((long)(gy + 1) * height / Constants.DHashHeight));
             if (y1 > height) y1 = height;
 
             for (int gx = 0; gx < Constants.DHashWidth; gx++)
@@ -136,8 +136,8 @@ internal sealed class PerceptualHashIndex : IPerceptualHashIndex, IDisposable
         Span<int> grid = stackalloc int[Constants.DHashWidth * Constants.DHashHeight];
         for (int gy = 0; gy < Constants.DHashHeight; gy++)
         {
-            int y0 = gy * height / Constants.DHashHeight;
-            int y1 = Math.Max(y0 + 1, (gy + 1) * height / Constants.DHashHeight);
+            int y0 = (int)((long)gy * height / Constants.DHashHeight);
+            int y1 = Math.Max(y0 + 1, (int)((long)(gy + 1) * height / Constants.DHashHeight));
             if (y1 > height) y1 = height;
 
             for (int gx = 0; gx < Constants.DHashWidth; gx++)
@@ -178,8 +178,8 @@ internal sealed class PerceptualHashIndex : IPerceptualHashIndex, IDisposable
         Span<int> grid = stackalloc int[Constants.DHashWidth * Constants.DHashHeight];
         for (int gy = 0; gy < Constants.DHashHeight; gy++)
         {
-            int y0 = gy * height / Constants.DHashHeight;
-            int y1 = Math.Max(y0 + 1, (gy + 1) * height / Constants.DHashHeight);
+            int y0 = (int)((long)gy * height / Constants.DHashHeight);
+            int y1 = Math.Max(y0 + 1, (int)((long)(gy + 1) * height / Constants.DHashHeight));
             if (y1 > height) y1 = height;
 
             for (int gx = 0; gx < Constants.DHashWidth; gx++)
@@ -487,8 +487,25 @@ internal sealed class PerceptualHashIndex : IPerceptualHashIndex, IDisposable
         aes.Encrypt(nonce, plain, cipher, tag, SnapshotAad);
 
         string tmp = $"{filePath}.{Guid.NewGuid():N}.tmp";
-        File.WriteAllBytes(tmp, envelope);
-        File.Move(tmp, filePath, overwrite: true);
+        try
+        {
+            // LOW-35 (SCR-20261226-22): fsync temp snapshot and clean up .tmp on failure.
+            using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                fs.Write(envelope, 0, envelope.Length);
+                fs.Flush(flushToDisk: true);
+            }
+            File.Move(tmp, filePath, overwrite: true);
+        }
+        catch
+        {
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            throw;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(plain);
+        }
         return writtenCount;
     }
 

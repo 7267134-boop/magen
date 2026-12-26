@@ -100,7 +100,7 @@ internal static class DnsEd25519Verifier
         }
         BigInteger h = DecodeLittleEndianUnsigned(digest) % L;
 
-        // Check [8][S]B == [8](R + [h]A)
+        // INFO-07 (SCR-20261226-22): Strict un-cofactored RFC 8032 verification [S]B == R + [h]A.
         var lhs = ScalarMul(BasePoint, s);
         var rhs = PointAdd(pointR, ScalarMul(pointA, h));
         return PointsEqual(lhs, rhs);

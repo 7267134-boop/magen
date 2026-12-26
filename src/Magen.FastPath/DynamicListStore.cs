@@ -41,6 +41,8 @@ internal sealed class DynamicListStore : IDisposable
     }
 
     private readonly ReaderWriterLockSlim _rwLock = new(LockRecursionPolicy.NoRecursion);
+    // LOW-38 (SCR-20261226-22): Guard RWLock against ObjectDisposedException on shutdown races.
+    private int _disposed;
     // Keys are always lowercased via DomainVerdictEngine.Normalize → fast Ordinal comparer.
     private readonly Dictionary<string, DynamicEntry> _whitelist = new(StringComparer.Ordinal);
     private readonly Dictionary<string, DynamicEntry> _blacklist = new(StringComparer.Ordinal);
@@ -379,5 +381,9 @@ internal sealed class DynamicListStore : IDisposable
         return true;
     }
 
-    public void Dispose() => _rwLock.Dispose();
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            _rwLock.Dispose();
+    }
 }

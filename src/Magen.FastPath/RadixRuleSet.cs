@@ -8,7 +8,7 @@ using Magen.Shared;
 /// Decision order (longest-match precedence, BUG-21):
 ///   1. Deepest matching rule on path wins (explicit subdomain Block overrides parent Allow,
 ///      and explicit subdomain Allow overrides parent Block).
-///   2. Same-node tie (both Allow and Block on exact same domain): Allow wins.
+///   2. Same-node tie (both Allow and Block on exact same domain): Block wins (fail-closed; INFO-09).
 ///   3. Otherwise ⇒ UNCLEAR.
 /// Zero-allocation ReadOnlySpan&lt;char&gt; lookup via Dictionary.GetAlternateLookup (PERF-05).
 /// </summary>

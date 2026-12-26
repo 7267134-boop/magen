@@ -714,6 +714,11 @@ internal sealed class DnsSourceFetcher : BackgroundService
             if (b[0] == 172 && b[1] is >= 16 and <= 31) return true;     // 172.16.0.0/12 (RFC 1918)
             if (b[0] == 192 && b[1] == 168) return true;                 // 192.168.0.0/16 (RFC 1918)
             if (b[0] == 100 && b[1] is >= 64 and <= 127) return true;    // 100.64.0.0/10 (CGNAT)
+            // LOW-23 (SCR-20261226-22): Block RFC 5737 TEST-NET and RFC 2544 benchmarking ranges in SSRF guard.
+            if (b[0] == 192 && b[1] == 0 && b[2] == 2) return true;      // 192.0.2.0/24 (TEST-NET-1)
+            if (b[0] == 198 && b[1] is 18 or 19) return true;            // 198.18.0.0/15 (RFC 2544)
+            if (b[0] == 198 && b[1] == 51 && b[2] == 100) return true;   // 198.51.100.0/24 (TEST-NET-2)
+            if (b[0] == 203 && b[1] == 0 && b[2] == 113) return true;    // 203.0.113.0/24 (TEST-NET-3)
             if (b[0] >= 224) return true;                                // Multicast & Reserved
             return false;
         }
@@ -727,6 +732,17 @@ internal sealed class DnsSourceFetcher : BackgroundService
             Span<byte> b = stackalloc byte[16];
             if (!address.TryWriteBytes(b, out _)) return true;
             if ((b[0] & 0xFE) == 0xFC) return true;                      // fc00::/7 (ULA)
+            // LOW-23 (SCR-20261226-22): Block IPv6 transition prefixes (::/96, 64:ff9b::/96, 2002::/16).
+            bool isCompat = true;
+            for (int i = 0; i < 12; i++) { if (b[i] != 0) { isCompat = false; break; } }
+            if (isCompat) return true;
+            if (b[0] == 0x20 && b[1] == 0x02) return true;               // 2002::/16 (6to4)
+            if (b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xFF && b[3] == 0x9B &&
+                b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0 &&
+                b[8] == 0 && b[9] == 0 && b[10] == 0 && b[11] == 0)
+            {
+                return true;                                             // 64:ff9b::/96 (NAT64)
+            }
             return false;
         }
 
@@ -736,10 +752,22 @@ internal sealed class DnsSourceFetcher : BackgroundService
     private async Task DelayUntilNextRefresh(CancellationToken ct)
     {
         var jitter = Random.Shared.Next(JitterSeconds); // thundering-herd guard
-        // DNS-01: Honor live user-configured DnsRefreshIntervalHours from RuntimeUpdatePolicyGate.
+        // DNS-01 + LOW-29 (SCR-20261226-22): Wake promptly (<= 60s slices) when user enables auto-update instead of sleeping 168h.
         var hours = Math.Clamp(_updateGate?.DnsRefreshIntervalHours ?? DnsSourceCatalog.DefaultRefreshHours, 6, 168);
-        await Task.Delay(TimeSpan.FromHours(hours) + TimeSpan.FromSeconds(jitter),
-            ct).ConfigureAwait(false);
+        var deadline = DateTimeOffset.UtcNow + TimeSpan.FromHours(hours) + TimeSpan.FromSeconds(jitter);
+        bool wasAllowed = _updateGate?.IsDnsAutoUpdateAllowed ?? false;
+        while (!ct.IsCancellationRequested)
+        {
+            var remaining = deadline - DateTimeOffset.UtcNow;
+            if (remaining <= TimeSpan.Zero)
+                break;
+            var slice = remaining > TimeSpan.FromSeconds(60) ? TimeSpan.FromSeconds(60) : remaining;
+            await Task.Delay(slice, ct).ConfigureAwait(false);
+            bool nowAllowed = _updateGate?.IsDnsAutoUpdateAllowed ?? false;
+            if (!wasAllowed && nowAllowed)
+                break;
+            wasAllowed = nowAllowed;
+        }
     }
 
     public override void Dispose()
@@ -1161,7 +1189,10 @@ internal sealed class DnsSourceFetcher : BackgroundService
                             }
                             if (maxBytes > rented.Length)
                             {
-                                ArrayPool<byte>.Shared.Return(rented);
+                                // LOW-28 (SCR-20261226-22): Clear reference before Rent() so OOM cannot double-return in finally.
+                                var oldBuf = rented;
+                                rented = null;
+                                ArrayPool<byte>.Shared.Return(oldBuf);
                                 rented = ArrayPool<byte>.Shared.Rent(maxBytes);
                             }
                         }
@@ -1232,10 +1263,25 @@ internal sealed class DnsSourceFetcher : BackgroundService
 
     private static long ParseOctal(ReadOnlySpan<byte> span)
     {
+        // LOW-31 (SCR-20261226-22): Support GNU TAR base-256 binary sizes (MSB 0x80 set).
+        if (!span.IsEmpty && (span[0] & 0x80) != 0)
+        {
+            if ((span[0] & 0x40) != 0)
+                return 0;
+            long b256 = span[0] & 0x3F;
+            for (int i = 1; i < span.Length; i++)
+            {
+                if (b256 > (long.MaxValue >> 8))
+                    return long.MaxValue;
+                b256 = (b256 << 8) | span[i];
+            }
+            return b256;
+        }
+
         long value = 0;
         foreach (var b in span)
         {
-            if (b is (byte)' ' or 0) continue; // space/NUL padded ⟲
+            if (b is (byte)' ' or 0) continue; // space/NUL padded
             if (b is < (byte)'0' or > (byte)'7') break;
             value = (value << 3) | (long)(b - (byte)'0');
         }

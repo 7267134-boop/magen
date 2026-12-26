@@ -281,7 +281,8 @@ internal sealed class BinaryDictionary : IDisposable
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(payloadBuf);
+            // LOW-40 (SCR-20261226-22): Clear rented payload buffer before returning to ArrayPool.
+            ArrayPool<byte>.Shared.Return(payloadBuf, clearArray: true);
         }
     }
 
@@ -436,9 +437,9 @@ internal sealed class BinaryDictionary : IDisposable
             .Where(e => !string.IsNullOrWhiteSpace(e.Term))
             .Select(e => e with { Term = e.Term.Trim(), Severity = (byte)Math.Clamp((int)e.Severity, 0, 3) })
             .Where(e => e.Term.Length is >= 2 and <= 64)
-            .GroupBy(e => e.Term, StringComparer.Ordinal)
+            .GroupBy(e => e.Term, StringComparer.OrdinalIgnoreCase)
             .Select(DeduplicateGroup)
-            .OrderBy(e => e.Term, StringComparer.Ordinal)
+            .OrderBy(e => e.Term, StringComparer.OrdinalIgnoreCase)
             .ToArray();
 
         using var payloadStream = new MemoryStream(entries.Length * 16);

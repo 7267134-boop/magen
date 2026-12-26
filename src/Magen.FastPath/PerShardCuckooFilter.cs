@@ -138,9 +138,7 @@ internal sealed class PerShardCuckooFilter
     /// </summary>
     public bool Delete(ulong key)
     {
-        if (Volatile.Read(ref _saturated))
-            return false;
-
+        // LOW-36 (SCR-20261226-22): Allow Delete when _saturated is true so DrainVictimStash can clear saturation.
         ushort fp = Fingerprint16(key);
         int i1 = PrimaryBucket(key);
         if (TryRemoveFromBucket(i1, fp))

@@ -623,6 +623,14 @@ internal static class DnsHeuristicAnalyzer
         int sldDot = canonical[..lastDot].LastIndexOf('.');
         if (sldDot <= 0) return false; // Only 2 labels (no subdomain)
 
+        // LOW-25 (SCR-20261226-22): Do not flag a long hex SLD directly under a 2-label ccTLD (e.g., <hex>.co.il) as subdomain tunneling.
+        if (SharedDomainLists.IsTwoLabelPublicSuffix(canonical[(sldDot + 1)..]))
+        {
+            int regDot = canonical[..sldDot].LastIndexOf('.');
+            if (regDot <= 0) return false; // <sld>.co.il has no subdomain
+            sldDot = regDot;
+        }
+
         ReadOnlySpan<char> subPart = canonical[..sldDot];
         int cursor = 0;
         while (cursor < subPart.Length)

@@ -203,7 +203,8 @@ internal sealed class DualScoringEngine
 
         int len = text.Length;
         int negLenRaw = negInput.Length;
-        int negCap = negLenRaw + Math.Max(32, negLenRaw >> 2);
+        // LOW-40 (SCR-20261226-22): Reserve 2x+64 expansion budget for ligature / NFKC folding.
+        int negCap = checked(negLenRaw * 2 + 64);
         char[]? rentedNeg = null;
         Span<char> normNegBuf = negCap <= StackAllocCharLimit
             ? stackalloc char[negCap]

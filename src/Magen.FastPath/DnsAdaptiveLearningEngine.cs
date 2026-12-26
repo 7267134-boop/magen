@@ -87,27 +87,8 @@ internal sealed class DnsAdaptiveLearningEngine
     // Effective-TLD public suffixes (SCR-20261213-03 P1 fix): ONLY exact matches (e.g. "co.il")
     // are protected from parent-escalation/blocking — individual registrable domains under them
     // (e.g. "example.co.il") MUST remain eligible for adaptive blocking and reputation hints.
-    private static readonly string[] PublicSuffixes =
-    [
-        "co.il", "org.il", "net.il", "gov.il", "ac.il", "muni.il", "idf.il", "k12.il",
-        "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "net.uk",
-        "com.au", "net.au", "org.au", "edu.au", "gov.au",
-        "co.nz", "org.nz", "net.nz", "govt.nz",
-        "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp",
-        "co.kr", "or.kr", "go.kr", "ac.kr",
-        "com.br", "org.br", "net.br", "gov.br",
-        "com.mx", "org.mx", "gob.mx",
-        "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
-        "com.tw", "org.tw", "gov.tw", "edu.tw",
-        "com.hk", "org.hk", "gov.hk", "edu.hk",
-        "com.sg", "org.sg", "gov.sg", "edu.sg",
-        "co.in", "org.in", "net.in", "gov.in", "ac.in",
-        "co.za", "org.za", "gov.za", "ac.za",
-        "com.tr", "org.tr", "gov.tr", "edu.tr",
-        "com.ar", "org.ar", "gob.ar",
-        "com.ua", "org.ua", "gov.ua",
-        "com.pl", "net.pl", "org.pl", "gov.pl"
-    ];
+    // INFO-08 (SCR-20261226-22): Unified canonical public suffixes in Magen.Shared.SharedDomainLists (includes edu.il).
+    private static readonly System.Collections.Frozen.FrozenSet<string> PublicSuffixes = SharedDomainLists.TwoLabelPublicSuffixes;
 
     private static readonly string[] IgnoredAssetSuffixes =
     [
@@ -175,12 +156,7 @@ internal sealed class DnsAdaptiveLearningEngine
         if (SharedDomainLists.IsMultiTenantCloudSuffix(parent.AsSpan()))
             return true;
 
-        for (int i = 0; i < PublicSuffixes.Length; i++)
-        {
-            if (parent.Equals(PublicSuffixes[i], StringComparison.Ordinal))
-                return true;
-        }
-        return false;
+        return PublicSuffixes.Contains(parent);
     }
 
     internal static bool IsIgnoredStaticAssetPath(string? pathAndQuery)
@@ -443,13 +419,20 @@ internal sealed class DnsAdaptiveLearningEngine
         if (IsSharedHostingOrPublicSuffix(parent))
             return;
 
+        // LOW-27 (SCR-20261226-22): Evict parent entry with fewest tracked subdomains instead of arbitrary first entry.
         if (_blockedSubdomainsByParent.Count >= MaxTrackedParents && !_blockedSubdomainsByParent.ContainsKey(parent))
         {
+            string? evictKey = null;
+            int minSubs = int.MaxValue;
+            int scanned = 0;
             foreach (var kv in _blockedSubdomainsByParent)
             {
-                _blockedSubdomainsByParent.TryRemove(kv.Key, out _);
-                break;
+                int cnt = kv.Value.Count;
+                if (cnt < minSubs) { minSubs = cnt; evictKey = kv.Key; }
+                if (++scanned >= 64) break;
             }
+            if (evictKey is not null)
+                _blockedSubdomainsByParent.TryRemove(evictKey, out _);
         }
 
         var subs = _blockedSubdomainsByParent.GetOrAdd(parent, static _ => new ConcurrentDictionary<string, byte>(StringComparer.Ordinal));

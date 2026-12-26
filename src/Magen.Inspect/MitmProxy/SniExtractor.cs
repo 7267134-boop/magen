@@ -34,13 +34,15 @@ internal static class SniExtractor
         if (clientHello.Length < 48 || clientHello[0] != TlsHandshakeContentType)
             return false;
         int recordLen = BinaryPrimitives.ReadUInt16BigEndian(clientHello.Slice(3, 2));
-        if (recordLen == 0 || recordLen > MaxTlsRecordPayload)
+        if (recordLen > MaxTlsRecordPayload)
             return false;
-        int recordEnd = Math.Min(clientHello.Length, TlsRecordHeaderLength + recordLen);
-        if (recordEnd < 48 || clientHello[TlsRecordHeaderLength] != 0x01)
+        int recordEnd = recordLen > 0
+            ? Math.Min(clientHello.Length, TlsRecordHeaderLength + recordLen)
+            : clientHello.Length;
+        if (recordEnd < 48 || (recordLen > 0 && clientHello[TlsRecordHeaderLength] != 0x01))
             return false;
         int handshakeLen = (clientHello[6] << 16) | (clientHello[7] << 8) | clientHello[8];
-        int handshakeEnd = handshakeLen > 0
+        int handshakeEnd = (recordLen > 0 && handshakeLen > 0)
             ? Math.Min(recordEnd, TlsRecordHeaderLength + 4 + handshakeLen)
             : recordEnd;
         int pos = 43;

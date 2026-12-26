@@ -28,17 +28,8 @@ internal sealed class CategorizedDomainIndex
 {
     private static readonly int MaxSeedRetries = 16;
 
-    // Common two-label public suffixes where walking further up would match an entire country TLD.
-    private static readonly HashSet<string> TwoLabelPublicSuffixes = new(StringComparer.Ordinal)
-    {
-        "co.il", "org.il", "net.il", "ac.il", "k12.il", "gov.il", "muni.il", "idf.il",
-        "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk",
-        "com.au", "net.au", "org.au", "edu.au", "gov.au",
-        "com.br", "org.br", "gov.br", "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp",
-        "com.cn", "net.cn", "org.cn", "com.tr", "com.mx", "com.ar", "com.ua",
-        "co.nz", "co.za", "co.kr", "co.in", "com.sg", "com.hk", "com.tw", "com.pl",
-        "com.es", "com.fr", "com.de", "co.id", "com.my", "com.vn", "com.ph", "com.sa",
-    };
+    // INFO-08 (SCR-20261226-22): Unified canonical public suffixes in Magen.Shared.SharedDomainLists.
+    private static readonly System.Collections.Frozen.FrozenSet<string> TwoLabelPublicSuffixes = SharedDomainLists.TwoLabelPublicSuffixes;
 
     // SCR-20261226-16 (MED-64): Multi-tenant cloud/hosting suffixes centralized in Magen.Shared.SharedDomainLists.
 

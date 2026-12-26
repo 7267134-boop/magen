@@ -171,4 +171,39 @@ public static class SharedDomainLists
 
         return false;
     }
+
+    /// <summary>
+    /// INFO-08 (SCR-20261226-22): Canonical two-label public suffixes (including <c>edu.il</c>)
+    /// shared across CategorizedDomainIndex, DnsAdaptiveLearningEngine, and DnsHeuristicAnalyzer.
+    /// </summary>
+    public static readonly FrozenSet<string> TwoLabelPublicSuffixes = new string[]
+    {
+        "co.il", "org.il", "net.il", "ac.il", "k12.il", "gov.il", "muni.il", "idf.il", "edu.il",
+        "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "net.uk", "ltd.uk", "plc.uk",
+        "com.au", "net.au", "org.au", "edu.au", "gov.au",
+        "co.nz", "org.nz", "net.nz", "govt.nz",
+        "com.br", "org.br", "net.br", "gov.br",
+        "com.mx", "org.mx", "gob.mx",
+        "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
+        "com.tw", "org.tw", "gov.tw", "edu.tw",
+        "com.hk", "org.hk", "gov.hk", "edu.hk",
+        "com.sg", "org.sg", "gov.sg", "edu.sg",
+        "co.in", "org.in", "net.in", "gov.in", "ac.in",
+        "co.za", "org.za", "gov.za", "ac.za",
+        "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp",
+        "co.kr", "or.kr", "go.kr", "ac.kr",
+        "com.tr", "org.tr", "gov.tr", "edu.tr",
+        "com.ar", "org.ar", "gob.ar",
+        "com.ua", "org.ua", "gov.ua",
+        "com.pl", "net.pl", "org.pl", "gov.pl",
+        "com.es", "com.fr", "com.de", "co.id", "com.my", "com.vn", "com.ph", "com.sa",
+        "com.eg", "co.ke", "com.ng", "com.pk", "com.ru", "org.ru", "net.ru", "com.co",
+        "com.pe", "com.cl", "com.ve", "com.ec", "com.uy", "co.th", "in.th", "ac.th",
+        "com.pt", "com.gr", "com.ro", "com.hr", "com.cy", "com.mt", "com.lb", "com.jo",
+        "co.ae", "net.ae", "org.ae", "gov.ae", "ac.ae", "co.tz", "co.ug", "co.zw",
+    }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Returns true if <paramref name="suffix"/> is a canonical two-label public suffix.</summary>
+    public static bool IsTwoLabelPublicSuffix(ReadOnlySpan<char> suffix)
+        => TwoLabelPublicSuffixes.GetAlternateLookup<ReadOnlySpan<char>>().Contains(suffix);
 }

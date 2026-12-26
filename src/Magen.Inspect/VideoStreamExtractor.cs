@@ -2040,7 +2040,10 @@ internal sealed class VideoStreamExtractor
         }
 
         int maxMediaBytes = 442_368;
-        int extraLen = Math.Min(codecExtradata.Length, 4096);
+        // LOW-44 (SCR-20261226-22): Reject oversized codecExtradata (>4096B) instead of silently truncating SPS/PPS/VPS.
+        if (codecExtradata.Length > 4096)
+            return false;
+        int extraLen = codecExtradata.Length;
         int payloadLen = Math.Min(bitstream.Length - naluStart, maxMediaBytes - extraLen);
         if (payloadLen <= 0) return false;
 

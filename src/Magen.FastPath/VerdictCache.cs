@@ -23,6 +23,8 @@ internal sealed class VerdictCache : IDisposable
     }
 
     private readonly ReaderWriterLockSlim _rwLock = new(LockRecursionPolicy.NoRecursion);
+    // LOW-38 (SCR-20261226-22): Guard RWLock against ObjectDisposedException on shutdown races.
+    private int _disposed;
     private readonly Dictionary<VerdictKey, Entry> _map = new();
     private readonly PriorityQueue<(VerdictKey Key, long Version), long> _expiryHeap = new();
     private readonly int _capacity;
@@ -315,7 +317,11 @@ internal sealed class VerdictCache : IDisposable
         }
     }
 
-    public void Dispose() => _rwLock.Dispose();
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            _rwLock.Dispose();
+    }
 
     // SCR-20261226-17 (MED-79): Delegate host canonicalization to DomainVerdictEngine.Normalize
     // so www., UTS-46 dots, and IDN Punycode strictly match DNS fast-path keys.
