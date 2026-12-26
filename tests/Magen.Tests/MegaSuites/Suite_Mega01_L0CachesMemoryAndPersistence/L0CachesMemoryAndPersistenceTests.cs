@@ -359,11 +359,12 @@ public sealed class L0CachesMemoryAndPersistenceTests
             }
         }
 
-        // Expected: L0 PerShardCuckooFilter saturates conservatively when overloaded, returning true on MayContain (0% FN) and false on Delete.
+        // Expected: L0 PerShardCuckooFilter saturates conservatively when overloaded, returning true on MayContain (0% FN),
+        // and Wave 22 LOW-36 (SCR-20261226-22) allows Delete while saturated so DrainVictimStash can clear saturation.
         Assert.True(sawFailure);
         Assert.True(cuckoo.IsSaturated);
         Assert.True(cuckoo.MayContain(999_999_999UL));
-        Assert.False(cuckoo.Delete(1UL));
+        Assert.True(cuckoo.Delete(1UL));
     }
 
     [Fact]

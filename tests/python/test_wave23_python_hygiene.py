@@ -5,7 +5,7 @@ import random
 import tempfile
 from pathlib import Path
 
-from magen_annotator.dataset_store_v4_2 import DatasetStore, PHASH_LEAKAGE_HAMMING, hamming64
+from magen_annotator.dataset_store_v4_2 import EightClassDatasetStore, PHASH_LEAKAGE_HAMMING, hamming64
 
 
 def test_recompute_clusters_matches_bruteforce_exact():
@@ -36,7 +36,7 @@ def test_recompute_clusters_matches_bruteforce_exact():
     items.append(("dup_grp.png", "sha_dup_grp", "grp_1", f"{rng.getrandbits(64):016x}"))
 
     with tempfile.TemporaryDirectory() as tmp:
-        store = DatasetStore(Path(tmp) / "test.sqlite")
+        store = EightClassDatasetStore(Path(tmp) / "test.sqlite")
         try:
             for path, sha, grp, ph in items:
                 store.conn.execute(
@@ -46,7 +46,7 @@ def test_recompute_clusters_matches_bruteforce_exact():
             store.conn.commit()
             clusters = store.recompute_clusters()
         finally:
-            store.close()
+            store.conn.close()
 
     # Brute-force reference equivalence check (same connected components)
     n = len(items)
