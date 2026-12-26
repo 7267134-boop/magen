@@ -116,7 +116,8 @@ public static class DependencyInjection
             sp.GetService<IUrlPrefixRuleStore>()));
 
         // DNS feedback + hardened Adaptive Learning Engine + ECH-stripping Sinkhole Listener.
-        services.AddSingleton<DnsFeedbackCache>();
+        services.AddSingleton<DnsFeedbackCache>(sp =>
+            new DnsFeedbackCache(policyProvider: sp.GetService<IUnifiedPolicyProvider>()));
         services.AddSingleton<DnsAdaptiveLearningEngine>(sp => new DnsAdaptiveLearningEngine(
             sp.GetRequiredService<DnsFeedbackCache>(),
             sp.GetService<DynamicListStore>(),

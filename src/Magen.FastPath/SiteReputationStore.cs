@@ -22,25 +22,7 @@ using Magen.Shared;
 /// </remarks>
 internal sealed class SiteReputationStore : ISiteReputationStore
 {
-    // Multi-tenant CDN, cloud storage, and shared hosting suffixes that MUST NEVER receive domain-wide FastAllow.
-    private static readonly string[] MultiTenantSharedHostSuffixes =
-    [
-        "cloudfront.net", "amazonaws.com", "googleapis.com", "googleusercontent.com",
-        "gstatic.com", "jsdelivr.net", "unpkg.com", "cdnjs.cloudflare.com",
-        "githubusercontent.com", "github.io", "gitlab.io", "pages.dev", "workers.dev",
-        "vercel.app", "netlify.app", "web.app", "firebaseapp.com", "azurewebsites.net",
-        "appspot.com", "herokuapp.com", "blogspot.com", "wordpress.com", "wixsite.com",
-        "squarespace.com", "shopify.com", "tumblr.com", "medium.com", "substack.com",
-        "dropbox.com", "dropboxusercontent.com", "notion.so", "notion.site", "drive.google.com",
-        "docs.google.com", "sites.google.com", "storage.googleapis.com", "r2.dev", "blob.core.windows.net",
-        "cdn.discordapp.com", "discordapp.com", "discord.com", "telegra.ph", "t.me", "telegram.org",
-        "fly.dev", "onrender.com", "railway.app", "replit.app", "glitch.me",
-        "digitaloceanspaces.com", "backblazeb2.com", "b-cdn.net", "akamaized.net", "fastly.net",
-        "pastebin.com"
-    ];
-
-    private static readonly FrozenSet<string> MultiTenantHostSet =
-        MultiTenantSharedHostSuffixes.ToFrozenSet(StringComparer.Ordinal);
+    // SCR-20261226-16 (MED-64): Multi-tenant CDN, cloud storage, and shared hosting suffixes centralized in SharedDomainLists.
 
     private sealed class MutableSiteState
     {
@@ -87,27 +69,8 @@ internal sealed class SiteReputationStore : ISiteReputationStore
     };
 
     /// <summary>Returns true if host matches or is a subdomain of a multi-tenant CDN / shared-hosting suffix.</summary>
-    internal static bool IsMultiTenantSharedHost(string canonicalHost)
-    {
-        if (string.IsNullOrEmpty(canonicalHost))
-            return false;
-
-        var span = canonicalHost.AsSpan();
-        var lookup = MultiTenantHostSet.GetAlternateLookup<ReadOnlySpan<char>>();
-        if (lookup.Contains(span))
-            return true;
-
-        int pos = 0;
-        while (true)
-        {
-            int dot = span.Slice(pos).IndexOf('.');
-            if (dot < 0) break;
-            pos += dot + 1;
-            if (pos < span.Length && lookup.Contains(span.Slice(pos)))
-                return true;
-        }
-        return false;
-    }
+    internal static bool IsMultiTenantSharedHost(string canonicalHost) =>
+        SharedDomainLists.IsMultiTenantCloudSuffix(canonicalHost.AsSpan());
 
     public SiteReputationSnapshot GetReputation(string host, string pathPrefix = "/") =>
         GetReputationForIntensity(host, pathPrefix, activeIntensity: 50);

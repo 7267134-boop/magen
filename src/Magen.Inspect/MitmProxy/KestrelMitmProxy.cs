@@ -103,14 +103,7 @@ internal sealed class MitmProxyCore : IDisposable
     private static readonly ConcurrentDictionary<string, (HashSet<IPAddress> Ips, long ExpiresUtcTicks)> SniIpPoolCache =
         new(StringComparer.OrdinalIgnoreCase);
 
-    // Public DoH resolvers blocked at proxy boundary to prevent DNS-bypass tunneling.
-    private static readonly HashSet<string> BlockedDohHosts = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4", "9.9.9.9", "149.112.112.112",
-        "2606:4700:4700::1111", "2606:4700:4700::1001", "2001:4860:4860::8888", "2001:4860:4860::8844",
-        "dns.google", "dns.google.com", "cloudflare-dns.com", "mozilla.cloudflare-dns.com",
-        "dns.quad9.net", "doh.opendns.com", "dns.nextdns.io", "doh.cleanbrowsing.org",
-    };
+    // SCR-20261226-16 (MED-62): Public DoH resolvers unified in Magen.Shared.SharedDomainLists.
 
     private readonly SemaphoreSlim _connectionSlots = new(MaxConcurrentConnections, MaxConcurrentConnections);
     private readonly Socket _listener;
@@ -873,7 +866,7 @@ internal sealed class MitmProxyCore : IDisposable
     {
         var norm = NormalizeHostForPolicy(host);
         if (norm.Length == 0) return false;
-        return BlockedDohHosts.Contains(norm);
+        return SharedDomainLists.IsKnownDohEndpoint(norm);
     }
 
     private bool IsExplicitHostDisallowed(string host)

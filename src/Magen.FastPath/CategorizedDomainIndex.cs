@@ -40,15 +40,7 @@ internal sealed class CategorizedDomainIndex
         "com.es", "com.fr", "com.de", "co.id", "com.my", "com.vn", "com.ph", "com.sa",
     };
 
-    // Multi-tenant cloud/hosting suffixes: never inherit a HardBlock/Allow across unrelated tenants,
-    // though DualUseRequireDeepInspect (0x8000) on the suffix itself IS propagated to enforce MITM inspection.
-    private static readonly HashSet<string> MultiTenantCloudSuffixes = new(StringComparer.Ordinal)
-    {
-        "github.io", "gitlab.io", "pages.dev", "workers.dev", "vercel.app", "netlify.app",
-        "web.app", "firebaseapp.com", "azurewebsites.net", "cloudfront.net", "amazonaws.com",
-        "s3.amazonaws.com", "herokuapp.com", "appspot.com", "blogspot.com", "wordpress.com",
-        "wixsite.com", "squarespace.com", "googleusercontent.com", "githubusercontent.com"
-    };
+    // SCR-20261226-16 (MED-64): Multi-tenant cloud/hosting suffixes centralized in Magen.Shared.SharedDomainLists.
 
     private ushort[] _fingerprints = Array.Empty<ushort>();
     private ulong[] _exactHashes = Array.Empty<ulong>();
@@ -194,7 +186,6 @@ internal sealed class CategorizedDomainIndex
         // 2. Walk parent labels, stopping at country public suffixes and guarding multi-tenant clouds.
         var offset = 0;
         var pubLookup = TwoLabelPublicSuffixes.GetAlternateLookup<ReadOnlySpan<char>>();
-        var cloudLookup = MultiTenantCloudSuffixes.GetAlternateLookup<ReadOnlySpan<char>>();
 
         while (true)
         {
@@ -225,16 +216,38 @@ internal sealed class CategorizedDomainIndex
                 break;
             }
 
-            if (cloudLookup.Contains(parent))
+            if (SharedDomainLists.IsMultiTenantCloudSuffix(parent))
             {
-                // Multi-tenant cloud suffix: propagate ONLY DualUseRequireDeepInspect (never blanket Allow).
-                if ((categories & DnsCategory.ProtectedAllowMask) == 0 &&
-                    TryGetExact(parent, out var cloudCat) &&
-                    (cloudCat & DnsCategory.DualUseRequireDeepInspect) != 0)
+                // SCR-20261226-16 (MED-64): Never inherit HardBlock/Allow across unrelated cloud tenants
+                // (including regional sub-suffixes like s3.eu-central-1.amazonaws.com). Walk remaining
+                // multi-tenant ancestors ONLY to propagate DualUseRequireDeepInspect.
+                if ((categories & DnsCategory.ProtectedAllowMask) == 0)
                 {
-                    categories |= DnsCategory.DualUseRequireDeepInspect;
-                    if (matchedStartOffset < 0)
-                        matchedStartOffset = nextOffset;
+                    int cloudOffset = nextOffset;
+                    while (true)
+                    {
+                        var cloudCandidate = canonical[cloudOffset..];
+                        var cloudDot = cloudCandidate.IndexOf('.');
+                        if (cloudDot < 0)
+                            break;
+
+                        bool cloudTwoLabel = cloudCandidate[(cloudDot + 1)..].IndexOf('.') < 0;
+                        if (cloudTwoLabel && pubLookup.Contains(cloudCandidate))
+                            break;
+
+                        if (!SharedDomainLists.IsMultiTenantCloudSuffix(cloudCandidate))
+                            break;
+
+                        if (TryGetExact(cloudCandidate, out var cloudCat) &&
+                            (cloudCat & DnsCategory.DualUseRequireDeepInspect) != 0)
+                        {
+                            categories |= DnsCategory.DualUseRequireDeepInspect;
+                            if (matchedStartOffset < 0)
+                                matchedStartOffset = cloudOffset;
+                        }
+
+                        cloudOffset += cloudDot + 1;
+                    }
                 }
                 break;
             }

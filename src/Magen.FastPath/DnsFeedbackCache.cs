@@ -13,7 +13,7 @@ using Magen.Shared;
 /// capacity — overflow drops EXPIRED entries first, then oldest-expiry.
 /// TTL mirrors VerdictCache doctrine: Block=24h, Allow=1h ⟲ asymmetric.
 /// </summary>
-internal sealed class DnsFeedbackCache : IDnsFeedbackReporter
+internal sealed class DnsFeedbackCache : IDnsFeedbackReporter, IDisposable
 {
     private sealed class Entry { public byte Verdict; public long ExpiresTicks; }
 
@@ -22,27 +22,53 @@ internal sealed class DnsFeedbackCache : IDnsFeedbackReporter
     private readonly int _capacity;
     private readonly TimeSpan _blockTtl = Constants.CacheTtlBlock;
     private readonly TimeSpan _allowTtl = Constants.CacheTtlAllow;
+    private readonly IUnifiedPolicyProvider? _policyProvider;
     private int _trimming;
-    private uint _policyEpoch;
+    private int _policyEpoch;
+    private int _disposed;
     public long Evictions;
 
-    public uint PolicyEpoch => System.Threading.Volatile.Read(ref _policyEpoch);
+    public uint PolicyEpoch => unchecked((uint)Volatile.Read(ref _policyEpoch));
+
+    internal bool IsBoundToPolicyProvider => _policyProvider is not null;
 
     /// <summary>Clears all cached DNS feedback entries (e.g., on PolicyEpoch / tier change).</summary>
     public void Clear() => _map.Clear();
 
+    private void OnPolicyChanged(UnifiedPolicySnapshot _)
+    {
+        // SCR-20261226-16 (MED-66): Automatically advance epoch and evict stale feedback on policy changes.
+        Interlocked.Increment(ref _policyEpoch);
+        _map.Clear();
+    }
+
     /// <summary>Advances PolicyEpoch and clears stale Allow entries so stricter tiers never inherit lax Allows.</summary>
     public void AdvancePolicyEpoch(uint newEpoch)
     {
-        uint prev = System.Threading.Volatile.Read(ref _policyEpoch);
-        if (newEpoch != prev)
+        int prev = Volatile.Read(ref _policyEpoch);
+        int next = unchecked((int)newEpoch);
+        if (next != prev)
         {
-            System.Threading.Volatile.Write(ref _policyEpoch, newEpoch);
+            Volatile.Write(ref _policyEpoch, next);
             _map.Clear();
         }
     }
 
-    public DnsFeedbackCache(int capacity = 50_000) => _capacity = Math.Max(1, capacity);
+    public DnsFeedbackCache(int capacity = 50_000, IUnifiedPolicyProvider? policyProvider = null)
+    {
+        _capacity = Math.Max(1, capacity);
+        _policyProvider = policyProvider;
+        if (_policyProvider is not null)
+            _policyProvider.PolicyChanged += OnPolicyChanged;
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
+        if (_policyProvider is not null)
+            _policyProvider.PolicyChanged -= OnPolicyChanged;
+    }
 
     public int Count => _map.Count;
 
@@ -97,12 +123,28 @@ internal sealed class DnsFeedbackCache : IDnsFeedbackReporter
         if (canonical.Length == 0) return;
 
         TrimExpiredThenOldest(nowTicks);
-        _map[canonical] = new Entry
+        var next = new Entry
         {
             Verdict = (byte)verdict,
             ExpiresTicks = nowTicks
                 + (verdict == VerdictKind.Block ? _blockTtl.Ticks : _allowTtl.Ticks),
         };
+
+        // SCR-20261226-16 (MED-66): A single Allow report must NEVER overwrite a live unexpired Block.
+        _map.AddOrUpdate(
+            canonical,
+            static (_, state) => state.Next,
+            static (_, existing, state) =>
+            {
+                if (state.Verdict == VerdictKind.Allow &&
+                    existing.Verdict == (byte)VerdictKind.Block &&
+                    state.NowTicks < existing.ExpiresTicks)
+                {
+                    return existing;
+                }
+                return state.Next;
+            },
+            (Verdict: verdict, NowTicks: nowTicks, Next: next));
     }
 
     /// <summary>Removes a domain (manual un-block / whitelist action).</summary>

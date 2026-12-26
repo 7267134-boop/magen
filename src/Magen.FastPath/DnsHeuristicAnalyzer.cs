@@ -85,15 +85,7 @@ internal static class DnsHeuristicAnalyzer
         "webproxy", "freevpn", "doh-resolver", "dns-over-https", "torproxy"
     ];
 
-    private static readonly HashSet<string> KnownDohEndpoints = new(StringComparer.Ordinal)
-    {
-        "1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4", "9.9.9.9", "149.112.112.112",
-        "2606:4700:4700::1111", "2606:4700:4700::1001",
-        "2001:4860:4860::8888", "2001:4860:4860::8844",
-        "2620:fe::fe", "2620:fe::9",
-        "dns.google", "dns.google.com", "cloudflare-dns.com", "mozilla.cloudflare-dns.com",
-        "dns.quad9.net", "doh.opendns.com", "doh.cleanbrowsing.org", "dns.adguard.com", "dns.nextdns.io"
-    };
+    // SCR-20261226-16 (MED-62): KnownDohEndpoints centralized in Magen.Shared.SharedDomainLists.
 
     private static readonly string[] SensitiveBrands =
     [
@@ -117,14 +109,26 @@ internal static class DnsHeuristicAnalyzer
                 0.98);
         }
 
-        if (IsIpLiteral(canonical) && intensity >= 45.0)
+        if (IsIpLiteral(canonical))
         {
+            if (intensity >= 45.0)
+            {
+                return new DnsDecision(
+                    VerdictKind.Block,
+                    DnsCategory.DohVpnBypass,
+                    "ip-literal-bypass",
+                    DnsDecisionSource.HeuristicAnalyzer,
+                    0.91);
+            }
+
+            // SCR-20261226-16 (MED-62): Non-DoH public IP literals emit a soft prior below intensity 45
+            // (known DoH IP literals are already hard-blocked at Step 0 across all intensities 0..100).
             return new DnsDecision(
-                VerdictKind.Block,
+                VerdictKind.Unclear,
                 DnsCategory.DohVpnBypass,
-                "ip-literal-bypass",
+                "ip-literal-soft-prior",
                 DnsDecisionSource.HeuristicAnalyzer,
-                0.91);
+                0.55);
         }
 
         // 1. Explicit Adult TLDs — ALWAYS BLOCK (0..100).
@@ -584,31 +588,8 @@ internal static class DnsHeuristicAnalyzer
         return false;
     }
 
-    private static bool IsKnownDohEndpoint(string canonical)
-    {
-        if (KnownDohEndpoints.Contains(canonical))
-            return true;
-        string trimmedIp = canonical.Length >= 2 && canonical[0] == '[' && canonical[^1] == ']' ? canonical[1..^1] : canonical;
-        if (IPAddress.TryParse(trimmedIp, out var ip))
-        {
-            if (ip.IsIPv4MappedToIPv6)
-                ip = ip.MapToIPv4();
-            if (KnownDohEndpoints.Contains(ip.ToString()))
-                return true;
-        }
-        int dot = canonical.IndexOf('.');
-        int hops = 0;
-        while (dot > 0 && dot + 1 < canonical.Length && hops++ < 12)
-        {
-            string suffix = canonical[(dot + 1)..];
-            if (KnownDohEndpoints.Contains(suffix))
-                return true;
-            int next = suffix.IndexOf('.');
-            if (next < 0) break;
-            dot = dot + 1 + next;
-        }
-        return false;
-    }
+    private static bool IsKnownDohEndpoint(string canonical) =>
+        SharedDomainLists.IsKnownDohEndpoint(canonical);
 
     private static bool IsIpLiteral(string host)
     {

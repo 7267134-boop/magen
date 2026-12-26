@@ -1,24 +1,26 @@
 # Project Magen v3.7.3 — System Architecture & Verified Diagrams (`docs/system_design.md`)
 
 > **Release:** `Magen v3.7.3` (`.NET 10.0 LTS` / `C# 14`, `Release | x64`, `TreatWarningsAsErrors=true`)  
-> **Governance Record:** [SCR-20261213-01](adr/SCR-20261213-01-V373-Comprehensive-QA-Hardening-And-CI-Green-Gate.md)  
-> **Note:** All Mermaid diagrams below are verified directly against the v3.7.3 C# source code and satisfy `.git/hooks/pre-commit`.
+> **Governance & ADR Index:** [`docs/adr/INDEX.md`](adr/INDEX.md) · Latest: [`SCR-20261226-16`](adr/SCR-20261226-16-Wave16-FastPathDnsMedium.md)  
+> **Note:** All 6 Mermaid diagrams below are verified directly against the v3.7.3 Wave 16 C# source tree (`11` projects, `212 + 62` test files, `11` GitHub Actions workflows) and satisfy `.git/hooks/pre-commit`.
 
 ---
 
-## 1. Solution ProjectReference DAG (`src/Magen.sln` — 9 Projects)
+## 1. Solution ProjectReference DAG (`src/Magen.sln` — 11 Projects)
 
 ```mermaid
 flowchart TD
-    Shared["Magen.Shared (net10.0) — Contracts, Bayesian Math, 7-Tier Policy, Options"]
+    Shared["Magen.Shared (net10.0) — Contracts, SharedDomainLists, Bayesian Math, 7-Tier Policy"]
     Interception["Magen.Interception (net10.0-windows) — WFP, WinDivert, PacketOps, TrustClassifier"]
-    FastPath["Magen.FastPath (net10.0-windows) — 793K DNS, BinaryFuse, Radix, ShardedDiskStore, MIH"]
+    FastPath["Magen.FastPath (net10.0-windows) — IPv4/IPv6 UDP+TCP DNS, BinaryFuse, ShardedDiskStore, MIH"]
     Inspect["Magen.Inspect (net10.0-windows) — MitmProxyCore, Http11, DOM, Text, Pixel, Video"]
     AI["Magen.AI (net10.0-windows) — MmfRingBufferChannel, SandboxLauncher, Unsafe Atomics"]
-    Worker["Magen.AI.Worker (win-x64, AppContainer) — WorkerLoop, ONNX Text/Vision, ModelIntegrity"]
+    Worker["Magen.AI.Worker (win-x64, AppContainer) — WorkerLoop, ONNX v4.1/v7.0/YOLO11n/DictaBERT"]
     Core["Magen.Core (win-x64 Service) — Program, Worker, LoopbackConfigApi, Recovery, ACLs"]
     Watchdog["Magen.Watchdog (win-x64 Service) — Mutual Supervision, MagenHeartbeatPipe"]
-    Tests["Magen.Tests (91 active files, ExternAlias=aiworker)"]
+    App["Magen.App (win-x64 WPF) — Desktop Control Studio & 7-Tier Calibration UI"]
+    Tests["Magen.Tests (212 active files, MTP xUnit v3, ExternAlias=aiworker)"]
+    Labs["Magen.ValidationLabs (62 active files, Staged Integration Labs)"]
 
     Interception --> Shared
     FastPath --> Shared
@@ -34,6 +36,7 @@ flowchart TD
     Core --> AI
 
     Watchdog -->|"InternalsVisibleTo (MagenWatchdogService, WatchdogArbiter, ServiceSecurity)"| Core
+    App -->|"Loopback HTTP (127.0.0.1:8099)"| Core
 
     Tests --> Shared
     Tests --> Interception
@@ -43,6 +46,12 @@ flowchart TD
     Tests --> Worker
     Tests --> Core
     Tests --> Watchdog
+    Tests --> App
+    Labs --> Shared
+    Labs --> FastPath
+    Labs --> Inspect
+    Labs --> AI
+    Labs --> Core
 ```
 
 ---
@@ -61,26 +70,26 @@ flowchart TD
         WinDivert --> Trust["SocketContextCapture (PID-Guarded) -> ProcessCorrelationTable -> TrustClassifier + SignedLedger"]
     end
 
-    SysProxy --> L1DNS["L1 DNS Sinkhole (127.0.0.1:53353)"]
+    SysProxy --> L1DNS["L1 DNS Sinkhole (127.0.0.1 & [::1]:53353 UDP+TCP)"]
     Trust --> L1DNS
     SysProxy --> MITM
     Trust --> MITM
 
     subgraph L05L1["Layers L0.5 & L1 — Ultra-Fast Lookup Funnel (Magen.FastPath)"]
-        L1DNS --> DnsFlow["DynamicListStore -> VerdictCache -> RadixRuleSet -> 793K CategorizedDomainIndex (BinaryFuse16) -> Heuristics + CNAME Cloaking"]
+        L1DNS --> DnsFlow["QR/Opcode/QDCOUNT=1 Guard -> DynamicListStore -> VerdictCache -> RadixRuleSet -> 793K CategorizedDomainIndex -> SharedDomainLists DoH/MultiTenant -> TC=1 TCP Fallback & CNAME Cloaking"]
         DnsFlow -->|"Block"| Sinkhole["Sinkhole 0.0.0.0 / :: / NXDOMAIN"]
         DnsFlow -->|"Allow / Unclear"| FastGate["UnifiedFastAccessGate + Isolated UrlPrefixRuleStore (rule: key prefix)"]
         FastGate --> DiskStore["ShardedDiskVerdictStore (0..4 GB, 64 Shards, Cuckoo + AES-256-GCM + W-TinyLFU)"]
-        FastGate --> RepStore["SiteReputationStore (Beta-Binomial + EWMA + Multi-Tenant Guard)"]
+        FastGate --> RepStore["SiteReputationStore (Beta-Binomial + EWMA + SharedDomainLists MultiTenant Guard)"]
     end
 
     subgraph L15L2["Layers L1.5 & L2 — MITM Proxy, HTTP/1.1, Text & DOM (Magen.Inspect)"]
-        MITM["MitmProxyCore (127.0.0.1:8080, 512 Conns, ECDSA P-256 Leaf CA)"]
+        MITM["MitmProxyCore (127.0.0.1:8080, 512 Conns, ECDSA P-256 Leaf CA, SharedDomainLists DoH Block)"]
         MITM --> Sni["SniExtractor (RFC 6066, IP-Literal Fast-Path, SNI==Host==CONNECT, SSRF Guard)"]
         Sni --> Http["Http11.ValidateFraming + ChunkedDecoder + De-chunked Magic-Byte Sniffing"]
         Http --> ContentSplit{"Content Type"}
-        ContentSplit -->|"HTML / SSE"| HtmlPipe["DomBlockFingerprintCache -> TextScoringEngine (O(1) Hebrew/Homoglyphs) -> DualScoringEngine -> InspectionPipelineOrchestrator"]
-        HtmlPipe --> DomRewrite["DomTreeSurgicalFilter (CSP Nonce + Safe Quoted Blur/Hide)"]
+        ContentSplit -->|"HTML / SSE"| HtmlPipe["DomBlockFingerprintCache -> TextScoringEngine (2-Pass Depunct, LRO LTR, ScriptRouting) -> DualScoringEngine -> InspectionPipelineOrchestrator"]
+        HtmlPipe --> DomRewrite["DomTreeSurgicalFilter (CSP Nonce + Safe Quoted Blur/Hide + SPA JSON Value Filter)"]
         ContentSplit -->|"Image / SVG"| L3Img
         ContentSplit -->|"Video / 206"| L3Vid
     end
@@ -89,7 +98,7 @@ flowchart TD
         L3Img["Decode 64x64 RGBA -> dHash + Mirror-Invariant AVX2 pHash (MIH Hamming<=4) -> PixelHeuristicsEngine (Fitzpatrick I-VI, 7 Tiers)"]
         L3Img -->|"BlurCss (Server-Side SkiaSharp on Decompressed imageSpan)"| ImgOut["Client Response"]
         L3Img -->|"GrayEscalateToAi (IRgb384ImageDecoder for >515 KB)"| L4Bridge
-        L3Vid["VideoResourceSessionCache (HTTP 206) -> MagenInspectV3Bridge -> VideoStreamExtractor (MP4/WebM/TS/HLS/DASH) -> FastVideoFrameScanner + 1MB Re-Probe"]
+        L3Vid["VideoResourceSessionCache (HTTP 206) -> MagenInspectV3Bridge (Ref-Counted Gate) -> VideoStreamExtractor (MP4/WebM/TS/HLS/DASH) -> FastVideoFrameScanner + 1MB Re-Probe"]
         L3Vid -->|"IDR Keyframe Escalation"| L4Bridge
     end
 
@@ -119,7 +128,7 @@ sequenceDiagram
 
     Evt-->>Worker: Wake from WaitAny(JobReady, Shutdown)
     Worker->>MMF: Lock-free CAS: Filled (1) -> Processing (2)
-    Worker->>Worker: Execute ONNX Text / Vision / MediaFoundation Keyframe Decode
+    Worker->>Worker: Execute ONNX Text (FormKC/Rune) / Vision (Threshold-Aware + YOLO Lock) / JPEG & MediaFoundation Decode
     Worker->>MMF: Phase 1 (TryCommitVerdictV2): Verify JobId + CAS Processing (2) -> Complete (3)
     Worker->>MMF: Write Cache Line 1 (Score, LogOddsDelta, Bitmask, Directive, StatusCode, ResultJobTag) + Barrier
     Worker->>MMF: Phase 2: CAS Complete (3) -> Committing (4)
@@ -132,55 +141,62 @@ sequenceDiagram
 
 ---
 
-## 4. AI Model & Engine Wiring Status (Active Pipeline vs. Staged v3.6/v4.7)
+## 4. AI Model & Engine Ed25519 Signing Status (`PinnedReleasePublicKeys32[0]`)
 
 ```mermaid
 flowchart LR
-    subgraph Active["Active Production Runtime Pipeline (Wired in WorkerLoop)"]
+    subgraph Active["Signed Production Pipeline Assets (Ed25519 Fail-Closed)"]
         WL["WorkerLoop.cs + Program.cs"]
-        MI["ModelIntegrity.cs (PinnedReleasePublicKey32, *.sha256 + *.sig)"]
-        OTS["OnnxTextScorer (WordPiece Transformer / 128-dim HashBagNet)"]
-        OVS["OnnxVisionScorer (8-class Softmax + 7-tier ROI Tiling)"]
+        MI["ModelIntegrity.cs (Bounded 4KB Sidecar + PinnedReleasePublicKeys32)"]
+        OTS["OnnxTextScorer (WordPiece FormKC / HashBagNet)"]
+        OVS["OnnxVisionScorer (8-class Softmax + Crowd Tiling)"]
+        YOLO["MagenV34YoloAndMediaEngine (Lock-Serialized, NaN Fail-Closed)"]
         MFD["MediaFoundationKeyframeDecoder (H.264/HEVC/VP9)"]
-        M_V41["vision_mobilenetv3_v4_1_qa_int8.onnx (Signed)"]
-        M_DB["text_dictabert_int8.onnx (24 chunks in models-chunks/dictabert/)"]
-        M_DIC2["models/dictionary_v2.mdic ('CIDM' v2.3, Magen.Inspect)"]
+        M_V70["magen-vision-v7.0-ultra-int8-fast.onnx (.sha256 + .sig)"]
+        M_V41["vision_mobilenetv3_v4_1_qa_int8.onnx (.sha256 + .sig)"]
+        M_DB["text_dictabert_int8.onnx (24 chunks reassembled, .sha256 + .sig)"]
+        M_YOLO["models/v3.6-production/yolo11n_person1c_roi_320_int8.onnx (.sha256 + .sig)"]
+        M_CAL["artifacts/modesty-calibration-0-100.json (MED-24 Signed, .sha256 + .sig)"]
+        M_MAN["models-manifest.json (Wave 15 Re-Signed, .sha256 + .sig)"]
+        M_DNS["artifacts/dns/magen-dns-v3.2-categorized.tsv.gz (793K, .sha256 + .sig)"]
 
         WL --> MI
         MI --> OTS
         MI --> OVS
+        MI --> YOLO
+        MI --> M_CAL
+        MI --> M_MAN
         WL --> MFD
         OTS --> M_DB
+        OVS --> M_V70
         OVS --> M_V41
+        YOLO --> M_YOLO
     end
 
-    subgraph Staged["Staged Next-Gen v3.4–v3.6 / v4.7 Engines & Models (Awaiting Wiring & Re-Signing)"]
-        E_V34["MagenV34CanonicalTextEngine / ManifestValidator / MdicV32Reader / YoloAndMediaEngine"]
-        E_V35["MagenV35CanonicalMediaDecoder"]
-        A_V47["magen-vision-v4.7-ultra-fp32.onnx (input='image', v4.5 calibration schema)"]
-        A_S4K["student_4096_v2_int8.onnx (input='hash_vec' [B,4096])"]
-        A_YOLO["yolo11n_person1c_roi_320_int8.onnx (requires .sha256/.sig)"]
-        A_META["magen-meta-combiner-v3.6.onnx (ZipMap — requires C# runner)"]
-        A_DIC32["magen-lexicon-v3.2.mdic ('MDIC' v3.2)"]
-        GP["golden_parity/*.json (Python-to-C# parity vectors)"]
+    subgraph Staged["Staged Next-Gen v3.6/v4.7 Research Artifacts (Signed)"]
+        A_V47["magen-vision-v4.7-ultra-fp32.onnx (.sha256 + .ed25519.sig)"]
+        A_S4K["student_4096_v2_int8.onnx (.sha256 + .ed25519.sig)"]
+        A_META["magen-meta-combiner-v3.6.onnx (.sha256 + .ed25519.sig)"]
+        A_DIC32["magen-lexicon-v3.2.mdic (.sha256 + .ed25519.sig)"]
+        GP["golden_parity/golden_parity_vision_v47.json"]
     end
 
-    WL -. "Planned Wave 2 Integration" .-> Staged
+    Active -. "Planned Parity Integration (Wave 20)" .-> Staged
 ```
 
 ---
 
-## 5. Control Plane, Self-Protection, Watchdog & MAGEN-R2 Recovery
+## 5. Control Plane, Self-Protection, Watchdog & `MAGEN-R2` Recovery
 
 ```mermaid
 flowchart TD
-    UI["Control Studio UI (ui/index.html + app.js — 7-Tier Curve & Update Preservation)"]
+    WPF["Magen.App WPF Control Studio (Win-x64)"] --> API
+    UI["Web Control Studio (ui/index.html + ui/app.js — 7-Tier Curve)"] <-->|"Loopback HTTP + X-Magen-Token + X-Magen-Unlock"| API
     API["LoopbackConfigApi (127.0.0.1:8099, MGC2 AES-256-GCM, Lockout-Hardened)"]
     Secrets["DpapiMachineSecretStore (PBKDF2-600K + DPAPI LocalMachine, Fail-Closed HasPassword)"]
-    Policy["UnifiedPolicyCoordinator (7 Halachic Tiers, 0..100 Curve)"]
+    Policy["UnifiedPolicyCoordinator (7 Halachic Tiers, PolicyChanged -> DNS Cache & Feedback Eviction)"]
     Audit["TamperEvidentAuditChain (HMAC-SHA256)"]
 
-    UI <-->|"Loopback HTTP + X-Magen-Token + X-Magen-Unlock"| API
     API --> Secrets
     API --> Policy
     API --> Audit
@@ -204,12 +220,26 @@ flowchart TD
 
 ---
 
-## 6. Build, Sync & GitHub Actions CI/CD Topology
+## 6. Build, Iron Host-Safety & 11-Workflow GitHub Actions CI/CD Topology
 
 ```mermaid
 flowchart LR
-    Drive["Google Drive Authoritative Release (v3.7.3)"] <-->|"GoogleDriveFS"| LocalRepo["Local Git Repo (main)"]
-    LocalRepo -->|"Read-Only Snapshot (Zero Local Execution)"| WSL["WSL2 Ubuntu .NET 10.0.405 Dry Compile + Roslyn Analyzers"]
-    LocalRepo -->|"git push (http.sslBackend=openssl)"| GitHub["GitHub: 7267134-boop/magen"]
-    GitHub --> GHA["GitHub Actions (windows-latest): Reassemble DictaBERT -> Build -> Magen.Tests.exe -> build.ps1 publish"]
+    Local["Local Dev Host (IRON HOST-SAFETY: Dry-Run dotnet build ONLY, 0 local tests or binaries)"] -->|"git push (ci/wave12-v3-and-sla-gates)"| GitHub["GitHub PR #1: 7267134-boop/magen"]
+    Drive["Google Drive Playbook & Release Keys (Scratch Wipe After Signing)"] -.->|"Offline Sign & Spec Sync"| Local
+
+    subgraph GHA["11 Hardened GitHub Actions Workflows (MTP xUnit v3, 14,500+ Tests)"]
+        W1["magen-windows-ci.yml (windows-latest/2025, TEST_SCOPE)"]
+        W2["magen-comprehensive-security-quality-gate.yml (5 Jobs, MED-24 fail_on_unsigned=true)"]
+        W3["magen-sla-performance-and-delivery-gate.yml (6-Pillar SLA: Ubuntu + Windows)"]
+        W4["magen-windows-os-matrix.yml (windows-2022 & windows-2025)"]
+        W5["magen-parallel-edge-matrix.yml (12 Shards + 3x Soak)"]
+        W6["magen-merged-pipeline-windows-gate.yml (SCR-16/17 + Signed ONNX)"]
+        W7["magen-hardware-limits-benchmark.yml (1/2/4 Cores Envelope)"]
+        W8["magen-vision-text-media-gate.yml (Vision/Text/Media/Calibration)"]
+        W9["magen-security-access-control-gate.yml (Security & Architecture Gate)"]
+        W10["magen-nightly-soak-and-packaging.yml (3x Soak + Packaging)"]
+        W11["magen-vision-v5-eval-and-calibration.yml (Adversarial ONNX, timeout 30m)"]
+    end
+
+    GitHub --> GHA
 ```

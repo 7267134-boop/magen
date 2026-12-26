@@ -82,22 +82,7 @@ internal sealed class DnsAdaptiveLearningEngine
             : basePath.ToLowerInvariant() + "?" + string.Join('&', kept);
     }
 
-    // Multi-tenant cloud/hosting suffixes: neither the suffix nor any subdomain under it
-    // should be domain-wide blocked or parent-escalated by adaptive learning.
-    private static readonly string[] MultiTenantSharedHostSuffixes =
-    [
-        "amazonaws.com", "cloudfront.net", "github.io", "gitlab.io", "pages.dev",
-        "workers.dev", "vercel.app", "netlify.app", "web.app", "firebaseapp.com",
-        "azurewebsites.net", "herokuapp.com", "googleapis.com", "googleusercontent.com",
-        "githubusercontent.com", "appspot.com", "blogspot.com", "wordpress.com",
-        "wixsite.com", "squarespace.com", "shopify.com", "tumblr.com", "medium.com",
-        "substack.com", "cloudflare.net", "fastly.net", "akamaiedge.net", "edgekey.net",
-        "r2.dev", "blob.core.windows.net", "docs.google.com", "drive.google.com",
-        "storage.googleapis.com", "cdn.discordapp.com", "discordapp.com", "discord.com",
-        "telegra.ph", "t.me", "telegram.org", "fly.dev", "onrender.com", "railway.app",
-        "replit.app", "glitch.me", "notion.so", "notion.site", "digitaloceanspaces.com",
-        "backblazeb2.com", "b-cdn.net", "akamaized.net", "pastebin.com"
-    ];
+    // SCR-20261226-16 (MED-64): Multi-tenant cloud/hosting suffixes centralized in Magen.Shared.SharedDomainLists.
 
     // Effective-TLD public suffixes (SCR-20261213-03 P1 fix): ONLY exact matches (e.g. "co.il")
     // are protected from parent-escalation/blocking — individual registrable domains under them
@@ -187,18 +172,8 @@ internal sealed class DnsAdaptiveLearningEngine
         if (string.IsNullOrEmpty(parent))
             return true;
 
-        for (int i = 0; i < MultiTenantSharedHostSuffixes.Length; i++)
-        {
-            string suffix = MultiTenantSharedHostSuffixes[i];
-            if (parent.Equals(suffix, StringComparison.Ordinal))
-                return true;
-            if (parent.Length > suffix.Length &&
-                parent.EndsWith(suffix, StringComparison.Ordinal) &&
-                parent[parent.Length - suffix.Length - 1] == '.')
-            {
-                return true;
-            }
-        }
+        if (SharedDomainLists.IsMultiTenantCloudSuffix(parent.AsSpan()))
+            return true;
 
         for (int i = 0; i < PublicSuffixes.Length; i++)
         {

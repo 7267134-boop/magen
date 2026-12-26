@@ -67,11 +67,21 @@ internal sealed class DnsSinkholeResponder : IDnsSinkhole, IDnsFeedbackReporter
         public long ExpiresTicks;
     }
 
+    private readonly record struct InboundDatagram(UdpClient Socket, UdpReceiveResult Result);
+
     private readonly object _lifecycleLock = new();
+    private readonly int _listenPort;
+    private readonly SemaphoreSlim _tcpSlots = new(MaxConcurrentQueries, MaxConcurrentQueries);
     private UdpClient? _listener;
+    private UdpClient? _listenerV6;
+    private TcpListener? _tcpListenerV4;
+    private TcpListener? _tcpListenerV6;
     private CancellationTokenSource? _cts;
-    private Channel<UdpReceiveResult>? _channel;
+    private Channel<InboundDatagram>? _channel;
     private Task? _receiveLoop;
+    private Task? _receiveLoopV6;
+    private Task? _tcpAcceptLoopV4;
+    private Task? _tcpAcceptLoopV6;
     private Task[]? _workers;
 
     private readonly ConcurrentBag<(IPEndPoint Endpoint, UdpClient Client)> _upstreamPool = new();
@@ -82,6 +92,13 @@ internal sealed class DnsSinkholeResponder : IDnsSinkhole, IDnsFeedbackReporter
     private long _wireCacheHits;
     private long _cnameCloakingBlocks;
     private long _echQueriesStripped;
+    private long _tcpFallbackQueries;
+
+    internal int BoundUdpPortV4 { get; private set; }
+    internal int BoundUdpPortV6 { get; private set; }
+    internal int BoundTcpPortV4 { get; private set; }
+    internal int BoundTcpPortV6 { get; private set; }
+    internal long TcpFallbackQueries => Volatile.Read(ref _tcpFallbackQueries);
 
     private readonly DomainVerdictEngine _engine;
     private readonly IOptionsMonitor<DnsOptions> _dns;
@@ -98,7 +115,8 @@ internal sealed class DnsSinkholeResponder : IDnsSinkhole, IDnsFeedbackReporter
         DynamicListStore? dynamicLists = null,
         ILogger<DnsSinkholeResponder>? logger = null,
         IUnifiedPolicyProvider? policyProvider = null,
-        DnsAdaptiveLearningEngine? adaptiveLearning = null)
+        DnsAdaptiveLearningEngine? adaptiveLearning = null,
+        int listenPort = Constants.DnsSinkholePort)
     {
         _engine = engine ?? throw new ArgumentNullException(nameof(engine));
         _dns = dns ?? throw new ArgumentNullException(nameof(dns));
@@ -107,12 +125,19 @@ internal sealed class DnsSinkholeResponder : IDnsSinkhole, IDnsFeedbackReporter
         _logger = logger;
         _policyProvider = policyProvider;
         _adaptiveLearning = adaptiveLearning;
+        _listenPort = listenPort;
 
         if (_policyProvider is not null)
             _policyProvider.PolicyChanged += OnPolicyChanged;
     }
 
-    private void OnPolicyChanged(UnifiedPolicySnapshot _) => InvalidateWireCache();
+    private void OnPolicyChanged(UnifiedPolicySnapshot _)
+    {
+        InvalidateWireCache();
+        // SCR-20261226-16 (MED-66): Keep standalone responders synchronized without double-incrementing DI-bound caches.
+        if (!_feedback.IsBoundToPolicyProvider)
+            _feedback.AdvancePolicyEpoch(unchecked((uint)Volatile.Read(ref _wireCachePolicyEpoch)));
+    }
 
     /// <summary>
     /// SCR-20261222-08 / HIGH-48: Advances the wire-cache policy epoch and clears cached positive responses.
@@ -143,11 +168,55 @@ internal sealed class DnsSinkholeResponder : IDnsSinkhole, IDnsFeedbackReporter
             if (_listener != null) return Task.CompletedTask;
 
             _cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            _listener = new UdpClient(new IPEndPoint(IPAddress.Loopback, Constants.DnsSinkholePort));
-            _channel = Channel.CreateBounded<UdpReceiveResult>(new BoundedChannelOptions(ChannelCapacity)
+            _listener = new UdpClient(new IPEndPoint(IPAddress.Loopback, _listenPort));
+            BoundUdpPortV4 = ((IPEndPoint)_listener.Client.LocalEndPoint!).Port;
+
+            // SCR-20261226-16 (MED-63): Listen on IPv6 [::1] UDP and IPv4/IPv6 TCP (RFC 1035 §4.2.2).
+            if (Socket.OSSupportsIPv6)
+            {
+                try
+                {
+                    _listenerV6 = new UdpClient(new IPEndPoint(IPAddress.IPv6Loopback, _listenPort));
+                    BoundUdpPortV6 = ((IPEndPoint)_listenerV6.Client.LocalEndPoint!).Port;
+                }
+                catch (SocketException ex)
+                {
+                    _logger?.LogDebug(ex, "DNS sinkhole IPv6 UDP listener unavailable on port {Port}.", _listenPort);
+                    _listenerV6 = null;
+                }
+            }
+
+            try
+            {
+                _tcpListenerV4 = new TcpListener(IPAddress.Loopback, _listenPort);
+                _tcpListenerV4.Start();
+                BoundTcpPortV4 = ((IPEndPoint)_tcpListenerV4.LocalEndpoint).Port;
+            }
+            catch (SocketException ex)
+            {
+                _logger?.LogDebug(ex, "DNS sinkhole IPv4 TCP listener unavailable on port {Port}.", _listenPort);
+                _tcpListenerV4 = null;
+            }
+
+            if (Socket.OSSupportsIPv6)
+            {
+                try
+                {
+                    _tcpListenerV6 = new TcpListener(IPAddress.IPv6Loopback, _listenPort);
+                    _tcpListenerV6.Start();
+                    BoundTcpPortV6 = ((IPEndPoint)_tcpListenerV6.LocalEndpoint).Port;
+                }
+                catch (SocketException ex)
+                {
+                    _logger?.LogDebug(ex, "DNS sinkhole IPv6 TCP listener unavailable on port {Port}.", _listenPort);
+                    _tcpListenerV6 = null;
+                }
+            }
+
+            _channel = Channel.CreateBounded<InboundDatagram>(new BoundedChannelOptions(ChannelCapacity)
             {
                 FullMode = BoundedChannelFullMode.DropWrite,
-                SingleWriter = true,
+                SingleWriter = false,
                 SingleReader = false
             });
 
@@ -157,13 +226,27 @@ internal sealed class DnsSinkholeResponder : IDnsSinkhole, IDnsFeedbackReporter
             for (var i = 0; i < workerCount; i++)
                 _workers[i] = Task.Run(() => WorkerLoopAsync(token), CancellationToken.None);
 
-            _receiveLoop = Task.Run(() => ReceiveLoopAsync(token), CancellationToken.None);
+            var v4Listener = _listener;
+            var v6Listener = _listenerV6;
+            _receiveLoop = Task.Run(() => ReceiveLoopAsync(v4Listener, token), CancellationToken.None);
+            if (v6Listener is not null)
+                _receiveLoopV6 = Task.Run(() => ReceiveLoopAsync(v6Listener, token), CancellationToken.None);
+            if (_tcpListenerV4 is not null)
+            {
+                var tcpV4 = _tcpListenerV4;
+                _tcpAcceptLoopV4 = Task.Run(() => TcpAcceptLoopAsync(tcpV4, token), CancellationToken.None);
+            }
+            if (_tcpListenerV6 is not null)
+            {
+                var tcpV6 = _tcpListenerV6;
+                _tcpAcceptLoopV6 = Task.Run(() => TcpAcceptLoopAsync(tcpV6, token), CancellationToken.None);
+            }
         }
 
         return Task.CompletedTask;
     }
 
-    private async Task ReceiveLoopAsync(CancellationToken ct)
+    private async Task ReceiveLoopAsync(UdpClient listener, CancellationToken ct)
     {
         var writer = _channel!.Writer;
         try
@@ -172,11 +255,8 @@ internal sealed class DnsSinkholeResponder : IDnsSinkhole, IDnsFeedbackReporter
             {
                 try
                 {
-                    var listener = Volatile.Read(ref _listener);
-                    if (listener is null) break;
-
                     var result = await listener.ReceiveAsync(ct).ConfigureAwait(false);
-                    if (!writer.TryWrite(result))
+                    if (!writer.TryWrite(new InboundDatagram(listener, result)))
                     {
                         var drops = Interlocked.Increment(ref _droppedPackets);
                         if (drops == 1 || (drops & 0xFF) == 0)
@@ -185,6 +265,11 @@ internal sealed class DnsSinkholeResponder : IDnsSinkhole, IDnsFeedbackReporter
                 }
                 catch (OperationCanceledException) { break; }
                 catch (ObjectDisposedException) { break; }
+                catch (SocketException ex)
+                {
+                    _logger?.LogDebug(ex, "DNS sinkhole receive loop socket error.");
+                    if (ct.IsCancellationRequested) break;
+                }
                 catch (Exception ex)
                 {
                     _logger?.LogDebug(ex, "DNS sinkhole receive loop transient error.");
@@ -193,8 +278,93 @@ internal sealed class DnsSinkholeResponder : IDnsSinkhole, IDnsFeedbackReporter
         }
         finally
         {
-            writer.TryComplete();
+            if (ReferenceEquals(listener, Volatile.Read(ref _listener)))
+                writer.TryComplete();
         }
+    }
+
+    private async Task TcpAcceptLoopAsync(TcpListener tcpListener, CancellationToken ct)
+    {
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                TcpClient client;
+                try
+                {
+                    client = await tcpListener.AcceptTcpClientAsync(ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) { break; }
+                catch (ObjectDisposedException) { break; }
+                catch (SocketException) { if (ct.IsCancellationRequested) break; continue; }
+
+                if (!await _tcpSlots.WaitAsync(0, ct).ConfigureAwait(false))
+                {
+                    client.Dispose();
+                    Interlocked.Increment(ref _droppedPackets);
+                    continue;
+                }
+
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await HandleTcpClientAsync(client, ct).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        _tcpSlots.Release();
+                        client.Dispose();
+                    }
+                }, CancellationToken.None);
+            }
+        }
+        catch (OperationCanceledException) { }
+    }
+
+    private async Task HandleTcpClientAsync(TcpClient client, CancellationToken ct)
+    {
+        try
+        {
+            using var connCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            connCts.CancelAfter(5000);
+            var stream = client.GetStream();
+            var lenBuf = new byte[2];
+            if (!await ReadExactAsync(stream, lenBuf, connCts.Token).ConfigureAwait(false))
+                return;
+
+            int msgLen = BinaryPrimitives.ReadUInt16BigEndian(lenBuf);
+            if (msgLen < MinHeaderBytes)
+                return;
+
+            var queryBuf = new byte[msgLen];
+            if (!await ReadExactAsync(stream, queryBuf, connCts.Token).ConfigureAwait(false))
+                return;
+
+            var response = await HandleQueryAsync(queryBuf, connCts.Token).ConfigureAwait(false);
+            if (response is null || response.Length < MinHeaderBytes || response.Length > ushort.MaxValue)
+                return;
+
+            var outLen = new byte[2];
+            BinaryPrimitives.WriteUInt16BigEndian(outLen, (ushort)response.Length);
+            await stream.WriteAsync(outLen, connCts.Token).ConfigureAwait(false);
+            await stream.WriteAsync(response, connCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) { }
+        catch (IOException) { }
+        catch (SocketException) { }
+    }
+
+    private static async Task<bool> ReadExactAsync(NetworkStream stream, byte[] buffer, CancellationToken ct)
+    {
+        int read = 0;
+        while (read < buffer.Length)
+        {
+            int n = await stream.ReadAsync(buffer.AsMemory(read), ct).ConfigureAwait(false);
+            if (n == 0) return false;
+            read += n;
+        }
+        return true;
     }
 
     private async Task WorkerLoopAsync(CancellationToken ct)
@@ -202,14 +372,13 @@ internal sealed class DnsSinkholeResponder : IDnsSinkhole, IDnsFeedbackReporter
         var reader = _channel!.Reader;
         try
         {
-            await foreach (var packet in reader.ReadAllAsync(ct).ConfigureAwait(false))
+            await foreach (var item in reader.ReadAllAsync(ct).ConfigureAwait(false))
             {
                 try
                 {
-                    var response = await HandleQueryAsync(packet.Buffer, ct).ConfigureAwait(false);
-                    var listener = Volatile.Read(ref _listener);
-                    if (response != null && listener != null)
-                        await listener.SendAsync(response, packet.RemoteEndPoint, ct).ConfigureAwait(false);
+                    var response = await HandleQueryAsync(item.Result.Buffer, ct).ConfigureAwait(false);
+                    if (response != null)
+                        await item.Socket.SendAsync(response, item.Result.RemoteEndPoint, ct).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
                 catch (ObjectDisposedException) { break; }
@@ -229,6 +398,10 @@ internal sealed class DnsSinkholeResponder : IDnsSinkhole, IDnsFeedbackReporter
     internal async Task<byte[]?> HandleQueryAsync(byte[] query, CancellationToken ct)
     {
         if (query is null || query.Length < MinHeaderBytes)
+            return null;
+
+        // SCR-20261226-16 (MED-70): Reject inbound responses (QR!=0) and non-standard opcodes (Opcode!=0).
+        if ((query[2] & 0x80) != 0 || ((query[2] >> 3) & 0x0F) != 0)
             return null;
 
         var activeTtl = ActiveSinkholeTtlSeconds;
@@ -353,43 +526,36 @@ internal sealed class DnsSinkholeResponder : IDnsSinkhole, IDnsFeedbackReporter
 
                 await upstream.SendAsync(query, upstreamCts.Token).ConfigureAwait(false);
 
-                // DNS-07 + SCR-20261222-08 / HIGH-48/HIGH-53 Round-2 (FINDING-R3):
-                // Loop on stale/mismatched TXID, non-response packets, invalid QDCOUNT, or mismatched QNAME
-                // until a valid matching response arrives or upstreamCts expires (fail-closed sinkhole on timeout).
+                // DNS-07 + SCR-20261222-08 / HIGH-48/HIGH-53 + SCR-20261226-16 (MED-70):
+                // Enforce TXID, QR=1, Opcode=0, QDCOUNT==1, matching QNAME, QTYPE, and QCLASS.
                 UdpReceiveResult res;
                 while (true)
                 {
                     res = await upstream.ReceiveAsync(upstreamCts.Token).ConfigureAwait(false);
-                    if (res.Buffer.Length < MinHeaderBytes ||
-                        res.Buffer[0] != query[0] || res.Buffer[1] != query[1] ||
-                        (res.Buffer[2] & 0x80) == 0)
-                    {
+                    if (!IsValidUpstreamResponse(query, domain, qType, qClass, res.Buffer))
                         continue;
-                    }
-
-                    var respQdCount = (res.Buffer[4] << 8) | res.Buffer[5];
-                    var respAnCount = (res.Buffer[6] << 8) | res.Buffer[7];
-                    if (respAnCount > 0 && respQdCount != 1)
-                    {
-                        continue;
-                    }
-
-                    if (respQdCount >= 1)
-                    {
-                        var respDomain = ParseQueryDomain(res.Buffer, requireSingleQuestion: false);
-                        if (respDomain is null ||
-                            !string.Equals(respDomain, domain, StringComparison.OrdinalIgnoreCase))
-                        {
-                            continue;
-                        }
-                    }
                     break;
+                }
+
+                byte[] effectiveResp = res.Buffer;
+                // SCR-20261226-16 (MED-63): Retry upstream over TCP when TC=1 (truncated UDP response).
+                if ((effectiveResp[2] & 0x02) != 0)
+                {
+                    var tcpResp = await QueryUpstreamTcpAsync(target, query, domain, qType, qClass, upstreamCts.Token)
+                        .ConfigureAwait(false);
+                    if (tcpResp is null)
+                    {
+                        _logger?.LogWarning("Upstream TCP fallback failed for truncated DNS response ({Domain}); failing closed.", canonical);
+                        healthy = true;
+                        return CreateSinkholeResponse(query, activeTtl);
+                    }
+                    effectiveResp = tcpResp;
                 }
 
                 healthy = true;
 
                 // 7. CNAME Cloaking Defense: inspect Answer RR CNAME targets against policy!
-                if (HasBlockedCnameTarget(res.Buffer, out var blockedTarget))
+                if (HasBlockedCnameTarget(effectiveResp, out var blockedTarget))
                 {
                     Interlocked.Increment(ref _cnameCloakingBlocks);
                     _logger?.LogInformation(
@@ -399,16 +565,16 @@ internal sealed class DnsSinkholeResponder : IDnsSinkhole, IDnsFeedbackReporter
                 }
 
                 // 8. Store clean NOERROR response in bounded positive wire cache under current effective epoch.
-                if ((res.Buffer[3] & 0x0F) == 0)
+                if ((effectiveResp[3] & 0x0F) == 0)
                 {
                     long postEpoch = GetEffectivePolicyEpoch();
                     if (postEpoch == effectiveEpoch)
                     {
-                        CacheWireResponse(wireKey, canonical, res.Buffer, nowTicks);
+                        CacheWireResponse(wireKey, canonical, effectiveResp, nowTicks);
                     }
                 }
 
-                return res.Buffer;
+                return effectiveResp;
             }
             finally
             {
@@ -503,7 +669,8 @@ internal sealed class DnsSinkholeResponder : IDnsSinkhole, IDnsFeedbackReporter
 
             if ((rrType == QTypeCname || rrType == QTypeDname) && rdLen > 0)
             {
-                var target = ReadCompressedWireName(packet, offset);
+                // SCR-20261226-16 (MED-61): Enforce offset + rdLen upper bound inside RDATA before any jump.
+                var target = ReadCompressedWireName(packet, offset, rdataEnd: offset + rdLen);
                 if (string.IsNullOrEmpty(target))
                     return false;
                 result.Add(target);
@@ -539,14 +706,24 @@ internal sealed class DnsSinkholeResponder : IDnsSinkhole, IDnsFeedbackReporter
         return false;
     }
 
-    private static string? ReadCompressedWireName(ReadOnlySpan<byte> packet, int startOffset)
+    /// <summary>
+    /// SCR-20261226-16 (MED-61): Reads a RFC 1035 compressed wire name while enforcing:
+    /// (1) RDATA boundary (<paramref name="rdataEnd"/>) prior to the first compression pointer jump,
+    /// (2) pointer target &gt;= MinHeaderBytes (12B DNS header forbidden), and
+    /// (3) strictly backward pointers (ptr &lt; pos) eliminating forward/cyclic pointer attacks.
+    /// </summary>
+    internal static string? ReadCompressedWireName(ReadOnlySpan<byte> packet, int startOffset, int rdataEnd = -1)
     {
+        if (startOffset < MinHeaderBytes || startOffset >= packet.Length)
+            return null;
+
+        int limit = rdataEnd >= 0 ? Math.Min(rdataEnd, packet.Length) : packet.Length;
         Span<char> chars = stackalloc char[MaxWireNameLength];
         int charLen = 0;
         int pos = startOffset;
         int jumps = 0;
 
-        while (pos < packet.Length)
+        while (pos < limit)
         {
             var len = packet[pos];
             if (len == 0)
@@ -554,10 +731,12 @@ internal sealed class DnsSinkholeResponder : IDnsSinkhole, IDnsFeedbackReporter
 
             if ((len & 0xC0) == 0xC0)
             {
-                if (pos + 1 >= packet.Length || ++jumps > MaxCompressionPointerJumps)
+                if (pos + 1 >= limit || ++jumps > MaxCompressionPointerJumps)
                     return null;
                 int ptr = ((len & 0x3F) << 8) | packet[pos + 1];
-                if (ptr >= packet.Length) return null;
+                if (ptr < MinHeaderBytes || ptr >= pos || ptr >= packet.Length)
+                    return null;
+                limit = packet.Length;
                 pos = ptr;
                 continue;
             }
@@ -566,7 +745,7 @@ internal sealed class DnsSinkholeResponder : IDnsSinkhole, IDnsFeedbackReporter
                 return null;
 
             pos++;
-            if (pos + len > packet.Length)
+            if (pos + len > limit)
                 return null;
 
             if (charLen > 0)
@@ -589,6 +768,85 @@ internal sealed class DnsSinkholeResponder : IDnsSinkhole, IDnsFeedbackReporter
         }
 
         return null;
+    }
+
+    internal static bool IsValidUpstreamResponse(
+        ReadOnlySpan<byte> query,
+        string expectedDomain,
+        int expectedQType,
+        int expectedQClass,
+        ReadOnlySpan<byte> response)
+    {
+        if (response.Length < MinHeaderBytes || query.Length < MinHeaderBytes)
+            return false;
+
+        if (response[0] != query[0] || response[1] != query[1])
+            return false;
+
+        // Require QR == 1 and Opcode == 0.
+        if ((response[2] & 0x80) == 0 || ((response[2] >> 3) & 0x0F) != 0)
+            return false;
+
+        // SCR-20261226-16 (MED-70): Require QDCOUNT == 1 unconditionally (even when ANCOUNT == 0).
+        int respQdCount = (response[4] << 8) | response[5];
+        if (respQdCount != 1)
+            return false;
+
+        var respDomain = ParseQueryDomain(response, requireSingleQuestion: false);
+        if (respDomain is null || !string.Equals(respDomain, expectedDomain, StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        if (!TryLocateQuestionEnd(response, out int respQType, out int respQClass, out _))
+            return false;
+
+        return respQType == expectedQType && respQClass == expectedQClass;
+    }
+
+    private async Task<byte[]?> QueryUpstreamTcpAsync(
+        IPEndPoint target,
+        byte[] query,
+        string expectedDomain,
+        int expectedQType,
+        int expectedQClass,
+        CancellationToken ct)
+    {
+        try
+        {
+            using var tcp = new TcpClient(target.AddressFamily);
+            await tcp.ConnectAsync(target.Address, target.Port, ct).ConfigureAwait(false);
+            var stream = tcp.GetStream();
+
+            var lenBuf = new byte[2];
+            BinaryPrimitives.WriteUInt16BigEndian(lenBuf, (ushort)query.Length);
+            await stream.WriteAsync(lenBuf, ct).ConfigureAwait(false);
+            await stream.WriteAsync(query, ct).ConfigureAwait(false);
+
+            if (!await ReadExactAsync(stream, lenBuf, ct).ConfigureAwait(false))
+                return null;
+
+            int respLen = BinaryPrimitives.ReadUInt16BigEndian(lenBuf);
+            if (respLen < MinHeaderBytes)
+                return null;
+
+            var respBuf = new byte[respLen];
+            if (!await ReadExactAsync(stream, respBuf, ct).ConfigureAwait(false))
+                return null;
+
+            if (!IsValidUpstreamResponse(query, expectedDomain, expectedQType, expectedQClass, respBuf))
+                return null;
+
+            Interlocked.Increment(ref _tcpFallbackQueries);
+            return respBuf;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            return null;
+        }
+        catch (Exception ex)
+        {
+            _logger?.LogDebug(ex, "Upstream TCP DNS fallback failed for {Domain}.", expectedDomain);
+            return null;
+        }
     }
 
     private void CacheWireResponse(WireCacheKey key, string canonicalDomain, byte[] response, long nowTicks)
@@ -651,26 +909,52 @@ internal sealed class DnsSinkholeResponder : IDnsSinkhole, IDnsFeedbackReporter
     {
         CancellationTokenSource? cts;
         UdpClient? listener;
+        UdpClient? listenerV6;
+        TcpListener? tcpV4;
+        TcpListener? tcpV6;
         Task? receiveLoop;
+        Task? receiveLoopV6;
+        Task? tcpAcceptV4;
+        Task? tcpAcceptV6;
         Task[]? workers;
 
         lock (_lifecycleLock)
         {
             cts = _cts;
             listener = _listener;
+            listenerV6 = _listenerV6;
+            tcpV4 = _tcpListenerV4;
+            tcpV6 = _tcpListenerV6;
             receiveLoop = _receiveLoop;
+            receiveLoopV6 = _receiveLoopV6;
+            tcpAcceptV4 = _tcpAcceptLoopV4;
+            tcpAcceptV6 = _tcpAcceptLoopV6;
             workers = _workers;
 
             _cts = null;
             _receiveLoop = null;
+            _receiveLoopV6 = null;
+            _tcpAcceptLoopV4 = null;
+            _tcpAcceptLoopV6 = null;
             _workers = null;
+            _listener = null;
+            _listenerV6 = null;
+            _tcpListenerV4 = null;
+            _tcpListenerV6 = null;
         }
 
         cts?.Cancel();
         _channel?.Writer.TryComplete();
+        try { tcpV4?.Stop(); } catch { }
+        try { tcpV6?.Stop(); } catch { }
+        listener?.Dispose();
+        listenerV6?.Dispose();
 
         var tasks = new List<Task>();
         if (receiveLoop != null) tasks.Add(receiveLoop);
+        if (receiveLoopV6 != null) tasks.Add(receiveLoopV6);
+        if (tcpAcceptV4 != null) tasks.Add(tcpAcceptV4);
+        if (tcpAcceptV6 != null) tasks.Add(tcpAcceptV6);
         if (workers != null) tasks.AddRange(workers);
 
         if (tasks.Count > 0)
@@ -678,9 +962,6 @@ internal sealed class DnsSinkholeResponder : IDnsSinkhole, IDnsFeedbackReporter
             try { await Task.WhenAll(tasks).WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false); }
             catch { }
         }
-
-        Interlocked.Exchange(ref _listener, null);
-        listener?.Dispose();
 
         while (_upstreamPool.TryTake(out var pooled))
         {
@@ -746,6 +1027,9 @@ internal sealed class DnsSinkholeResponder : IDnsSinkhole, IDnsFeedbackReporter
 
         if (requireSingleQuestion)
         {
+            // SCR-20261226-16 (MED-70): Enforce QR==0, Opcode==0, and QDCOUNT==1 on inbound queries.
+            if ((query[2] & 0x80) != 0 || ((query[2] >> 3) & 0x0F) != 0)
+                return null;
             var qdCount = (query[4] << 8) | query[5];
             if (qdCount != 1) return null;
         }

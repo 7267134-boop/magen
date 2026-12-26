@@ -29,6 +29,6 @@
 - **`MED-88` (`src/Magen.Inspect/DomTreeSurgicalFilter.cs`)**: Handled comments/`<style>`/nested SPA `<script>` inside `AppendStrippedAndDecodedBlock`, kept quote-aware `>` handling, skipped JSON object keys while extracting short single-word SPA JSON values in `ExtractSpaJsonStrings`, and skipped fingerprinting media-only blocks. Tightened `EnsureCapacity` growth above 512K chars to `+25%`.
 
 ## Tests Added / Updated
-- Added `tests/Magen.Tests/Wave15/Wave15_Agent{A,B,C,D}_*.cs`.
+- Added `tests/Magen.Tests/Wave15/Wave15_AgentA_WorkerTokenizerAndIntegrityTests.cs`, `tests/Magen.Tests/Wave15/Wave15_AgentB_VisionYoloJpegAndManifestTests.cs`, `tests/Magen.Tests/Wave15/Wave15_AgentC_BridgeTextAndScriptRoutingTests.cs`, and `tests/Magen.Tests/Wave15/Wave15_AgentD_DomSpaAndQuotedAttrTests.cs`.
 - Updated `tests/Magen.Tests/Wave43/Wave43_01_TextBiDiAndOnFloodHardeningTests.cs` (`MED-86` LRO LTR) and `tests/Magen.Tests/MegaSuites/Suite_Algo04_TextDom/TextDom_MultilingualAndUnicode_Tests.cs` (`MED-87` 30% mixed ratio).
 - Post-CI follow-up (`MED-86`): split `BuildDepunctuatedSpan` into primary (`allowMixedSpaceAndPunct: false`) and secondary (`true`) passes inside `ScanObfuscatedVariants` (via `ScanChainedLeetVariant`) so leading space word boundaries (`"a d.a.m.n"`, `"a p.o-r_n"`) are preserved while mixed space+punctuation runs (`"p o.r n"`) still collapse.

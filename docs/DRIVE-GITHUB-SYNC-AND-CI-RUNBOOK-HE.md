@@ -50,5 +50,11 @@
 - אומת **11/11 GitHub Actions Workflows GREEN** בקומיט `3d32d808c4da84a01ddbbb93b047e0ba7e5f6832`.
 
 ## 8. גל 15 (`SCR-20261225-15`, `MED-54..MED-60, MED-83..MED-88`)
-- בוצע תיקון מלא של 13 ממצאי `MEDIUM` ב-`Magen.AI.Worker`, `Magen.Inspect` ו-`Magen.Shared`, כולל חתימה מחדש ב-Ed25519 על `src/Magen.AI.Worker/models/models-manifest.json` (SHA-256 `553be8e2...`, המפתח נמחק ונמחק-אפסים מיד), ו-4 חבילות בדיקה חדשות תחת `tests/Magen.Tests/Wave15/`.
+- בוצע תיקון מלא של 13 ממצאי `MEDIUM` ב-`Magen.AI.Worker`, `Magen.Inspect` ו-`Magen.Shared`, כולל חתימה מחדש ב-Ed25519 על `src/Magen.AI.Worker/models/models-manifest.json` (SHA-256 `553be8e2...`, המפתח נמחק ונמחק-אפסים מיד), תיקון 2-pass `BuildDepunctuatedSpan` (`db2aa8a`), ו-4 חבילות בדיקה חדשות תחת `tests/Magen.Tests/Wave15/`.
 - פירוט מלא: `docs/adr/SCR-20261225-15-Wave15-WorkerInspectTextDomMedium.md`.
+
+## 9. גל 16 (`SCR-20261226-16`, `MED-61..MED-71`), חתימת `yolo11n` וסנכרון תיעוד/דיאגרמות
+- בוצע תיקון מלא של 11 ממצאי `MEDIUM` בשכבת DNS (`Magen.FastPath` + `Magen.Shared.SharedDomainLists` + `KestrelMitmProxy.IsBlockedDohHost`): גבולות `rdLen`/כותרת 12B ב-`ReadCompressedWireName`, מאזיני IPv6 `[::1]` UDP ו-IPv4/IPv6 TCP + fallback ל-TCP ב-`TC=1`, דחיית `QR!=0`/`Opcode!=0` ואימות `QDCOUNT==1`/`QTYPE`/`QCLASS`, החלפה אטומית מבוססת `.tmp`/`.bak` ב-`DnsSourceFetcher`, דרישת `.sig` ל-seed candidates, הסרת `*.` וסינון IP/`localhost*`, איחוד DoH ו-`MultiTenantCloudSuffixes`, פינוי `VerdictCache` ב-`RecordLearnedVerdict`, Fail-Closed ב-`DomainVerdictEngine.Normalize`, והגנת `Block` חי + חיבור `PolicyChanged` ב-`DnsFeedbackCache`.
+- נסגר באג ייצור נסתר: `models/v3.6-production/yolo11n_person1c_roi_320_int8.onnx` נחתם מחדש ב-Ed25519 (`.sig` באורך 64 בתים מול `PinnedReleasePublicKeys32[0]`, מפתח ה-scratch אופס ונמחק מיד).
+- רועננו כל 6 דיאגרמות Mermaid ב-`docs/system_design.md`, `README.md`, ונוסף `docs/adr/INDEX.md`.
+- פירוט מלא: `docs/adr/SCR-20261226-16-Wave16-FastPathDnsMedium.md`.

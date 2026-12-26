@@ -100,16 +100,18 @@ internal sealed class DomainVerdictEngine : IFastPathEngine, IDisposable
         if (string.IsNullOrEmpty(domain))
             return string.Empty;
 
-        // Zero-allocation fast path: already lowercase ASCII without leading/trailing whitespace, trailing dot, or "www." prefix.
+        // Zero-allocation fast path: already lowercase ASCII without leading/trailing whitespace,
+        // leading/trailing/consecutive dots, or "www." prefix (SCR-20261226-16, MED-68).
         int dLen = domain.Length;
-        if (dLen <= 255 && domain[0] > ' ' && domain[dLen - 1] > ' ' && domain[dLen - 1] != '.' &&
+        if (dLen <= 255 && domain[0] > ' ' && domain[0] != '.' && domain[dLen - 1] > ' ' && domain[dLen - 1] != '.' &&
             !(dLen > 4 && domain[0] == 'w' && domain[1] == 'w' && domain[2] == 'w' && domain[3] == '.'))
         {
             bool fastClean = true;
             for (int i = 0; i < dLen; i++)
             {
                 char ch = domain[i];
-                if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '-'))
+                if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '-') ||
+                    (ch == '.' && i > 0 && domain[i - 1] == '.'))
                 {
                     fastClean = false;
                     break;
@@ -147,20 +149,30 @@ internal sealed class DomainVerdictEngine : IFastPathEngine, IDisposable
             d = d.Replace('\u3002', '.').Replace('\uFF0E', '.').Replace('\uFF61', '.');
 
         d = d.TrimEnd('.');
-        if (d.Length == 0)
+        // SCR-20261226-16 (MED-68): Reject leading or consecutive dots fail-closed.
+        if (d.Length == 0 || d[0] == '.' || d.Contains("..", StringComparison.Ordinal))
             return string.Empty;
 
         if (!Ascii.IsValid(d))
         {
             try { d = Idn.GetAscii(d).TrimEnd('.'); }
-            catch (ArgumentException) { }
+            catch (ArgumentException) { return string.Empty; } // Fail-closed on invalid IDN/control sequences.
+
+            if (d.Length == 0 || d[0] == '.' || d.Contains("..", StringComparison.Ordinal) || !Ascii.IsValid(d))
+                return string.Empty;
         }
 
         d = d.ToLowerInvariant();
         if (d.Length > 4 && d.StartsWith("www.", StringComparison.Ordinal))
             d = d[4..];
-        if (d.Length > 255)
+        if (d.Length == 0 || d.Length > 255 || d[0] == '.' || d.Contains("..", StringComparison.Ordinal))
             return string.Empty;
+        for (int i = 0; i < d.Length; i++)
+        {
+            char ch = d[i];
+            if (ch <= 0x20 || ch >= 0x7F)
+                return string.Empty;
+        }
         return d;
     }
 
@@ -170,14 +182,19 @@ internal sealed class DomainVerdictEngine : IFastPathEngine, IDisposable
     /// <summary>SCR-20261222-08 / HIGH-48: Exposes the live policy epoch so DnsSinkholeResponder invalidates _wireCache.</summary>
     internal uint CurrentPolicyEpoch => Volatile.Read(ref _policyEpoch);
 
-    /// <summary>Persists a learned domain verdict to the L0.5 disk store using 128-bit ComputeBlindKey (DNS-05).</summary>
+    /// <summary>Persists a learned domain verdict to the L0.5 disk store using 128-bit ComputeBlindKey (DNS-05)
+    /// and immediately evicts stale RAM VerdictCache entries for the host (SCR-20261226-16, MED-67).</summary>
     public void RecordLearnedVerdict(string domain, ActionDirective directive, byte intensityBucket = 50)
     {
-        if (_diskVerdictStore is null)
-            return;
-
         string canonical = Normalize(domain);
         if (canonical.Length == 0)
+            return;
+
+        // SCR-20261226-16 (MED-67): Evict RAM VerdictCache unconditionally even if disk store is absent
+        // so stale Allow verdicts can never survive up to 60 minutes after a learned Block.
+        _cache.InvalidateHost(canonical);
+
+        if (_diskVerdictStore is null)
             return;
 
         var (lo, hi) = _diskVerdictStore.ComputeBlindKey(VerdictNamespace.Domain, canonical);
