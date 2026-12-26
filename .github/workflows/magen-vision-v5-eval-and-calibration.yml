@@ -46,7 +46,7 @@ jobs:
           python-version: '3.11'
 
       - name: Install ONNX Runtime, NumPy & Pytest
-        run: python -m pip install --upgrade pip onnxruntime numpy pytest
+        run: python -m pip install --upgrade pip onnxruntime numpy pytest opencv-python-headless pillow pyyaml cryptography
 
       - name: Run Wave 20 Python Calibration, Normalization, Annotator & Golden Parity Tests
         run: python -m pytest tests/python/ -v

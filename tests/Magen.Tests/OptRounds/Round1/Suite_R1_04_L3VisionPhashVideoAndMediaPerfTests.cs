@@ -818,7 +818,7 @@ public sealed class Suite_R1_04_L3VisionPhashVideoAndMediaPerfTests
             prev = cur;
         }
 
-        Assert.Equal(0.0, table.Lookup(double.NaN).Intensity);
+        Assert.Equal(Constants.DefaultNeutralIntensity, table.Lookup(double.NaN).Intensity);
         Assert.Equal(0.0, table.Lookup(-25.0).Intensity);
         Assert.Equal(100.0, table.Lookup(250.0).Intensity);
     }

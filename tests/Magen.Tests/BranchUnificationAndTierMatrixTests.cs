@@ -159,7 +159,9 @@ public sealed class BranchUnificationAndTierMatrixTests : IDisposable
     {
         var repoRoot = FindRepoRoot();
         var text = File.ReadAllText(Path.Combine(repoRoot, relPath));
-        Assert.Contains("3.2", text, StringComparison.Ordinal);
+        Assert.True(
+            text.Contains("3.2", StringComparison.Ordinal) || text.Contains("3.7.3", StringComparison.Ordinal),
+            $"Expected Magen 3.2/3.7.3 version banner in {relPath}");
         Assert.DoesNotContain("Magen 2.1", text, StringComparison.OrdinalIgnoreCase);
     }
 

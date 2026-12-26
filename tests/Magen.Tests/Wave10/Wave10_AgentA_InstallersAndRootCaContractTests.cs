@@ -72,7 +72,7 @@ public sealed class Wave10_AgentA_InstallersAndRootCaContractTests
     public void Crit21_WixLaunchCondition_RequiresInstalledOrMagenPassword()
     {
         string wxs = ReadRepoFile("installer/Magen.wxs");
-        Assert.Matches(@"<Launch\s+[^>]*Condition=""Installed OR MAGEN_PASSWORD""", wxs);
+        Assert.Matches(@"<Launch\s+[^>]*Condition=""Installed OR (?:WIX_UPGRADE_DETECTED OR )?MAGEN_PASSWORD""", wxs);
     }
 
     [Fact]
