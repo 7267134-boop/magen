@@ -368,9 +368,19 @@ internal static class ModelIntegrity
         string expected;
         try
         {
-            expected = File.ReadLines(sidecarPath).FirstOrDefault()?.Trim() ?? string.Empty;
+            // SCR-20261225-15 (MED-58): Enforce 4 KB bounded single-handle read to prevent OOM on oversized .sha256 sidecars.
+            if (!TryReadBoundedSmallFile(sidecarPath, MaxSidecarFileBytes, out var rawBytes, out var readErr))
+            {
+                error = $"integrity manifest {readErr}";
+                return false;
+            }
+            var content = Encoding.UTF8.GetString(rawBytes);
+            if (content.Length > 0 && content[0] == '\uFEFF')
+                content = content[1..];
+            var nl = content.IndexOfAny(['\r', '\n']);
+            expected = (nl >= 0 ? content[..nl] : content).Trim();
             // Tolerate "<sha256> <filename>" (sha256sum format): take token 0.
-            var sp = expected.IndexOfAny(new[] { ' ', '\t' });
+            var sp = expected.IndexOfAny([' ', '\t']);
             if (sp > 0) expected = expected[..sp];
             expected = expected.ToLowerInvariant();
         }

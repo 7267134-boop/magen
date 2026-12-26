@@ -230,18 +230,23 @@ internal sealed class WordPieceTokenizer
                     wordSpan = normOwned.AsSpan();
                 }
 
-                // Split on punctuation without allocating List<string>
+                // SCR-20261225-15 (MED-55): Split on punctuation via Rune so non-BMP surrogate pairs
+                // (emoji/math punctuation) are never corrupted or misclassified.
                 int segStart = 0;
-                for (int p = 0; p < wordSpan.Length && pos < maxBodyEnd; p++)
+                int p = 0;
+                while (p < wordSpan.Length && pos < maxBodyEnd)
                 {
-                    if (IsPunctuationChar(wordSpan[p]))
+                    var decodeStatus = Rune.DecodeFromUtf16(wordSpan[p..], out var rune, out int consumed);
+                    if (consumed <= 0) consumed = 1;
+                    if (decodeStatus == OperationStatus.Done && IsPunctuation(rune))
                     {
                         if (p > segStart)
                             pos += WordPieceSpanToIds(wordSpan[segStart..p], inputIds[pos..maxBodyEnd], spanLookup, probeBuf);
                         if (pos < maxBodyEnd)
-                            pos += WordPieceSpanToIds(wordSpan.Slice(p, 1), inputIds[pos..maxBodyEnd], spanLookup, probeBuf);
-                        segStart = p + 1;
+                            pos += WordPieceSpanToIds(wordSpan.Slice(p, consumed), inputIds[pos..maxBodyEnd], spanLookup, probeBuf);
+                        segStart = p + consumed;
                     }
+                    p += consumed;
                 }
                 if (segStart < wordSpan.Length && pos < maxBodyEnd)
                     pos += WordPieceSpanToIds(wordSpan[segStart..], inputIds[pos..maxBodyEnd], spanLookup, probeBuf);
@@ -422,7 +427,9 @@ internal sealed class WordPieceTokenizer
 
     private string CleanAndNormalizeText(string text)
     {
-        var normalized = SafeNormalize(text, NormalizationForm.FormC);
+        // SCR-20261225-15 (MED-55): Apply FormKC so fullwidth (ｃａｓｉｎｏ) and math-alphanumeric (𝐚𝐛𝐜)
+        // evasion characters fold cleanly to canonical WordPiece characters while preserving Hebrew/Latin vocab.
+        var normalized = SafeNormalize(text, NormalizationForm.FormKC);
         var sb = new StringBuilder(normalized.Length + 16);
         Span<char> runeBuf = stackalloc char[2];
 

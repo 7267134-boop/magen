@@ -47,3 +47,8 @@
 ## 7. גל 14 (`SCR-20261225-14`, `MED-40..MED-53`)
 - בוצע תיקון מלא של 14 ממצאי `MEDIUM` ב-`Magen.AI`, `Magen.Shared` ו-`Magen.Inspect` (`MmfRingBufferChannel`, `SandboxLauncher`, `AdmissionControl`, `MultimodalRouter`, `HalachicModestyProfile`, `UnifiedPolicySnapshot`, `Constants`, `DnsCategory`, `PipelinePriorFusion`, `Pipeline.Runner`, `PixelHeuristicsEngine`) בצירוף 4 חבילות בדיקה חדשות תחת `tests/Magen.Tests/Wave14/`.
 - פירוט מלא: `docs/adr/SCR-20261225-14-Wave14-SharedMmfAdmissionAndFusionMedium.md`.
+- אומת **11/11 GitHub Actions Workflows GREEN** בקומיט `3d32d808c4da84a01ddbbb93b047e0ba7e5f6832`.
+
+## 8. גל 15 (`SCR-20261225-15`, `MED-54..MED-60, MED-83..MED-88`)
+- בוצע תיקון מלא של 13 ממצאי `MEDIUM` ב-`Magen.AI.Worker`, `Magen.Inspect` ו-`Magen.Shared`, כולל חתימה מחדש ב-Ed25519 על `src/Magen.AI.Worker/models/models-manifest.json` (SHA-256 `553be8e2...`, המפתח נמחק ונמחק-אפסים מיד), ו-4 חבילות בדיקה חדשות תחת `tests/Magen.Tests/Wave15/`.
+- פירוט מלא: `docs/adr/SCR-20261225-15-Wave15-WorkerInspectTextDomMedium.md`.

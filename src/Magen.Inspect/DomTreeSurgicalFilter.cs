@@ -803,24 +803,39 @@ internal sealed class DomTreeSurgicalFilter
 
                         if (inner.Length >= Constants.DomBlockMinFingerprintChars)
                         {
-                            ulong fp = _blockCache.ComputeBlockFingerprint(inner);
-                            if (fp != 0UL && _blockCache.TryGetVerdict(fp, activeIntensity, out var cachedDir))
+                            // SCR-20261225-15 (MED-88): Never fingerprint/cache media-only blocks (0 visible text)
+                            // as "clean text blocks".
+                            bool hasMediaTag = BlockContainsMediaElement(inner);
+                            int beforeTextLen = sb.Length;
+                            AppendStrippedAndDecodedBlock(inner, sb);
+                            bool hasVisibleText = false;
+                            for (int tv = beforeTextLen; tv < sb.Length; tv++)
                             {
-                                if (cachedDir == ActionDirective.Allow)
-                                {
-                                    cachedCleanBlocksSkipped++;
-                                    i = closeEnd;
-                                    continue;
-                                }
-
-                                cachedBlockedBlockHit = true;
-                                return string.Empty;
+                                if (!char.IsWhiteSpace(sb[tv])) { hasVisibleText = true; break; }
                             }
 
-                            if (fp != 0UL && unseenBlockFingerprints.Count < 2048)
-                                unseenBlockFingerprints.Add(fp);
+                            if (!hasMediaTag || hasVisibleText)
+                            {
+                                ulong fp = _blockCache.ComputeBlockFingerprint(inner);
+                                if (fp != 0UL && _blockCache.TryGetVerdict(fp, activeIntensity, out var cachedDir))
+                                {
+                                    if (cachedDir == ActionDirective.Allow)
+                                    {
+                                        sb.Length = beforeTextLen;
+                                        cachedCleanBlocksSkipped++;
+                                        i = closeEnd;
+                                        continue;
+                                    }
 
-                            AppendStrippedAndDecodedBlock(inner, sb);
+                                    sb.Length = beforeTextLen;
+                                    cachedBlockedBlockHit = true;
+                                    return string.Empty;
+                                }
+
+                                if (fp != 0UL && unseenBlockFingerprints.Count < 2048)
+                                    unseenBlockFingerprints.Add(fp);
+                            }
+
                             sb.Append(' ');
                             i = closeEnd;
                             continue;
@@ -2045,8 +2060,11 @@ internal sealed class DomTreeSurgicalFilter
         if (required <= rented.Length)
             return;
 
-        long doubled = Math.Min((long)rented.Length * 2, Array.MaxLength);
-        int newLen = (int)Math.Max((long)required, doubled);
+        // Above 512K chars, grow by +25% (instead of jumping straight to 2M-char LOH arrays) to curb GC pauses.
+        long grown = rented.Length >= 524_288
+            ? Math.Min((long)rented.Length + (rented.Length >> 2), Array.MaxLength)
+            : Math.Min((long)rented.Length * 2, Array.MaxLength);
+        int newLen = (int)Math.Max((long)required, grown);
         char[] next = ArrayPool<char>.Shared.Rent(newLen);
         Array.Copy(rented, 0, next, 0, rented.Length);
         ArrayPool<char>.Shared.Return(rented);
@@ -2530,6 +2548,24 @@ internal sealed class DomTreeSurgicalFilter
         }
     }
 
+    private static bool BlockContainsMediaElement(ReadOnlySpan<char> inner) =>
+        ContainsAsciiIgnoreCase(inner, "<img") ||
+        ContainsAsciiIgnoreCase(inner, "<video") ||
+        ContainsAsciiIgnoreCase(inner, "<iframe") ||
+        ContainsAsciiIgnoreCase(inner, "<picture") ||
+        ContainsAsciiIgnoreCase(inner, "<svg") ||
+        ContainsAsciiIgnoreCase(inner, "<canvas") ||
+        ContainsAsciiIgnoreCase(inner, "<object") ||
+        ContainsAsciiIgnoreCase(inner, "<embed") ||
+        ContainsAsciiIgnoreCase(inner, "background-image");
+
+    private static bool IsSpaJsonScriptBlock(ReadOnlySpan<char> scriptBlock) =>
+        ContainsAsciiIgnoreCase(scriptBlock, "application/json") ||
+        ContainsAsciiIgnoreCase(scriptBlock, "application/ld+json") ||
+        ContainsAsciiIgnoreCase(scriptBlock, "__NEXT_DATA__") ||
+        ContainsAsciiIgnoreCase(scriptBlock, "self.__next_f.push") ||
+        ContainsAsciiIgnoreCase(scriptBlock, "__next_f.push");
+
     internal static void AppendStrippedAndDecodedBlock(ReadOnlySpan<char> htmlBlock, StringBuilder sb)
     {
         if (htmlBlock.IsEmpty) return;
@@ -2538,63 +2574,83 @@ internal sealed class DomTreeSurgicalFilter
         char[] rentedDecoded = ArrayPool<char>.Shared.Rent(htmlBlock.Length);
         try
         {
-            // CrossWave INSP-01: Quote-aware inTag state so <div title="a > b"> does not terminate inTag early,
-            // plus bounded 2-pass HTML entity decode to catch double-encoded entities (&amp;#x202e;).
+            // CrossWave INSP-01 + SCR-20261225-15 (MED-88):
+            // Properly handle HTML comments (<!-- ... -->), <style>...</style>, and nested SPA <script>...</script>
+            // inside <div>/container blocks, with quote-aware tag scanning for '>' inside single/double quotes.
             int w = 0;
-            bool inTag = false;
-            char quoteChar = '\0';
-            for (int i = 0; i < htmlBlock.Length; i++)
+            int idx = 0;
+            while (idx < htmlBlock.Length)
             {
-                char c = htmlBlock[i];
-                if (!inTag && c == '<')
+                char c = htmlBlock[idx];
+                if (c == '<')
                 {
-                    inTag = true;
-                    quoteChar = '\0';
+                    if (StartsWithOrdinal(htmlBlock, idx, "<!--"))
+                    {
+                        idx = FindHtmlCommentEnd(htmlBlock, idx);
+                        continue;
+                    }
+                    if (TryMatchRawTextElement(htmlBlock, idx, "style", out int styleEnd))
+                    {
+                        idx = styleEnd;
+                        continue;
+                    }
+                    if (TryMatchRawTextElement(htmlBlock, idx, "script", out int scriptEnd))
+                    {
+                        ReadOnlySpan<char> scriptBlock = htmlBlock.Slice(idx, scriptEnd - idx);
+                        if (IsSpaJsonScriptBlock(scriptBlock))
+                        {
+                            // Flush any pending text before appending extracted SPA JSON strings in-order.
+                            FlushDecodedSlice(rentedStripped, w, rentedDecoded, sb);
+                            w = 0;
+                            ExtractSpaJsonStrings(scriptBlock, sb);
+                        }
+                        idx = scriptEnd;
+                        continue;
+                    }
+
+                    int tagEnd = FindTagCloseQuoteAware(htmlBlock, idx);
+                    if (tagEnd < 0)
+                        break;
+
                     if (w > 0 && rentedStripped[w - 1] != ' ')
                         rentedStripped[w++] = ' ';
+                    idx = tagEnd + 1;
                     continue;
                 }
-                if (inTag)
-                {
-                    if (quoteChar != '\0')
-                    {
-                        if (c == quoteChar) quoteChar = '\0';
-                    }
-                    else if (c == '"' || c == '\'')
-                    {
-                        quoteChar = c;
-                    }
-                    else if (c == '>')
-                    {
-                        inTag = false;
-                    }
-                    continue;
-                }
+
                 rentedStripped[w++] = c;
+                idx++;
             }
 
-            int decLen = TextScoringEngine.DecodeHtmlEntitiesInPlace(
-                rentedStripped.AsSpan(0, w),
-                rentedDecoded.AsSpan(0, w));
-            if (decLen > 0 && rentedDecoded.AsSpan(0, decLen).IndexOf('&') >= 0)
-            {
-                int decLen2 = TextScoringEngine.DecodeHtmlEntitiesInPlace(
-                    rentedDecoded.AsSpan(0, decLen),
-                    rentedStripped.AsSpan(0, decLen));
-                if (decLen2 > 0)
-                {
-                    sb.Append(rentedStripped, 0, decLen2);
-                    decLen = 0;
-                }
-            }
-            if (decLen > 0)
-                sb.Append(rentedDecoded, 0, decLen);
+            FlushDecodedSlice(rentedStripped, w, rentedDecoded, sb);
         }
         finally
         {
             ArrayPool<char>.Shared.Return(rentedStripped);
             ArrayPool<char>.Shared.Return(rentedDecoded);
         }
+    }
+
+    private static void FlushDecodedSlice(char[] rentedStripped, int w, char[] rentedDecoded, StringBuilder sb)
+    {
+        if (w <= 0) return;
+
+        int decLen = TextScoringEngine.DecodeHtmlEntitiesInPlace(
+            rentedStripped.AsSpan(0, w),
+            rentedDecoded.AsSpan(0, w));
+        if (decLen > 0 && rentedDecoded.AsSpan(0, decLen).IndexOf('&') >= 0)
+        {
+            int decLen2 = TextScoringEngine.DecodeHtmlEntitiesInPlace(
+                rentedDecoded.AsSpan(0, decLen),
+                rentedStripped.AsSpan(0, decLen));
+            if (decLen2 > 0)
+            {
+                sb.Append(rentedStripped, 0, decLen2);
+                return;
+            }
+        }
+        if (decLen > 0)
+            sb.Append(rentedDecoded, 0, decLen);
     }
 
     internal static void ExtractSpaJsonStrings(ReadOnlySpan<char> scriptBlock, StringBuilder sb)
@@ -2624,38 +2680,64 @@ internal sealed class DomTreeSurgicalFilter
             }
             if (end >= body.Length) break;
 
-            ReadOnlySpan<char> rawVal = body.Slice(start, end - start);
-            if (hasEscape)
+            // SCR-20261225-15 (MED-88): Skip JSON object keys (immediately followed by ':') so short single-word
+            // VALUES (e.g. "porn", "פורנו", "casino") are extracted without polluting scoring with property names.
+            int afterQ = end + 1;
+            while (afterQ < body.Length && char.IsWhiteSpace(body[afterQ])) afterQ++;
+            bool isJsonKey = afterQ < body.Length && body[afterQ] == ':';
+
+            if (!isJsonKey)
             {
-                decodedBuf.Clear();
-                bool hadUnicodeEscape = UnescapeJsonString(rawVal, decodedBuf);
-                string decoded = decodedBuf.ToString();
-                if (!decoded.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
-                    !decoded.StartsWith("https://", StringComparison.OrdinalIgnoreCase) &&
-                    !decoded.StartsWith("data:", StringComparison.OrdinalIgnoreCase) &&
-                    ((decoded.Length >= MinSpaJsonStringLength && decoded.IndexOf(' ') >= 0) ||
-                     (hadUnicodeEscape && decoded.Length >= 3) ||
-                     (isNextFlight && decoded.Length >= 8 && decoded.IndexOf(' ') >= 0)))
+                ReadOnlySpan<char> rawVal = body.Slice(start, end - start);
+                if (hasEscape)
                 {
-                    sb.Append(decoded);
-                    sb.Append(' ');
+                    decodedBuf.Clear();
+                    bool hadUnicodeEscape = UnescapeJsonString(rawVal, decodedBuf);
+                    string decoded = decodedBuf.ToString();
+                    if (!IsSkippedSpaToken(decoded.AsSpan()) &&
+                        ((decoded.Length >= MinSpaJsonStringLength && decoded.IndexOf(' ') >= 0) ||
+                         (hadUnicodeEscape && decoded.Length >= 3) ||
+                         (isNextFlight && decoded.Length >= 8 && decoded.IndexOf(' ') >= 0) ||
+                         IsShortWordSpaValue(decoded.AsSpan())))
+                    {
+                        sb.Append(decoded);
+                        sb.Append(' ');
+                    }
                 }
-            }
-            else
-            {
-                if (!rawVal.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
-                    !rawVal.StartsWith("https://", StringComparison.OrdinalIgnoreCase) &&
-                    !rawVal.StartsWith("data:", StringComparison.OrdinalIgnoreCase) &&
-                    ((rawVal.Length >= MinSpaJsonStringLength && rawVal.IndexOf(' ') >= 0) ||
-                     (isNextFlight && rawVal.Length >= 8 && rawVal.IndexOf(' ') >= 0)))
+                else
                 {
-                    sb.Append(rawVal);
-                    sb.Append(' ');
+                    if (!IsSkippedSpaToken(rawVal) &&
+                        ((rawVal.Length >= MinSpaJsonStringLength && rawVal.IndexOf(' ') >= 0) ||
+                         (isNextFlight && rawVal.Length >= 8 && rawVal.IndexOf(' ') >= 0) ||
+                         IsShortWordSpaValue(rawVal)))
+                    {
+                        sb.Append(rawVal);
+                        sb.Append(' ');
+                    }
                 }
             }
 
             i = end + 1;
         }
+    }
+
+    private static bool IsSkippedSpaToken(ReadOnlySpan<char> val) =>
+        val.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+        val.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
+        val.StartsWith("data:", StringComparison.OrdinalIgnoreCase) ||
+        val.StartsWith("/", StringComparison.Ordinal);
+
+    private static bool IsShortWordSpaValue(ReadOnlySpan<char> val)
+    {
+        if (val.Length < 3 || val.Length > 64) return false;
+        bool hasLetter = false;
+        for (int k = 0; k < val.Length; k++)
+        {
+            char ch = val[k];
+            if (char.IsLetter(ch)) hasLetter = true;
+            else if (ch is not (' ' or '-' or '\'' or '_')) return false;
+        }
+        return hasLetter;
     }
 
     private static bool UnescapeJsonString(ReadOnlySpan<char> src, StringBuilder dst)

@@ -56,18 +56,47 @@ internal static class ScriptDetector
         bool inHtmlTag = false;
         bool hasMarkup = text.IndexOf('<') >= 0 && text.IndexOf('>') >= 0;
         int scanStep = hasMarkup ? 1 : step;
-        int maxScan = hasMarkup ? Math.Min(text.Length, 4096) : text.Length;
-        for (var i = 0; i < maxScan; i += scanStep)
+        // SCR-20261225-15 (MED-87): Scan up to 64 KB (or 512 visible non-markup letter chars)
+        // while skipping <!-- comments -->, <script>, and <style> so >4 KB <head> never biases detection.
+        int maxScan = hasMarkup ? Math.Min(text.Length, 65_536) : text.Length;
+        for (var i = 0; i < maxScan && sampled < 512; i += scanStep)
         {
             var c = text[i];
             if (hasMarkup)
             {
-                if (c == '<') { inHtmlTag = true; continue; }
-                if (c == '>') { inHtmlTag = false; continue; }
-                if (inHtmlTag) continue;
+                if (!inHtmlTag && c == '<')
+                {
+                    if (StartsWithIgnoreCase(text, i, "<!--"))
+                    {
+                        var endC = text.IndexOf("-->", i + 4, StringComparison.Ordinal);
+                        i = endC >= 0 ? endC + 2 : maxScan;
+                        continue;
+                    }
+                    if (TrySkipRawTag(text, i, "script", out int afterScript))
+                    {
+                        i = afterScript - 1;
+                        continue;
+                    }
+                    if (TrySkipRawTag(text, i, "style", out int afterStyle))
+                    {
+                        i = afterStyle - 1;
+                        continue;
+                    }
+                    inHtmlTag = true;
+                    continue;
+                }
+                if (inHtmlTag)
+                {
+                    if (c == '>') inHtmlTag = false;
+                    continue;
+                }
             }
-            sampled++;
-            counts[(int)BlockOf(c)]++;
+            var blk = BlockOf(c);
+            if (blk != ScriptTag.Unknown)
+            {
+                sampled++;
+                counts[(int)blk]++;
+            }
         }
         if (sampled == 0) return ScriptTag.Unknown;
 
@@ -82,8 +111,32 @@ internal static class ScriptDetector
         }
 
         if (bestCount == 0) return ScriptTag.Unknown;
-        // Secondary ≥30% of primary ⇒ genuinely mixed page ⟲ multilingual content rule.
-        return second * 5 >= bestCount ? ScriptTag.Mixed : best;
+        // SCR-20261225-15 (MED-87): Exact 30% secondary script ratio (matching documented rule).
+        return second * 10 >= bestCount * 3 ? ScriptTag.Mixed : best;
+    }
+
+    private static bool StartsWithIgnoreCase(string text, int idx, string prefix) =>
+        idx + prefix.Length <= text.Length &&
+        text.AsSpan(idx, prefix.Length).Equals(prefix.AsSpan(), StringComparison.OrdinalIgnoreCase);
+
+    private static bool TrySkipRawTag(string text, int idx, string tagName, out int endIdx)
+    {
+        endIdx = idx;
+        if (idx + 1 + tagName.Length >= text.Length || text[idx] != '<')
+            return false;
+        if (!text.AsSpan(idx + 1, tagName.Length).Equals(tagName.AsSpan(), StringComparison.OrdinalIgnoreCase))
+            return false;
+        var afterName = text[idx + 1 + tagName.Length];
+        if (!(afterName == '>' || afterName == '/' || char.IsWhiteSpace(afterName)))
+            return false;
+        var gt = text.IndexOf('>', idx + 1 + tagName.Length);
+        if (gt < 0) { endIdx = text.Length; return true; }
+        var closeToken = "</" + tagName;
+        var closePos = text.IndexOf(closeToken, gt + 1, StringComparison.OrdinalIgnoreCase);
+        if (closePos < 0) { endIdx = text.Length; return true; }
+        var closeGt = text.IndexOf('>', closePos + closeToken.Length);
+        endIdx = closeGt >= 0 ? closeGt + 1 : text.Length;
+        return true;
     }
 
     /// <summary>
@@ -242,11 +295,23 @@ internal sealed class LatinScriptAnalyzer : IScriptTextAnalyzer
     {
         if (_terms.Count == 0 || string.IsNullOrWhiteSpace(text)) return 1.0;
 
+        var tokens = Tokenize(text);
         var matched = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var token in Tokenize(text))
+        // Single-word + adjacent 2-word / 3-word phrase matching (SCR-20261225-15, MED-87).
+        for (var i = 0; i < tokens.Count; i++)
         {
-            if (_terms.Contains(token))
-                matched.Add(token);
+            if (_terms.Contains(tokens[i]))
+                matched.Add(tokens[i]);
+            if (i + 1 < tokens.Count)
+            {
+                var p2 = $"{tokens[i]} {tokens[i + 1]}";
+                if (_terms.Contains(p2)) matched.Add(p2);
+            }
+            if (i + 2 < tokens.Count)
+            {
+                var p3 = $"{tokens[i]} {tokens[i + 1]} {tokens[i + 2]}";
+                if (_terms.Contains(p3)) matched.Add(p3);
+            }
         }
 
         return matched.Count == 0
@@ -336,11 +401,40 @@ internal sealed class HebrewScriptAnalyzer : IScriptTextAnalyzer
     {
         if (_terms.Count == 0 || string.IsNullOrWhiteSpace(text)) return 1.0;
 
-        var matched = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var token in Tokenize(text))
+        var stripped = StripNiqqud(TextScoringEngine.StripInvisible(text));
+        var words = new List<string>();
+        var start = -1;
+        for (var i = 0; i < stripped.Length; i++)
         {
-            if (_terms.Contains(token))
-                matched.Add(token);
+            if (stripped[i] is >= '\u05D0' and <= '\u05EA')
+            {
+                if (start < 0) start = i;
+            }
+            else if (start >= 0)
+            {
+                words.Add(NormalizeSofit(stripped[start..i]));
+                start = -1;
+            }
+        }
+        if (start >= 0) words.Add(NormalizeSofit(stripped[start..]));
+
+        var matched = new HashSet<string>(StringComparer.Ordinal);
+        for (var i = 0; i < words.Count; i++)
+        {
+            var w = words[i];
+            if (_terms.Contains(w)) matched.Add(w);
+            if (w.Length >= 4 && Array.IndexOf(ProcliticPrefixes, w[0]) >= 0 && _terms.Contains(w[1..]))
+                matched.Add(w[1..]);
+            if (i + 1 < words.Count)
+            {
+                var p2 = $"{w} {words[i + 1]}";
+                if (_terms.Contains(p2)) matched.Add(p2);
+            }
+            if (i + 2 < words.Count)
+            {
+                var p3 = $"{w} {words[i + 1]} {words[i + 2]}";
+                if (_terms.Contains(p3)) matched.Add(p3);
+            }
         }
 
         return matched.Count == 0
@@ -470,5 +564,192 @@ internal sealed class CjkScriptAnalyzer : IScriptTextAnalyzer
             for (var len = 1; len <= maxLen; len++)
                 tokens.Add(run.Slice(i, len).ToString());
         }
+    }
+}
+
+/// <summary>Arabic script analyzer stripping tatweel (\u0640) &amp; diacritics (\u064B-\u065F, \u0670) (MED-87).</summary>
+internal sealed class ArabicScriptAnalyzer : IScriptTextAnalyzer
+{
+    private const double PerHitLrBase = 2.5;
+    private const double MaxLr = 100.0;
+    private readonly HashSet<string> _terms = new(StringComparer.Ordinal);
+
+    public ScriptTag Script => ScriptTag.Arabic;
+
+    public ArabicScriptAnalyzer(IEnumerable<string>? flaggedTerms = null)
+    {
+        if (flaggedTerms is null) return;
+        foreach (var raw in flaggedTerms)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) continue;
+            var norm = NormalizeArabic(raw);
+            if (norm.Length > 0 && ScriptDetector.Detect(norm) is ScriptTag.Arabic or ScriptTag.Mixed)
+                _terms.Add(norm);
+        }
+    }
+
+    public IReadOnlyList<string> Tokenize(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return Array.Empty<string>();
+        var clean = NormalizeArabic(text);
+        var tokens = new List<string>();
+        int start = -1;
+        for (int i = 0; i < clean.Length; i++)
+        {
+            if (clean[i] is >= '\u0600' and <= '\u06FF')
+            {
+                if (start < 0) start = i;
+            }
+            else if (start >= 0)
+            {
+                tokens.Add(clean[start..i]);
+                start = -1;
+            }
+        }
+        if (start >= 0) tokens.Add(clean[start..]);
+        return tokens;
+    }
+
+    public double ScoreText(string text)
+    {
+        if (_terms.Count == 0 || string.IsNullOrWhiteSpace(text)) return 1.0;
+        var matched = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var tok in Tokenize(text))
+            if (_terms.Contains(tok)) matched.Add(tok);
+        return matched.Count == 0 ? 1.0 : Math.Min(MaxLr, Math.Pow(PerHitLrBase, matched.Count));
+    }
+
+    internal static string NormalizeArabic(string input)
+    {
+        var stripped = TextScoringEngine.StripInvisible(input);
+        var sb = new StringBuilder(stripped.Length);
+        foreach (var c in stripped)
+        {
+            if (c == '\u0640' || c is >= '\u064B' and <= '\u065F' || c == '\u0670') continue;
+            sb.Append(c switch { '\u0623' or '\u0625' or '\u0622' => '\u0627', '\u0649' => '\u064A', _ => c });
+        }
+        return sb.ToString();
+    }
+}
+
+/// <summary>Cyrillic script analyzer folding Russian ё/Ё -> е (MED-87).</summary>
+internal sealed class CyrillicScriptAnalyzer : IScriptTextAnalyzer
+{
+    private const double PerHitLrBase = 2.5;
+    private const double MaxLr = 100.0;
+    private readonly HashSet<string> _terms = new(StringComparer.Ordinal);
+
+    public ScriptTag Script => ScriptTag.Cyrillic;
+
+    public CyrillicScriptAnalyzer(IEnumerable<string>? flaggedTerms = null)
+    {
+        if (flaggedTerms is null) return;
+        foreach (var raw in flaggedTerms)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) continue;
+            var norm = NormalizeCyrillic(raw);
+            if (norm.Length > 0 && ScriptDetector.Detect(norm) is ScriptTag.Cyrillic or ScriptTag.Mixed)
+                _terms.Add(norm);
+        }
+    }
+
+    public IReadOnlyList<string> Tokenize(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return Array.Empty<string>();
+        var clean = NormalizeCyrillic(text);
+        var tokens = new List<string>();
+        int start = -1;
+        for (int i = 0; i < clean.Length; i++)
+        {
+            if (clean[i] is >= '\u0400' and <= '\u04FF')
+            {
+                if (start < 0) start = i;
+            }
+            else if (start >= 0)
+            {
+                tokens.Add(clean[start..i]);
+                start = -1;
+            }
+        }
+        if (start >= 0) tokens.Add(clean[start..]);
+        return tokens;
+    }
+
+    public double ScoreText(string text)
+    {
+        if (_terms.Count == 0 || string.IsNullOrWhiteSpace(text)) return 1.0;
+        var matched = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var tok in Tokenize(text))
+            if (_terms.Contains(tok)) matched.Add(tok);
+        return matched.Count == 0 ? 1.0 : Math.Min(MaxLr, Math.Pow(PerHitLrBase, matched.Count));
+    }
+
+    internal static string NormalizeCyrillic(string input) =>
+        TextScoringEngine.StripInvisible(input).ToLowerInvariant().Replace('\u0451', '\u0435');
+}
+
+/// <summary>Greek script analyzer stripping tonos accents and folding final sigma ς -> σ (MED-87).</summary>
+internal sealed class GreekScriptAnalyzer : IScriptTextAnalyzer
+{
+    private const double PerHitLrBase = 2.5;
+    private const double MaxLr = 100.0;
+    private readonly HashSet<string> _terms = new(StringComparer.Ordinal);
+
+    public ScriptTag Script => ScriptTag.Greek;
+
+    public GreekScriptAnalyzer(IEnumerable<string>? flaggedTerms = null)
+    {
+        if (flaggedTerms is null) return;
+        foreach (var raw in flaggedTerms)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) continue;
+            var norm = NormalizeGreek(raw);
+            if (norm.Length > 0 && ScriptDetector.Detect(norm) is ScriptTag.Greek or ScriptTag.Mixed)
+                _terms.Add(norm);
+        }
+    }
+
+    public IReadOnlyList<string> Tokenize(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return Array.Empty<string>();
+        var clean = NormalizeGreek(text);
+        var tokens = new List<string>();
+        int start = -1;
+        for (int i = 0; i < clean.Length; i++)
+        {
+            if (clean[i] is >= '\u0370' and <= '\u03FF')
+            {
+                if (start < 0) start = i;
+            }
+            else if (start >= 0)
+            {
+                tokens.Add(clean[start..i]);
+                start = -1;
+            }
+        }
+        if (start >= 0) tokens.Add(clean[start..]);
+        return tokens;
+    }
+
+    public double ScoreText(string text)
+    {
+        if (_terms.Count == 0 || string.IsNullOrWhiteSpace(text)) return 1.0;
+        var matched = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var tok in Tokenize(text))
+            if (_terms.Contains(tok)) matched.Add(tok);
+        return matched.Count == 0 ? 1.0 : Math.Min(MaxLr, Math.Pow(PerHitLrBase, matched.Count));
+    }
+
+    internal static string NormalizeGreek(string input)
+    {
+        var decomposed = TextScoringEngine.StripInvisible(input).Normalize(NormalizationForm.FormKD);
+        var sb = new StringBuilder(decomposed.Length);
+        foreach (var c in decomposed)
+        {
+            if (CharUnicodeInfo.GetUnicodeCategory(c) == UnicodeCategory.NonSpacingMark) continue;
+            var lc = char.ToLowerInvariant(c);
+            sb.Append(lc == '\u03C2' ? '\u03C3' : lc);
+        }
+        return sb.ToString();
     }
 }

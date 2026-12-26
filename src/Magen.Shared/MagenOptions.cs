@@ -18,6 +18,7 @@ public sealed class DnsOptions
     /// </summary>
     public string UpstreamDnsIp { get; set; } = Constants.UpstreamDnsIpPlaceholder;
     public int UpstreamDnsPort { get; set; } = 53;
+    public string CategorizedDatasetPath { get; set; } = "artifacts/dns/magen-dns-v3.2-categorized.tsv.gz";
 
     /// <summary>
     /// True while the upstream is still the shipped TEST-NET documentation IP.
@@ -57,6 +58,9 @@ public sealed class IngestionOptions
 {
     public string DictionaryPath { get; set; } =
         "artifacts/dictionary-he-en.mdic";
+    public string CalibrationProfilePath { get; set; } = "artifacts/modesty-calibration-0-100.json";
+    public string SniBypassPath { get; set; } = "artifacts/sni-bypass-il.json";
+    public string TrustPolicyPath { get; set; } = "artifacts/trust-policy.json";
 
     public List<string> BlocklistUrls { get; set; } = new();
 
@@ -80,9 +84,11 @@ public sealed class AiWorkerOptions
 {
     /// <summary>Must match RingProtocol.RingName (wire contract; single definition lives there).</summary>
     public string RingName { get; set; } = "MagenAiRingBuffer";
-    public int SlotCount { get; set; } = 8;
+    public int SlotCount { get; set; } = 16;
     public int SlowPathBudgetMs { get; set; } = 200;
-    public string ModelRelativePath { get; set; } = "models/text_dictabert_v2_int8.onnx";
+    public string VisionModelRelativePath { get; set; } = "models/vision_mobilenetv3_v4_1_qa_int8.onnx";
+    public string ModelRelativePath { get; set; } = "models/text_dictabert_int8.onnx";
+    public string TokenizerVocabRelativePath { get; set; } = "models/vocab.txt";
 
     /// <summary>
     /// Deploy-relative path of the sandboxed worker executable ⟲ FIX (audit F-2):

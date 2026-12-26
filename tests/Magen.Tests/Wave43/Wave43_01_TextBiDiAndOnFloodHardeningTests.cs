@@ -112,12 +112,17 @@ public sealed class Wave43_01_TextBiDiAndOnFloodHardeningTests
         var rTricky = engine.AnalyzeText(tricky);
         Assert.True(rTricky.TotalHits > 0, "Expected explicit keyword alongside special Unicode codepoints to be detected.");
 
-        // U+202D (LRO) reversed English & Hebrew tokens
-        string lroEnglish = "safe prefix \u202Dnrop\u202C safe suffix";
-        Assert.True(engine.CountFlaggedWords(lroEnglish) > 0, "Expected U+202D LRO reversed ASCII token to be detected.");
-
-        string lroHebrew = "שלום \u202Dונרופ\u202C עולם";
-        Assert.True(engine.CountFlaggedWords(lroHebrew) > 0, "Expected U+202D LRO reversed Hebrew token to be detected.");
+        // SCR-20261225-15 (MED-86): Per Unicode UAX #9, U+202D (LRO) enforces forward LTR order
+        // (never reversed, protecting numbers/dates in Hebrew pages), while U+202E (RLO) reverses text.
+        Assert.True(engine.CountFlaggedWords("safe prefix \u202Dporn\u202C safe suffix") > 0,
+            "Expected U+202D LRO forward ASCII token to be detected.");
+        Assert.True(engine.CountFlaggedWords("שלום \u202Dפורנו\u202C עולם") > 0,
+            "Expected U+202D LRO forward Hebrew token to be detected.");
+        Assert.Equal(0, engine.CountFlaggedWords("safe prefix \u202Dnrop\u202C safe suffix"));
+        Assert.True(engine.CountFlaggedWords("safe prefix \u202Enrop\u202C safe suffix") > 0,
+            "Expected U+202E RLO reversed ASCII token to be detected.");
+        Assert.True(engine.CountFlaggedWords("שלום \u202Eונרופ\u202C עולם") > 0,
+            "Expected U+202E RLO reversed Hebrew token to be detected.");
     }
 
     [Fact]

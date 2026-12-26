@@ -34,7 +34,7 @@
     <PackageReference Include="SkiaSharp" Version="4.148.0" />
   </ItemGroup>
   <ItemGroup>
-    <Content Include="models\**" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="models\**" Exclude="models\reassemble_model.ps1" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="Magen.Tests" />

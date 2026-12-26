@@ -119,9 +119,12 @@ public static class DependencyInjection
                 : () => UnifiedPolicySnapshot.Create(effectiveIntensity);
         });
 
-        // ── Script-aware text tokenizers & analyzers (Latin, Hebrew, CJK) + router ──
+        // ── Script-aware text tokenizers & analyzers (Latin, Hebrew, Arabic, Cyrillic, Greek, CJK) + router (MED-87) ──
         services.AddSingleton<IScriptTextAnalyzer>(_ => new LatinScriptAnalyzer(flaggedTerms));
         services.AddSingleton<IScriptTextAnalyzer>(_ => new HebrewScriptAnalyzer(flaggedTerms));
+        services.AddSingleton<IScriptTextAnalyzer>(_ => new ArabicScriptAnalyzer(flaggedTerms));
+        services.AddSingleton<IScriptTextAnalyzer>(_ => new CyrillicScriptAnalyzer(flaggedTerms));
+        services.AddSingleton<IScriptTextAnalyzer>(_ => new GreekScriptAnalyzer(flaggedTerms));
         services.AddSingleton<IScriptTextAnalyzer>(_ => new CjkScriptAnalyzer(flaggedTerms));
         services.AddSingleton<TextAnalysisRouter>();
 
@@ -208,7 +211,21 @@ public static class DependencyInjection
                 cssInjector: sp.GetService<CssInjector>(),
                 dualScoring: sp.GetService<DualScoringEngine>(),
                 textRouter: sp.GetService<TextAnalysisRouter>(),
-                videoBridgeFactory: () => sp.GetRequiredService<MagenInspectV3Bridge>(),
+                // SCR-20261225-15 (MED-83): Construct per-stream bridge directly so Root IServiceProvider
+                // never tracks Transient IDisposable instances until service shutdown (unbounded memory leak).
+                videoBridgeFactory: () =>
+                {
+                    var liveIntensity = sp.GetService<Func<UnifiedPolicySnapshot>>()?.Invoke().Intensity ?? effectiveIntensity;
+                    var binder = sp.GetRequiredService<HalachicModestyPolicyBinder>();
+                    var scanner = new FastVideoFrameScanner(
+                        sp.GetRequiredService<PixelHeuristicsEngine>(),
+                        effectiveScannerOptions);
+                    return new MagenInspectV3Bridge(
+                        sp.GetRequiredService<VideoStreamExtractor>(),
+                        scanner,
+                        binder,
+                        binder.Resolve(liveIntensity));
+                },
                 policyProvider: sp.GetService<Func<UnifiedPolicySnapshot>>(),
                 aiChannel: new LazyAiInferenceChannel(sp),
                 verdictStore: sp.GetService<IShardedVerdictStore>(),

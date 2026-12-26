@@ -925,8 +925,15 @@ internal sealed partial class TextScoringEngine
         int i = 0;
         while (i < src.Length && w < dst.Length)
         {
-            // Handle RLO (\u202E), RLI (\u2067), RLE (\u202B), and LRO (\u202D) while preserving UTF-16 Surrogate pairs.
-            if (src[i] is '\u202E' or '\u2067' or '\u202B' or '\u202D')
+            // SCR-20261225-15 (MED-86): Handle RTL override/isolate (\u202E RLO, \u2067 RLI, \u202B RLE) by reversing
+            // visual order. NEVER reverse \u202D (LRO — Left-to-Right Override) so numbers/dates inside Hebrew
+            // pages stay in true LTR order; strip \u202D / matching \u202C control chars instead.
+            if (src[i] is '\u202D')
+            {
+                i++;
+                continue;
+            }
+            if (src[i] is '\u202E' or '\u2067' or '\u202B')
             {
                 i++; // skip BiDi override/isolate control char
                 int segStart = i;
@@ -1034,9 +1041,22 @@ internal sealed partial class TextScoringEngine
                             : (rentedChain = ArrayPool<char>.Shared.Rent(wp)).AsSpan(0, wp);
                         try
                         {
-                            int wc = BuildCollapsedLeetSpan(depunctSpan, chainBuf, mapOneToL: false, maxRepeatKeep: 1, out _);
+                            int wc = BuildCollapsedLeetSpan(depunctSpan, chainBuf, mapOneToL: false, maxRepeatKeep: 1, out bool dHadOne);
                             if (wc > 0)
                                 newHits += ScanNormalizedSpan(chainBuf.Slice(0, wc), seenBits, carryLen: 0, seenSet);
+                            // SCR-20261225-15 (MED-86): Complete Depunct+Leet chain with maxRepeatKeep=2 & '1'->'l'.
+                            int wc2 = BuildCollapsedLeetSpan(depunctSpan, chainBuf, mapOneToL: false, maxRepeatKeep: 2, out _);
+                            if (wc2 > 0)
+                                newHits += ScanNormalizedSpan(chainBuf.Slice(0, wc2), seenBits, carryLen: 0, seenSet);
+                            if (dHadOne)
+                            {
+                                int wcL1 = BuildCollapsedLeetSpan(depunctSpan, chainBuf, mapOneToL: true, maxRepeatKeep: 1, out _);
+                                if (wcL1 > 0)
+                                    newHits += ScanNormalizedSpan(chainBuf.Slice(0, wcL1), seenBits, carryLen: 0, seenSet);
+                                int wcL2 = BuildCollapsedLeetSpan(depunctSpan, chainBuf, mapOneToL: true, maxRepeatKeep: 2, out _);
+                                if (wcL2 > 0)
+                                    newHits += ScanNormalizedSpan(chainBuf.Slice(0, wcL2), seenBits, carryLen: 0, seenSet);
+                            }
                         }
                         finally
                         {
@@ -1248,7 +1268,8 @@ internal sealed partial class TextScoringEngine
             or (>= '\u202A' and <= '\u202E')
             or (>= '\u2060' and <= '\u2064')
             or (>= '\u2066' and <= '\u2069')
-            or (>= '\uFE00' and <= '\uFE0F');
+            or (>= '\uFE00' and <= '\uFE0F')
+            || (c >= 128 && CharUnicodeInfo.GetUnicodeCategory(c) is UnicodeCategory.Format or UnicodeCategory.NonSpacingMark);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool IsIgnorableOrDiacritic(char c)
@@ -1536,7 +1557,7 @@ internal sealed partial class TextScoringEngine
                 continue;
             }
 
-            // Wave 43 [A6]: up to 64 chars lookahead for leading-zero numeric entities
+            // Wave 43 [A6] + SCR-20261225-15 (MED-86): Support up to 64-char entities AND semicolon-less numeric entities (&#112, &#x70).
             int maxLook = Math.Min(n, i + 64);
             int semi = -1;
             for (int j = i + 2; j < maxLook; j++)
@@ -1565,6 +1586,40 @@ internal sealed partial class TextScoringEngine
                         }
                     }
                     i = semi + 1;
+                    continue;
+                }
+            }
+            else if (i + 2 < n && src[i + 1] == '#')
+            {
+                bool isHex = (i + 3 < n) && (src[i + 2] == 'x' || src[i + 2] == 'X');
+                int numStart = isHex ? i + 3 : i + 2;
+                int numEnd = numStart;
+                while (numEnd < maxLook)
+                {
+                    char ch = src[numEnd];
+                    bool ok = isHex
+                        ? ((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F'))
+                        : (ch >= '0' && ch <= '9');
+                    if (!ok) break;
+                    numEnd++;
+                }
+                if (numEnd > numStart && TryDecodeEntityCodePoint(src.Slice(i + 1, numEnd - (i + 1)), out int codePoint, out bool omit))
+                {
+                    anyDecoded = true;
+                    if (!omit || (preserveBidiControls && codePoint is 0x202E or 0x202C or 0x2067 or 0x2069 or 0x202B or 0x202D))
+                    {
+                        if (codePoint <= 0xFFFF)
+                        {
+                            if (w < dst.Length) dst[w++] = (char)codePoint;
+                        }
+                        else if (codePoint <= 0x10FFFF && w + 1 < dst.Length)
+                        {
+                            int adj = codePoint - 0x10000;
+                            dst[w++] = (char)(0xD800 + (adj >> 10));
+                            dst[w++] = (char)(0xDC00 + (adj & 0x3FF));
+                        }
+                    }
+                    i = numEnd;
                     continue;
                 }
             }
@@ -1640,6 +1695,42 @@ internal sealed partial class TextScoringEngine
         if (ent.Equals("gt", StringComparison.OrdinalIgnoreCase)) { codePoint = '>'; return true; }
         if (ent.Equals("quot", StringComparison.OrdinalIgnoreCase)) { codePoint = '"'; return true; }
         if (ent.Equals("apos", StringComparison.OrdinalIgnoreCase)) { codePoint = '\''; return true; }
+        // SCR-20261225-15 (MED-86): Common Latin accented HTML5 named entities.
+        if (ent.Length is >= 5 and <= 7)
+        {
+            codePoint = ent.ToString().ToLowerInvariant() switch
+            {
+                "aacute" => '\u00E1',
+                "agrave" => '\u00E0',
+                "acirc" => '\u00E2',
+                "atilde" => '\u00E3',
+                "auml" => '\u00E4',
+                "aring" => '\u00E5',
+                "ccedil" => '\u00E7',
+                "eacute" => '\u00E9',
+                "egrave" => '\u00E8',
+                "ecirc" => '\u00EA',
+                "euml" => '\u00EB',
+                "iacute" => '\u00ED',
+                "igrave" => '\u00EC',
+                "icirc" => '\u00EE',
+                "iuml" => '\u00EF',
+                "ntilde" => '\u00F1',
+                "oacute" => '\u00F3',
+                "ograve" => '\u00F2',
+                "ocirc" => '\u00F4',
+                "otilde" => '\u00F5',
+                "ouml" => '\u00F6',
+                "uacute" => '\u00FA',
+                "ugrave" => '\u00F9',
+                "ucirc" => '\u00FB',
+                "uuml" => '\u00FC',
+                "yacute" => '\u00FD',
+                "yuml" => '\u00FF',
+                _ => 0
+            };
+            if (codePoint != 0) return true;
+        }
         return false;
     }
 
@@ -1685,17 +1776,9 @@ internal sealed partial class TextScoringEngine
 
     private static void FoldMixedScriptHomoglyphsInPlace(Span<char> buf, ref bool hasLeetCandidate)
     {
-        // Quick scan to see if the overall buffer contains any Latin letters (for pure-Cyrillic confusable context).
-        bool textHasLatin = false;
-        for (int p = 0; p < buf.Length; p++)
-        {
-            if (buf[p] is >= 'a' and <= 'z')
-            {
-                textHasLatin = true;
-                break;
-            }
-        }
-
+        // SCR-20261225-15 (MED-85): Eliminate document-wide textHasLatin that blindly folded pure Russian
+        // words ("рот", "пот", "кот") on HTML pages containing ASCII tags/URLs. Fold pure Cyrillic/Greek
+        // confusables ONLY on intra-token mixing, triple-X confusable, non-Russian confusables, or mixed Cyrillic+Greek.
         int i = 0;
         int n = buf.Length;
         byte[] flagsTable = AsciiFlagsTable;
@@ -1770,7 +1853,7 @@ internal sealed partial class TextScoringEngine
                 hasLatin ||
                 hasLeet ||
                 isTripleConfusableX ||
-                (allLettersConfusable && tokLen >= 3 && (hasNonRussianConf || (hasCyrillic && hasGreek) || textHasLatin));
+                (allLettersConfusable && tokLen >= 3 && (hasNonRussianConf || (hasCyrillic && hasGreek)));
 
             if (shouldFold)
             {
@@ -2192,46 +2275,81 @@ internal sealed partial class TextScoringEngine
     }
 
     /// <summary>
-    /// Collapses single-character delimiter- or space-obfuscated sequences
-    /// (e.g. "s.e.x.y" -> "sexy", "p o r n" -> "porn", "פ ו ר נ ו" -> "פורנו")
-    /// while leaving normal multi-letter words intact.
+    /// Collapses delimiter- or space-obfuscated sequences including mixed space+punctuation
+    /// ("p o.r n" -> "porn"), repeated delimiters ("p..o..r..n" -> "porn"), and 2-char chunks
+    /// ("po.rn" -> "porn") while leaving normal words intact (SCR-20261225-15, MED-86).
     /// </summary>
     private static int BuildDepunctuatedSpan(ReadOnlySpan<char> src, Span<char> dst)
     {
         int w = 0;
         int i = 0;
+        static bool IsSplitTokenChar(char ch) => IsLetterFast(ch) || IsLeetChar(ch);
         while (i < src.Length && w < dst.Length)
         {
-            static bool IsSplitTokenChar(char ch) => IsLetterFast(ch) || IsLeetChar(ch);
-            if (IsSplitTokenChar(src[i]) &&
-                (i == 0 || !IsSplitTokenChar(src[i - 1])) &&
-                i + 4 < src.Length &&
-                IsMixedSplitDelimiter(src[i + 1]) && IsSplitTokenChar(src[i + 2]) &&
-                IsMixedSplitDelimiter(src[i + 3]) && IsSplitTokenChar(src[i + 4]) &&
-                (i + 5 >= src.Length || !IsSplitTokenChar(src[i + 5])))
+            if (IsSplitTokenChar(src[i]) && (i == 0 || !IsSplitTokenChar(src[i - 1])))
             {
-                bool spaceSplitOnly = src[i + 1] == ' ';
-                if (spaceSplitOnly ? src[i + 3] == ' ' : src[i + 3] != ' ')
+                // 1. Single-char run separated by 1+ mixed space/punctuation delimiters ("p o.r n", "p..o..r..n").
+                int j = i;
+                int charCount = 0;
+                int scanEnd = i;
+                bool sawNonSpaceDelim = false;
+                while (scanEnd < src.Length && IsSplitTokenChar(src[scanEnd]))
                 {
-                    int j = i;
-                    while (j < src.Length && IsSplitTokenChar(src[j]) && w < dst.Length)
+                    charCount++;
+                    int dStart = scanEnd + 1;
+                    int dEnd = dStart;
+                    while (dEnd < src.Length && IsMixedSplitDelimiter(src[dEnd]))
                     {
-                        dst[w++] = src[j];
-                        if (j + 2 < src.Length &&
-                            (spaceSplitOnly ? src[j + 1] == ' ' : (src[j + 1] != ' ' && IsMixedSplitDelimiter(src[j + 1]))) &&
-                            IsSplitTokenChar(src[j + 2]) &&
-                            (j + 3 >= src.Length || !IsSplitTokenChar(src[j + 3])))
-                        {
-                            j += 2;
-                        }
-                        else
-                        {
-                            j++;
-                            break;
-                        }
+                        if (src[dEnd] != ' ') sawNonSpaceDelim = true;
+                        dEnd++;
                     }
-                    i = j;
+                    if (dEnd > dStart && dEnd < src.Length && IsSplitTokenChar(src[dEnd]) &&
+                        (dEnd + 1 >= src.Length || !IsSplitTokenChar(src[dEnd + 1])))
+                    {
+                        scanEnd = dEnd;
+                    }
+                    else
+                    {
+                        break;
+                    }
+                }
+                if (charCount >= 3 && (sawNonSpaceDelim || charCount >= 3))
+                {
+                    while (j <= scanEnd && w < dst.Length)
+                    {
+                        if (IsSplitTokenChar(src[j]))
+                            dst[w++] = src[j];
+                        j++;
+                    }
+                    i = scanEnd + 1;
                     continue;
+                }
+
+                // 2. Two-char punctuation-split pairs ("po.rn", "se-xy") with non-space delimiters.
+                if (i + 1 < src.Length && IsSplitTokenChar(src[i + 1]))
+                {
+                    int dStart = i + 2;
+                    int dEnd = dStart;
+                    bool punctDelim = false;
+                    while (dEnd < src.Length && IsMixedSplitDelimiter(src[dEnd]) && src[dEnd] != ' ')
+                    {
+                        punctDelim = true;
+                        dEnd++;
+                    }
+                    if (punctDelim && dEnd + 1 < src.Length &&
+                        IsSplitTokenChar(src[dEnd]) && IsSplitTokenChar(src[dEnd + 1]) &&
+                        (dEnd + 2 >= src.Length || !IsSplitTokenChar(src[dEnd + 2])))
+                    {
+                        if (w + 4 <= dst.Length)
+                        {
+                            dst[w++] = src[i];
+                            dst[w++] = src[i + 1];
+                            dst[w++] = src[dEnd];
+                            dst[w++] = src[dEnd + 1];
+                        }
+                        i = dEnd + 2;
+                        continue;
+                    }
                 }
             }
 

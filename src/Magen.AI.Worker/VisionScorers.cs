@@ -928,7 +928,8 @@ internal sealed class OnnxVisionScorer : IVisionScorer
         int tensorLen = 3 * _inputSize * _inputSize;
         var rentedTensor = ArrayPool<float>.Shared.Rent(tensorLen);
         bool isFlatCatalog = IsLikelyStudioCatalogRgb384(rgb384);
-        bool isAdversarial = VisionAdversarialHeuristics.IsDesaturatedOrCollageGridRgb384(rgb384);
+        bool isAdversarial = VisionAdversarialHeuristics.IsDesaturatedOrCollageGridRgb384(rgb384)
+            || IsStrongColorCastRgb(rgb384, Rgb384Dim, Rgb384Dim, Rgb384Dim * 3, 3);
         bool disableYoloGate = VisionAdversarialHeuristics.IsCollageGridRgb384(rgb384)
             || VisionAdversarialHeuristics.IsSeverelyDarkenedRgb384(rgb384);
 
@@ -1631,6 +1632,49 @@ internal sealed class OnnxVisionScorer : IVisionScorer
         }
     }
 
+    /// <summary>
+    /// Unified crowd-tiling activation predicate shared across <see cref="ScoreSingleBitmap"/> and tests
+    /// (SCR-20261225-15, MED-56).
+    /// </summary>
+    internal static bool ShouldRunCrowdTiling(
+        VisionTierPolicyTable.TierRule tierRule,
+        int maxDim,
+        bool adversarialFallback)
+        => tierRule.CrowdTilingEnabled && (maxDim >= tierRule.MinImageDim || adversarialFallback);
+
+    /// <summary>
+    /// Detects strong single-channel color casts (heavy red/green/blue lighting) that blind YCbCr
+    /// skin-density clustering (SCR-20261225-15, MED-56).
+    /// </summary>
+    internal static bool IsStrongColorCastRgb(ReadOnlySpan<byte> pixels, int width, int height, int strideBytes, int bytesPerPixel)
+    {
+        if (width <= 0 || height <= 0 || bytesPerPixel < 3 || pixels.Length < strideBytes * height)
+            return false;
+        int step = Math.Max(4, Math.Min(width, height) / 32);
+        long sumR = 0, sumG = 0, sumB = 0;
+        int count = 0;
+        for (int y = 0; y < height; y += step)
+        {
+            int row = y * strideBytes;
+            for (int x = 0; x < width; x += step)
+            {
+                int off = row + x * bytesPerPixel;
+                if (off + 2 >= pixels.Length) continue;
+                sumR += pixels[off];
+                sumG += pixels[off + 1];
+                sumB += pixels[off + 2];
+                count++;
+            }
+        }
+        if (count == 0) return false;
+        float mr = (float)sumR / count;
+        float mg = (float)sumG / count;
+        float mb = (float)sumB / count;
+        float maxC = MathF.Max(mr, MathF.Max(mg, mb));
+        float minC = MathF.Min(mr, MathF.Min(mg, mb));
+        return maxC >= 110f && (maxC - minC) >= 75f && (maxC / MathF.Max(1f, minC)) >= 2.6f;
+    }
+
     private InferenceResult ScoreSingleBitmap(
         SKBitmap decoded,
         float activeThreshold,
@@ -1649,6 +1693,8 @@ internal sealed class OnnxVisionScorer : IVisionScorer
             bool hasSemiTransparentAlpha = HasSignificantSemiTransparency(decoded);
             bool isFlatCatalog = IsLikelyStudioCatalog(decoded);
             AnalyzeAdversarialBitmap(decoded, out bool isDesaturated, out bool isSeverelyDarkened, out bool isCollageGrid);
+            bool isStrongColorCast = IsStrongColorCastRgb(
+                decoded.GetPixelSpan(), decoded.Width, decoded.Height, decoded.RowBytes, decoded.BytesPerPixel);
             bool disableYoloGate = isCollageGrid || isSeverelyDarkened;
 
             // Pass 1: Full-frame inference on neutral #F5F5F5 studio background (with lazy YOLO-1C gate).
@@ -1681,14 +1727,14 @@ internal sealed class OnnxVisionScorer : IVisionScorer
 
             // Pass 2: ROI-Guided Overlapping Tiling (active in ALL 7 tiers when dimensions warrant it).
             int maxDim = Math.Max(decoded.Width, decoded.Height);
-            bool adversarialFallback = maxDim >= 256 && (isDesaturated || isSeverelyDarkened || isCollageGrid);
-            if (!tierRule.CrowdTilingEnabled || (maxDim < tierRule.MinImageDim && !adversarialFallback))
+            bool adversarialFallback = maxDim >= 256 && (isDesaturated || isSeverelyDarkened || isCollageGrid || isStrongColorCast);
+            if (!ShouldRunCrowdTiling(tierRule, maxDim, adversarialFallback))
                 return fullResult;
 
             Span<SKRectI> roiRects = stackalloc SKRectI[6];
             int roiCount = ExtractSkinGuidedRoiRects(decoded, tierRule, roiRects);
 
-            // Controlled 2x2 overlapping fallback when skin hotspots were absent (dark/neon/grayscale/collage grid).
+            // Controlled 2x2 overlapping fallback when skin hotspots were absent (dark/neon/grayscale/collage/color-cast).
             if (roiCount == 0 && (tierRule.AllowFallback2x2 || adversarialFallback))
                 roiCount = BuildOverlapping2x2Rects(decoded.Width, decoded.Height, tierRule.OverlapRatio, roiRects);
 
@@ -1710,6 +1756,22 @@ internal sealed class OnnxVisionScorer : IVisionScorer
 
                 if (tileResult.Probability > best.Probability)
                     best = tileResult;
+
+                // SCR-20261225-15 (MED-56): Re-composite semi-transparent ROI tiles on dark background as well.
+                if (hasSemiTransparentAlpha)
+                {
+                    var darkTileResult = RunOnRegion(
+                        decoded, tileRect, scratchBitmap, scratchCanvas, dstRect,
+                        rentedTensor, tensorLen, isFlatCatalog, activeThreshold, tierRule,
+                        DarkAdversarialBackground, isTile: true, disableYoloGate: true);
+                    if (darkTileResult.Reason == ReasonCode.FailClosedError ||
+                        darkTileResult.Directive == ActionDirective.BlockConnection)
+                    {
+                        return darkTileResult;
+                    }
+                    if (darkTileResult.Probability > best.Probability)
+                        best = darkTileResult;
+                }
             }
 
             return best;

@@ -399,14 +399,20 @@ public static class MagenV35CanonicalMediaDecoder
         return results;
     }
 
-    /// <summary>Applies exact EXIF Orientation (1..8) transform to an RGB888 buffer.</summary>
+    /// <summary>Applies exact EXIF Orientation (1..8) transform to an RGB888 buffer (bounds &amp; overflow hardened, MED-59).</summary>
     public static (byte[] Rgb, int OutW, int OutH) ApplyExifOrientationRgb(ReadOnlySpan<byte> rgb, int w, int h, int orientation)
     {
-        if (orientation <= 1 || orientation > 8) return (rgb.ToArray(), w, h);
+        if (w <= 0) throw new ArgumentOutOfRangeException(nameof(w), "Width must be positive.");
+        if (h <= 0) throw new ArgumentOutOfRangeException(nameof(h), "Height must be positive.");
+        long required = (long)w * h * 3L;
+        if (required > Array.MaxLength || rgb.Length < required)
+            throw new ArgumentException($"RGB buffer too small or overflows Array.MaxLength (expected {required} B, got {rgb.Length} B).", nameof(rgb));
+
+        if (orientation <= 1 || orientation > 8) return (rgb.Slice(0, (int)required).ToArray(), w, h);
         bool swap = orientation >= 5;
         int ow = swap ? h : w;
         int oh = swap ? w : h;
-        var dst = new byte[ow * oh * 3];
+        var dst = new byte[(int)required];
         for (int y = 0; y < h; y++)
         {
             for (int x = 0; x < w; x++)
@@ -431,10 +437,17 @@ public static class MagenV35CanonicalMediaDecoder
         return (dst, ow, oh);
     }
 
-    /// <summary>Converts 8-bit CMYK pixel buffer to 8-bit sRGB.</summary>
+    /// <summary>Converts 8-bit CMYK pixel buffer to 8-bit sRGB (bounds &amp; overflow hardened, MED-59).</summary>
     public static byte[] ConvertCmykToSrgb(ReadOnlySpan<byte> cmyk, int pixelCount)
     {
-        var rgb = new byte[pixelCount * 3];
+        if (pixelCount < 0)
+            throw new ArgumentOutOfRangeException(nameof(pixelCount), "Pixel count cannot be negative.");
+        long inReq = (long)pixelCount * 4L;
+        long outReq = (long)pixelCount * 3L;
+        if (outReq > Array.MaxLength || cmyk.Length < inReq)
+            throw new ArgumentException($"CMYK buffer too small or overflows Array.MaxLength (expected {inReq} B, got {cmyk.Length} B).", nameof(cmyk));
+
+        var rgb = new byte[(int)outReq];
         for (int i = 0; i < pixelCount; i++)
         {
             int cOff = i * 4;
@@ -479,59 +492,109 @@ public static class MagenV35CanonicalMediaDecoder
         return new[] { 0, totalFrames / 3, (2 * totalFrames) / 3, totalFrames - 1 };
     }
 
-    private static int ParseJpegExifOrientation(ReadOnlySpan<byte> data)
+    /// <summary>
+    /// Shared ITU-T T.81 JPEG marker walker handling fill bytes (<c>0xFF 0xFF</c>), standalone markers
+    /// (<c>0x00, 0x01, RST0..7, SOI</c>), malformed <c>segLen &lt; 2</c>, and length overflows (SCR-20261225-15, MED-59).
+    /// </summary>
+    private static bool TryReadNextJpegSegment(
+        ReadOnlySpan<byte> data,
+        ref int pos,
+        out byte marker,
+        out int segStart,
+        out int segLen)
     {
-        int pos = 2;
-        while (pos + 4 < data.Length && data[pos] == 0xFF)
+        marker = 0;
+        segStart = 0;
+        segLen = 0;
+
+        while (pos < data.Length)
         {
-            byte marker = data[pos + 1];
-            if (marker == 0xDA || marker == 0xD9) break;
-            int segLen = BinaryPrimitives.ReadUInt16BigEndian(data.Slice(pos + 2, 2));
-            if (marker == 0xE1 && segLen >= 16 && pos + 2 + segLen <= data.Length)
+            if (data[pos] != 0xFF)
+                return false;
+
+            while (pos < data.Length && data[pos] == 0xFF)
+                pos++;
+            if (pos >= data.Length)
+                return false;
+
+            marker = data[pos++];
+            if (marker == 0xDA || marker == 0xD9) // SOS / EOI
+                return false;
+
+            // Standalone markers with zero length field: byte stuffing 0x00, TEM 0x01, RST0..7 (0xD0..0xD7), SOI (0xD8).
+            if (marker == 0x00 || marker == 0x01 || marker is >= 0xD0 and <= 0xD8)
+                continue;
+
+            if (pos + 2 > data.Length)
+                return false;
+
+            segStart = pos;
+            segLen = BinaryPrimitives.ReadUInt16BigEndian(data.Slice(segStart, 2));
+            if (segLen < 2 || segStart + segLen > data.Length)
+                return false;
+
+            pos = segStart + segLen;
+            return true;
+        }
+
+        return false;
+    }
+
+    internal static int ParseJpegExifOrientation(ReadOnlySpan<byte> data)
+    {
+        if (data.Length < 4 || data[0] != 0xFF || data[1] != 0xD8)
+            return 1;
+
+        int pos = 2;
+        while (TryReadNextJpegSegment(data, ref pos, out byte marker, out int segStart, out int segLen))
+        {
+            if (marker == 0xE1 && segLen >= 16)
             {
-                var seg = data.Slice(pos + 4, segLen - 2);
+                var seg = data.Slice(segStart + 2, segLen - 2);
                 if (seg.Length >= 14 && seg[0] == 'E' && seg[1] == 'x' && seg[2] == 'i' && seg[3] == 'f' && seg[4] == 0 && seg[5] == 0)
                 {
                     var tiff = seg.Slice(6);
                     bool le = tiff[0] == 'I' && tiff[1] == 'I';
-                    int ifdOff = le ? (int)BinaryPrimitives.ReadUInt32LittleEndian(tiff.Slice(4, 4))
-                                    : (int)BinaryPrimitives.ReadUInt32BigEndian(tiff.Slice(4, 4));
-                    if (ifdOff >= 8 && ifdOff + 2 <= tiff.Length)
+                    bool be = tiff[0] == 'M' && tiff[1] == 'M';
+                    if (!le && !be) continue;
+                    uint rawIfdOff = le ? BinaryPrimitives.ReadUInt32LittleEndian(tiff.Slice(4, 4))
+                                        : BinaryPrimitives.ReadUInt32BigEndian(tiff.Slice(4, 4));
+                    if (rawIfdOff < 8 || rawIfdOff + 2 > (ulong)tiff.Length) continue;
+                    int ifdOff = (int)rawIfdOff;
+                    int count = le ? BinaryPrimitives.ReadUInt16LittleEndian(tiff.Slice(ifdOff, 2))
+                                   : BinaryPrimitives.ReadUInt16BigEndian(tiff.Slice(ifdOff, 2));
+                    for (int i = 0; i < count; i++)
                     {
-                        int count = le ? BinaryPrimitives.ReadUInt16LittleEndian(tiff.Slice(ifdOff, 2))
-                                       : BinaryPrimitives.ReadUInt16BigEndian(tiff.Slice(ifdOff, 2));
-                        for (int i = 0; i < count; i++)
+                        int eOff = ifdOff + 2 + i * 12;
+                        if (eOff + 12 > tiff.Length) break;
+                        ushort tag = le ? BinaryPrimitives.ReadUInt16LittleEndian(tiff.Slice(eOff, 2))
+                                        : BinaryPrimitives.ReadUInt16BigEndian(tiff.Slice(eOff, 2));
+                        if (tag == 0x0112)
                         {
-                            int eOff = ifdOff + 2 + i * 12;
-                            if (eOff + 12 > tiff.Length) break;
-                            ushort tag = le ? BinaryPrimitives.ReadUInt16LittleEndian(tiff.Slice(eOff, 2))
-                                            : BinaryPrimitives.ReadUInt16BigEndian(tiff.Slice(eOff, 2));
-                            if (tag == 0x0112)
-                            {
-                                ushort val = le ? BinaryPrimitives.ReadUInt16LittleEndian(tiff.Slice(eOff + 8, 2))
-                                                : BinaryPrimitives.ReadUInt16BigEndian(tiff.Slice(eOff + 8, 2));
-                                return (val >= 1 && val <= 8) ? val : 1;
-                            }
+                            ushort val = le ? BinaryPrimitives.ReadUInt16LittleEndian(tiff.Slice(eOff + 8, 2))
+                                            : BinaryPrimitives.ReadUInt16BigEndian(tiff.Slice(eOff + 8, 2));
+                            return (val >= 1 && val <= 8) ? val : 1;
                         }
                     }
                 }
             }
-            pos += 2 + segLen;
         }
         return 1;
     }
 
-    private static bool DetectJpegCmyk(ReadOnlySpan<byte> data)
+    internal static bool DetectJpegCmyk(ReadOnlySpan<byte> data)
     {
+        if (data.Length < 4 || data[0] != 0xFF || data[1] != 0xD8)
+            return false;
+
         int pos = 2;
-        while (pos + 4 < data.Length && data[pos] == 0xFF)
+        while (TryReadNextJpegSegment(data, ref pos, out byte marker, out int segStart, out int segLen))
         {
-            byte marker = data[pos + 1];
-            if (marker == 0xDA || marker == 0xD9) break;
-            int segLen = BinaryPrimitives.ReadUInt16BigEndian(data.Slice(pos + 2, 2));
-            if ((marker == 0xC0 || marker == 0xC2) && pos + 9 < data.Length && data[pos + 9] == 4)
+            // All valid ITU-T T.81 SOF markers (SOF0..3, SOF5..7, SOF9..11, SOF13..15; excludes DHT=C4, JPG=C8, DAC=CC).
+            bool isSof = marker is (>= 0xC0 and <= 0xC3) or (>= 0xC5 and <= 0xC7)
+                or (>= 0xC9 and <= 0xCB) or (>= 0xCD and <= 0xCF);
+            if (isSof && segLen >= 8 && data[segStart + 7] == 4)
                 return true;
-            pos += 2 + segLen;
         }
         return false;
     }

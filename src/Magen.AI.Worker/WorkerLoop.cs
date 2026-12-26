@@ -838,7 +838,7 @@ internal static class WorkerMain
         }
         else if (contentType == RingProtocol.ContentTypeText)
         {
-            result = ScoreTextRegion(acc, baseOffset + RingProtocol.OffPayload, textLength, textScorer, ref statusCode);
+            result = ScoreTextRegion(acc, baseOffset + RingProtocol.OffPayload, textLength, textScorer, effectiveThreshold, ref statusCode);
         }
         else if (contentType == RingProtocol.ContentTypeImage)
         {
@@ -861,14 +861,15 @@ internal static class WorkerMain
                 mediaWidthOrCodec, mediaHeightOrExtra, visionScorer, effectiveThreshold, tierIndex, ref statusCode);
         }
 
-        // Preserve explicit FailClosedError and tier-aware decisions from VisionScorers (including SevereOnlyOnTiles Allow);
-        // apply scalar effectiveThreshold fallback only for non-vision paths.
-        bool isVisionPath = contentType == RingProtocol.ContentTypeImage
+        // SCR-20261225-15 (MED-54): Preserve explicit FailClosedError and tier/threshold-aware decisions from
+        // VisionScorers AND Multimodal paths (including SevereOnlyOnTiles Allow in Tiers 1-3).
+        bool isVisionOrMultimodalPath = contentType == RingProtocol.ContentTypeImage
             || contentType == RingProtocol.ContentTypeRgb384
-            || contentType == RingProtocol.ContentTypeVideoKeyframe;
+            || contentType == RingProtocol.ContentTypeVideoKeyframe
+            || contentType == RingProtocol.ContentTypeMultimodal;
         if (result.Reason != ReasonCode.FailClosedError && float.IsFinite(result.Probability))
         {
-            if (result.Directive == ActionDirective.BlockConnection || (!isVisionPath && result.Probability >= effectiveThreshold))
+            if (result.Directive == ActionDirective.BlockConnection || (!isVisionOrMultimodalPath && result.Probability >= effectiveThreshold))
             {
                 result = new InferenceResult(
                     Math.Clamp(result.Probability, 0.0f, 1.0f),
@@ -916,11 +917,12 @@ internal static class WorkerMain
         long payloadOffset,
         int textLength,
         IPayloadScorer textScorer,
+        float effectiveThreshold,
         ref RingStatusCode statusCode)
     {
         if (textLength == 0)
         {
-            try { return textScorer.Score(string.Empty); }
+            try { return textScorer.Score(string.Empty, effectiveThreshold); }
             catch (Exception)
             {
                 statusCode = RingStatusCode.InternalError;
@@ -933,7 +935,7 @@ internal static class WorkerMain
         {
             acc.ReadArray(payloadOffset, rented, 0, textLength);
             var text = Encoding.UTF8.GetString(rented, 0, textLength);
-            return textScorer.Score(text);
+            return textScorer.Score(text, effectiveThreshold);
         }
         catch (Exception)
         {
@@ -1037,7 +1039,7 @@ internal static class WorkerMain
 
         if (textLength > 0)
         {
-            var textRes = ScoreTextRegion(acc, baseOffset + RingProtocol.OffPayload, textLength, textScorer, ref statusCode);
+            var textRes = ScoreTextRegion(acc, baseOffset + RingProtocol.OffPayload, textLength, textScorer, effectiveThreshold, ref statusCode);
             if (textRes.Reason == ReasonCode.FailClosedError ||
                 textRes.Directive == ActionDirective.BlockConnection ||
                 textRes.Probability >= effectiveThreshold)
@@ -1055,9 +1057,10 @@ internal static class WorkerMain
                 ? ScoreRgb384Region(acc, mediaOffset, mediaLength, visionScorer, effectiveThreshold, tierIndex, ref statusCode)
                 : ScoreRawImageRegion(acc, mediaOffset, mediaLength, visionScorer, effectiveThreshold, tierIndex, ref statusCode);
 
+            // SCR-20261225-15 (MED-54): Respect VisionScorers tier decisions (including SevereOnlyOnTiles Allow)
+            // instead of overriding with scalar effectiveThreshold in multimodal mode.
             if (mediaRes.Reason == ReasonCode.FailClosedError ||
-                mediaRes.Directive == ActionDirective.BlockConnection ||
-                mediaRes.Probability >= effectiveThreshold)
+                mediaRes.Directive == ActionDirective.BlockConnection)
             {
                 return mediaRes;
             }
