@@ -928,7 +928,7 @@ internal sealed partial class TextScoringEngine
             // SCR-20261225-15 (MED-86): Handle RTL override/isolate (\u202E RLO, \u2067 RLI, \u202B RLE) by reversing
             // visual order. NEVER reverse \u202D (LRO — Left-to-Right Override) so numbers/dates inside Hebrew
             // pages stay in true LTR order; strip \u202D / matching \u202C control chars instead.
-            if (src[i] is '\u202D')
+            if (src[i] is '\u202D' or '\u202C' or '\u2069')
             {
                 i++;
                 continue;
@@ -1684,7 +1684,7 @@ internal sealed partial class TextScoringEngine
         if (ent.Equals("quot", StringComparison.OrdinalIgnoreCase)) { codePoint = '"'; return true; }
         if (ent.Equals("apos", StringComparison.OrdinalIgnoreCase)) { codePoint = '\''; return true; }
         // SCR-20261225-15 (MED-86): Common Latin accented HTML5 named entities.
-        if (ent.Length is >= 5 and <= 7)
+        if (ent.Length is >= 4 and <= 7)
         {
             codePoint = ent.ToString().ToLowerInvariant() switch
             {
@@ -1988,6 +1988,35 @@ internal sealed partial class TextScoringEngine
                         // For space-splitting, require a 3-letter run "a b c" (preceded by non-letter before dst[w-4])
                         if (c != ' ' || w == 4 || !IsLetterFast(dst[w - 5]))
                             hasPunctSplit = true;
+                    }
+                    if (!hasPunctSplit && (f & FlagSplitDelim) != 0 && c != ' ')
+                    {
+                        // Repeated non-space delimiters ("p..o..r..n")
+                        if (w >= 5 && (IsLetterFast(dst[w - 2]) || IsLeetChar(dst[w - 2])) && IsSplitDelim(dst[w - 3]) && dst[w - 3] != ' ')
+                        {
+                            int b = w - 3;
+                            while (b > 0 && IsSplitDelim(dst[b]) && dst[b] != ' ')
+                                b--;
+                            if (b >= 0 && (IsLetterFast(dst[b]) || IsLeetChar(dst[b])))
+                                hasPunctSplit = true;
+                        }
+                        // Two-char non-space split pairs ("po.rn", "se-xy")
+                        if (!hasPunctSplit && w >= 3 &&
+                            (IsLetterFast(dst[w - 2]) || IsLeetChar(dst[w - 2])) &&
+                            (IsLetterFast(dst[w - 3]) || IsLeetChar(dst[w - 3])) &&
+                            (w == 3 || !(IsLetterFast(dst[w - 4]) || IsLeetChar(dst[w - 4]))))
+                        {
+                            int fIdx = i + 1;
+                            while (fIdx < effectiveSrc.Length && IsSplitDelim(effectiveSrc[fIdx]) && effectiveSrc[fIdx] != ' ')
+                                fIdx++;
+                            if (fIdx + 1 < effectiveSrc.Length &&
+                                (IsLetterFast(effectiveSrc[fIdx]) || IsLeetChar(effectiveSrc[fIdx])) &&
+                                (IsLetterFast(effectiveSrc[fIdx + 1]) || IsLeetChar(effectiveSrc[fIdx + 1])) &&
+                                (fIdx + 2 >= effectiveSrc.Length || !(IsLetterFast(effectiveSrc[fIdx + 2]) || IsLeetChar(effectiveSrc[fIdx + 2]))))
+                            {
+                                hasPunctSplit = true;
+                            }
+                        }
                     }
                     continue;
                 }

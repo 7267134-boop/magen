@@ -248,12 +248,12 @@ public sealed class Wave08_AgentA_DnsSinkholeCnameIpv6Tests
         var qWww = BuildDnsQuery("www.example.org", txId: 0x1001);
         var rWww = await responder.HandleQueryAsync(qWww, TestContext.Current.CancellationToken);
         Assert.NotNull(rWww);
-        Assert.Equal("www.example.org", DnsSinkholeResponder.ParseQueryDomain(rWww));
+        Assert.Equal("www.example.org", DnsSinkholeResponder.ParseQuestionDomain(rWww));
 
         var qBare = BuildDnsQuery("example.org", txId: 0x1002);
         var rBare = await responder.HandleQueryAsync(qBare, TestContext.Current.CancellationToken);
         Assert.NotNull(rBare);
-        Assert.Equal("example.org", DnsSinkholeResponder.ParseQueryDomain(rBare));
+        Assert.Equal("example.org", DnsSinkholeResponder.ParseQuestionDomain(rBare));
         Assert.Equal(2, upstream.RequestCount);
         Assert.Equal(0, responder.WireCacheHits);
     }
@@ -285,8 +285,8 @@ public sealed class Wave08_AgentA_DnsSinkholeCnameIpv6Tests
         var r2 = await responder.HandleQueryAsync(BuildDnsQuery(secondName, txId: 0x2002), TestContext.Current.CancellationToken);
         Assert.NotNull(r1);
         Assert.NotNull(r2);
-        Assert.Equal(firstName, DnsSinkholeResponder.ParseQueryDomain(r1));
-        Assert.Equal(secondName, DnsSinkholeResponder.ParseQueryDomain(r2));
+        Assert.Equal(firstName, DnsSinkholeResponder.ParseQuestionDomain(r1));
+        Assert.Equal(secondName, DnsSinkholeResponder.ParseQuestionDomain(r2));
         Assert.Equal(2, upstream.RequestCount);
     }
 

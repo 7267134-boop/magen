@@ -39,14 +39,15 @@ public sealed class Wave16_AgentB_DnsFetcherAtomicAndParserTests
 
     private static string WriteGzipAndSha(string path, params string[] domains)
     {
-        using var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);
-        using (var gz = new GZipStream(fs, CompressionLevel.Fastest, leaveOpen: true))
+        using (var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None))
         {
-            var payload = Encoding.UTF8.GetBytes(string.Join('\n', domains) + "\n");
-            gz.Write(payload);
+            using (var gz = new GZipStream(fs, CompressionLevel.Fastest, leaveOpen: true))
+            {
+                var payload = Encoding.UTF8.GetBytes(string.Join('\n', domains) + "\n");
+                gz.Write(payload);
+            }
+            fs.Flush(true);
         }
-        fs.Flush(true);
-        fs.Position = 0;
         var bytes = File.ReadAllBytes(path);
         return Convert.ToHexString(SHA256.HashData(bytes));
     }

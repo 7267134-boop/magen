@@ -377,15 +377,17 @@
     else if (ev.key === "Escape") closeUnlockModal();
   });
   // What/How/Why (SCR-20261226-23, LOW-55): Allow Escape to close unlock modal regardless of inner focus.
-  document.addEventListener("keydown", (ev) => {
-    if (ev.key === "Escape") {
-      const modal = document.getElementById("unlockModal");
-      if (modal && !modal.classList.contains("hidden")) {
-        pendingSaveAfterUnlock = false;
-        closeUnlockModal();
+  if (typeof document.addEventListener === "function") {
+    document.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape") {
+        const modal = document.getElementById("unlockModal");
+        if (modal && !modal.classList.contains("hidden")) {
+          pendingSaveAfterUnlock = false;
+          closeUnlockModal();
+        }
       }
-    }
-  });
+    });
+  }
 
   document.getElementById("runDryBtn").addEventListener("click", async () => {
     const url = document.getElementById("dryUrl").value.trim();

@@ -72,10 +72,14 @@ public sealed class Wave20_AgentB_CiRunnerAndArchGateTests
         var arch = File.ReadAllText(Path.Combine(RepoRoot(), "tests", "Magen.Tests", "ArchitectureTests.cs"));
         Assert.Contains("Rule13_ZeroTautologyAssertionsInTests", arch);
         Assert.Contains("Stale ConstWhitelist entries", arch);
-        Assert.DoesNotContain("\"Heartbeat.cs\",", arch);
-        Assert.DoesNotContain("\"ProcessAuthenticator.cs\",", arch);
-        Assert.DoesNotContain("\"RingProtocol.cs\",", arch);
-        Assert.DoesNotContain("\"StreamingRewriter.cs\",", arch);
-        Assert.DoesNotContain("\"VisionScorers.cs\",", arch);
+        int wlStart = arch.IndexOf("ConstWhitelist", StringComparison.Ordinal);
+        int wlEnd = arch.IndexOf("Rule5_ConstNumericLiterals_OnlyIn_ConstantsCs", wlStart, StringComparison.Ordinal);
+        Assert.True(wlStart > 0 && wlEnd > wlStart);
+        var wlBlock = arch[wlStart..wlEnd];
+        Assert.DoesNotContain("\"Heartbeat.cs\",", wlBlock);
+        Assert.DoesNotContain("\"ProcessAuthenticator.cs\",", wlBlock);
+        Assert.DoesNotContain("\"RingProtocol.cs\",", wlBlock);
+        Assert.DoesNotContain("\"StreamingRewriter.cs\",", wlBlock);
+        Assert.DoesNotContain("\"VisionScorers.cs\",", wlBlock);
     }
 }

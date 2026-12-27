@@ -24,25 +24,49 @@ public sealed class Wave18_AgentB_PixelPeakApngAndExifTests
     [Fact]
     public void MED95_ConcentratedSkinPatchOnSolidWhite_IsNotBypassedBySolidOrBimodalGuard()
     {
-        var rgba = new byte[64 * 64 * 4];
-        // Fill 100% pure white background (low entropy, pure solid tile candidate)
-        Array.Fill(rgba, (byte)255);
-        // Paint a concentrated 9x9 realistic smooth skin patch (~1.97% total area, >35% inside 16x16 peak cell)
+        var engine = new PixelHeuristicsEngine();
+
+        // Case 1: Transparent-padded sticker compositing onto solid white (lumEntropy < 0.25, skinRatio < 0.02, peakCellSkinRatio > 0.35)
+        var rgbaTransparent = new byte[64 * 64 * 4];
+        for (int i = 0; i < rgbaTransparent.Length; i += 4)
+        {
+            rgbaTransparent[i] = 255;
+            rgbaTransparent[i + 1] = 255;
+            rgbaTransparent[i + 2] = 255;
+            rgbaTransparent[i + 3] = 0;
+        }
         for (int y = 24; y < 33; y++)
         {
             for (int x = 24; x < 33; x++)
             {
+                int d = ((x & 1) == 0 ? 2 : -2) + ((y & 1) == 0 ? 1 : -1);
                 int off = (y * 64 + x) * 4;
-                rgba[off] = 224;
-                rgba[off + 1] = 172;
-                rgba[off + 2] = 138;
-                rgba[off + 3] = 255;
+                rgbaTransparent[off] = (byte)(224 + d);
+                rgbaTransparent[off + 1] = (byte)(172 + d);
+                rgbaTransparent[off + 2] = (byte)(138 + d);
+                rgbaTransparent[off + 3] = 255;
             }
         }
-
-        var engine = new PixelHeuristicsEngine();
-        var verdict = engine.AnalyzeRgba64x64(rgba, 50.0);
+        var verdict = engine.AnalyzeRgba64x64(rgbaTransparent, 50.0);
         Assert.NotEqual(PixelVerdictAction.Allow, verdict.Action);
+
+        // Case 2: Opaque solid white background with concentrated 10x10 shaded skin patch (~2.44% total, 39.06% in 16x16 peak cell)
+        var rgbaOpaque = new byte[64 * 64 * 4];
+        Array.Fill(rgbaOpaque, (byte)255);
+        for (int y = 24; y < 34; y++)
+        {
+            for (int x = 24; x < 34; x++)
+            {
+                int d = ((x & 1) == 0 ? 2 : -2) + ((y & 1) == 0 ? 1 : -1);
+                int off = (y * 64 + x) * 4;
+                rgbaOpaque[off] = (byte)(224 + d);
+                rgbaOpaque[off + 1] = (byte)(172 + d);
+                rgbaOpaque[off + 2] = (byte)(138 + d);
+                rgbaOpaque[off + 3] = 255;
+            }
+        }
+        var verdictOpaque = engine.AnalyzeRgba64x64(rgbaOpaque, 50.0);
+        Assert.NotEqual(PixelVerdictAction.Allow, verdictOpaque.Action);
     }
 
     [Fact]

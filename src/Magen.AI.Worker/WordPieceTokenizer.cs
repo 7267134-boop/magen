@@ -295,6 +295,7 @@ internal sealed class WordPieceTokenizer
         while (start < tokenSpan.Length)
         {
             int end = tokenSpan.Length;
+            bool found = false;
             int foundId = -1;
 
             while (start < end)
@@ -302,14 +303,22 @@ internal sealed class WordPieceTokenizer
                 var slice = tokenSpan[start..end];
                 if (start == 0)
                 {
-                    if (spanLookup.TryGetValue(slice, out foundId))
+                    if (spanLookup.TryGetValue(slice, out int candidateId))
+                    {
+                        foundId = candidateId;
+                        found = true;
                         break;
+                    }
                 }
                 else if (slice.Length + 2 <= probeBuf.Length)
                 {
                     slice.CopyTo(probeBuf[2..]);
-                    if (spanLookup.TryGetValue(probeBuf[..(slice.Length + 2)], out foundId))
+                    if (spanLookup.TryGetValue(probeBuf[..(slice.Length + 2)], out int candidateId))
+                    {
+                        foundId = candidateId;
+                        found = true;
                         break;
+                    }
                 }
                 else
                 {
@@ -319,8 +328,12 @@ internal sealed class WordPieceTokenizer
                         rented[0] = '#';
                         rented[1] = '#';
                         slice.CopyTo(rented.AsSpan(2));
-                        if (spanLookup.TryGetValue(rented.AsSpan(0, slice.Length + 2), out foundId))
+                        if (spanLookup.TryGetValue(rented.AsSpan(0, slice.Length + 2), out int candidateId))
+                        {
+                            foundId = candidateId;
+                            found = true;
                             break;
+                        }
                     }
                     finally
                     {
@@ -334,7 +347,7 @@ internal sealed class WordPieceTokenizer
                     end--;
             }
 
-            if (foundId < 0)
+            if (!found)
             {
                 isBad = true;
                 break;

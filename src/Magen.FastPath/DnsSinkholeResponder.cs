@@ -1060,6 +1060,9 @@ internal sealed class DnsSinkholeResponder : IDnsSinkhole, IDnsFeedbackReporter
     public static string? ParseQueryDomain(ReadOnlySpan<byte> query) =>
         ParseQueryDomain(query, requireSingleQuestion: true);
 
+    internal static string? ParseQuestionDomain(ReadOnlySpan<byte> packet) =>
+        ParseQueryDomain(packet, requireSingleQuestion: false);
+
     private static string? ParseQueryDomain(ReadOnlySpan<byte> query, bool requireSingleQuestion)
     {
         if (query.Length < MinHeaderBytes + 5) return null;

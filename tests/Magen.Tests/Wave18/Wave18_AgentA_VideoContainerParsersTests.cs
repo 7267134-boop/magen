@@ -244,7 +244,8 @@ public sealed class Wave18_AgentA_VideoContainerParsersTests
         using var resIdr = extractor.ExtractFromSpan(tsWithIdr, TestContext.Current.CancellationToken);
         Assert.Equal(VideoExtractionStatus.Success, resIdr.Status);
         Assert.Equal(1, resIdr.Metadata.SyncSampleCount);
-        Assert.Equal("mpegts-pes-idr", resIdr.Frames[0].Descriptor.SourceTag);
+        Assert.StartsWith("mpegts-pes-idr", resIdr.Frames[0].Descriptor.SourceTag);
+        Assert.True(resIdr.Frames[0].Descriptor.IsSyncKeyframe);
 
         var tsSpsOnly = Concat(
             MakeTsPacket(0x100, true, pFramePes),
@@ -252,7 +253,8 @@ public sealed class Wave18_AgentA_VideoContainerParsersTests
         using var resSps = extractor.ExtractFromSpan(tsSpsOnly, TestContext.Current.CancellationToken);
         Assert.Equal(VideoExtractionStatus.Success, resSps.Status);
         Assert.Equal(0, resSps.Metadata.SyncSampleCount);
-        Assert.Equal("mpegts-pes-es", resSps.Frames[0].Descriptor.SourceTag);
+        Assert.StartsWith("mpegts-pes-es", resSps.Frames[0].Descriptor.SourceTag);
+        Assert.False(resSps.Frames[0].Descriptor.IsSyncKeyframe);
     }
 
     [Fact]

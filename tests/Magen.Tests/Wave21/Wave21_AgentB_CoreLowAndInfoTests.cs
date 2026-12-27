@@ -70,13 +70,14 @@ public sealed class Wave21_AgentB_CoreLowAndInfoTests : IDisposable
         """;
         File.WriteAllText(cfgPath, json);
 
-        var gov = new ResourceGovernor(new IntensityProfile());
+        var gov = new ResourceGovernor(IntensityProfile.FromIntensity(50));
         var dynamicLists = new Magen.FastPath.DynamicListStore(gov);
         using var api = new LoopbackConfigApi(
             Options.Create(new ConfigApiOptions { ConfigFilePath = cfgPath }),
             NullLogger<LoopbackConfigApi>.Instance,
             tokenFilePath: Path.Combine(_tempDir, "tok2"),
-            dynamicLists: dynamicLists);
+            dynamicLists: dynamicLists,
+            governor: gov);
 
         api.HydratePersistedConfig();
         long nowTicks = DateTime.UtcNow.Ticks;

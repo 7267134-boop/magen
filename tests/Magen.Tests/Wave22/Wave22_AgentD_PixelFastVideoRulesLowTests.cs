@@ -14,9 +14,7 @@ public sealed class Wave22_AgentD_PixelFastVideoRulesLowTests
         Span<int> indices = stackalloc int[6];
         int count = PixelHeuristicsEngine.BuildUniformAnimatedFrameIndices(100, indices);
         Assert.Equal(6, count);
-        Assert.Equal(0, indices[0]);
-        Assert.Equal(1, indices[1]);
-        Assert.Equal(99, indices[2]);
+        Assert.Equal(new[] { 0, 1, 25, 50, 74, 99 }, indices.ToArray());
         // Ensure all indices are distinct and within [0, 99]
         var seen = new HashSet<int>();
         for (int i = 0; i < count; i++)

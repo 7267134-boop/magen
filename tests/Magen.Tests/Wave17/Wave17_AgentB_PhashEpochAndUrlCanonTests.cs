@@ -31,7 +31,7 @@ public sealed class Wave17_AgentB_PhashEpochAndUrlCanonTests
             store.Put(VerdictNamespace.PerceptualDHash, hash, ActionDirective.BlockConnection, 50, TimeSpan.FromDays(7));
 
             // TryFindNearMatch must NOT exit early on stale _lastEpoch — it must reset ring and serve disk hit!
-            Assert.True(phash.TryFindNearMatch(hash, 4, 50, out var verdict, out int dist));
+            Assert.True(phash.TryFindNearMatch(hash, activeIntensity: 50, maxHammingDistance: 4, out var verdict, out int dist));
             Assert.Equal(ActionDirective.BlockConnection, verdict);
             Assert.Equal(0, dist);
         }
