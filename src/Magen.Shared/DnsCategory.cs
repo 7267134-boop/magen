@@ -89,12 +89,8 @@ public static class DnsCategoryPolicy
             ? Math.Clamp(intensity, 0.0, 100.0)
             : Constants.DefaultNeutralIntensity;
 
-        if ((categories & DnsCategory.ProtectedAllowMask) != 0 &&
-            (categories & DnsCategory.HardBlockMask) == 0)
-        {
-            return VerdictKind.Allow;
-        }
-
+        // SCR-20261225-14 (MED-47): Enforce HardBlock, tiered block categories, and DualUseRequireDeepInspect
+        // BEFORE ProtectedAllowMask so allow masks never shadow active risk flags.
         if ((categories & DnsCategory.HardBlockMask) != 0)
             return VerdictKind.Block;
 
@@ -130,9 +126,19 @@ public static class DnsCategoryPolicy
                 : VerdictKind.Unclear;
         }
 
+        if ((categories & DnsCategory.ProtectedAllowMask) != 0)
+        {
+            return (categories & DnsCategory.AnyBlockOrGrayMask) != 0
+                ? VerdictKind.Unclear
+                : VerdictKind.Allow;
+        }
+
         if ((categories & (DnsCategory.IlCommerceServices | DnsCategory.GlobalClean)) != 0)
         {
-            return safeIntensity <= Constants.DnsCategoryStandardAllowMaxIntensity
+            if ((categories & DnsCategory.AnyBlockOrGrayMask) != 0)
+                return VerdictKind.Unclear;
+
+            return (!dnsPolicy.WhitelistOnlyMode && safeIntensity <= Constants.DnsCategoryStandardAllowMaxIntensity)
                 ? VerdictKind.Allow
                 : VerdictKind.Unclear;
         }

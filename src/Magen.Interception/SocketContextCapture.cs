@@ -276,10 +276,10 @@ internal sealed class SocketContextCapture : IDisposable
 
         var srcAddr = addr.LocalIpv4HostOrder();
 
-        // BUG-06 fix: handle WINDIVERT_EVENT_SOCKET_CLOSE by removing stale correlation & NAT entries.
+        // BUG-06 + MED-39 (SCR-20261225-13): Remove exact entry AND matching UDP wildcard (0, port, 17) on CLOSE.
         if (addr.Event == Native.WinDivertNative.EventSocketClose)
         {
-            _correlation.Remove(srcAddr, srcPort, proto);
+            _correlation.RemoveWithWildcardCleanup(srcAddr, srcPort, proto, addr.ProcessId);
             _reverseNat?.Remove(srcAddr, srcPort, proto);
             return;
         }
@@ -295,6 +295,12 @@ internal sealed class SocketContextCapture : IDisposable
         var pid = addr.ProcessId;
         var nowTicks = DateTimeOffset.UtcNow.UtcTicks;
         var isHeadless = _classifyHeadless(pid);
+
+        // SCR-20261225-13 (MED-36): Pin open TCP sockets in ReverseNatTable until EventSocketClose.
+        if (addr.Event == Native.WinDivertNative.EventSocketConnect && proto == FlowInfo.ProtoTcp)
+        {
+            _reverseNat?.MarkSocketOpen(srcAddr, srcPort, proto, nowTicks);
+        }
 
         // BUG-06 fix: register PID immediately BEFORE any trust/Authenticode I/O
         // so the network capture thread never misses the first SYN due to WinVerifyTrust latency.
@@ -341,7 +347,8 @@ internal sealed class SocketContextCapture : IDisposable
 
         if (addr.Event == Native.WinDivertNative.EventSocketClose)
         {
-            _correlation.RemoveV6(srcV6, srcPort, proto);
+            // SCR-20261225-13 (MED-39): Also remove matching IPv6 UDP wildcard (::, port, 17).
+            _correlation.RemoveV6WithWildcardCleanup(srcV6, srcPort, proto, addr.ProcessId);
             return;
         }
 

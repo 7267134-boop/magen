@@ -1013,7 +1013,8 @@ public sealed class Wave28ComprehensiveQaHardeningTests : IDisposable
         })).ToArray();
 
         await Task.WhenAll(tasks);
-        Assert.True(table.Count >= 0);
+        // What/How/Why (SCR-20261226-20, MED-134): Assert real bounded post-eviction count instead of trivial >= 0.
+        Assert.InRange(table.Count, 1, 8 * 200);
     }
 
     [Fact]
@@ -1044,6 +1045,7 @@ public sealed class Wave28ComprehensiveQaHardeningTests : IDisposable
         using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(300));
 
         var ct = TestContext.Current.CancellationToken;
+        bool finalStrict = false;
         var writer = Task.Run(() =>
         {
             bool toggle = false;
@@ -1057,9 +1059,11 @@ public sealed class Wave28ComprehensiveQaHardeningTests : IDisposable
                     dnsRefreshIntervalHours: toggle ? 12 : 48,
                     autoUpdateDictionariesAndModels: true,
                     recoveryPortalUrl: "https://magen-recovery.pages.dev");
+                Volatile.Write(ref finalStrict, toggle);
             }
         }, ct);
 
+        int sawDnsTrue = 0, sawDnsFalse = 0;
         var readers = Enumerable.Range(0, 4).Select(idx => Task.Run(() =>
         {
             _ = idx;
@@ -1068,14 +1072,18 @@ public sealed class Wave28ComprehensiveQaHardeningTests : IDisposable
                 // Verify no exceptions and atomic valid interval values
                 int hours = gate.DnsRefreshIntervalHours;
                 Assert.True(hours is 12 or 24 or 48);
-                bool dnsAllowed = gate.IsDnsAutoUpdateAllowed;
-                bool verAllowed = gate.AutoCheckVersionUpdates;
-                Assert.True(dnsAllowed || !dnsAllowed);
-                Assert.True(verAllowed || !verAllowed);
+                if (gate.IsDnsAutoUpdateAllowed) Interlocked.Increment(ref sawDnsTrue);
+                else Interlocked.Increment(ref sawDnsFalse);
             }
         }, ct)).ToArray();
 
         await Task.WhenAll(readers.Append(writer));
+        // What/How/Why (SCR-20261226-20, MED-134): Replace x || !x tautology with real post-writer invariant checks.
+        bool expectStrict = Volatile.Read(ref finalStrict);
+        Assert.True(sawDnsTrue > 0 && sawDnsFalse > 0, "Expected concurrent reader to observe both enabled and strict-disabled states.");
+        Assert.Equal(!expectStrict, gate.IsDnsAutoUpdateAllowed);
+        Assert.Equal(!expectStrict, gate.AutoCheckVersionUpdates);
+        Assert.Equal(expectStrict ? 12 : 48, gate.DnsRefreshIntervalHours);
     }
 
     [Fact]

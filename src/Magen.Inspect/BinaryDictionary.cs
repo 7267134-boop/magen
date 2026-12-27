@@ -103,7 +103,27 @@ internal sealed class BinaryDictionary : IDisposable
         SignatureVerified = signatureVerified;
     }
 
-    public static BinaryDictionary Open(string path, byte[]? publicKey32 = null, bool requireSignatureForV2 = false)
+    // [SCR-20261222-06 / HIGH-60]
+    // What: Enforce pinned Ed25519 key precedence and optional legacy v1 rejection in BinaryDictionary.Open,
+    //       and expose OpenTrusted() for fail-closed production dictionary loading.
+    // How: Prefer explicit publicKey32 or embedded DefaultDictionaryPublicKey32 over any sidecar .pub file;
+    //      reject unsigned MDIC v1 when requireSignatureForV2 or rejectV1 is true.
+    // Why: Previously a sidecar .pub file overrode DefaultDictionaryPublicKey32 and MDIC v1 bypassed
+    //      signature enforcement, enabling full dictionary forgery via untrusted files on disk.
+    internal static BinaryDictionary OpenTrusted(string path, byte[]? pinnedPublicKey32 = null)
+        => Open(
+            path,
+            publicKey32: pinnedPublicKey32 ?? DefaultDictionaryPublicKey32,
+            requireSignatureForV2: true,
+            allowSidecarPublicKey: false,
+            rejectV1: true);
+
+    public static BinaryDictionary Open(
+        string path,
+        byte[]? publicKey32 = null,
+        bool requireSignatureForV2 = false,
+        bool allowSidecarPublicKey = false,
+        bool rejectV1 = false)
     {
         var fi = new FileInfo(path);
         if (!fi.Exists)
@@ -128,12 +148,17 @@ internal sealed class BinaryDictionary : IDisposable
 
         if (versionLo == VersionV2 || versionLo == VersionV3)
         {
-            byte[]? resolvedKey = publicKey32 ?? TryLoadSidecarPublicKey(path) ?? DefaultDictionaryPublicKey32;
+            // Rule 10 / HIGH-60: Never allow an untrusted sidecar .pub file to override the pinned embedded key.
+            byte[]? resolvedKey = publicKey32
+                ?? DefaultDictionaryPublicKey32
+                ?? (allowSidecarPublicKey ? TryLoadSidecarPublicKey(path) : null);
             return OpenV2OrV3(path, resolvedKey, requireSignatureForV2, versionLo);
         }
 
         if (versionInt == SupportedVersion)
         {
+            if (requireSignatureForV2 || rejectV1)
+                throw new InvalidDataException("Legacy unsigned MDIC v1 dictionary rejected by Ed25519 signature policy.");
             return OpenV1(path, fi.Length);
         }
 
@@ -256,7 +281,8 @@ internal sealed class BinaryDictionary : IDisposable
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(payloadBuf);
+            // LOW-40 (SCR-20261226-22): Clear rented payload buffer before returning to ArrayPool.
+            ArrayPool<byte>.Shared.Return(payloadBuf, clearArray: true);
         }
     }
 
@@ -411,9 +437,9 @@ internal sealed class BinaryDictionary : IDisposable
             .Where(e => !string.IsNullOrWhiteSpace(e.Term))
             .Select(e => e with { Term = e.Term.Trim(), Severity = (byte)Math.Clamp((int)e.Severity, 0, 3) })
             .Where(e => e.Term.Length is >= 2 and <= 64)
-            .GroupBy(e => e.Term, StringComparer.Ordinal)
+            .GroupBy(e => e.Term, StringComparer.OrdinalIgnoreCase)
             .Select(DeduplicateGroup)
-            .OrderBy(e => e.Term, StringComparer.Ordinal)
+            .OrderBy(e => e.Term, StringComparer.OrdinalIgnoreCase)
             .ToArray();
 
         using var payloadStream = new MemoryStream(entries.Length * 16);

@@ -115,10 +115,10 @@ internal sealed class UrlPrefixRuleStore : IUrlPrefixRuleStore, IDisposable
 
         if (persistToStore && _verdictStore is not null)
         {
-            // SCR-20261213-01 (F-029): Isolate explicit persisted prefix rules from UnifiedFastAccessGate
-            // dynamic URL response cache entries in VerdictNamespace.UrlPrefix via a dedicated key prefix
-            // so Graylist / root '/' / multi-tenant cached URLs can never be promoted to wildcard FastAllow.
-            string canonicalPrefix = "rule:" + BuildCanonicalPrefixKey(host, path);
+            // SCR-20261213-01 (F-029) & SCR-20261226-17 (MED-73): Isolate explicit persisted prefix rules
+            // from cache entries AND separate block/allow namespaces so Allow can never overwrite Block.
+            string keyPrefix = directive == ActionDirective.Allow ? "rule:allow:" : "rule:block:";
+            string canonicalPrefix = keyPrefix + BuildCanonicalPrefixKey(host, path);
             var (lo, hi) = _verdictStore.ComputeBlindKey(VerdictNamespace.UrlPrefix, canonicalPrefix);
             if (lo != 0UL)
             {
@@ -319,7 +319,8 @@ internal sealed class UrlPrefixRuleStore : IUrlPrefixRuleStore, IDisposable
 
         var pathSegs = SplitPathSegments(normPath);
 
-        int maxDepth = Math.Min(pathSegs.Count, 4);
+        // SCR-20261226-17 (MED-73): Honor full MaxPathSegments depth and check block keys before allow keys.
+        int maxDepth = Math.Min(pathSegs.Count, MaxPathSegments);
         // Check deeper path prefixes across host hierarchy BEFORE shallower/root prefixes,
         // and never walk onto a bare Public Suffix (.co.il, .ac.il, .gov.il).
         for (int depth = maxDepth; depth >= 0; depth--)
@@ -328,11 +329,32 @@ internal sealed class UrlPrefixRuleStore : IUrlPrefixRuleStore, IDisposable
             int suffixHops = 0;
             while (suffixHops++ < MaxPersistedSuffixHops && candidateHost.Contains('.') && !IsBarePublicSuffix(candidateHost.AsSpan()))
             {
-                string prefix = depth == 0
-                    ? "rule:" + candidateHost + "/"
-                    : "rule:" + candidateHost + "/" + string.Join('/', pathSegs.Take(depth)) + "/";
+                string suffixBody = depth == 0
+                    ? candidateHost + "/"
+                    : candidateHost + "/" + string.Join('/', pathSegs.Take(depth)) + "/";
 
-                var (lo, hi) = _verdictStore!.ComputeBlindKey(VerdictNamespace.UrlPrefix, prefix);
+                var (blo, bhi) = _verdictStore!.ComputeBlindKey(VerdictNamespace.UrlPrefix, "rule:block:" + suffixBody);
+                if (blo != 0UL &&
+                    _verdictStore.TryGet(VerdictNamespace.UrlPrefix, blo, activeIntensity, out var blockEntry, secondaryHash64: bhi) &&
+                    !blockEntry.IsGraylist &&
+                    blockEntry.Directive != ActionDirective.Allow)
+                {
+                    directive = blockEntry.Directive;
+                    return true;
+                }
+
+                var (alo, ahi) = _verdictStore.ComputeBlindKey(VerdictNamespace.UrlPrefix, "rule:allow:" + suffixBody);
+                if (alo != 0UL &&
+                    _verdictStore.TryGet(VerdictNamespace.UrlPrefix, alo, activeIntensity, out var allowEntry, secondaryHash64: ahi) &&
+                    !allowEntry.IsGraylist &&
+                    allowEntry.Directive == ActionDirective.Allow)
+                {
+                    directive = ActionDirective.Allow;
+                    return true;
+                }
+
+                // Legacy single-key fallback for pre-Wave-17 persisted rules.
+                var (lo, hi) = _verdictStore.ComputeBlindKey(VerdictNamespace.UrlPrefix, "rule:" + suffixBody);
                 if (lo != 0UL &&
                     _verdictStore.TryGet(VerdictNamespace.UrlPrefix, lo, activeIntensity, out var entry, secondaryHash64: hi) &&
                     !entry.IsGraylist)
@@ -456,18 +478,16 @@ internal sealed class UrlPrefixRuleStore : IUrlPrefixRuleStore, IDisposable
             return host.Length > 0;
         }
 
-        int slashIdx = trimmed.IndexOf('/');
-        if (slashIdx < 0)
-        {
-            host = NormalizeHost(trimmed);
-            path = "/";
-        }
-        else
-        {
-            host = NormalizeHost(trimmed[..slashIdx]);
-            path = NormalizePath(trimmed[slashIdx..]);
-        }
+        // SCR-20261226-17 (MED-77): Strip ?query/#fragment and userinfo@ before splitting host and path.
+        int delimIdx = trimmed.IndexOfAny('/', '?', '#');
+        string authority = delimIdx < 0 ? trimmed : trimmed[..delimIdx];
+        string rawPath = delimIdx >= 0 && trimmed[delimIdx] == '/' ? trimmed[delimIdx..] : "/";
+        int atIdx = authority.LastIndexOf('@');
+        if (atIdx >= 0)
+            authority = authority[(atIdx + 1)..];
 
+        host = NormalizeHost(authority);
+        path = NormalizePath(rawPath);
         return host.Length > 0;
     }
 

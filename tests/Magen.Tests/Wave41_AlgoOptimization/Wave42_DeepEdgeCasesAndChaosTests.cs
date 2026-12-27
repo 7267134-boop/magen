@@ -205,7 +205,7 @@ public sealed class Wave42_DeepEdgeCasesAndChaosTests : IDisposable
         const ulong BaseHash = 0x0F0F_F0F0_1234_5678UL;
         const ulong MirrorHash = 0xF0F0_0F0F_8765_4321UL;
 
-        index.Index(BaseHash, ActionDirective.Allow, intensityBucket: 50, ttl: TimeSpan.FromMinutes(10));
+        index.IndexPHash(BaseHash, ActionDirective.Allow, intensityBucket: 50, ttl: TimeSpan.FromMinutes(10));
         channel.IndexMirrorInvariant(BaseHash ^ 0x1UL, MirrorHash, ActionDirective.BlockConnection, 50, TimeSpan.FromMinutes(10));
 
         Parallel.For(0, 4, worker =>

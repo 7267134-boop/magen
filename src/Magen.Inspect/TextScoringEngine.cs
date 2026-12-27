@@ -591,14 +591,41 @@ internal sealed partial class TextScoringEngine
             }
             ReadOnlySpan<char> rawCombined = rawCarry.Length == 0 ? chunk : rawBuf;
 
-            bool chunkHasRlo = rawCombined.IndexOfAny(BidiTriggerChars) >= 0;
+            // [SCR-20261222-06 / HIGH-68]
+            // What: Add streaming %XX / \uXXXX decoding, preserve unclosed BiDi RLO/RLI/RLE/LRO tails and
+            //       incomplete escape sequences across chunk boundaries, and forward carryLen to ScanObfuscatedVariants.
+            // How: Detect trailing incomplete %, \u, or & escapes and unclosed BiDi controls before normalization;
+            //      decode complete %XX / \uXXXX sequences on the active slice; keep raw tail in carry when incomplete.
+            // Why: Previously CountFlaggedWordsStreaming skipped URL/JSON decoding, stripped BiDi controls before
+            //      saving carry, and passed carryLen=0 to obfuscated variant scans, enabling chunk-boundary bypasses.
+            int incompleteEscapeStart = !isFinal ? FindTrailingIncompleteEscapeStart(rawCombined) : -1;
+            ReadOnlySpan<char> rawActive = incompleteEscapeStart >= 0
+                ? rawCombined.Slice(0, incompleteEscapeStart)
+                : rawCombined;
 
-            int bufCap = ComputeNormBufferCapacity(rawCombined.Length);
+            bool hasPct = rawActive.IndexOf('%') >= 0;
+            bool hasJsonEsc = rawActive.IndexOf("\\u", StringComparison.Ordinal) >= 0;
+            string? decodedActiveStr = null;
+            if (hasPct || hasJsonEsc)
+            {
+                decodedActiveStr = new string(rawActive);
+                if (hasPct)
+                    decodedActiveStr = DecodeUrlPercent(decodedActiveStr);
+                if (decodedActiveStr.Contains("\\u", StringComparison.Ordinal))
+                    decodedActiveStr = DecodeJsonUnicode(decodedActiveStr);
+            }
+            ReadOnlySpan<char> effectiveActive = decodedActiveStr is not null ? decodedActiveStr.AsSpan() : rawActive;
+
+            bool chunkHasRlo = effectiveActive.IndexOfAny(BidiTriggerChars) >= 0;
+            int lastBidiIdx = rawCombined.LastIndexOfAny(BidiTriggerChars);
+            bool hasUnclosedBidi = !isFinal && lastBidiIdx >= 0 && !HasBidiTerminatorAfter(rawCombined, lastBidiIdx);
+
+            int bufCap = ComputeNormBufferCapacity(effectiveActive.Length);
             Span<char> normBuf = bufCap <= 2048
                 ? stackalloc char[bufCap]
                 : (rentedNorm = ArrayPool<char>.Shared.Rent(bufCap)).AsSpan(0, bufCap);
 
-            int normLen = NormalizeForScan(rawCombined, normBuf, out bool hasLeet, out bool hasElong, out bool hasPunct);
+            int normLen = NormalizeForScan(effectiveActive, normBuf, out bool hasLeet, out bool hasElong, out bool hasPunct);
             ReadOnlySpan<char> normSpan = normBuf.Slice(0, normLen);
 
             int carryLen = Math.Min(Math.Max(0, carryScannedLen), normLen);
@@ -644,11 +671,11 @@ internal sealed partial class TextScoringEngine
                     var scanSpan = normSpan.Slice(0, scanEnd);
                     newHits += ScanNormalizedSpan(scanSpan, seenBits, carryLen, seenPatterns);
                     if (hasLeet || hasElong || hasPunct)
-                        newHits += ScanObfuscatedVariants(scanSpan, hasLeet, hasElong, hasPunct, seenBits, seenPatterns);
+                        newHits += ScanObfuscatedVariants(scanSpan, hasLeet, hasElong, hasPunct, seenBits, seenPatterns, carryLen);
                 }
                 if (chunkHasRlo)
                 {
-                    newHits += ScanBidiRloVariant(rawCombined, seenBits, seenPatterns);
+                    newHits += ScanBidiRloVariant(effectiveActive, seenBits, seenPatterns);
                 }
             }
 
@@ -659,6 +686,25 @@ internal sealed partial class TextScoringEngine
                 var keep = Math.Min(Math.Max(0, MaxPatternLength + 2), normLen);
                 carry = keep > 0 ? new string(normSpan.Slice(normLen - keep, keep)) : string.Empty;
                 carryScannedLen = carry.Length;
+            }
+            else if (hasUnclosedBidi)
+            {
+                int maxRawKeep = Math.Max(MaxPatternLength + 64, 128);
+                int keepStart = Math.Max(0, Math.Min(lastBidiIdx, rawCombined.Length - Math.Min(rawCombined.Length, MaxPatternLength + 16)));
+                if (rawCombined.Length - keepStart > maxRawKeep)
+                    keepStart = rawCombined.Length - maxRawKeep;
+                if (keepStart > lastBidiIdx)
+                    carry = rawCombined[lastBidiIdx] + new string(rawCombined.Slice(keepStart));
+                else
+                    carry = new string(rawCombined.Slice(keepStart));
+                carryScannedLen = 0;
+            }
+            else if (incompleteEscapeStart >= 0)
+            {
+                int maxEscKeep = Math.Max(MaxPatternLength + 24, 128);
+                int rawKeep = Math.Min(Math.Min(Math.Max(MaxPatternLength + 24, rawCombined.Length - incompleteEscapeStart + 16), maxEscKeep), rawCombined.Length);
+                carry = rawKeep > 0 ? new string(rawCombined.Slice(rawCombined.Length - rawKeep, rawKeep)) : string.Empty;
+                carryScannedLen = 0;
             }
             else if (hasTrailingIncompleteEntity)
             {
@@ -683,6 +729,94 @@ internal sealed partial class TextScoringEngine
         }
 
         return newHits;
+    }
+
+    private static bool HasBidiTerminatorAfter(ReadOnlySpan<char> span, int bidiIdx)
+    {
+        for (int i = bidiIdx + 1; i < span.Length; i++)
+        {
+            char c = span[i];
+            if (c is '\u202C' or '\u2069' or '\n' or '\r')
+                return true;
+        }
+        return false;
+    }
+
+    private static int FindTrailingIncompleteEscapeStart(ReadOnlySpan<char> span)
+    {
+        int len = span.Length;
+        if (len == 0) return -1;
+
+        // 1) Incomplete \uXXXX JSON unicode escape (up to 5 trailing chars: \, \u, \u0, \u00, \u007)
+        int backLimit = Math.Max(0, len - 5);
+        for (int i = len - 1; i >= backLimit; i--)
+        {
+            if (span[i] == '\\')
+            {
+                int rem = len - i;
+                if (rem == 1) return i;
+                if (span[i + 1] is 'u' or 'U')
+                {
+                    bool allHex = true;
+                    for (int j = i + 2; j < len; j++)
+                    {
+                        if (!IsAsciiHex(span[j])) { allHex = false; break; }
+                    }
+                    if (allHex) return i;
+                }
+                break;
+            }
+        }
+
+        // 2) Incomplete %XX or multi-byte UTF-8 %XX%YY... percent-encoding at chunk tail (up to 11 chars)
+        int pctLimit = Math.Max(0, len - 11);
+        int lastPct = span.Slice(pctLimit).LastIndexOf('%');
+        if (lastPct >= 0)
+        {
+            int pctIdx = pctLimit + lastPct;
+            int tailLen = len - pctIdx;
+            if (tailLen is 1 or 2)
+            {
+                if (tailLen == 1 || IsAsciiHex(span[pctIdx + 1]))
+                    return pctIdx;
+            }
+            int seqStart = pctIdx;
+            int minSeqStart = Math.Max(0, pctIdx - 9); // max 3 preceding %XX triplets for a 4-byte UTF-8 sequence
+            while (seqStart >= minSeqStart + 3 && span[seqStart - 3] == '%' &&
+                   IsAsciiHex(span[seqStart - 2]) && IsAsciiHex(span[seqStart - 1]))
+            {
+                seqStart -= 3;
+            }
+            if (seqStart + 2 < len && span[seqStart] == '%' &&
+                TryParseHexByte(span[seqStart + 1], span[seqStart + 2], out byte lead))
+            {
+                int expectedBytes = lead switch
+                {
+                    >= 0xC2 and <= 0xDF => 2,
+                    >= 0xE0 and <= 0xEF => 3,
+                    >= 0xF0 and <= 0xF4 => 4,
+                    _ => 1
+                };
+                if (expectedBytes > 1 && len - seqStart < expectedBytes * 3)
+                    return seqStart;
+            }
+        }
+
+        return -1;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsAsciiHex(char c)
+        => (uint)(c - '0') <= 9u || (uint)((c | 0x20) - 'a') <= 5u;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool TryParseHexByte(char hi, char lo, out byte value)
+    {
+        int h = hi <= '9' ? hi - '0' : ((hi | 0x20) - 'a' + 10);
+        int l = lo <= '9' ? lo - '0' : ((lo | 0x20) - 'a' + 10);
+        if ((uint)h > 15u || (uint)l > 15u) { value = 0; return false; }
+        value = (byte)((h << 4) | l);
+        return true;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -791,8 +925,15 @@ internal sealed partial class TextScoringEngine
         int i = 0;
         while (i < src.Length && w < dst.Length)
         {
-            // Handle RLO (\u202E), RLI (\u2067), RLE (\u202B), and LRO (\u202D) while preserving UTF-16 Surrogate pairs.
-            if (src[i] is '\u202E' or '\u2067' or '\u202B' or '\u202D')
+            // SCR-20261225-15 (MED-86): Handle RTL override/isolate (\u202E RLO, \u2067 RLI, \u202B RLE) by reversing
+            // visual order. NEVER reverse \u202D (LRO — Left-to-Right Override) so numbers/dates inside Hebrew
+            // pages stay in true LTR order; strip \u202D / matching \u202C control chars instead.
+            if (src[i] is '\u202D' or '\u202C' or '\u2069')
+            {
+                i++;
+                continue;
+            }
+            if (src[i] is '\u202E' or '\u2067' or '\u202B')
             {
                 i++; // skip BiDi override/isolate control char
                 int segStart = i;
@@ -830,7 +971,8 @@ internal sealed partial class TextScoringEngine
         bool hasElong,
         bool hasPunct,
         Span<ulong> seenBits,
-        HashSet<int>? seenSet)
+        HashSet<int>? seenSet,
+        int carryLen = 0)
     {
         int newHits = 0;
         int len = normSpan.Length;
@@ -844,15 +986,23 @@ internal sealed partial class TextScoringEngine
             // Variant 1a: Leetspeak (1->i) + Elongation collapse down to 1 char ("seeeeexy" -> "sexy")
             if (hasLeet || hasElong)
             {
+                // [SCR-20261222-06 / HIGH-68] Forward carryLen so obfuscated words already counted
+                // in the previous chunk carry are not double-counted across streaming chunks.
                 int w = BuildCollapsedLeetSpan(normSpan, buf, mapOneToL: false, maxRepeatKeep: 1, out bool hadDigitOne);
                 if (w > 0)
-                    newHits += ScanNormalizedSpan(buf.Slice(0, w), seenBits, carryLen: 0, seenSet);
+                {
+                    int mappedCarry = carryLen > 0 ? Math.Min(carryLen, w) : 0;
+                    newHits += ScanNormalizedSpan(buf.Slice(0, w), seenBits, mappedCarry, seenSet);
+                }
 
                 // Variant 1b: Elongation collapse down to 2 chars ("booooobs" -> "boobs", "@ss" -> "ass")
                 {
                     int w2c = BuildCollapsedLeetSpan(normSpan, buf, mapOneToL: false, maxRepeatKeep: 2, out _);
                     if (w2c > 0)
-                        newHits += ScanNormalizedSpan(buf.Slice(0, w2c), seenBits, carryLen: 0, seenSet);
+                    {
+                        int mappedCarry = carryLen > 0 ? Math.Min(carryLen, w2c) : 0;
+                        newHits += ScanNormalizedSpan(buf.Slice(0, w2c), seenBits, mappedCarry, seenSet);
+                    }
                 }
 
                 // Variant 1c & 1d: Secondary leetspeak mapping '1' -> 'l' with repeat collapse 1 & 2 (@$$ho1e, bu11shit)
@@ -860,10 +1010,16 @@ internal sealed partial class TextScoringEngine
                 {
                     int w2 = BuildCollapsedLeetSpan(normSpan, buf, mapOneToL: true, maxRepeatKeep: 1, out _);
                     if (w2 > 0)
-                        newHits += ScanNormalizedSpan(buf.Slice(0, w2), seenBits, carryLen: 0, seenSet);
+                    {
+                        int mappedCarry = carryLen > 0 ? Math.Min(carryLen, w2) : 0;
+                        newHits += ScanNormalizedSpan(buf.Slice(0, w2), seenBits, mappedCarry, seenSet);
+                    }
                     int w2b = BuildCollapsedLeetSpan(normSpan, buf, mapOneToL: true, maxRepeatKeep: 2, out _);
                     if (w2b > 0)
-                        newHits += ScanNormalizedSpan(buf.Slice(0, w2b), seenBits, carryLen: 0, seenSet);
+                    {
+                        int mappedCarry = carryLen > 0 ? Math.Min(carryLen, w2b) : 0;
+                        newHits += ScanNormalizedSpan(buf.Slice(0, w2b), seenBits, mappedCarry, seenSet);
+                    }
                 }
             }
 
@@ -871,7 +1027,7 @@ internal sealed partial class TextScoringEngine
             // plus chained Leet+Depunct ("p.0.r.n", "p-0-r-n", "p_0_r_n")
             if (hasPunct)
             {
-                int wp = BuildDepunctuatedSpan(normSpan, buf);
+                int wp = BuildDepunctuatedSpan(normSpan, buf, allowMixedSpaceAndPunct: false);
                 if (wp > 0)
                 {
                     var depunctSpan = buf.Slice(0, wp);
@@ -879,20 +1035,21 @@ internal sealed partial class TextScoringEngine
                     DetectObfuscationFlags(depunctSpan, out bool dLeet, out bool dElong, out _);
                     if (hasLeet || hasElong || dLeet || dElong)
                     {
-                        char[]? rentedChain = null;
-                        Span<char> chainBuf = wp <= 1024
-                            ? stackalloc char[wp]
-                            : (rentedChain = ArrayPool<char>.Shared.Rent(wp)).AsSpan(0, wp);
-                        try
-                        {
-                            int wc = BuildCollapsedLeetSpan(depunctSpan, chainBuf, mapOneToL: false, maxRepeatKeep: 1, out _);
-                            if (wc > 0)
-                                newHits += ScanNormalizedSpan(chainBuf.Slice(0, wc), seenBits, carryLen: 0, seenSet);
-                        }
-                        finally
-                        {
-                            if (rentedChain is not null) ArrayPool<char>.Shared.Return(rentedChain);
-                        }
+                        newHits += ScanChainedLeetVariant(depunctSpan, wp, seenBits, seenSet);
+                    }
+                }
+
+                // SCR-20261225-15 (MED-86): Secondary pass allowing mixed space+punctuation runs ("p o.r n" -> "porn")
+                // without sacrificing leading space word boundaries ("a d.a.m.n" -> "a damn") in the primary pass.
+                int wpMixed = BuildDepunctuatedSpan(normSpan, buf, allowMixedSpaceAndPunct: true);
+                if (wpMixed > 0)
+                {
+                    var mixedSpan = buf.Slice(0, wpMixed);
+                    newHits += ScanNormalizedSpan(mixedSpan, seenBits, carryLen: 0, seenSet);
+                    DetectObfuscationFlags(mixedSpan, out bool mLeet, out bool mElong, out _);
+                    if (hasLeet || hasElong || mLeet || mElong)
+                    {
+                        newHits += ScanChainedLeetVariant(mixedSpan, wpMixed, seenBits, seenSet);
                     }
                 }
             }
@@ -1099,7 +1256,8 @@ internal sealed partial class TextScoringEngine
             or (>= '\u202A' and <= '\u202E')
             or (>= '\u2060' and <= '\u2064')
             or (>= '\u2066' and <= '\u2069')
-            or (>= '\uFE00' and <= '\uFE0F');
+            or (>= '\uFE00' and <= '\uFE0F')
+            || (c >= 128 && CharUnicodeInfo.GetUnicodeCategory(c) is UnicodeCategory.Format or UnicodeCategory.NonSpacingMark);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool IsIgnorableOrDiacritic(char c)
@@ -1387,7 +1545,7 @@ internal sealed partial class TextScoringEngine
                 continue;
             }
 
-            // Wave 43 [A6]: up to 64 chars lookahead for leading-zero numeric entities
+            // Wave 43 [A6] + SCR-20261225-15 (MED-86): Support up to 64-char entities AND semicolon-less numeric entities (&#112, &#x70).
             int maxLook = Math.Min(n, i + 64);
             int semi = -1;
             for (int j = i + 2; j < maxLook; j++)
@@ -1416,6 +1574,40 @@ internal sealed partial class TextScoringEngine
                         }
                     }
                     i = semi + 1;
+                    continue;
+                }
+            }
+            else if (i + 2 < n && src[i + 1] == '#')
+            {
+                bool isHex = (i + 3 < n) && (src[i + 2] == 'x' || src[i + 2] == 'X');
+                int numStart = isHex ? i + 3 : i + 2;
+                int numEnd = numStart;
+                while (numEnd < maxLook)
+                {
+                    char ch = src[numEnd];
+                    bool ok = isHex
+                        ? ((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F'))
+                        : (ch >= '0' && ch <= '9');
+                    if (!ok) break;
+                    numEnd++;
+                }
+                if (numEnd > numStart && TryDecodeEntityCodePoint(src.Slice(i + 1, numEnd - (i + 1)), out int codePoint, out bool omit))
+                {
+                    anyDecoded = true;
+                    if (!omit || (preserveBidiControls && codePoint is 0x202E or 0x202C or 0x2067 or 0x2069 or 0x202B or 0x202D))
+                    {
+                        if (codePoint <= 0xFFFF)
+                        {
+                            if (w < dst.Length) dst[w++] = (char)codePoint;
+                        }
+                        else if (codePoint <= 0x10FFFF && w + 1 < dst.Length)
+                        {
+                            int adj = codePoint - 0x10000;
+                            dst[w++] = (char)(0xD800 + (adj >> 10));
+                            dst[w++] = (char)(0xDC00 + (adj & 0x3FF));
+                        }
+                    }
+                    i = numEnd;
                     continue;
                 }
             }
@@ -1491,6 +1683,42 @@ internal sealed partial class TextScoringEngine
         if (ent.Equals("gt", StringComparison.OrdinalIgnoreCase)) { codePoint = '>'; return true; }
         if (ent.Equals("quot", StringComparison.OrdinalIgnoreCase)) { codePoint = '"'; return true; }
         if (ent.Equals("apos", StringComparison.OrdinalIgnoreCase)) { codePoint = '\''; return true; }
+        // SCR-20261225-15 (MED-86): Common Latin accented HTML5 named entities.
+        if (ent.Length is >= 4 and <= 7)
+        {
+            codePoint = ent.ToString().ToLowerInvariant() switch
+            {
+                "aacute" => '\u00E1',
+                "agrave" => '\u00E0',
+                "acirc" => '\u00E2',
+                "atilde" => '\u00E3',
+                "auml" => '\u00E4',
+                "aring" => '\u00E5',
+                "ccedil" => '\u00E7',
+                "eacute" => '\u00E9',
+                "egrave" => '\u00E8',
+                "ecirc" => '\u00EA',
+                "euml" => '\u00EB',
+                "iacute" => '\u00ED',
+                "igrave" => '\u00EC',
+                "icirc" => '\u00EE',
+                "iuml" => '\u00EF',
+                "ntilde" => '\u00F1',
+                "oacute" => '\u00F3',
+                "ograve" => '\u00F2',
+                "ocirc" => '\u00F4',
+                "otilde" => '\u00F5',
+                "ouml" => '\u00F6',
+                "uacute" => '\u00FA',
+                "ugrave" => '\u00F9',
+                "ucirc" => '\u00FB',
+                "uuml" => '\u00FC',
+                "yacute" => '\u00FD',
+                "yuml" => '\u00FF',
+                _ => 0
+            };
+            if (codePoint != 0) return true;
+        }
         return false;
     }
 
@@ -1536,17 +1764,9 @@ internal sealed partial class TextScoringEngine
 
     private static void FoldMixedScriptHomoglyphsInPlace(Span<char> buf, ref bool hasLeetCandidate)
     {
-        // Quick scan to see if the overall buffer contains any Latin letters (for pure-Cyrillic confusable context).
-        bool textHasLatin = false;
-        for (int p = 0; p < buf.Length; p++)
-        {
-            if (buf[p] is >= 'a' and <= 'z')
-            {
-                textHasLatin = true;
-                break;
-            }
-        }
-
+        // SCR-20261225-15 (MED-85): Eliminate document-wide textHasLatin that blindly folded pure Russian
+        // words ("рот", "пот", "кот") on HTML pages containing ASCII tags/URLs. Fold pure Cyrillic/Greek
+        // confusables ONLY on intra-token mixing, triple-X confusable, non-Russian confusables, or mixed Cyrillic+Greek.
         int i = 0;
         int n = buf.Length;
         byte[] flagsTable = AsciiFlagsTable;
@@ -1621,7 +1841,7 @@ internal sealed partial class TextScoringEngine
                 hasLatin ||
                 hasLeet ||
                 isTripleConfusableX ||
-                (allLettersConfusable && tokLen >= 3 && (hasNonRussianConf || (hasCyrillic && hasGreek) || textHasLatin));
+                (allLettersConfusable && tokLen >= 3 && (hasNonRussianConf || (hasCyrillic && hasGreek)));
 
             if (shouldFold)
             {
@@ -1709,7 +1929,9 @@ internal sealed partial class TextScoringEngine
                         bool leftL = w >= 2 && IsLetterFast(dst[w - 2]);
                         bool leftLeet = w >= 2 && IsLeetChar(dst[w - 2]);
                         bool leftWord = w >= 2 && IsWordCharFast(dst[w - 2]);
-                        bool rightL = i + 1 < effectiveSrc.Length && IsLetterFast(effectiveSrc[i + 1]);
+                        bool rightL = i + 1 < effectiveSrc.Length &&
+                            (IsLetterFast(effectiveSrc[i + 1]) ||
+                             (effectiveSrc[i + 1] == '\uD835' && i + 2 < effectiveSrc.Length && char.IsLowSurrogate(effectiveSrc[i + 2])));
                         bool rightLeet = i + 1 < effectiveSrc.Length && IsLeetChar(effectiveSrc[i + 1]);
 
                         // 1) Sandwiched leet (p0rn, s3xy)
@@ -1730,7 +1952,9 @@ internal sealed partial class TextScoringEngine
                                 int rEnd = i;
                                 while (rEnd + 1 < effectiveSrc.Length && char.IsDigit(effectiveSrc[rEnd + 1])) rEnd++;
                                 bool letterBefore = rStart > 0 && IsLetterFast(effectiveSrc[rStart - 1]);
-                                bool endsAtWordBoundary = rEnd + 1 >= effectiveSrc.Length || !IsWordCharFast(effectiveSrc[rEnd + 1]);
+                                bool endsAtWordBoundary = rEnd + 1 >= effectiveSrc.Length ||
+                                    (!IsWordCharFast(effectiveSrc[rEnd + 1]) &&
+                                     !(effectiveSrc[rEnd + 1] == '\uD835' && rEnd + 2 < effectiveSrc.Length && char.IsLowSurrogate(effectiveSrc[rEnd + 2])));
                                 int runLenDigits = rEnd - rStart + 1;
                                 bool hasEarlierLeetInToken = false;
                                 int lookbackFloor = Math.Max(0, rStart - 64);
@@ -1765,6 +1989,35 @@ internal sealed partial class TextScoringEngine
                         if (c != ' ' || w == 4 || !IsLetterFast(dst[w - 5]))
                             hasPunctSplit = true;
                     }
+                    if (!hasPunctSplit && (f & FlagSplitDelim) != 0 && c != ' ')
+                    {
+                        // Repeated non-space delimiters ("p..o..r..n")
+                        if (w >= 5 && (IsLetterFast(dst[w - 2]) || IsLeetChar(dst[w - 2])) && IsSplitDelim(dst[w - 3]) && dst[w - 3] != ' ')
+                        {
+                            int b = w - 3;
+                            while (b > 0 && IsSplitDelim(dst[b]) && dst[b] != ' ')
+                                b--;
+                            if (b >= 0 && (IsLetterFast(dst[b]) || IsLeetChar(dst[b])))
+                                hasPunctSplit = true;
+                        }
+                        // Two-char non-space split pairs ("po.rn", "se-xy")
+                        if (!hasPunctSplit && w >= 3 &&
+                            (IsLetterFast(dst[w - 2]) || IsLeetChar(dst[w - 2])) &&
+                            (IsLetterFast(dst[w - 3]) || IsLeetChar(dst[w - 3])) &&
+                            (w == 3 || !(IsLetterFast(dst[w - 4]) || IsLeetChar(dst[w - 4]))))
+                        {
+                            int fIdx = i + 1;
+                            while (fIdx < effectiveSrc.Length && IsSplitDelim(effectiveSrc[fIdx]) && effectiveSrc[fIdx] != ' ')
+                                fIdx++;
+                            if (fIdx + 1 < effectiveSrc.Length &&
+                                (IsLetterFast(effectiveSrc[fIdx]) || IsLeetChar(effectiveSrc[fIdx])) &&
+                                (IsLetterFast(effectiveSrc[fIdx + 1]) || IsLeetChar(effectiveSrc[fIdx + 1])) &&
+                                (fIdx + 2 >= effectiveSrc.Length || !(IsLetterFast(effectiveSrc[fIdx + 2]) || IsLeetChar(effectiveSrc[fIdx + 2]))))
+                            {
+                                hasPunctSplit = true;
+                            }
+                        }
+                    }
                     continue;
                 }
 
@@ -1793,14 +2046,24 @@ internal sealed partial class TextScoringEngine
                     continue;
                 }
 
-                // Surrogate pair Mathematical Alphanumeric Symbols (U+1D400..U+1D7FF) — fixed effectiveSrc bounds!
+                // [SCR-20261222-06 / HIGH-68] Surrogate pair Mathematical Alphanumeric Symbols (U+1D400..U+1D7FF):
+                // feed mapped char through leet & elongation detection instead of early-resetting runLen=1.
                 if (char.IsHighSurrogate(raw) && i + 1 < effectiveSrc.Length &&
                     TryFoldMathAlphanumericSurrogate(raw, effectiveSrc[i + 1], out char mathChar))
                 {
                     i++;
                     dst[w++] = mathChar;
-                    prev = mathChar;
-                    runLen = 1;
+                    if (!hasLeetCandidate && IsLeetChar(mathChar))
+                        hasLeetCandidate = true;
+                    if (mathChar == prev && IsLetterFast(mathChar))
+                    {
+                        if (++runLen >= 3) hasElongation = true;
+                    }
+                    else
+                    {
+                        prev = mathChar;
+                        runLen = 1;
+                    }
                     continue;
                 }
 
@@ -2028,47 +2291,120 @@ internal sealed partial class TextScoringEngine
         return w;
     }
 
+    private int ScanChainedLeetVariant(
+        ReadOnlySpan<char> depunctSpan,
+        int wp,
+        Span<ulong> seenBits,
+        HashSet<int>? seenSet)
+    {
+        int hits = 0;
+        char[]? rentedChain = null;
+        Span<char> chainBuf = wp <= 1024
+            ? stackalloc char[wp]
+            : (rentedChain = ArrayPool<char>.Shared.Rent(wp)).AsSpan(0, wp);
+        try
+        {
+            int wc = BuildCollapsedLeetSpan(depunctSpan, chainBuf, mapOneToL: false, maxRepeatKeep: 1, out bool dHadOne);
+            if (wc > 0)
+                hits += ScanNormalizedSpan(chainBuf.Slice(0, wc), seenBits, carryLen: 0, seenSet);
+            // SCR-20261225-15 (MED-86): Complete Depunct+Leet chain with maxRepeatKeep=2 & '1'->'l'.
+            int wc2 = BuildCollapsedLeetSpan(depunctSpan, chainBuf, mapOneToL: false, maxRepeatKeep: 2, out _);
+            if (wc2 > 0)
+                hits += ScanNormalizedSpan(chainBuf.Slice(0, wc2), seenBits, carryLen: 0, seenSet);
+            if (dHadOne)
+            {
+                int wcL1 = BuildCollapsedLeetSpan(depunctSpan, chainBuf, mapOneToL: true, maxRepeatKeep: 1, out _);
+                if (wcL1 > 0)
+                    hits += ScanNormalizedSpan(chainBuf.Slice(0, wcL1), seenBits, carryLen: 0, seenSet);
+                int wcL2 = BuildCollapsedLeetSpan(depunctSpan, chainBuf, mapOneToL: true, maxRepeatKeep: 2, out _);
+                if (wcL2 > 0)
+                    hits += ScanNormalizedSpan(chainBuf.Slice(0, wcL2), seenBits, carryLen: 0, seenSet);
+            }
+        }
+        finally
+        {
+            if (rentedChain is not null) ArrayPool<char>.Shared.Return(rentedChain);
+        }
+        return hits;
+    }
+
     /// <summary>
-    /// Collapses single-character delimiter- or space-obfuscated sequences
-    /// (e.g. "s.e.x.y" -> "sexy", "p o r n" -> "porn", "פ ו ר נ ו" -> "פורנו")
-    /// while leaving normal multi-letter words intact.
+    /// Collapses delimiter- or space-obfuscated sequences including mixed space+punctuation
+    /// ("p o.r n" -> "porn"), repeated delimiters ("p..o..r..n" -> "porn"), and 2-char chunks
+    /// ("po.rn" -> "porn") while preserving leading space word boundaries in primary mode
+    /// (SCR-20261225-15, MED-86).
     /// </summary>
-    private static int BuildDepunctuatedSpan(ReadOnlySpan<char> src, Span<char> dst)
+    private static int BuildDepunctuatedSpan(ReadOnlySpan<char> src, Span<char> dst, bool allowMixedSpaceAndPunct)
     {
         int w = 0;
         int i = 0;
+        static bool IsSplitTokenChar(char ch) => IsLetterFast(ch) || IsLeetChar(ch);
         while (i < src.Length && w < dst.Length)
         {
-            static bool IsSplitTokenChar(char ch) => IsLetterFast(ch) || IsLeetChar(ch);
-            if (IsSplitTokenChar(src[i]) &&
-                (i == 0 || !IsSplitTokenChar(src[i - 1])) &&
-                i + 4 < src.Length &&
-                IsMixedSplitDelimiter(src[i + 1]) && IsSplitTokenChar(src[i + 2]) &&
-                IsMixedSplitDelimiter(src[i + 3]) && IsSplitTokenChar(src[i + 4]) &&
-                (i + 5 >= src.Length || !IsSplitTokenChar(src[i + 5])))
+            if (IsSplitTokenChar(src[i]) && (i == 0 || !IsSplitTokenChar(src[i - 1])))
             {
-                bool spaceSplitOnly = src[i + 1] == ' ';
-                if (spaceSplitOnly ? src[i + 3] == ' ' : src[i + 3] != ' ')
+                // Determine delimiter class for primary mode so "a d.a.m.n" keeps the leading space boundary.
+                bool firstIsSpace = i + 1 < src.Length && src[i + 1] == ' ';
+                int j = i;
+                int charCount = 0;
+                int scanEnd = i;
+                while (scanEnd < src.Length && IsSplitTokenChar(src[scanEnd]))
                 {
-                    int j = i;
-                    while (j < src.Length && IsSplitTokenChar(src[j]) && w < dst.Length)
+                    charCount++;
+                    int dStart = scanEnd + 1;
+                    int dEnd = dStart;
+                    while (dEnd < src.Length && IsMixedSplitDelimiter(src[dEnd]) &&
+                           (allowMixedSpaceAndPunct || (firstIsSpace ? src[dEnd] == ' ' : src[dEnd] != ' ')))
                     {
-                        dst[w++] = src[j];
-                        if (j + 2 < src.Length &&
-                            (spaceSplitOnly ? src[j + 1] == ' ' : (src[j + 1] != ' ' && IsMixedSplitDelimiter(src[j + 1]))) &&
-                            IsSplitTokenChar(src[j + 2]) &&
-                            (j + 3 >= src.Length || !IsSplitTokenChar(src[j + 3])))
-                        {
-                            j += 2;
-                        }
-                        else
-                        {
-                            j++;
-                            break;
-                        }
+                        dEnd++;
                     }
-                    i = j;
+                    if (dEnd > dStart && dEnd < src.Length && IsSplitTokenChar(src[dEnd]) &&
+                        (dEnd + 1 >= src.Length || !IsSplitTokenChar(src[dEnd + 1])))
+                    {
+                        scanEnd = dEnd;
+                    }
+                    else
+                    {
+                        break;
+                    }
+                }
+                if (charCount >= 3)
+                {
+                    while (j <= scanEnd && w < dst.Length)
+                    {
+                        if (IsSplitTokenChar(src[j]))
+                            dst[w++] = src[j];
+                        j++;
+                    }
+                    i = scanEnd + 1;
                     continue;
+                }
+
+                // 2. Two-char punctuation-split pairs ("po.rn", "se-xy") with non-space delimiters.
+                if (i + 1 < src.Length && IsSplitTokenChar(src[i + 1]))
+                {
+                    int dStart = i + 2;
+                    int dEnd = dStart;
+                    bool punctDelim = false;
+                    while (dEnd < src.Length && IsMixedSplitDelimiter(src[dEnd]) && src[dEnd] != ' ')
+                    {
+                        punctDelim = true;
+                        dEnd++;
+                    }
+                    if (punctDelim && dEnd + 1 < src.Length &&
+                        IsSplitTokenChar(src[dEnd]) && IsSplitTokenChar(src[dEnd + 1]) &&
+                        (dEnd + 2 >= src.Length || !IsSplitTokenChar(src[dEnd + 2])))
+                    {
+                        if (w + 4 <= dst.Length)
+                        {
+                            dst[w++] = src[i];
+                            dst[w++] = src[i + 1];
+                            dst[w++] = src[dEnd];
+                            dst[w++] = src[dEnd + 1];
+                        }
+                        i = dEnd + 2;
+                        continue;
+                    }
                 }
             }
 
@@ -2202,6 +2538,19 @@ internal sealed partial class TextScoringEngine
 
     public FunnelDecision Decide(double pagePoints, bool headless)
     {
+        // [SCR-20261222-06 / CRIT-15]
+        // What: Fail closed whenever the text dictionary failed to load or is empty (!DictionaryLoaded).
+        // How: Return BlockConnection with ReasonCode.FailClosedError instead of computing PageDensityPoints(0)=0 -> Allow.
+        // Why: Previously a missing/corrupt/unsigned dictionary silently allowed 100% of HTTP text traffic.
+        if (!DictionaryLoaded)
+        {
+            return new FunnelDecision(
+                ActionDirective.BlockConnection,
+                ReasonCode.FailClosedError,
+                Math.Max(0.50, PointsToProbability(pagePoints)),
+                GrayBand.No);
+        }
+
         var p = PointsToProbability(pagePoints);
         var (block, allow) = _thresholds.For(headless);
 

@@ -312,7 +312,7 @@ public sealed class ChunkedBoundarySplittingAndCompressionBombTests
     [InlineData("text/plain", false)]
     public void Http11_IsInspectableRasterImage_Classifies_ContentTypes_Accurately(string mime, bool expected)
     {
-        bool actual = Http11.IsInspectableRasterImage(mime, out _);
+        bool actual = Http11.IsInspectableRasterImage(System.Text.Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\n\r\n"), 1024, out _); // HIGH-97
         Assert.Equal(expected, actual);
     }
 

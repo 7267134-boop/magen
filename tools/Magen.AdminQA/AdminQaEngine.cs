@@ -2,6 +2,7 @@ using System.IO.Pipes;
 namespace Magen.AdminQA;
 
 using System.Buffers.Binary;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
@@ -13,6 +14,7 @@ using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using System.Security.Principal;
 using System.ServiceProcess;
 using System.Text;
 using System.Text.Json;
@@ -114,12 +116,21 @@ internal sealed record UnifiedLogRow(
     string Level,
     string Message);
 
+internal sealed record QaApiUpdatePrefs(
+    bool StrictZeroOutboundMode,
+    bool AutoCheckVersionUpdates,
+    bool AutoUpdateDnsDatabases,
+    int DnsRefreshIntervalHours,
+    bool AutoUpdateDictionariesAndModels,
+    string? RecoveryPortalUrl = null);
+
 internal sealed record QaApiConfig(
     int Intensity,
     QaApiResources Resources,
     string Failsafe,
     string[]? Whitelist,
-    string[]? Blacklist);
+    string[]? Blacklist,
+    QaApiUpdatePrefs? Updates = null);
 
 internal sealed record QaApiResources(
     int HistoryMb,
@@ -132,7 +143,12 @@ internal sealed class AdminQaEngine : IDisposable
 {
     internal const string DefaultInstallDir = @"C:\Program Files\Magen";
     internal const string ProgramDataDir = @"C:\ProgramData\Magen";
-    internal const string QaStateFile = @"C:\ProgramData\Magen\qa-lab\qa-state.json";
+    // SCR-20261222-09 (HIGH-79): Per-user DPAPI-protected QA state file (never plaintext in ProgramData).
+    internal static readonly string QaStateFile = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "Magen-QA-Lab",
+        "qa-state.dpapi");
+    internal const string LegacyQaStateFile = @"C:\ProgramData\Magen\qa-lab\qa-state.json";
     internal const int DnsSinkholePort = 53353;
     internal const int MitmProxyPort = 8080;
     internal const int LoopbackApiPort = 8099;
@@ -155,11 +171,32 @@ internal sealed class AdminQaEngine : IDisposable
 
     private readonly HttpClient _loopbackHttp;
     private readonly HttpClient _proxyHttp;
+    private readonly object _authLock = new();
     private string? _csrfToken;
     private string? _unlockToken;
     private DateTimeOffset _unlockExpiresUtc = DateTimeOffset.MinValue;
 
-    public string LabPassword { get; set; } = "MagenLab!2026";
+    private string? GetCsrfToken() { lock (_authLock) { return _csrfToken; } }
+    private void SetCsrfToken(string? v) { lock (_authLock) { _csrfToken = v; } }
+    private string? GetActiveUnlockToken()
+    {
+        lock (_authLock)
+        {
+            return !string.IsNullOrEmpty(_unlockToken) && DateTimeOffset.UtcNow < _unlockExpiresUtc
+                ? _unlockToken : null;
+        }
+    }
+    private void ClearAuthTokens()
+    {
+        lock (_authLock)
+        {
+            _csrfToken = null;
+            _unlockToken = null;
+            _unlockExpiresUtc = DateTimeOffset.MinValue;
+        }
+    }
+
+    public string LabPassword { get; set; } = GenerateRandomLabPassword();
     public string OfflineRecoveryKey { get; private set; } = string.Empty;
     public bool AutoUnlockEnabled { get; set; } = true;
     public int ActiveIntensity { get; private set; } = 50;
@@ -190,15 +227,57 @@ internal sealed class AdminQaEngine : IDisposable
         LoadQaState();
     }
 
+    // SCR-20261222-09 (HIGH-79): Cryptographically random per-session QA lab password (no hardcoded defaults).
+    internal static string GenerateRandomLabPassword()
+    {
+        const string alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*";
+        Span<byte> bytes = stackalloc byte[20];
+        RandomNumberGenerator.Fill(bytes);
+        var chars = new char[23];
+        chars[0] = 'M'; chars[1] = 'g'; chars[2] = '!';
+        for (int i = 0; i < 20; i++)
+            chars[i + 3] = alphabet[bytes[i] % alphabet.Length];
+        return new string(chars);
+    }
+
+    // SCR-20261222-09 (HIGH-84): Pure config save builder preserving Updates, Resources, and Failsafe.
+    internal static QaApiConfig BuildSaveConfigPayload(
+        QaApiConfig loadedConfig,
+        int intensity,
+        string[] whitelist,
+        string[] blacklist)
+    {
+        ArgumentNullException.ThrowIfNull(loadedConfig);
+        var resObj = loadedConfig.Resources ?? new QaApiResources(32, 64, 256, 1024, 1024);
+        return new QaApiConfig(
+            Intensity: Math.Clamp(intensity, 0, 100),
+            Resources: resObj,
+            Failsafe: string.IsNullOrWhiteSpace(loadedConfig.Failsafe) ? "closed" : loadedConfig.Failsafe,
+            Whitelist: whitelist ?? Array.Empty<string>(),
+            Blacklist: blacklist ?? Array.Empty<string>(),
+            Updates: loadedConfig.Updates);
+    }
+
     public void LoadQaState()
     {
         try
         {
             if (!File.Exists(QaStateFile)) return;
-            var data = JsonSerializer.Deserialize<QaStateData>(File.ReadAllText(QaStateFile, Encoding.UTF8), JsonOpts);
-            if (data is null) return;
-            if (!string.IsNullOrWhiteSpace(data.LabPassword)) LabPassword = data.LabPassword;
-            if (!string.IsNullOrWhiteSpace(data.OfflineRecoveryKey)) OfflineRecoveryKey = data.OfflineRecoveryKey;
+            var protectedBytes = File.ReadAllBytes(QaStateFile);
+            var plainBytes = DpapiUnprotectCurrentUser(protectedBytes);
+            if (plainBytes is null || plainBytes.Length == 0) return;
+            try
+            {
+                var json = Encoding.UTF8.GetString(plainBytes);
+                var data = JsonSerializer.Deserialize<QaStateData>(json, JsonOpts);
+                if (data is null) return;
+                if (!string.IsNullOrWhiteSpace(data.LabPassword)) LabPassword = data.LabPassword;
+                if (!string.IsNullOrWhiteSpace(data.OfflineRecoveryKey)) OfflineRecoveryKey = data.OfflineRecoveryKey;
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(plainBytes);
+            }
         }
         catch { }
     }
@@ -210,7 +289,19 @@ internal sealed class AdminQaEngine : IDisposable
             var dir = Path.GetDirectoryName(QaStateFile)!;
             Directory.CreateDirectory(dir);
             var data = new QaStateData(LabPassword, "qa-trustee@magen.local", OfflineRecoveryKey, DateTimeOffset.UtcNow.ToString("O"));
-            File.WriteAllText(QaStateFile, JsonSerializer.Serialize(data, JsonOpts), Encoding.UTF8);
+            var plainBytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(data, JsonOpts));
+            try
+            {
+                var protectedBytes = DpapiProtectCurrentUser(plainBytes);
+                if (protectedBytes is not null)
+                {
+                    File.WriteAllBytes(QaStateFile, protectedBytes);
+                }
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(plainBytes);
+            }
         }
         catch { }
     }
@@ -259,20 +350,23 @@ internal sealed class AdminQaEngine : IDisposable
     {
         try
         {
+            using var pipeTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            pipeTimeoutCts.CancelAfter(TimeSpan.FromSeconds(5));
+            var pct = pipeTimeoutCts.Token;
             using var client = new NamedPipeClientStream(".", CommandPipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
-            await client.ConnectAsync(2000, ct).ConfigureAwait(false);
+            await client.ConnectAsync(2000, pct).ConfigureAwait(false);
 
             var lenBuf = new byte[4];
             BinaryPrimitives.WriteInt32BigEndian(lenBuf, GetUiSessionTokenFrame.Length);
-            await client.WriteAsync(lenBuf, ct).ConfigureAwait(false);
-            await client.WriteAsync(GetUiSessionTokenFrame, ct).ConfigureAwait(false);
-            await client.FlushAsync(ct).ConfigureAwait(false);
+            await client.WriteAsync(lenBuf, pct).ConfigureAwait(false);
+            await client.WriteAsync(GetUiSessionTokenFrame, pct).ConfigureAwait(false);
+            await client.FlushAsync(pct).ConfigureAwait(false);
 
             var respLenBuf = new byte[4];
             int lenRead = 0;
             while (lenRead < 4)
             {
-                int r = await client.ReadAsync(respLenBuf.AsMemory(lenRead), ct).ConfigureAwait(false);
+                int r = await client.ReadAsync(respLenBuf.AsMemory(lenRead), pct).ConfigureAwait(false);
                 if (r <= 0) break;
                 lenRead += r;
             }
@@ -285,13 +379,13 @@ internal sealed class AdminQaEngine : IDisposable
                     int total = 0;
                     while (total < respLen)
                     {
-                        int n = await client.ReadAsync(respBuf.AsMemory(total), ct).ConfigureAwait(false);
+                        int n = await client.ReadAsync(respBuf.AsMemory(total), pct).ConfigureAwait(false);
                         if (n <= 0) break;
                         total += n;
                     }
                     if (total == respLen && TryParseIpcResponseFrame(respBuf, out var ok, out var tok) && ok && !string.IsNullOrWhiteSpace(tok))
                     {
-                        _csrfToken = tok.Trim();
+                        SetCsrfToken(tok.Trim());
                         return true;
                     }
                 }
@@ -316,7 +410,7 @@ internal sealed class AdminQaEngine : IDisposable
                         var tok = tokEl.GetString();
                         if (!string.IsNullOrWhiteSpace(tok))
                         {
-                            _csrfToken = tok.Trim();
+                            SetCsrfToken(tok.Trim());
                             return true;
                         }
                     }
@@ -332,7 +426,7 @@ internal sealed class AdminQaEngine : IDisposable
         HttpMethod method, string path, object? bodyObj = null, bool allowAutoUnlock = true, CancellationToken ct = default)
     {
         var sw = Stopwatch.StartNew();
-        if (string.IsNullOrEmpty(_csrfToken))
+        if (string.IsNullOrEmpty(GetCsrfToken()))
             await RefreshCsrfAsync(ct).ConfigureAwait(false);
 
         var first = await SendLoopbackOnceAsync(method, path, bodyObj, ct).ConfigureAwait(false);
@@ -362,10 +456,12 @@ internal sealed class AdminQaEngine : IDisposable
         {
             using var req = new HttpRequestMessage(method, $"http://127.0.0.1:{LoopbackApiPort}{path}");
             req.Headers.ConnectionClose = true;
-            if (!string.IsNullOrEmpty(_csrfToken))
-                req.Headers.TryAddWithoutValidation("X-Magen-Token", _csrfToken);
-            if (!string.IsNullOrEmpty(_unlockToken) && DateTimeOffset.UtcNow < _unlockExpiresUtc)
-                req.Headers.TryAddWithoutValidation("X-Magen-Unlock", _unlockToken);
+            var csrf = GetCsrfToken();
+            if (!string.IsNullOrEmpty(csrf))
+                req.Headers.TryAddWithoutValidation("X-Magen-Token", csrf);
+            var unlock = GetActiveUnlockToken();
+            if (!string.IsNullOrEmpty(unlock))
+                req.Headers.TryAddWithoutValidation("X-Magen-Unlock", unlock);
 
             if (bodyObj is not null)
             {
@@ -393,11 +489,15 @@ internal sealed class AdminQaEngine : IDisposable
         try
         {
             using var doc = JsonDocument.Parse(res.Body);
-            if (doc.RootElement.TryGetProperty("unlockToken", out var tok))
-                _unlockToken = tok.GetString();
+            var tok = doc.RootElement.TryGetProperty("unlockToken", out var tokEl) ? tokEl.GetString() : null;
+            if (string.IsNullOrWhiteSpace(tok)) return false;
             var ttl = doc.RootElement.TryGetProperty("expiresInSeconds", out var exp) ? exp.GetInt32() : 300;
-            _unlockExpiresUtc = DateTimeOffset.UtcNow.AddSeconds(ttl);
-            return !string.IsNullOrEmpty(_unlockToken);
+            lock (_authLock)
+            {
+                _unlockToken = tok;
+                _unlockExpiresUtc = DateTimeOffset.UtcNow.AddSeconds(Math.Max(0, ttl - 5));
+            }
+            return true;
         }
         catch
         {
@@ -405,7 +505,7 @@ internal sealed class AdminQaEngine : IDisposable
         }
     }
 
-    public bool IsUnlocked => !string.IsNullOrEmpty(_unlockToken) && DateTimeOffset.UtcNow < _unlockExpiresUtc;
+    public bool IsUnlocked => GetActiveUnlockToken() is not null;
 
     public async Task<QaApiConfig?> GetConfigAsync(CancellationToken ct = default)
     {
@@ -499,9 +599,8 @@ internal sealed class AdminQaEngine : IDisposable
             await RunProcessAsync("sc.exe", "stop MagenCore", null, 15_000, ct).ConfigureAwait(false);
             for (var w = 0; w < 10; w++)
             {
-                var alive = Process.GetProcessesByName("Magen.Core").Length +
-                            Process.GetProcessesByName("Magen.Watchdog").Length +
-                            Process.GetProcessesByName("Magen.AI.Worker").Length;
+                // What/How/Why (SCR-20261226-23, LOW-46): Dispose every Process handle returned by GetProcessesByName.
+                var alive = CountRunningProcesses("Magen.Core", "Magen.Watchdog", "Magen.AI.Worker");
                 if (alive == 0) break;
                 await Task.Delay(500, ct).ConfigureAwait(false);
             }
@@ -537,7 +636,7 @@ internal sealed class AdminQaEngine : IDisposable
             Emit($"--grant-sandbox-acls (Exit={aclRes.ExitCode}): {aclRes.Output.Trim()}");
 
             // 5. Seed credentials strictly via STDIN pipe (zero CLI passwords!)
-            var pwd = string.IsNullOrWhiteSpace(LabPassword) || LabPassword.Length < 8 ? "MagenLab!2026" : LabPassword;
+            var pwd = string.IsNullOrWhiteSpace(LabPassword) || LabPassword.Length < 8 ? GenerateRandomLabPassword() : LabPassword;
             LabPassword = pwd;
             Emit("זורע סיסמת מעבדה והגדרות MGC2 מוצפנות דרך STDIN (בלי אשף סיסמאות)...");
             var stdinPayload = $"{pwd}\nqa-trustee@magen.local\n{Math.Clamp(initialIntensity, 0, 100)}\n";
@@ -616,11 +715,22 @@ internal sealed class AdminQaEngine : IDisposable
         {
             Emit("מתחיל הסרה נקייה ומבוקרת של מגן 3.7.3...");
             var coreExe = Path.Combine(DefaultInstallDir, "Magen.Core.exe");
+            // SCR-20261222-09 (RED-2): Fail closed if --prepare-uninstall fails or Magen.Core.exe is missing while service exists.
             if (File.Exists(coreExe))
             {
                 var cred = !string.IsNullOrWhiteSpace(LabPassword) ? LabPassword : OfflineRecoveryKey;
                 var prep = await RunProcessAsync(coreExe, "--prepare-uninstall", cred + "\n", 20_000, ct).ConfigureAwait(false);
                 Emit($"--prepare-uninstall (Exit={prep.ExitCode}): {prep.Output.Trim()}");
+                if (prep.ExitCode != 0)
+                {
+                    Emit("❌ אימות --prepare-uninstall נכשל; ההסרה נעצרה (Fail-Closed).");
+                    return (false, log.ToString());
+                }
+            }
+            else if (!string.Equals(GetServiceStatus("MagenCore"), "NotInstalled", StringComparison.OrdinalIgnoreCase))
+            {
+                Emit("❌ Magen.Core.exe לא נמצא אך שירות MagenCore מותקן; ההסרה נעצרה (Fail-Closed).");
+                return (false, log.ToString());
             }
 
             await RunProcessAsync("sc.exe", "config MagenWatchdog start= disabled", null, 15_000, ct).ConfigureAwait(false);
@@ -639,7 +749,9 @@ internal sealed class AdminQaEngine : IDisposable
             }
 
             DisableProxyAllUsers();
-            Emit("✅ פרוקסי מערכת אופס לכל המשתמשים והשירותים הוסרו בהצלחה.");
+            try { if (File.Exists(QaStateFile)) File.Delete(QaStateFile); } catch { }
+            try { if (File.Exists(LegacyQaStateFile)) File.Delete(LegacyQaStateFile); } catch { }
+            Emit("✅ פרוקסי מערכת אופס לכל המשתמשים, נתוני מעבדת QA נמחקו והשירותים הוסרו בהצלחה.");
             return (true, log.ToString());
         }
         catch (Exception ex)
@@ -661,10 +773,12 @@ internal sealed class AdminQaEngine : IDisposable
         {
             await RunProcessAsync("sc.exe", "stop MagenWatchdog", null, 15_000, ct).ConfigureAwait(false);
             await RunProcessAsync("sc.exe", "stop MagenCore", null, 15_000, ct).ConfigureAwait(false);
+            ClearAuthTokens();
             return "נשלחה פקודת עצירה ל-MagenWatchdog ו-MagenCore.";
         }
         await RunProcessAsync("sc.exe", "stop MagenWatchdog", null, 15_000, ct).ConfigureAwait(false);
         await RunProcessAsync("sc.exe", "stop MagenCore", null, 15_000, ct).ConfigureAwait(false);
+        ClearAuthTokens();
         await Task.Delay(1200, ct).ConfigureAwait(false);
         await RunProcessAsync("sc.exe", "start MagenCore", null, 15_000, ct).ConfigureAwait(false);
         await RunProcessAsync("sc.exe", "start MagenWatchdog", null, 15_000, ct).ConfigureAwait(false);
@@ -708,10 +822,18 @@ internal sealed class AdminQaEngine : IDisposable
 
     // ── Live Raw HTTP CONNECT Probe Against 127.0.0.1:8080 ──
 
+    // What/How/Why (SCR-20261226-19, MED-118): Reject CRLF/control/whitespace to block HTTP CONNECT header injection.
     public async Task<(bool Connected, int HttpStatus, string StatusLine, double LatencyMs)> ProbeProxyConnectAsync(
         string host, int targetPort = 443, CancellationToken ct = default)
     {
         var sw = Stopwatch.StartNew();
+        var cleanHost = NormalizeProbeHost(host);
+        if (cleanHost is null || targetPort is < 1 or > 65535)
+        {
+            sw.Stop();
+            return (false, 0, "Invalid host or port (CRLF/control/whitespace rejected).", Math.Round(sw.Elapsed.TotalMilliseconds, 2));
+        }
+
         try
         {
             using var tcp = new TcpClient();
@@ -719,13 +841,17 @@ internal sealed class AdminQaEngine : IDisposable
             tCts.CancelAfter(3000);
             await tcp.ConnectAsync(IPAddress.Loopback, MitmProxyPort, tCts.Token).ConfigureAwait(false);
             await using var stream = tcp.GetStream();
-            var reqBytes = Encoding.ASCII.GetBytes($"CONNECT {host}:{targetPort} HTTP/1.1\r\nHost: {host}:{targetPort}\r\n\r\n");
+            var reqBytes = Encoding.ASCII.GetBytes($"CONNECT {cleanHost}:{targetPort} HTTP/1.1\r\nHost: {cleanHost}:{targetPort}\r\n\r\n");
             await stream.WriteAsync(reqBytes, tCts.Token).ConfigureAwait(false);
             await stream.FlushAsync(tCts.Token).ConfigureAwait(false);
 
             var buf = new byte[1024];
             var n = await stream.ReadAsync(buf, tCts.Token).ConfigureAwait(false);
             sw.Stop();
+            if (n <= 0)
+            {
+                return (false, 0, "Proxy closed connection with 0 bytes.", Math.Round(sw.Elapsed.TotalMilliseconds, 2));
+            }
             var text = Encoding.ASCII.GetString(buf, 0, n);
             var firstLine = text.Split("\r\n")[0].Trim();
             var parts = firstLine.Split(' ');
@@ -736,6 +862,43 @@ internal sealed class AdminQaEngine : IDisposable
         {
             sw.Stop();
             return (false, 0, ex.Message, Math.Round(sw.Elapsed.TotalMilliseconds, 2));
+        }
+    }
+
+    internal static string? NormalizeProbeHost(string? rawHost)
+    {
+        if (string.IsNullOrWhiteSpace(rawHost)) return null;
+        var s = rawHost.Trim();
+        foreach (var ch in s)
+        {
+            if (ch is '\r' or '\n' or '\t' || char.IsControl(ch) || char.IsWhiteSpace(ch))
+                return null;
+        }
+        if (s.StartsWith("http://", StringComparison.OrdinalIgnoreCase)) s = s[7..];
+        else if (s.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) s = s[8..];
+        var atIdx = s.LastIndexOf('@');
+        if (atIdx >= 0) s = s[(atIdx + 1)..];
+        var slashIdx = s.IndexOfAny(['/', '?', '#']);
+        if (slashIdx >= 0) s = s[..slashIdx];
+        var colonIdx = s.IndexOf(':');
+        if (colonIdx >= 0 && !s.StartsWith('[')) s = s[..colonIdx];
+        s = s.TrimEnd('.').ToLowerInvariant();
+        if (s.Length == 0) return null;
+        try
+        {
+            var idn = new System.Globalization.IdnMapping();
+            var ascii = idn.GetAscii(s);
+            var labels = ascii.Split('.');
+            if (labels.Length == 0) return null;
+            foreach (var lbl in labels)
+            {
+                if (lbl.Length is < 1 or > 63) return null;
+            }
+            return ascii.Length <= 253 ? ascii : null;
+        }
+        catch
+        {
+            return null;
         }
     }
 
@@ -790,9 +953,15 @@ internal sealed class AdminQaEngine : IDisposable
             w, h, pixels, pixels.Length, "LOCAL-SYNTH", sw.Elapsed.TotalMilliseconds, bmp);
     }
 
+    private static readonly long MaxQaImageBytes = 10L * 1024 * 1024;
+    private static readonly long MaxQaImagePixels = 30_000_000L;
+
     public ImageAnalysisResult AnalyzeLocalImageFile(string filePath)
     {
         var sw = Stopwatch.StartNew();
+        var fi = new FileInfo(filePath);
+        if (fi.Length > MaxQaImageBytes)
+            throw new InvalidOperationException($"Image file exceeds {MaxQaImageBytes / (1024 * 1024)} MiB QA limit.");
         var bytes = File.ReadAllBytes(filePath);
         return AnalyzeImageBytes(Path.GetFileName(filePath), bytes, "LOCAL-FILE", sw);
     }
@@ -802,9 +971,16 @@ internal sealed class AdminQaEngine : IDisposable
         var sw = Stopwatch.StartNew();
         try
         {
-            using var resp = await _proxyHttp.GetAsync(url, ct).ConfigureAwait(false);
+            using var resp = await _proxyHttp.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
             var code = (int)resp.StatusCode;
-            var bytes = await resp.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
+            var contentLen = resp.Content.Headers.ContentLength;
+            if (contentLen.HasValue && contentLen.Value > MaxQaImageBytes)
+            {
+                sw.Stop();
+                return new ImageAnalysisResult(url, 0, 0, contentLen.Value, 0, ComputeSkinThresholdPercent(ActiveIntensity),
+                    $"⚠️ קובץ חורג ממגבלת {MaxQaImageBytes / (1024 * 1024)} MiB", $"HTTP {code}", Math.Round(sw.Elapsed.TotalMilliseconds, 2), null);
+            }
+            var bytes = await ReadBoundedBytesAsync(resp.Content, MaxQaImageBytes, ct).ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode)
             {
                 sw.Stop();
@@ -836,6 +1012,23 @@ internal sealed class AdminQaEngine : IDisposable
         }
     }
 
+    private static async Task<byte[]> ReadBoundedBytesAsync(HttpContent content, long maxBytes, CancellationToken ct)
+    {
+        await using var stream = await content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        using var ms = new MemoryStream();
+        var buf = new byte[16_384];
+        long total = 0;
+        int n;
+        while ((n = await stream.ReadAsync(buf, ct).ConfigureAwait(false)) > 0)
+        {
+            total += n;
+            if (total > maxBytes)
+                throw new InvalidOperationException($"Response body exceeded {maxBytes} bytes limit.");
+            ms.Write(buf, 0, n);
+        }
+        return ms.ToArray();
+    }
+
     private ImageAnalysisResult AnalyzeImageBytes(string label, byte[] bytes, string httpStatus, Stopwatch sw)
     {
         using var ms = new MemoryStream(bytes);
@@ -846,8 +1039,12 @@ internal sealed class AdminQaEngine : IDisposable
 
         var w = converted.PixelWidth;
         var h = converted.PixelHeight;
-        var stride = w * 4;
-        var pixels = new byte[h * stride];
+        // What/How/Why (SCR-20261226-19, MED-106): Guard pixel math with checked long to prevent int overflow / OOM.
+        if (w <= 0 || h <= 0 || (long)w * h > MaxQaImagePixels)
+            throw new InvalidOperationException($"Image dimensions {w}x{h} exceed safe pixel limit ({MaxQaImagePixels}).");
+        var stride = checked(w * 4);
+        var totalBytes = checked((long)h * stride);
+        var pixels = new byte[totalBytes];
         converted.CopyPixels(pixels, stride, 0);
         sw.Stop();
 
@@ -877,15 +1074,23 @@ internal sealed class AdminQaEngine : IDisposable
 
         var skinPct = totalSampled > 0 ? Math.Round(100.0 * skinPixels / totalSampled, 1) : 0;
         var thresholdPct = ComputeSkinThresholdPercent(ActiveIntensity);
+        // What/How/Why (SCR-20261226-19, MED-110): Clearly label local pixel preview vs live :8080 proxy verdict.
+        var isLiveProxy = httpStatus.Contains("127.0.0.1:8080", StringComparison.Ordinal);
+        var prefix = isLiveProxy ? "תצוגה מקדימה מקומית לאחר מעבר בפרוקסי" : "תצוגה מקדימה מקומית (ללא אינפרנס AI)";
         var verdict = skinPct >= thresholdPct
-            ? $"⛔ ייחסם / יטושטש בשכבות L3–L4 (עור {skinPct}% >= סף {thresholdPct}%)"
-            : $"✅ תקין — מאושר (עור {skinPct}% < סף {thresholdPct}%)";
+            ? $"⚠️ {prefix} — חשוד לצניעות (עור {skinPct}% >= סף {thresholdPct}%)"
+            : $"✅ {prefix} — נקי היוריסטית (עור {skinPct}% < סף {thresholdPct}%)";
 
         return new ImageAnalysisResult(label, w, h, rawLen, skinPct, thresholdPct, verdict, httpStatus, Math.Round(latencyMs, 2), preview);
     }
 
     private static double ComputeSkinThresholdPercent(int intensity)
-        => Math.Round(Math.Clamp(42.0 - (intensity * 0.32), 8.0, 42.0), 1);
+    {
+        // Canonical curve aligned with HalachicModestyProfile / PixelHeuristicsEngine (k^0.90: 45% -> 8%).
+        var k = Math.Clamp(intensity, 0, 100) / 100.0;
+        var kp = Math.Pow(k, 0.90);
+        return Math.Round((0.45 - 0.37 * kp) * 100.0, 1);
+    }
 
     // ── Live Internet Search Probe Through Proxy :8080 ──
 
@@ -907,7 +1112,10 @@ internal sealed class AdminQaEngine : IDisposable
             var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
             sw.Stop();
             var code = (int)resp.StatusCode;
-            var magenBlocked = code == 403 || body.Contains("Magen", StringComparison.OrdinalIgnoreCase) && body.Contains("נחסם", StringComparison.OrdinalIgnoreCase);
+            // What/How/Why (SCR-20261226-23, LOW-48): Require explicit HTTP 403, block header, or block-page marker instead of naive "Magen" substring.
+            var magenBlocked = code == 403 ||
+                               resp.Headers.Contains("X-Magen-Blocked") ||
+                               (body.Contains("magen-block-page", StringComparison.OrdinalIgnoreCase) && body.Contains("נחסם", StringComparison.Ordinal));
             var verdict = magenBlocked ? "⛔ BLOCKED BY MAGEN" : (resp.IsSuccessStatusCode ? "✅ ALLOWED & INSPECTED" : $"⚠️ HTTP {code}");
             var plain = Regex.Replace(body, "<[^>]+>", " ");
             plain = Regex.Replace(plain, @"\s+", " ").Trim();
@@ -1006,10 +1214,23 @@ internal sealed class AdminQaEngine : IDisposable
 
         // 12. Signed assets & HMAC audit chain
         var chain = await CallLoopbackApiAsync(HttpMethod.Get, "/api/audit/chain?n=5", null, false, ct).ConfigureAwait(false);
+        // What/How/Why (SCR-20261226-23, INFO-14): Check signed assets, .pub/.sig sidecars, Magen.App.exe, and HMAC audit chain.
         var assetsExist = File.Exists(Path.Combine(DefaultInstallDir, "models", "dictionary_v2.mdic")) &&
+                          File.Exists(Path.Combine(DefaultInstallDir, "models", "magen-dict-signing.pub")) &&
                           File.Exists(Path.Combine(DefaultInstallDir, "artifacts", "dns", "magen-dns-v3.2-categorized.tsv.gz")) &&
+                          File.Exists(Path.Combine(DefaultInstallDir, "artifacts", "modesty-calibration-0-100.json")) &&
                           File.Exists(Path.Combine(DefaultInstallDir, "Magen.App.exe"));
-        var chainValid = chain.Ok && chain.Body.Contains("\"valid\": true", StringComparison.OrdinalIgnoreCase);
+        // What/How/Why (SCR-20261226-19, MED-115): Parse valid JSON flag safely instead of fragile whitespace-sensitive string match.
+        var chainValid = false;
+        if (chain.Ok)
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(chain.Body);
+                chainValid = doc.RootElement.TryGetProperty("valid", out var v) && v.ValueKind == JsonValueKind.True;
+            }
+            catch { chainValid = false; }
+        }
         list.Add(new(12, "נכסים חתומים + Magen.App.exe + שרשרת HMAC", assetsExist && chainValid ? "PASS" : "WARN",
             $"Assets={assetsExist}, AuditChainValid={chainValid}", chain.LatencyMs));
 
@@ -1122,23 +1343,27 @@ internal sealed class AdminQaEngine : IDisposable
         return candidates.FirstOrDefault(File.Exists);
     }
 
-    private static string DecodeDnsCategoryMask(ushort mask)
+    // SCR-20261222-09 (HIGH-82): 1-to-1 parity with Magen.Shared.DnsCategory (bits 0x0001..0x8000).
+    internal static string DecodeDnsCategoryMask(ushort mask)
     {
         if (mask == 0) return "כללי";
         var labels = new List<string>();
-        if ((mask & (1 << 0)) != 0) labels.Add("תוכן למבוגרים/פורנו");
-        if ((mask & (1 << 1)) != 0) labels.Add("פישינג/נוזקות");
-        if ((mask & (1 << 2)) != 0) labels.Add("הימורים");
-        if ((mask & (1 << 3)) != 0) labels.Add("סמים/אלכוהול");
-        if ((mask & (1 << 4)) != 0) labels.Add("אלימות/נשק");
-        if ((mask & (1 << 5)) != 0) labels.Add("רשתות חברתיות");
-        if ((mask & (1 << 6)) != 0) labels.Add("וידאו/סטרימינג");
-        if ((mask & (1 << 7)) != 0) labels.Add("חדשות/בידור");
-        if ((mask & (1 << 8)) != 0) labels.Add("עקיפת סינון/VPN/DoH");
-        if ((mask & (1 << 9)) != 0) labels.Add("היכרויות/צ׳אט");
-        if ((mask & (1 << 10)) != 0) labels.Add("משחקים");
-        if ((mask & (1 << 11)) != 0) labels.Add("פרסומות/מעקב");
-        if ((mask & (1 << 12)) != 0) labels.Add("חיוני/ממשלה/רפואה");
+        if ((mask & 0x0001) != 0) labels.Add("חיוני/ממשלה/רפואה (IlEssential)");
+        if ((mask & 0x0002) != 0) labels.Add("תורה וחינוך (TorahEdu)");
+        if ((mask & 0x0004) != 0) labels.Add("מסחר ושירותים בישראל (IlCommerceServices)");
+        if ((mask & 0x0008) != 0) labels.Add("גלובלי נקי (GlobalClean)");
+        if ((mask & 0x0010) != 0) labels.Add("תוכן למבוגרים/פורנו (Adult)");
+        if ((mask & 0x0020) != 0) labels.Add("פישינג/נוזקות (MalwarePhishing)");
+        if ((mask & 0x0040) != 0) labels.Add("עקיפת סינון/VPN/DoH (DohVpnBypass)");
+        if ((mask & 0x0080) != 0) labels.Add("הימורים (Gambling)");
+        if ((mask & 0x0100) != 0) labels.Add("פיראטיות/Warez (PiracyWarez)");
+        if ((mask & 0x0200) != 0) labels.Add("פרסומות/מעקב (AdsTrackers)");
+        if ((mask & 0x0400) != 0) labels.Add("רשתות חברתיות (SocialMedia)");
+        if ((mask & 0x0800) != 0) labels.Add("וידאו קצר (ShortFormVideo)");
+        if ((mask & 0x1000) != 0) labels.Add("היכרויות/צ׳אט (DatingChat)");
+        if ((mask & 0x2000) != 0) labels.Add("סמים ואלימות (DrugsViolence)");
+        if ((mask & 0x4000) != 0) labels.Add("DNS דינמי/קיצור קישורים (DynDnsShortener)");
+        if ((mask & 0x8000) != 0) labels.Add("דו-שימושי — דורש בדיקת עומק (DualUseRequireDeepInspect)");
         return labels.Count > 0 ? string.Join(" | ", labels) : $"ביטמסק 0x{mask:X4}";
     }
 
@@ -1165,9 +1390,14 @@ internal sealed class AdminQaEngine : IDisposable
 
         try
         {
+            // What/How/Why (SCR-20261226-23, LOW-49): Deduplicate current user SID against HKCU when enumerating HKEY_USERS.
+            string? currentSid = null;
+            try { currentSid = WindowsIdentity.GetCurrent().User?.Value; } catch { }
             foreach (var sid in Registry.Users.GetSubKeyNames())
             {
-                if (!sid.StartsWith("S-1-5-21-", StringComparison.OrdinalIgnoreCase) || sid.EndsWith("_Classes", StringComparison.OrdinalIgnoreCase))
+                if (!sid.StartsWith("S-1-5-21-", StringComparison.OrdinalIgnoreCase) ||
+                    sid.EndsWith("_Classes", StringComparison.OrdinalIgnoreCase) ||
+                    (!string.IsNullOrEmpty(currentSid) && sid.Equals(currentSid, StringComparison.OrdinalIgnoreCase)))
                     continue;
                 try
                 {
@@ -1206,9 +1436,13 @@ internal sealed class AdminQaEngine : IDisposable
         try { using var k = Registry.CurrentUser.CreateSubKey(sub, true); Apply(k); } catch { }
         try
         {
+            string? currentSid = null;
+            try { currentSid = WindowsIdentity.GetCurrent().User?.Value; } catch { }
             foreach (var sid in Registry.Users.GetSubKeyNames())
             {
-                if (!sid.StartsWith("S-1-5-21-", StringComparison.OrdinalIgnoreCase) || sid.EndsWith("_Classes", StringComparison.OrdinalIgnoreCase))
+                if (!sid.StartsWith("S-1-5-21-", StringComparison.OrdinalIgnoreCase) ||
+                    sid.EndsWith("_Classes", StringComparison.OrdinalIgnoreCase) ||
+                    (!string.IsNullOrEmpty(currentSid) && sid.Equals(currentSid, StringComparison.OrdinalIgnoreCase)))
                     continue;
                 try { using var k = Registry.Users.CreateSubKey($@"{sid}\{sub}", true); Apply(k); } catch { }
             }
@@ -1235,9 +1469,13 @@ internal sealed class AdminQaEngine : IDisposable
         try { using var k = Registry.CurrentUser.OpenSubKey(sub, true); Clear(k); } catch { }
         try
         {
+            string? currentSid = null;
+            try { currentSid = WindowsIdentity.GetCurrent().User?.Value; } catch { }
             foreach (var sid in Registry.Users.GetSubKeyNames())
             {
-                if (!sid.StartsWith("S-1-5-21-", StringComparison.OrdinalIgnoreCase) || sid.EndsWith("_Classes", StringComparison.OrdinalIgnoreCase))
+                if (!sid.StartsWith("S-1-5-21-", StringComparison.OrdinalIgnoreCase) ||
+                    sid.EndsWith("_Classes", StringComparison.OrdinalIgnoreCase) ||
+                    (!string.IsNullOrEmpty(currentSid) && sid.Equals(currentSid, StringComparison.OrdinalIgnoreCase)))
                     continue;
                 try { using var k = Registry.Users.OpenSubKey($@"{sid}\{sub}", true); Clear(k); } catch { }
             }
@@ -1287,7 +1525,8 @@ internal sealed class AdminQaEngine : IDisposable
                         Math.Round(p.PrivateMemorySize64 / (1024.0 * 1024.0), 1),
                         p.Threads.Count,
                         p.HandleCount,
-                        p.TotalProcessorTime.ToString(@"hh\:mm\:ss\.f")));
+                        // What/How/Why (SCR-20261226-23, INFO-15): Format TotalHours without modulo-24 wraparound.
+                        $"{(int)p.TotalProcessorTime.TotalHours:D2}:{p.TotalProcessorTime.Minutes:D2}:{p.TotalProcessorTime.Seconds:D2}.{p.TotalProcessorTime.Milliseconds / 100}"));
                 }
                 catch { }
                 finally { p.Dispose(); }
@@ -1300,17 +1539,25 @@ internal sealed class AdminQaEngine : IDisposable
     {
         var rows = new List<UnifiedLogRow>();
 
-        // 1. Core file log (magen-core.log)
+        // 1. Core file log (magen-core.log) — seek directly to last 64 KiB tail (MED-105).
         var coreLog = Path.Combine(ProgramDataDir, "logs", "magen-core.log");
         if (File.Exists(coreLog))
         {
             try
             {
+                const long maxTailBytes = 65_536;
                 using var fs = new FileStream(coreLog, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                bool truncated = false;
+                if (fs.Length > maxTailBytes)
+                {
+                    fs.Seek(-maxTailBytes, SeekOrigin.End);
+                    truncated = true;
+                }
                 using var sr = new StreamReader(fs, Encoding.UTF8);
+                if (truncated) _ = await sr.ReadLineAsync(ct).ConfigureAwait(false);
                 var maxFileLines = deepMode ? 120 : 40;
                 var q = new Queue<string>(maxFileLines + 2);
-                while (sr.ReadLine() is { } line)
+                while (await sr.ReadLineAsync(ct).ConfigureAwait(false) is { } line)
                 {
                     q.Enqueue(line);
                     if (q.Count > maxFileLines) q.Dequeue();
@@ -1404,13 +1651,28 @@ internal sealed class AdminQaEngine : IDisposable
         return "WfpAndSystemProxy";
     }
 
+    private static readonly HashSet<string> AllowedInterceptionModes = new(StringComparer.Ordinal)
+    {
+        "WfpAndSystemProxy", "Auto", "WinDivert"
+    };
+
     public static bool SetInterceptionModeOnDisk(string mode)
     {
+        // SCR-20261222-09 (RED-10): Strict allowlist + structured JsonNode update (no blind Regex.Replace).
+        if (string.IsNullOrWhiteSpace(mode) || !AllowedInterceptionModes.Contains(mode))
+            return false;
         var path = Path.Combine(DefaultInstallDir, "appsettings.json");
         if (!File.Exists(path)) return false;
         var text = File.ReadAllText(path, Encoding.UTF8);
-        var updated = Regex.Replace(text, "\"Mode\"\\s*:\\s*\"[^\"]+\"", $"\"Mode\": \"{mode}\"");
-        File.WriteAllText(path, updated, Encoding.UTF8);
+        var root = System.Text.Json.Nodes.JsonNode.Parse(text)?.AsObject();
+        if (root is null) return false;
+        var ic = root["Interception"]?.AsObject() ?? new System.Text.Json.Nodes.JsonObject();
+        ic["Mode"] = mode;
+        root["Interception"] = ic;
+        var tmpPath = path + ".tmp";
+        var updatedJson = root.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
+        File.WriteAllText(tmpPath, updatedJson, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+        File.Move(tmpPath, path, overwrite: true);
         return true;
     }
 
@@ -1424,12 +1686,37 @@ internal sealed class AdminQaEngine : IDisposable
     {
         var dir = Path.Combine(ProgramDataDir, "verdict-store");
         if (!Directory.Exists(dir)) return "תיקיית verdict-store לא קיימת.";
-        var removed = 0;
-        foreach (var file in Directory.GetFiles(dir, "*", SearchOption.AllDirectories))
+        try
         {
-            try { File.Delete(file); removed++; } catch { }
+            var removed = 0;
+            foreach (var file in Directory.GetFiles(dir, "*", SearchOption.AllDirectories))
+            {
+                try { File.Delete(file); removed++; } catch { }
+            }
+            return $"נוקו {removed} קבצי מטמון מ-{dir}.";
         }
-        return $"נוקו {removed} קבצי מטמון מ-{dir}.";
+        catch (Exception ex)
+        {
+            return $"לא ניתן לנקות את תיקיית המטמון ({ex.Message}).";
+        }
+    }
+
+    internal static int CountRunningProcesses(params string[] names)
+    {
+        var count = 0;
+        foreach (var name in names)
+        {
+            var procs = Process.GetProcessesByName(name);
+            try
+            {
+                count += procs.Length;
+            }
+            finally
+            {
+                foreach (var p in procs) p.Dispose();
+            }
+        }
+        return count;
     }
 
     public static string GetServiceStatus(string serviceName)
@@ -1439,9 +1726,22 @@ internal sealed class AdminQaEngine : IDisposable
             using var sc = new ServiceController(serviceName);
             return sc.Status.ToString();
         }
+        catch (InvalidOperationException ex) when (ex.InnerException is Win32Exception w32 && w32.NativeErrorCode == 1060)
+        {
+            // What/How/Why (SCR-20261226-23, INFO-15): Distinguish missing service (ERROR_SERVICE_DOES_NOT_EXIST=1060) from access/runtime faults.
+            return "NotInstalled";
+        }
+        catch (InvalidOperationException ex) when (ex.InnerException is Win32Exception w32 && w32.NativeErrorCode == 5)
+        {
+            return "AccessDenied";
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return "AccessDenied";
+        }
         catch
         {
-            return "NotInstalled";
+            return "Error";
         }
     }
 
@@ -1463,9 +1763,11 @@ internal sealed class AdminQaEngine : IDisposable
 
     // ── Helpers ──
 
-    private static (byte[] Packet, ushort TxId) BuildDnsAQuery(string host)
+    internal static (byte[] Packet, ushort TxId) BuildDnsAQuery(string host)
     {
-        var labels = host.Split('.', StringSplitOptions.RemoveEmptyEntries);
+        var normalized = NormalizeProbeHost(host)
+            ?? throw new ArgumentException("Invalid DNS hostname (empty, IDN failure, control chars, or label > 63 bytes).", nameof(host));
+        var labels = normalized.Split('.', StringSplitOptions.RemoveEmptyEntries);
         var nameLen = 1 + labels.Sum(l => 1 + l.Length);
         var buf = new byte[12 + nameLen + 4];
         Span<byte> txBytes = stackalloc byte[2];
@@ -1477,7 +1779,7 @@ internal sealed class AdminQaEngine : IDisposable
         var pos = 12;
         foreach (var label in labels)
         {
-            buf[pos++] = (byte)label.Length;
+            buf[pos++] = checked((byte)label.Length);
             foreach (var ch in label) buf[pos++] = (byte)ch;
         }
         buf[pos++] = 0;
@@ -1549,11 +1851,12 @@ internal sealed class AdminQaEngine : IDisposable
             await proc.StandardInput.FlushAsync(ct).ConfigureAwait(false);
             proc.StandardInput.Close();
         }
-        var outTask = proc.StandardOutput.ReadToEndAsync(ct);
-        var errTask = proc.StandardError.ReadToEndAsync(ct);
-
+        // What/How/Why (SCR-20261226-19, MED-111): Bind stdout/stderr reads to tCts.Token so timed-out
+        // child processes inheriting open pipes can never deadlock RunProcessAsync indefinitely.
         using var tCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         tCts.CancelAfter(timeoutMs);
+        var outTask = proc.StandardOutput.ReadToEndAsync(tCts.Token);
+        var errTask = proc.StandardError.ReadToEndAsync(tCts.Token);
         try { await proc.WaitForExitAsync(tCts.Token).ConfigureAwait(false); }
         catch { try { proc.Kill(true); } catch { } }
 
@@ -1601,6 +1904,104 @@ internal sealed class AdminQaEngine : IDisposable
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern IntPtr SendMessageTimeoutW(IntPtr hWnd, uint msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DataBlob
+    {
+        public int CbData;
+        public IntPtr PbData;
+    }
+
+    [DllImport("crypt32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CryptProtectData(
+        ref DataBlob pDataIn,
+        string? szDataDescr,
+        IntPtr pOptionalEntropy,
+        IntPtr pvReserved,
+        IntPtr pPromptStruct,
+        int dwFlags,
+        out DataBlob pDataOut);
+
+    [DllImport("crypt32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CryptUnprotectData(
+        ref DataBlob pDataIn,
+        IntPtr ppszDataDescr,
+        IntPtr pOptionalEntropy,
+        IntPtr pvReserved,
+        IntPtr pPromptStruct,
+        int dwFlags,
+        out DataBlob pDataOut);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr LocalFree(IntPtr hMem);
+
+    private static byte[]? DpapiProtectCurrentUser(byte[] plain)
+    {
+        if (plain.Length == 0) return Array.Empty<byte>();
+        var inPtr = Marshal.AllocHGlobal(plain.Length);
+        try
+        {
+            Marshal.Copy(plain, 0, inPtr, plain.Length);
+            var inBlob = new DataBlob { CbData = plain.Length, PbData = inPtr };
+            if (!CryptProtectData(ref inBlob, "Magen-QA-Lab", IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, 0, out var outBlob))
+                return null;
+            try
+            {
+                var result = new byte[outBlob.CbData];
+                Marshal.Copy(outBlob.PbData, result, 0, outBlob.CbData);
+                return result;
+            }
+            finally
+            {
+                if (outBlob.PbData != IntPtr.Zero) LocalFree(outBlob.PbData);
+            }
+        }
+        finally
+        {
+            // SCR-20261222-09 (RED-8): Zero unmanaged plaintext buffer prior to freeing.
+            ZeroUnmanagedBuffer(inPtr, plain.Length);
+            Marshal.FreeHGlobal(inPtr);
+        }
+    }
+
+    private static byte[]? DpapiUnprotectCurrentUser(byte[] cipher)
+    {
+        if (cipher.Length == 0) return Array.Empty<byte>();
+        var inPtr = Marshal.AllocHGlobal(cipher.Length);
+        try
+        {
+            Marshal.Copy(cipher, 0, inPtr, cipher.Length);
+            var inBlob = new DataBlob { CbData = cipher.Length, PbData = inPtr };
+            if (!CryptUnprotectData(ref inBlob, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, 0, out var outBlob))
+                return null;
+            try
+            {
+                var result = new byte[outBlob.CbData];
+                Marshal.Copy(outBlob.PbData, result, 0, outBlob.CbData);
+                return result;
+            }
+            finally
+            {
+                if (outBlob.PbData != IntPtr.Zero)
+                {
+                    ZeroUnmanagedBuffer(outBlob.PbData, outBlob.CbData);
+                    LocalFree(outBlob.PbData);
+                }
+            }
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(inPtr);
+        }
+    }
+
+    private static void ZeroUnmanagedBuffer(IntPtr ptr, int length)
+    {
+        if (ptr == IntPtr.Zero || length <= 0) return;
+        for (int i = 0; i < length; i++) Marshal.WriteByte(ptr, i, 0);
+    }
 
     public void Dispose()
     {

@@ -50,10 +50,28 @@ class DatasetValidationError(ValueError):
 
 
 def normalize_text(text: str) -> str:
-    """Light normalization mirroring the runtime scoring normalizer:
-    NFC fold, casefold, collapse whitespace."""
+    """Normalizes text identically to Magen.AI.Worker.WordPieceTokenizer.CleanAndNormalizeText
+    (SCR-20261226-20, MED-136): NFKC fold, strip control/format/zero-width chars, strip Hebrew
+    Niqqud/cantillation, lowercase, strip Latin combining marks, and collapse whitespace."""
+    if not text:
+        return ""
+    text = unicodedata.normalize("NFKC", text)
+    cleaned: list[str] = []
+    for ch in text:
+        cp = ord(ch)
+        if cp == 0 or cp == 0xFFFD:
+            continue
+        cat = unicodedata.category(ch)
+        if cat in ("Cc", "Cf"):
+            continue
+        # Strip Hebrew cantillation & Niqqud (matches WordPieceTokenizer.IsHebrewNiqqudOrCantillation)
+        if (0x0591 <= cp <= 0x05BD) or cp in (0x05BF, 0x05C1, 0x05C2, 0x05C4, 0x05C5, 0x05C7):
+            continue
+        cleaned.append(ch)
+    text = "".join(cleaned).lower()
+    # Strip combining marks (NFD Mn) for Latin accents while leaving base letters intact
+    text = "".join(c for c in unicodedata.normalize("NFD", text) if unicodedata.category(c) != "Mn")
     text = unicodedata.normalize("NFC", text)
-    text = text.casefold()
     return " ".join(text.split())
 
 

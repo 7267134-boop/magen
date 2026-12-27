@@ -190,14 +190,19 @@ internal sealed class DnsSourceFetcher : BackgroundService
             var catCount = 0;
             if (_categorizedProvider is not null)
             {
-                var seedPath = ResolveBundledSeedPath();
-                if (seedPath is not null)
+                // SCR-20261226-16 (MED-69): Try all signed seed candidates in priority order so an
+                // unsigned or tampered file in CWD/cache never shadows the valid signed bundled seed.
+                var candidates = EnumerateBundledSeedCandidates();
+                for (int i = 0; i < candidates.Count; i++)
                 {
-                    // SCR-20261213-01 (F-031): Always enforce Ed25519 signature verification on bundled DNS seed
-                    // (removing .sig file on disk must fail closed rather than silently disabling signature verification).
+                    var seedPath = candidates[i];
                     catCount = await LoadCategorizedTsvGzAsync(seedPath, ct, requireSignature: true).ConfigureAwait(false);
                     if (catCount > 0)
+                    {
                         _logger.LogInformation("Signed categorized DNS seed restored before WFP permits: {N} domains from {Path}.", catCount, seedPath);
+                        break;
+                    }
+                    _logger.LogWarning("Signed DNS seed candidate failed verification or was empty ({Path}); trying next candidate.", seedPath);
                 }
             }
             var total = Math.Max(cached, catCount);
@@ -222,41 +227,89 @@ internal sealed class DnsSourceFetcher : BackgroundService
     /// </summary>
     internal string? ResolveBundledSeedPath()
     {
+        var candidates = EnumerateBundledSeedCandidates();
+        return candidates.Count > 0 ? candidates[0] : null;
+    }
+
+    /// <summary>
+    /// SCR-20261226-16 (MED-69): Enumerates ONLY seed candidates that carry a <c>.sig</c> sidecar,
+    /// deduplicated in strict priority order (explicit config -> bundled v3.2 -> CWD v3.2 -> cache v3.2
+    /// -> bundled v2.5 -> versioned scan descending, preferring <see cref="AppContext.BaseDirectory"/> on ties).
+    /// </summary>
+    internal IReadOnlyList<string> EnumerateBundledSeedCandidates()
+    {
+        var ordered = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void TryAddSignedCandidate(string? path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return;
+            if (!File.Exists(path) || !File.Exists(path + ".sig")) return;
+            string full;
+            try { full = Path.GetFullPath(path); }
+            catch { return; }
+            if (seen.Add(full))
+                ordered.Add(full);
+        }
+
         if (!string.IsNullOrWhiteSpace(_options.BundledDnsSeedPath))
         {
-            if (File.Exists(_options.BundledDnsSeedPath))
-                return _options.BundledDnsSeedPath;
+            TryAddSignedCandidate(_options.BundledDnsSeedPath);
             if (!Path.IsPathRooted(_options.BundledDnsSeedPath))
-            {
-                var baseRel = Path.Combine(AppContext.BaseDirectory, _options.BundledDnsSeedPath);
-                if (File.Exists(baseRel))
-                    return baseRel;
-            }
+                TryAddSignedCandidate(Path.Combine(AppContext.BaseDirectory, _options.BundledDnsSeedPath));
         }
 
-        string[] candidates =
-        [
-            Path.Combine(AppContext.BaseDirectory, "artifacts", "dns", "magen-dns-v3.2-categorized.tsv.gz"),
-            Path.Combine(Directory.GetCurrentDirectory(), "artifacts", "dns", "magen-dns-v3.2-categorized.tsv.gz"),
-            Path.Combine(_cacheDir, "magen-dns-v3.2-categorized.tsv.gz"),
-            Path.Combine(AppContext.BaseDirectory, "artifacts", "dns", "magen-dns-v2.5-categorized.tsv.gz"),
-        ];
-        for (int i = 0; i < candidates.Length; i++)
-        {
-            if (File.Exists(candidates[i]))
-                return candidates[i];
-        }
+        TryAddSignedCandidate(Path.Combine(AppContext.BaseDirectory, "artifacts", "dns", "magen-dns-v3.2-categorized.tsv.gz"));
+        TryAddSignedCandidate(Path.Combine(Directory.GetCurrentDirectory(), "artifacts", "dns", "magen-dns-v3.2-categorized.tsv.gz"));
+        TryAddSignedCandidate(Path.Combine(_cacheDir, "magen-dns-v3.2-categorized.tsv.gz"));
+        TryAddSignedCandidate(Path.Combine(AppContext.BaseDirectory, "artifacts", "dns", "magen-dns-v2.5-categorized.tsv.gz"));
 
-        // Wave 44: Dynamic multi-version fallback scan (preferring files that carry a .sig sidecar,
-        // ordered by highest semantic version descending). Cryptographic Ed25519 verification still
-        // runs unconditionally inside LoadCategorizedTsvGzAsync.
         string[] searchDirs =
         [
             Path.Combine(AppContext.BaseDirectory, "artifacts", "dns"),
             _cacheDir,
             Path.Combine(Directory.GetCurrentDirectory(), "artifacts", "dns"),
         ];
-        return DiscoverBestVersionedDnsSeed(searchDirs);
+        foreach (var path in DiscoverSignedVersionedDnsSeeds(searchDirs))
+            TryAddSignedCandidate(path);
+
+        return ordered;
+    }
+
+    internal static IReadOnlyList<string> DiscoverSignedVersionedDnsSeeds(IEnumerable<string> searchDirs)
+    {
+        var matches = new List<(Version Ver, bool IsBaseDir, string Path)>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var baseDir = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "artifacts", "dns"));
+
+        foreach (var dir in searchDirs)
+        {
+            if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir)) continue;
+            try
+            {
+                foreach (var file in Directory.EnumerateFiles(dir, "magen-dns-v*-categorized.tsv.gz", SearchOption.TopDirectoryOnly))
+                {
+                    var full = Path.GetFullPath(file);
+                    if (!seen.Add(full)) continue;
+                    if (!File.Exists(full + ".sig")) continue;
+                    var ver = ParseDnsSeedVersion(Path.GetFileName(full));
+                    bool isBase = full.StartsWith(baseDir, StringComparison.OrdinalIgnoreCase);
+                    matches.Add((ver, isBase, full));
+                }
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+
+        matches.Sort((a, b) =>
+        {
+            int verCmp = b.Ver.CompareTo(a.Ver);
+            if (verCmp != 0) return verCmp;
+            int baseCmp = b.IsBaseDir.CompareTo(a.IsBaseDir);
+            if (baseCmp != 0) return baseCmp;
+            return string.Compare(b.Path, a.Path, StringComparison.OrdinalIgnoreCase);
+        });
+        return matches.Select(static m => m.Path).ToList();
     }
 
     internal static string? DiscoverBestVersionedDnsSeed(IEnumerable<string> searchDirs)
@@ -317,68 +370,122 @@ internal sealed class DnsSourceFetcher : BackgroundService
     /// Loads a categorized TSV.GZ DNS dataset after verifying its RFC 8032 Ed25519 signature ([R10-P2-01])
     /// and publishes it via atomic pointer swap into CategorizedDnsIndexProvider.
     /// </summary>
+    /// <summary>
+    /// SCR-20261222-08 / HIGH-52 (What/How/Why):
+    /// - What: Single-pass bounded atomic read + Ed25519 verification + LimitedStream gzip-bomb cap + MaxTotalDomains cap.
+    /// - How: Reads compressed archive ONCE via DnsEd25519Verifier.TryReadAndVerifyFile (or TryReadBoundedFile when
+    ///   requireSignature=false), decompresses directly from the verified in-memory MemoryStream through LimitedStream
+    ///   (hard cap maxDecompressedBytes), and enforces maxDomains without ever re-opening path on disk.
+    /// - Why: Eliminates TOCTOU file-swap window between verification and decompression, and prevents gzip-bomb/OOM crashes.
+    /// </summary>
     internal async Task<int> LoadCategorizedTsvGzAsync(
         string path,
         CancellationToken ct,
         bool requireSignature = true,
-        byte[]? publicKeyOverride32 = null)
+        byte[]? publicKeyOverride32 = null,
+        long? maxCompressedBytes = null,
+        long maxDecompressedBytes = DnsSourceCatalog.MaxDecompressedBytesPerSource,
+        int maxDomains = DnsSourceCatalog.MaxTotalDomains)
     {
         if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
             return 0;
 
-        // [R10-P2-01]: Enforce Ed25519 signature verification before parsing untrusted DNS updates.
-        if (requireSignature && !DnsEd25519Verifier.VerifyFile(path, path + ".sig", publicKeyOverride32))
+        long effectiveMaxCompressed = maxCompressedBytes ?? DnsEd25519Verifier.DefaultMaxSignedFileBytes;
+        byte[] verifiedCompressedBytes;
+        if (requireSignature)
         {
-            _logger.LogError("Rejected DNS categorized dataset {Path}: Ed25519 signature verification failed.", path);
+            if (!DnsEd25519Verifier.TryReadAndVerifyFile(
+                    path,
+                    out verifiedCompressedBytes,
+                    path + ".sig",
+                    publicKeyOverride32,
+                    effectiveMaxCompressed))
+            {
+                _logger.LogError("Rejected DNS categorized dataset {Path}: Ed25519 signature verification or size bound failed.", path);
+                return 0;
+            }
+        }
+        else if (!DnsEd25519Verifier.TryReadBoundedFile(path, effectiveMaxCompressed, out verifiedCompressedBytes))
+        {
+            _logger.LogError("Rejected DNS categorized dataset {Path}: compressed size exceeded cap ({MaxBytes}).", path, effectiveMaxCompressed);
             return 0;
         }
 
-        var merged = new Dictionary<ulong, ushort>(65536);
-        await using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, useAsync: true);
-        await using var gz = new GZipStream(fs, CompressionMode.Decompress);
-        using var reader = new StreamReader(gz, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize: 65536);
-
-        string? line;
+        int domainCap = Math.Max(1, maxDomains);
+        var merged = new Dictionary<ulong, ushort>(Math.Min(65536, domainCap));
         int loaded = 0;
-        char[] lowerBuf = new char[256];
-        while ((line = await reader.ReadLineAsync(ct).ConfigureAwait(false)) is not null)
+
+        try
         {
-            if (line.Length == 0 || line[0] == '#')
-                continue;
-            int tab = line.IndexOf('	');
-            if (tab <= 0 || tab + 1 >= line.Length)
-                continue;
+            await using var ms = new MemoryStream(verifiedCompressedBytes, writable: false);
+            await using var gz = new GZipStream(ms, CompressionMode.Decompress);
+            await using var limited = new LimitedStream(gz, Math.Max(1L, maxDecompressedBytes));
+            using var reader = new StreamReader(limited, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize: 65536);
 
-            ReadOnlySpan<char> rawDom = line.AsSpan(0, tab).Trim().TrimEnd('.');
-            if (rawDom.IsEmpty)
-                continue;
-            if (!ushort.TryParse(line.AsSpan(tab + 1).Trim(), out ushort mask) || mask == 0)
-                continue;
-
-            // Zero-allocation ASCII lowercasing on stackalloc char[256] (MICRO-OPT-03)
-            ulong hash;
-            if (rawDom.Length <= 256 && Ascii.IsValid(rawDom))
+            string? line;
+            char[] lowerBuf = new char[256];
+            while ((line = await reader.ReadLineAsync(ct).ConfigureAwait(false)) is not null)
             {
-                Span<char> lower = lowerBuf.AsSpan(0, rawDom.Length);
-                for (int i = 0; i < rawDom.Length; i++)
-                    lower[i] = char.ToLowerInvariant(rawDom[i]);
-                ReadOnlySpan<char> canon = lower.Length > 4 && lower.StartsWith("www.", StringComparison.Ordinal)
-                    ? lower[4..]
-                    : lower;
-                hash = CategorizedDomainIndex.HashSpan(canon);
-            }
-            else
-            {
-                var canonStr = DomainVerdictEngine.Normalize(new string(rawDom));
-                if (canonStr.Length == 0) continue;
-                hash = CategorizedDomainIndex.HashSpan(canonStr.AsSpan());
-            }
+                if (line.Length == 0 || line[0] == '#')
+                    continue;
+                int tab = line.IndexOf('\t');
+                if (tab <= 0 || tab + 1 >= line.Length)
+                    continue;
 
-            if (merged.TryGetValue(hash, out ushort existing))
-                merged[hash] = (ushort)(existing | mask);
-            else
-                merged[hash] = mask;
-            loaded++;
+                ReadOnlySpan<char> rawDom = line.AsSpan(0, tab).Trim().TrimEnd('.');
+                if (rawDom.IsEmpty)
+                    continue;
+                if (!ushort.TryParse(line.AsSpan(tab + 1).Trim(), out ushort mask) || mask == 0)
+                    continue;
+
+                // Zero-allocation ASCII lowercasing on stackalloc char[256] (MICRO-OPT-03)
+                ulong hash;
+                if (rawDom.Length <= 256 && Ascii.IsValid(rawDom))
+                {
+                    Span<char> lower = lowerBuf.AsSpan(0, rawDom.Length);
+                    for (int i = 0; i < rawDom.Length; i++)
+                        lower[i] = char.ToLowerInvariant(rawDom[i]);
+                    ReadOnlySpan<char> canon = lower.Length > 4 && lower.StartsWith("www.", StringComparison.Ordinal)
+                        ? lower[4..]
+                        : lower;
+                    hash = CategorizedDomainIndex.HashSpan(canon);
+                }
+                else
+                {
+                    var canonStr = DomainVerdictEngine.Normalize(new string(rawDom));
+                    if (canonStr.Length == 0) continue;
+                    hash = CategorizedDomainIndex.HashSpan(canonStr.AsSpan());
+                }
+
+                if (merged.TryGetValue(hash, out ushort existing))
+                {
+                    merged[hash] = (ushort)(existing | mask);
+                }
+                else
+                {
+                    // SCR-20261222-08 / HIGH-52 Round-2 (FINDING-R4): Fail-closed on exceeding maxDomains cap
+                    // rather than silently truncating and swapping in a partial index (which could drop blocked entries).
+                    if (merged.Count >= domainCap)
+                    {
+                        _logger.LogError(
+                            "Rejected DNS categorized dataset {Path}: unique domain count exceeded hard cap ({Cap}).",
+                            path, domainCap);
+                        return 0;
+                    }
+                    merged[hash] = mask;
+                }
+                loaded++;
+            }
+        }
+        catch (IOException ex)
+        {
+            _logger.LogError(ex, "Rejected DNS categorized dataset {Path}: decompressed size cap or stream integrity violation.", path);
+            return 0;
+        }
+        catch (InvalidDataException ex)
+        {
+            _logger.LogError(ex, "Rejected DNS categorized dataset {Path}: invalid gzip payload.", path);
+            return 0;
         }
 
         if (merged.Count > 0 && _categorizedProvider is not null)
@@ -607,6 +714,11 @@ internal sealed class DnsSourceFetcher : BackgroundService
             if (b[0] == 172 && b[1] is >= 16 and <= 31) return true;     // 172.16.0.0/12 (RFC 1918)
             if (b[0] == 192 && b[1] == 168) return true;                 // 192.168.0.0/16 (RFC 1918)
             if (b[0] == 100 && b[1] is >= 64 and <= 127) return true;    // 100.64.0.0/10 (CGNAT)
+            // LOW-23 (SCR-20261226-22): Block RFC 5737 TEST-NET and RFC 2544 benchmarking ranges in SSRF guard.
+            if (b[0] == 192 && b[1] == 0 && b[2] == 2) return true;      // 192.0.2.0/24 (TEST-NET-1)
+            if (b[0] == 198 && b[1] is 18 or 19) return true;            // 198.18.0.0/15 (RFC 2544)
+            if (b[0] == 198 && b[1] == 51 && b[2] == 100) return true;   // 198.51.100.0/24 (TEST-NET-2)
+            if (b[0] == 203 && b[1] == 0 && b[2] == 113) return true;    // 203.0.113.0/24 (TEST-NET-3)
             if (b[0] >= 224) return true;                                // Multicast & Reserved
             return false;
         }
@@ -620,6 +732,17 @@ internal sealed class DnsSourceFetcher : BackgroundService
             Span<byte> b = stackalloc byte[16];
             if (!address.TryWriteBytes(b, out _)) return true;
             if ((b[0] & 0xFE) == 0xFC) return true;                      // fc00::/7 (ULA)
+            // LOW-23 (SCR-20261226-22): Block IPv6 transition prefixes (::/96, 64:ff9b::/96, 2002::/16).
+            bool isCompat = true;
+            for (int i = 0; i < 12; i++) { if (b[i] != 0) { isCompat = false; break; } }
+            if (isCompat) return true;
+            if (b[0] == 0x20 && b[1] == 0x02) return true;               // 2002::/16 (6to4)
+            if (b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xFF && b[3] == 0x9B &&
+                b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0 &&
+                b[8] == 0 && b[9] == 0 && b[10] == 0 && b[11] == 0)
+            {
+                return true;                                             // 64:ff9b::/96 (NAT64)
+            }
             return false;
         }
 
@@ -629,10 +752,22 @@ internal sealed class DnsSourceFetcher : BackgroundService
     private async Task DelayUntilNextRefresh(CancellationToken ct)
     {
         var jitter = Random.Shared.Next(JitterSeconds); // thundering-herd guard
-        // DNS-01: Honor live user-configured DnsRefreshIntervalHours from RuntimeUpdatePolicyGate.
+        // DNS-01 + LOW-29 (SCR-20261226-22): Wake promptly (<= 60s slices) when user enables auto-update instead of sleeping 168h.
         var hours = Math.Clamp(_updateGate?.DnsRefreshIntervalHours ?? DnsSourceCatalog.DefaultRefreshHours, 6, 168);
-        await Task.Delay(TimeSpan.FromHours(hours) + TimeSpan.FromSeconds(jitter),
-            ct).ConfigureAwait(false);
+        var deadline = DateTimeOffset.UtcNow + TimeSpan.FromHours(hours) + TimeSpan.FromSeconds(jitter);
+        bool wasAllowed = _updateGate?.IsDnsAutoUpdateAllowed ?? false;
+        while (!ct.IsCancellationRequested)
+        {
+            var remaining = deadline - DateTimeOffset.UtcNow;
+            if (remaining <= TimeSpan.Zero)
+                break;
+            var slice = remaining > TimeSpan.FromSeconds(60) ? TimeSpan.FromSeconds(60) : remaining;
+            await Task.Delay(slice, ct).ConfigureAwait(false);
+            bool nowAllowed = _updateGate?.IsDnsAutoUpdateAllowed ?? false;
+            if (!wasAllowed && nowAllowed)
+                break;
+            wasAllowed = nowAllowed;
+        }
     }
 
     public override void Dispose()
@@ -911,30 +1046,88 @@ internal sealed class DnsSourceFetcher : BackgroundService
     }
 
     // ────────────────────────── CACHE (fail-closed ⟲) ────────────────────
-    private async Task<int> LoadCacheAsync(CancellationToken ct)
+    private static void AtomicReplaceWithBackup(string tempPath, string destPath, string bakPath)
+    {
+        if (File.Exists(destPath))
+            File.Replace(tempPath, destPath, bakPath, ignoreMetadataErrors: true);
+        else
+            File.Move(tempPath, destPath, overwrite: true);
+    }
+
+    private async Task<bool> TryVerifyCachePairAsync(string cachePath, string manifestPath, CancellationToken ct)
+    {
+        if (!File.Exists(cachePath) || !File.Exists(manifestPath))
+            return false;
+
+        try
+        {
+            var manifest = JsonSerializer.Deserialize<DnsCacheManifest>(
+                await File.ReadAllTextAsync(manifestPath, ct).ConfigureAwait(false),
+                ManifestJsonOptions);
+            if (manifest is null || string.IsNullOrWhiteSpace(manifest.ContentSha256))
+                return false;
+
+            var actualSha = await Sha256FileAsync(cachePath, ct).ConfigureAwait(false);
+            return string.Equals(manifest.ContentSha256, actualSha, StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return false;
+        }
+    }
+
+    internal async Task<int> LoadCacheAsync(CancellationToken ct)
     {
         try
         {
             Directory.CreateDirectory(_cacheDir);
-            var path = Path.Combine(_cacheDir, CacheFileName);
-            var manifestPath = Path.Combine(_cacheDir, ManifestFileName);
-            if (!File.Exists(path) || !File.Exists(manifestPath)) return 0;
+            var final = Path.Combine(_cacheDir, CacheFileName);
+            var manifestFinal = Path.Combine(_cacheDir, ManifestFileName);
+            var cacheBak = final + ".bak";
+            var manifestBak = manifestFinal + ".bak";
+            var manifestTemp = manifestFinal + ".tmp";
 
-            // Integrity gate ⟲: SHA-256 must match the manifest sidecar.
-            var manifest = JsonSerializer.Deserialize<DnsCacheManifest>(
-                await File.ReadAllTextAsync(manifestPath, ct).ConfigureAwait(false),
-                ManifestJsonOptions);
-            var actualSha = await Sha256FileAsync(path, ct).ConfigureAwait(false);
-            if (manifest?.ContentSha256 != actualSha)
+            // SCR-20261226-16 (MED-65): Verify live pair first; recover cleanly from crash-mid-swap
+            // via staged manifest .tmp or .bak pair before failing closed to empty.
+            string? selectedCache = null;
+            if (await TryVerifyCachePairAsync(final, manifestFinal, ct).ConfigureAwait(false))
             {
-                _logger.LogError(
-                    "DNS cache integrity check FAILED (expected {Wanted}, got {Got}) — ignoring cache.",
-                    manifest?.ContentSha256, actualSha);
+                selectedCache = final;
+            }
+            else if (await TryVerifyCachePairAsync(final, manifestTemp, ct).ConfigureAwait(false))
+            {
+                _logger.LogWarning("DNS cache recovered from mid-swap staged manifest ({Temp}).", manifestTemp);
+                AtomicReplaceWithBackup(manifestTemp, manifestFinal, manifestBak);
+                selectedCache = final;
+            }
+            else if (await TryVerifyCachePairAsync(cacheBak, manifestFinal, ct).ConfigureAwait(false))
+            {
+                _logger.LogWarning("DNS cache recovered by rolling back to backup cache ({Bak}).", cacheBak);
+                var restoreTmp = final + ".restore.tmp";
+                File.Copy(cacheBak, restoreTmp, overwrite: true);
+                File.Move(restoreTmp, final, overwrite: true);
+                selectedCache = final;
+            }
+            else if (await TryVerifyCachePairAsync(cacheBak, manifestBak, ct).ConfigureAwait(false))
+            {
+                _logger.LogWarning("DNS cache recovered from full .bak pair.");
+                var restoreCacheTmp = final + ".restore.tmp";
+                var restoreManTmp = manifestFinal + ".restore.tmp";
+                File.Copy(cacheBak, restoreCacheTmp, overwrite: true);
+                File.Copy(manifestBak, restoreManTmp, overwrite: true);
+                File.Move(restoreCacheTmp, final, overwrite: true);
+                File.Move(restoreManTmp, manifestFinal, overwrite: true);
+                selectedCache = final;
+            }
+            else
+            {
+                if (File.Exists(final) || File.Exists(manifestFinal))
+                    _logger.LogError("DNS cache integrity check FAILED across live and backup pairs — ignoring cache.");
                 return 0;
             }
 
             var set = DomainDedupSet.Create(DnsSourceCatalog.MaxTotalDomains);
-            await using var file = new FileStream(path, FileMode.Open,
+            await using var file = new FileStream(selectedCache, FileMode.Open,
                 FileAccess.Read, FileShare.Read, 1 << 16, useAsync: true);
             await using var gzip = new GZipStream(file, CompressionMode.Decompress);
             await using var limited = new LimitedStream(gzip, DnsSourceCatalog.MaxDecompressedBytesPerSource);
@@ -957,7 +1150,7 @@ internal sealed class DnsSourceFetcher : BackgroundService
         }
     }
 
-    private async Task SaveCacheAsync(DomainDedupSet set, DnsFetchReport report,
+    internal async Task SaveCacheAsync(DomainDedupSet set, DnsFetchReport report,
         CancellationToken ct)
     {
         byte[]? rented = null;
@@ -996,7 +1189,10 @@ internal sealed class DnsSourceFetcher : BackgroundService
                             }
                             if (maxBytes > rented.Length)
                             {
-                                ArrayPool<byte>.Shared.Return(rented);
+                                // LOW-28 (SCR-20261226-22): Clear reference before Rent() so OOM cannot double-return in finally.
+                                var oldBuf = rented;
+                                rented = null;
+                                ArrayPool<byte>.Shared.Return(oldBuf);
                                 rented = ArrayPool<byte>.Shared.Rent(maxBytes);
                             }
                         }
@@ -1015,20 +1211,24 @@ internal sealed class DnsSourceFetcher : BackgroundService
                 sha = Convert.ToHexString(sha256.Hash!);
             }
 
-            File.Move(temp, final, overwrite: true);
-
+            // SCR-20261226-16 (MED-65): Stage and fsync BOTH temp files BEFORE replacing either live file,
+            // preserving .bak backups for crash recovery in LoadCacheAsync.
             var manifest = new DnsCacheManifest(
                 DateTimeOffset.UtcNow.UtcTicks, sha, report.UniqueDomains,
                 report.Results.Where(static r => r.Ok).Select(static r => r.Name).ToArray());
             var manifestFinal = Path.Combine(_cacheDir, ManifestFileName);
             var manifestTemp = manifestFinal + ".tmp";
+            var cacheBak = final + ".bak";
+            var manifestBak = manifestFinal + ".bak";
             var manifestBytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(manifest, ManifestJsonOptions));
             await using (var mfs = new FileStream(manifestTemp, FileMode.Create, FileAccess.Write, FileShare.None, 4096, useAsync: true))
             {
                 await mfs.WriteAsync(manifestBytes, ct).ConfigureAwait(false);
                 mfs.Flush(flushToDisk: true);
             }
-            File.Move(manifestTemp, manifestFinal, overwrite: true);
+
+            AtomicReplaceWithBackup(temp, final, cacheBak);
+            AtomicReplaceWithBackup(manifestTemp, manifestFinal, manifestBak);
 
             _logger.LogInformation("DNS blocklist cache saved ({Domains} domains).",
                 report.UniqueDomains);
@@ -1063,10 +1263,25 @@ internal sealed class DnsSourceFetcher : BackgroundService
 
     private static long ParseOctal(ReadOnlySpan<byte> span)
     {
+        // LOW-31 (SCR-20261226-22): Support GNU TAR base-256 binary sizes (MSB 0x80 set).
+        if (!span.IsEmpty && (span[0] & 0x80) != 0)
+        {
+            if ((span[0] & 0x40) != 0)
+                return 0;
+            long b256 = span[0] & 0x3F;
+            for (int i = 1; i < span.Length; i++)
+            {
+                if (b256 > (long.MaxValue >> 8))
+                    return long.MaxValue;
+                b256 = (b256 << 8) | span[i];
+            }
+            return b256;
+        }
+
         long value = 0;
         foreach (var b in span)
         {
-            if (b is (byte)' ' or 0) continue; // space/NUL padded ⟲
+            if (b is (byte)' ' or 0) continue; // space/NUL padded
             if (b is < (byte)'0' or > (byte)'7') break;
             value = (value << 3) | (long)(b - (byte)'0');
         }
@@ -1271,6 +1486,10 @@ internal sealed class SpanLineParser
         Span<char> norm = stackalloc char[MaxDomainLength + 1];
         var n = 0;
 
+        // SCR-20261226-16 (MED-71): Strip leading wildcard prefix ("*.domain.com") instead of dropping it.
+        while (raw.Length >= 2 && raw[0] == '*' && raw[1] == '.')
+            raw = raw[2..];
+
         // Strip leading dots/hyphens before checking "www." (e.g. dnsmasq "address=/.www.example.com/").
         while (!raw.IsEmpty && raw[0] is '.' or '-')
             raw = raw[1..];
@@ -1296,6 +1515,17 @@ internal sealed class SpanLineParser
         var final = norm.Slice(start, n - start);
         if (final.Length < MinDomainLength) return;
         if (!final.Contains('.')) return; // TLD-less junk ⟲
+
+        // SCR-20261226-16 (MED-71): Exclude IP literals (e.g., "0.0.0.0 0.0.0.0") and localhost aliases.
+        if (IPAddress.TryParse(final, out _)) return;
+        if (final.Equals("localhost", StringComparison.Ordinal) ||
+            final.StartsWith("localhost.", StringComparison.Ordinal) ||
+            final.EndsWith(".localhost", StringComparison.Ordinal) ||
+            final.Equals("localdomain", StringComparison.Ordinal) ||
+            final.EndsWith(".localdomain", StringComparison.Ordinal) ||
+            final.Equals("ip6-localhost", StringComparison.Ordinal) ||
+            final.Equals("ip6-loopback", StringComparison.Ordinal))
+            return;
 
         _set.Add(final); // allocs only if NEW ⟲
     }
@@ -1392,7 +1622,21 @@ internal sealed class LimitedStream : Stream
     public override void SetLength(long v) => throw new NotSupportedException();
     public override void Write(byte[] b, int o, int c) => throw new NotSupportedException();
     public override int Read(byte[] b, int o, int c) =>
-        throw new NotSupportedException(); // async-only path ⟲
+        Read(b.AsSpan(o, c));
+
+    public override int Read(Span<byte> buffer)
+    {
+        if (buffer.IsEmpty) return 0;
+        if (_read >= Limit)
+        {
+            if (_inner.Read(_probe.AsSpan(0, 1)) == 0) return 0;
+            throw new IOException("blocklist source exceeded size cap");
+        }
+        if (buffer.Length > Limit - _read) buffer = buffer[..(int)(Limit - _read)];
+        var n = _inner.Read(buffer);
+        _read += n;
+        return n;
+    }
 
     protected override void Dispose(bool disposing)
     {

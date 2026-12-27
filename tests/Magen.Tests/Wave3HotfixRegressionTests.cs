@@ -214,7 +214,7 @@ public sealed class Wave3HotfixRegressionTests
         using var browser = new MemoryStream();
 
         using var ca = new CertificateAuthority();
-        using var proxy = new MitmProxyCore(ca, new TextScoringEngine(Array.Empty<string>()), logger: null)
+        using var proxy = new MitmProxyCore(ca, new TextScoringEngine(["forbiddenword"], dictionaryLoadedOverride: true), logger: null)
         {
             MaxHtmlBufferBytes = 1024 // trigger overflow path deterministically
         };
@@ -234,21 +234,18 @@ public sealed class Wave3HotfixRegressionTests
 
         var outHeadStr = Encoding.ASCII.GetString(written, 0, outHeadEnd);
         Assert.Contains("Transfer-Encoding: chunked", outHeadStr, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("Content-Encoding: gzip", outHeadStr, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("Content-Encoding: gzip", outHeadStr, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("Content-Length:", outHeadStr, StringComparison.OrdinalIgnoreCase);
 
-        // Decode chunked wire body and verify 100% byte-for-byte gzip fidelity!
+        // Decode chunked wire body and verify 100% byte-for-byte decompressed plain fidelity (Wave 05 CRIT-12)!
         var decoder = new ChunkedDecoder();
-        using var reassembledGz = new MemoryStream();
+        using var reassembledPlain = new MemoryStream();
         decoder.Feed(written.AsSpan(outHeadEnd), slice =>
         {
-            if (!slice.IsEmpty) reassembledGz.Write(slice);
+            if (!slice.IsEmpty) reassembledPlain.Write(slice);
         });
         Assert.True(decoder.Done);
-        Assert.Equal(gzBody, reassembledGz.ToArray());
-
-        var decompressed = Http11.DecompressContentEncoding(reassembledGz.ToArray(), "gzip");
-        Assert.Equal(originalPlain, decompressed);
+        Assert.Equal(originalPlain, reassembledPlain.ToArray());
     }
 
     [Fact]

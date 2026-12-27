@@ -383,9 +383,10 @@ function Add-Layer2aQaVerified {
         "Magen.Shared"              = "src/Magen.Shared"
         "Magen.FastPath"            = "src/Magen.FastPath"
         "Magen.Interception"        = "src/Magen.Interception"
-        "Magen.Interception-Native" = "src/Magen.Interception.Native"
+        "Magen.Interception-Native" = "src/Magen.Interception/Native"
         "Magen.Inspect"             = "src/Magen.Inspect"
-        "Magen.Inspect-MitmProxy"   = "src/Magen.Inspect"
+        "Magen.Inspect-MitmProxy"   = "src/Magen.Inspect/MitmProxy"
+        "Magen.App"                 = "src/Magen.App"
         "Magen.AI"                  = "src/Magen.AI"
         "Magen.AI.Worker"           = "src/Magen.AI.Worker"
         "Magen.Watchdog"            = "src/Magen.Watchdog"
@@ -473,8 +474,8 @@ function Add-Layer2bFinalSyncPatches {
         "WinDivertBoundary.cs"     = "src/Magen.Interception/WinDivertBoundary.cs"
         "WorkerLoop.cs"            = "src/Magen.AI.Worker/WorkerLoop.cs"
         "InterceptionWireTests.cs" = "tests/Magen.Tests/InterceptionWireTests.cs"
-        "Directory.Build.props"    = "Directory.Build.props"
-        "Magen.sln"                = "Magen.sln"
+        "Directory.Build.props"    = "src/Directory.Build.props"
+        "Magen.sln"                = "src/Magen.sln"
         "global.json"              = "global.json"
         "build.ps1"                = "build.ps1"
     }
@@ -668,6 +669,12 @@ if ($OutputDir.Equals($BaseDir, [System.StringComparison]::OrdinalIgnoreCase)) {
 $rootDrive = [System.IO.Path]::GetPathRoot($OutputDir).TrimEnd('\', '/')
 if ($OutputDir.Equals($rootDrive, [System.StringComparison]::OrdinalIgnoreCase)) {
     throw "Refusing to use a filesystem root as OutputDir: $OutputDir"
+}
+# What/How/Why (SCR-20261226-20, MED-128): Guard -CleanOutput against wiping source/overlay/script roots.
+foreach ($protectedRoot in @($QaVerifiedDir, $V3Dir, $AutomationDir, $PSScriptRoot)) {
+    if (-not [string]::IsNullOrWhiteSpace($protectedRoot) -and (Test-IsSubPath -ParentPath $OutputDir -ChildPath $protectedRoot)) {
+        throw "Refusing to use OutputDir '$OutputDir' because it contains protected root '$protectedRoot'."
+    }
 }
 
 # Build exact merge plan in strict precedence order

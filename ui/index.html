@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>מגן 3.2 מאוחד — לוח בקרה, ניטור וכיול 7 דרגות</title>
+  <title>מגן 3.7.3 מאוחד — לוח בקרה, ניטור וכיול 7 דרגות</title>
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
@@ -11,23 +11,24 @@
     <div class="brand">
       <img src="/magen-shield.svg" alt="סמל מגן" class="logo" width="36" height="36">
       <div>
-        <h1>מגן 3.2 מאוחד <span class="badge">Fail-Closed · Zero-Driver</span></h1>
+        <h1>מגן 3.7.3 מאוחד <span class="badge">Fail-Closed · Zero-Driver</span></h1>
         <p class="subtitle">סינון תוכן והגנת רשת מקומית · 100% אופליין · 7 דרגות הלכתיות (0–100)</p>
       </div>
     </div>
     <div class="status-strip">
       <span id="healthPill" class="pill pill-ok">בודק מצב שירות...</span>
       <span id="unlockPill" class="pill pill-locked">נעול בסיסמה</span>
+      <button id="lockSessionBtn" class="btn btn-outline hidden" type="button">נעל כעת</button>
       <button id="openUnlockBtn" class="btn btn-outline" type="button">פתיחה עם סיסמת מגן</button>
     </div>
   </header>
 
   <nav class="tabs" role="tablist">
-    <button class="tab active" data-tab="policy" type="button">בקרת סינון (7 דרגות)</button>
-    <button class="tab" data-tab="audit" type="button">יומן אירועים וביקורת חתומה</button>
-    <button class="tab" data-tab="health" type="button">בריאות שכבות L0–L4</button>
-    <button class="tab" data-tab="dryrun" type="button">מעבדת אבחון (Dry-Run)</button>
-    <button class="tab" data-tab="recovery" type="button">סיסמה ושחזור MAGEN-R2</button>
+    <button class="tab active" data-tab="policy" type="button" role="tab" aria-selected="true">בקרת סינון (7 דרגות)</button>
+    <button class="tab" data-tab="audit" type="button" role="tab" aria-selected="false">יומן אירועים וביקורת חתומה</button>
+    <button class="tab" data-tab="health" type="button" role="tab" aria-selected="false">בריאות שכבות L0–L4</button>
+    <button class="tab" data-tab="dryrun" type="button" role="tab" aria-selected="false">מעבדת אבחון (Dry-Run)</button>
+    <button class="tab" data-tab="recovery" type="button" role="tab" aria-selected="false">סיסמה ושחזור MAGEN-R2</button>
   </nav>
 
   <main class="container">
@@ -41,7 +42,7 @@
             <span id="tierNameBadge" class="tier-badge">טוען פרופיל כיול...</span>
           </div>
         </div>
-        <input id="intensitySlider" type="range" min="0" max="100" value="50" aria-label="עוצמת סינון 0 עד 100">
+        <input id="intensitySlider" type="range" dir="ltr" min="0" max="100" value="50" aria-label="עוצמת סינון 0 עד 100">
         <p id="tierDescription" class="muted"></p>
         <div id="tierGrid" class="tier-grid" aria-label="7 דרגות ההלכה"></div>
       </div>
@@ -49,22 +50,22 @@
       <div class="grid-2">
         <div class="card">
           <h3>עקומת סף חומרה (SVG דינמי)</h3>
-          <svg id="curveSvg" viewBox="0 0 420 140" class="curve-svg" role="img" aria-label="עקומת רגישות 0 עד 100"></svg>
+          <svg id="curveSvg" viewBox="0 0 420 140" dir="ltr" class="curve-svg" role="img" aria-label="עקומת רגישות 0 עד 100"></svg>
           <p class="muted small">מקור אמת יחיד: <code>GET /api/calibration-profile</code> (<code>modesty-calibration-0-100.json</code>).</p>
         </div>
 
         <div class="card">
           <h3>רשימות אישיות ותקרת מטמון דיסק (0–4 GB)</h3>
           <label for="diskCacheSlider">תקרת מטמון מוצפן (AES-256-GCM): <strong id="diskCacheLabel">1024 MB</strong></label>
-          <input id="diskCacheSlider" type="range" min="0" max="4096" step="128" value="1024">
+          <input id="diskCacheSlider" type="range" dir="ltr" min="0" max="4096" step="1" value="1024">
           <div class="grid-2 mt-sm">
             <div>
               <label for="whitelistInput">רשימה לבנה (דומיין בשורה — דורש סיסמה)</label>
-              <textarea id="whitelistInput" rows="4" placeholder="example.co.il"></textarea>
+              <textarea id="whitelistInput" rows="4" dir="ltr" placeholder="example.co.il"></textarea>
             </div>
             <div>
               <label for="blacklistInput">רשימה שחורה (דומיין בשורה)</label>
-              <textarea id="blacklistInput" rows="4" placeholder="blocked.example"></textarea>
+              <textarea id="blacklistInput" rows="4" dir="ltr" placeholder="blocked.example"></textarea>
             </div>
           </div>
         </div>
@@ -106,43 +107,65 @@
     </section>
 
     <!-- TAB 3: L0-L4 Layer Health -->
-    <section id="tab-health" class="panel">
+    <section id="tab-health" class="panel" role="tabpanel">
       <div class="card">
-        <h2>בריאות שכבות ההגנה (`L0`–`L4`)</h2>
+        <h2>בריאות שכבות ההגנה (L0–L4)</h2>
         <div id="healthGrid" class="health-grid"></div>
       </div>
     </section>
 
     <!-- TAB 4: Read-Only Diagnostic Dry-Run Inspector -->
-    <section id="tab-dryrun" class="panel">
+    <section id="tab-dryrun" class="panel" role="tabpanel">
       <div class="card">
         <h2>מעבדת אבחון (קריאה בלבד — Read-Only Dry-Run)</h2>
-        <p class="muted">בדיקה יבשה שאינה משנה מדיניות ואינה פותחת חסימות (`POST /api/diagnostics/dry-run`).</p>
+        <p class="muted">בדיקה יבשה שאינה משנה מדיניות ואינה פותחת חסימות (<code>POST /api/diagnostics/dry-run</code>).</p>
         <label for="dryUrl">כתובת URL לבדיקה</label>
-        <input id="dryUrl" type="text" placeholder="https://example.co.il/article">
+        <input id="dryUrl" type="text" dir="ltr" placeholder="https://example.co.il/article">
         <label for="drySample">טקסט לדוגמה (אופציונלי)</label>
         <textarea id="drySample" rows="3" placeholder="הדבק טקסט לבדיקת שכבת L2/L4..."></textarea>
         <button id="runDryBtn" class="btn btn-primary mt-sm" type="button">הרץ אבחון יבש</button>
-        <pre id="dryOutput" class="code-box"></pre>
+        <pre id="dryOutput" dir="ltr" class="code-box"></pre>
       </div>
     </section>
 
     <!-- TAB 5: Password & MAGEN-R2 Recovery -->
-    <section id="tab-recovery" class="panel">
+    <section id="tab-recovery" class="panel" role="tabpanel">
       <div class="card">
-        <h2>סיסמת מגן ושחזור נאמן מאובטח (`MAGEN-R2`)</h2>
+        <h2>סיסמת מגן ושחזור נאמן מאובטח (MAGEN-R2)</h2>
         <p id="authStatusLine" class="muted"></p>
-        <div class="grid-2">
+
+        <div id="setupCard" class="hidden mt-sm">
+          <h3>הגדרת סיסמת ניהול ראשונית</h3>
+          <input id="setupPassword" type="password" placeholder="סיסמה חדשה (מינימום 8 תווים)" class="mt-sm">
+          <input id="setupConfirmPassword" type="password" placeholder="אימות סיסמה חדשה" class="mt-sm">
+          <input id="setupTrusteeEmail" type="email" dir="ltr" placeholder="אימייל נאמן לשחזור" class="mt-sm">
+          <button id="setupSubmitBtn" class="btn btn-primary mt-sm" type="button">הגדר סיסמה ראשונית</button>
+          <p id="setupMsg" class="status-msg"></p>
+        </div>
+
+        <div class="grid-2 mt-sm">
           <div>
-            <h3>הפקת אתגר שחזור לנאמן (`RSA-OAEP`)</h3>
+            <h3>הפקת אתגר שחזור לנאמן (RSA-OAEP)</h3>
             <button id="issueChallengeBtn" class="btn btn-outline" type="button">הפק אתגר MAGEN-R2</button>
-            <textarea id="challengeOut" rows="3" readonly placeholder="קוד MAGEN-R2 יופיע כאן..."></textarea>
+            <textarea id="challengeOut" rows="3" dir="ltr" placeholder="קוד MAGEN-R2 יופיע כאן (ניתן גם להדביק אתגר קיים)..."></textarea>
+            <h3 class="mt-md">שינוי סיסמה קיימת</h3>
+            <input id="changeCurrentPassword" type="password" placeholder="סיסמה נוכחית" class="mt-sm">
+            <input id="changeNewPassword" type="password" placeholder="סיסמה חדשה (מינימום 8 תווים)" class="mt-sm">
+            <input id="changeConfirmPassword" type="password" placeholder="אימות סיסמה חדשה" class="mt-sm">
+            <button id="changePasswordBtn" class="btn btn-outline mt-sm" type="button">שנה סיסמה</button>
+            <p id="changePasswordMsg" class="status-msg"></p>
           </div>
           <div>
             <h3>אימות קוד איפוס חתום מהנאמן</h3>
-            <input id="resetTokenInput" type="text" placeholder="הדבק קוד איפוס חתום...">
+            <input id="resetTokenInput" type="text" dir="ltr" placeholder="הדבק קוד איפוס חתום...">
             <input id="resetNewPassword" type="password" placeholder="סיסמה חדשה (מינימום 8 תווים)" class="mt-sm">
+            <input id="resetConfirmPassword" type="password" placeholder="אימות סיסמה חדשה" class="mt-sm">
             <button id="verifyResetBtn" class="btn btn-primary mt-sm" type="button">אפס סיסמה</button>
+            <h3 class="mt-md">איפוס באמצעות מפתח שחזור לא-מקוון</h3>
+            <input id="offlineKeyInput" type="text" dir="ltr" placeholder="הדבק OFFLINE_RECOVERY_KEY..." class="mt-sm">
+            <input id="offlineNewPassword" type="password" placeholder="סיסמה חדשה (מינימום 8 תווים)" class="mt-sm">
+            <input id="offlineConfirmPassword" type="password" placeholder="אימות סיסמה חדשה" class="mt-sm">
+            <button id="offlineResetBtn" class="btn btn-outline mt-sm" type="button">אפס עם מפתח אופליין</button>
             <p id="recoveryMsg" class="status-msg"></p>
           </div>
         </div>

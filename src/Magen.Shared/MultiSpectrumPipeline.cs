@@ -255,19 +255,26 @@ public sealed class PipelineEvidenceEnvelope
             : PipelinePriorFusion.FuseLogOdds(in sigCtx);
 
         double cumProb = CumulativeProbability;
-        // SCR-20261213-01 (F-011): Compare cumulative pre-model probability against pre-model
-        // block scale unless L3 visual signal is present (avoiding premature RedConfirmedBlock
-        // on neutral/unknown domains when snapshot Vision threshold is 0.105..0.145).
-        double decisionBlockThreshold = sigCtx.HasL3Signal
-            ? fusion.EffectiveThreshold
-            : Math.Max(fusion.EffectiveThreshold, PipelinePriorFusion.DefaultPreModelBlockBase);
-        double decisionAllowThreshold = Math.Min(fusion.EffectiveAllowThreshold, decisionBlockThreshold - 0.05);
+        // What/How/Why (SCR-20261222-05, CRIT-10):
+        // - What: Unifies PipelineEvidenceEnvelope decision threshold on the Pre-Model Bayesian log-odds scale
+        //   instead of comparing pre-model CumulativeProbability against the L4 Vision severity cutoff (0.105..0.145).
+        // - How: Always floors decisionBlockThreshold at PipelinePriorFusion.ComputePreModelBlockThreshold(_policySensitivity)
+        //   (monotonic 0.8130 -> 0.6034 across intensity 0..100, derived from Constants.FusionPreModelBlockBase = 0.72),
+        //   while still honoring deterministic hard-block DNS/L1 FastExitBlock from fusion.
+        // - Why: MultiSpectrumNegativeFloorLogOdds (-1.60) yields Sigmoid(-1.60) = 0.1680 >= 0.145, which previously
+        //   caused 100% of clean L3 images (p = 0.0..0.05) on neutral domains to trigger RedConfirmedBlock at intensity >= 75.
+        double preModelBlockThreshold = PipelinePriorFusion.ComputePreModelBlockThreshold(_policySensitivity);
+        double preModelAllowThreshold = PipelinePriorFusion.ComputePreModelAllowThreshold(_policySensitivity);
+        double decisionBlockThreshold = Math.Max(fusion.EffectiveThreshold, preModelBlockThreshold);
+        double decisionAllowThreshold = Math.Min(
+            Math.Max(fusion.EffectiveAllowThreshold, preModelAllowThreshold),
+            decisionBlockThreshold - 0.05);
 
         var alignedFusion = fusion with
         {
             FusedProbability = cumProb,
             FusedLogOdds = _cumulativeLogOdds,
-            Decision = cumProb >= decisionBlockThreshold
+            Decision = (fusion.Decision == PriorFusionDecision.FastExitBlock || cumProb >= decisionBlockThreshold)
                 ? PriorFusionDecision.FastExitBlock
                 : (cumProb <= decisionAllowThreshold
                     ? PriorFusionDecision.FastExitAllow

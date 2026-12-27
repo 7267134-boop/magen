@@ -15,6 +15,7 @@ internal sealed record EngineDescriptor(string Id, string Version, int RequiredW
 
 internal abstract class ScanEngineBase
 {
+    private readonly object _stateLock = new();
     private volatile EngineState _state = EngineState.Empty;
 
     public EngineDescriptor Descriptor { get; }
@@ -32,25 +33,40 @@ internal abstract class ScanEngineBase
     /// </summary>
     public void LoadWeights(int weightsProvided, bool calibrationDataPresent)
     {
-        if (_state != EngineState.Empty && _state != EngineState.WeightsLoaded)
-            throw new InvalidOperationException("LoadWeights is only valid pre-serving.");
-
-        if (weightsProvided <= 0)
+        lock (_stateLock)
         {
-            _state = EngineState.Empty;
-            return;
-        }
+            if (_state != EngineState.Empty && _state != EngineState.WeightsLoaded)
+                throw new InvalidOperationException("LoadWeights is only valid pre-serving.");
 
-        _state = weightsProvided >= Descriptor.RequiredWeightCount
-            ? (calibrationDataPresent ? EngineState.Calibrated : EngineState.WeightsLoaded)
-            : EngineState.WeightsLoaded;
+            if (weightsProvided <= 0)
+            {
+                _state = EngineState.Empty;
+                return;
+            }
+
+            _state = weightsProvided >= Descriptor.RequiredWeightCount
+                ? (calibrationDataPresent ? EngineState.Calibrated : EngineState.WeightsLoaded)
+                : EngineState.WeightsLoaded;
+        }
     }
 
     /// <summary>Hot-swap pointer switch: promotes Calibrated engine to Serving atomically.</summary>
-    public void PromoteServing() { if (_state == EngineState.Calibrated) _state = EngineState.Serving; }
+    public void PromoteServing()
+    {
+        lock (_stateLock)
+        {
+            if (_state == EngineState.Calibrated) _state = EngineState.Serving;
+        }
+    }
 
     /// <summary>Rollback / unload => back to Empty; funnel keeps running on heuristics alone.</summary>
-    public void Unload() => _state = EngineState.Empty;
+    public void Unload()
+    {
+        lock (_stateLock)
+        {
+            _state = EngineState.Empty;
+        }
+    }
 }
 
 /// <summary>Concrete placeholder engines — structure ready for signed ONNX models.</summary>

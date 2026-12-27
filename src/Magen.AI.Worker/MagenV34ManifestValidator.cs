@@ -8,6 +8,10 @@ namespace Magen.AI.Worker;
 /// <summary>
 /// Magen 3.4 Fail-Fast Startup Manifest Verifier (SHA-256 + contract version check).
 /// </summary>
+/// <remarks>
+/// SCR-20261226-23 (LOW-66): Superseded legacy v3.4 archival validator retained solely for Wave06
+/// regression compatibility; active production runtime uses Ed25519 ModelIntegrity verification.
+/// </remarks>
 public static class MagenV34ManifestValidator
 {
     public static bool VerifyArtifactSha256(string filePath, string expectedHexSha256)

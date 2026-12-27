@@ -23,9 +23,9 @@ public sealed class L3MediaAvx2SimdVsScalarSpeedupTests : IClassFixture<L3MediaA
 
     public sealed class L3Fixture
     {
-        public ImagePhashChannel Phash { get; } = new();
-        public PixelHeuristicsEngine PixelEngine { get; } = new();
-        public VideoStreamExtractor VideoExtractor { get; } = new();
+        internal ImagePhashChannel Phash { get; } = new();
+        internal PixelHeuristicsEngine PixelEngine { get; } = new();
+        internal VideoStreamExtractor VideoExtractor { get; } = new();
 
         public byte[] Rgba64x64 { get; }
         public float[] Luma32x32 { get; }
@@ -145,13 +145,13 @@ public sealed class L3MediaAvx2SimdVsScalarSpeedupTests : IClassFixture<L3MediaA
         var scalarRec = Lab02TelemetryHarness.MeasureSingleThread(
             SuiteName, "L3.DCT8x8.ScalarReference.20k", "DCT8x8(Scalar)",
             warmupOps: 500, measuredOps: 20_000,
-            _ => ComputeDct8x8Scalar(luma, cos, dctScalar),
+            __i => ComputeDct8x8Scalar(luma, cos, dctScalar),
             opsPerSample: 20);
 
         var simdOptRec = Lab02TelemetryHarness.MeasureSingleThread(
             SuiteName, "L3.DCT8x8.Avx2LoadUnsafeFma.20k", "DCT8x8(AVX2 LoadUnsafe+FMA)",
             warmupOps: 500, measuredOps: 20_000,
-            _ => ComputeDct8x8Avx2Fma(luma, cos, dctAvx2Opt),
+            __i => ComputeDct8x8Avx2Fma(luma, cos, dctAvx2Opt),
             opsPerSample: 20);
 
         // Verify numerical parity between scalar and AVX2+FMA
@@ -169,12 +169,12 @@ public sealed class L3MediaAvx2SimdVsScalarSpeedupTests : IClassFixture<L3MediaA
         var rgba = _fx.Rgba64x64;
         long alloc = Lab02TelemetryHarness.MeasureExactAllocatedBytes(
             500, 10_000,
-            _ => Assert.True(_fx.Phash.ComputePhashFromRgba64x64(rgba).HasValue));
+            __i => Assert.True(_fx.Phash.ComputePhashFromRgba64x64(rgba).HasValue));
 
         var rec = Lab02TelemetryHarness.MeasureSingleThread(
             SuiteName, "L3.ImagePhashChannel.ComputePhashFromRgba64x64.20k", "ImagePhashChannel.ComputePhashFromRgba64x64",
             500, 20_000,
-            _ => _ = _fx.Phash.ComputePhashFromRgba64x64(rgba),
+            __i => _ = _fx.Phash.ComputePhashFromRgba64x64(rgba),
             opsPerSample: 20, notes: $"ExactAlloc10k={alloc}B");
 
         Assert.True(rec.P99Us < 200.0);
@@ -187,7 +187,7 @@ public sealed class L3MediaAvx2SimdVsScalarSpeedupTests : IClassFixture<L3MediaA
         var rec = Lab02TelemetryHarness.MeasureSingleThread(
             SuiteName, "L3.ImagePhashChannel.HashAndMirrorRgba64x64.10k", "ImagePhashChannel.TryComputeHashAndMirrorFromRgba64x64",
             500, 10_000,
-            _ => Assert.True(ImagePhashChannel.TryComputeHashAndMirrorFromRgba64x64(rgba, out _, out _)),
+            __i => Assert.True(ImagePhashChannel.TryComputeHashAndMirrorFromRgba64x64(rgba, out _, out _)),
             opsPerSample: 10);
         Assert.True(rec.P99Us < 300.0);
     }
@@ -219,7 +219,7 @@ public sealed class L3MediaAvx2SimdVsScalarSpeedupTests : IClassFixture<L3MediaA
         var rec = Lab02TelemetryHarness.MeasureSingleThread(
             SuiteName, $"L3.ImagePhashChannel.Jpeg.{dim}x{dim}", "ImagePhashChannel.ComputePhash(JPEG)",
             warmupOps: 2, measuredOps: measured,
-            _ => Assert.True(_fx.Phash.ComputePhash(jpg).HasValue),
+            __i => Assert.True(_fx.Phash.ComputePhash(jpg).HasValue),
             bytesPerOp: jpg.Length);
         Assert.True(rec.P50Us > 0);
     }
@@ -255,7 +255,7 @@ public sealed class L3MediaAvx2SimdVsScalarSpeedupTests : IClassFixture<L3MediaA
             $"L3.PixelHeuristics.{fmt}.{dim}x{dim}",
             $"PixelHeuristicsEngine.AnalyzeWithIntensity({fmt} {dim}x{dim})",
             warmup, measured,
-            _ => Assert.True(_fx.PixelEngine.AnalyzeWithIntensity(img, 60.0).HasValue),
+            __i => Assert.True(_fx.PixelEngine.AnalyzeWithIntensity(img, 60.0).HasValue),
             bytesPerOp: img.Length);
 
         Assert.True(rec.P50Us > 0);
@@ -267,12 +267,12 @@ public sealed class L3MediaAvx2SimdVsScalarSpeedupTests : IClassFixture<L3MediaA
         var rgba = _fx.Rgba64x64;
         long alloc = Lab02TelemetryHarness.MeasureExactAllocatedBytes(
             1_000, 20_000,
-            _ => _ = _fx.PixelEngine.AnalyzeRgba64x64(rgba, 60.0));
+            __i => _ = _fx.PixelEngine.AnalyzeRgba64x64(rgba, 60.0));
 
         var rec = Lab02TelemetryHarness.MeasureSingleThread(
             SuiteName, "L3.PixelHeuristics.AnalyzeRgba64x64.50k", "PixelHeuristicsEngine.AnalyzeRgba64x64",
             1_000, 50_000,
-            _ => _ = _fx.PixelEngine.AnalyzeRgba64x64(rgba, 60.0),
+            __i => _ = _fx.PixelEngine.AnalyzeRgba64x64(rgba, 60.0),
             opsPerSample: 25, notes: $"ExactAlloc20k={alloc}B");
 
         Assert.Equal(0L, alloc);
@@ -305,7 +305,7 @@ public sealed class L3MediaAvx2SimdVsScalarSpeedupTests : IClassFixture<L3MediaA
     {
         long alloc = Lab02TelemetryHarness.MeasureExactAllocatedBytes(
             500, 20_000,
-            _ => _ = _fx.PixelEngine.Calibration.Lookup(intensity));
+            __i => _ = _fx.PixelEngine.Calibration.Lookup(intensity));
         Assert.Equal(0L, alloc);
     }
 
@@ -351,7 +351,7 @@ public sealed class L3MediaAvx2SimdVsScalarSpeedupTests : IClassFixture<L3MediaA
         var rec = Lab02TelemetryHarness.MeasureSingleThread(
             SuiteName, $"L3.VideoStreamExtractor.ExtractSpan.{kind}", $"VideoStreamExtractor.ExtractFromSpan({kind})",
             warmupOps: 5, measuredOps: measured,
-            _ =>
+            __i =>
             {
                 using var res = _fx.VideoExtractor.ExtractFromSpan(data);
                 Assert.True(res.Metadata.Format == VideoContainerFormat.Mp4 || res.Metadata.Format == VideoContainerFormat.WebM);
@@ -397,11 +397,12 @@ public sealed class L3MediaAvx2SimdVsScalarSpeedupTests : IClassFixture<L3MediaA
     {
         long alloc = Lab02TelemetryHarness.MeasureExactAllocatedBytes(
             500, 20_000,
-            _ =>
+            __i =>
             {
-                Assert.True(VideoStreamExtractor.TryReadEbmlVint(raw, 0, out ulong val, out int len));
+                int ebmlOff = 0;
+                Assert.True(VideoStreamExtractor.TryReadEbmlVint(raw, ref ebmlOff, raw.Length, true, out ulong val, out _));
                 Assert.Equal(expected, val);
-                Assert.Equal(expectedLen, len);
+                Assert.Equal(expectedLen, ebmlOff);
             });
         Assert.Equal(0L, alloc);
     }

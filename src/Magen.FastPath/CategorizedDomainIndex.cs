@@ -28,27 +28,10 @@ internal sealed class CategorizedDomainIndex
 {
     private static readonly int MaxSeedRetries = 16;
 
-    // Common two-label public suffixes where walking further up would match an entire country TLD.
-    private static readonly HashSet<string> TwoLabelPublicSuffixes = new(StringComparer.Ordinal)
-    {
-        "co.il", "org.il", "net.il", "ac.il", "k12.il", "gov.il", "muni.il", "idf.il",
-        "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk",
-        "com.au", "net.au", "org.au", "edu.au", "gov.au",
-        "com.br", "org.br", "gov.br", "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp",
-        "com.cn", "net.cn", "org.cn", "com.tr", "com.mx", "com.ar", "com.ua",
-        "co.nz", "co.za", "co.kr", "co.in", "com.sg", "com.hk", "com.tw", "com.pl",
-        "com.es", "com.fr", "com.de", "co.id", "com.my", "com.vn", "com.ph", "com.sa",
-    };
+    // INFO-08 (SCR-20261226-22): Unified canonical public suffixes in Magen.Shared.SharedDomainLists.
+    private static readonly System.Collections.Frozen.FrozenSet<string> TwoLabelPublicSuffixes = SharedDomainLists.TwoLabelPublicSuffixes;
 
-    // Multi-tenant cloud/hosting suffixes: never inherit a HardBlock/Allow across unrelated tenants,
-    // though DualUseRequireDeepInspect (0x8000) on the suffix itself IS propagated to enforce MITM inspection.
-    private static readonly HashSet<string> MultiTenantCloudSuffixes = new(StringComparer.Ordinal)
-    {
-        "github.io", "gitlab.io", "pages.dev", "workers.dev", "vercel.app", "netlify.app",
-        "web.app", "firebaseapp.com", "azurewebsites.net", "cloudfront.net", "amazonaws.com",
-        "s3.amazonaws.com", "herokuapp.com", "appspot.com", "blogspot.com", "wordpress.com",
-        "wixsite.com", "squarespace.com", "googleusercontent.com", "githubusercontent.com"
-    };
+    // SCR-20261226-16 (MED-64): Multi-tenant cloud/hosting suffixes centralized in Magen.Shared.SharedDomainLists.
 
     private ushort[] _fingerprints = Array.Empty<ushort>();
     private ulong[] _exactHashes = Array.Empty<ulong>();
@@ -194,7 +177,6 @@ internal sealed class CategorizedDomainIndex
         // 2. Walk parent labels, stopping at country public suffixes and guarding multi-tenant clouds.
         var offset = 0;
         var pubLookup = TwoLabelPublicSuffixes.GetAlternateLookup<ReadOnlySpan<char>>();
-        var cloudLookup = MultiTenantCloudSuffixes.GetAlternateLookup<ReadOnlySpan<char>>();
 
         while (true)
         {
@@ -225,15 +207,38 @@ internal sealed class CategorizedDomainIndex
                 break;
             }
 
-            if (cloudLookup.Contains(parent))
+            if (SharedDomainLists.IsMultiTenantCloudSuffix(parent))
             {
-                // Multi-tenant cloud suffix: propagate ONLY DualUseRequireDeepInspect (never blanket Allow).
-                if (categories == DnsCategory.None &&
-                    TryGetExact(parent, out var cloudCat) &&
-                    (cloudCat & DnsCategory.DualUseRequireDeepInspect) != 0)
+                // SCR-20261226-16 (MED-64): Never inherit HardBlock/Allow across unrelated cloud tenants
+                // (including regional sub-suffixes like s3.eu-central-1.amazonaws.com). Walk remaining
+                // multi-tenant ancestors ONLY to propagate DualUseRequireDeepInspect.
+                if ((categories & DnsCategory.ProtectedAllowMask) == 0)
                 {
-                    categories = DnsCategory.DualUseRequireDeepInspect;
-                    matchedStartOffset = nextOffset;
+                    int cloudOffset = nextOffset;
+                    while (true)
+                    {
+                        var cloudCandidate = canonical[cloudOffset..];
+                        var cloudDot = cloudCandidate.IndexOf('.');
+                        if (cloudDot < 0)
+                            break;
+
+                        bool cloudTwoLabel = cloudCandidate[(cloudDot + 1)..].IndexOf('.') < 0;
+                        if (cloudTwoLabel && pubLookup.Contains(cloudCandidate))
+                            break;
+
+                        if (!SharedDomainLists.IsMultiTenantCloudSuffix(cloudCandidate))
+                            break;
+
+                        if (TryGetExact(cloudCandidate, out var cloudCat) &&
+                            (cloudCat & DnsCategory.DualUseRequireDeepInspect) != 0)
+                        {
+                            categories |= DnsCategory.DualUseRequireDeepInspect;
+                            if (matchedStartOffset < 0)
+                                matchedStartOffset = cloudOffset;
+                        }
+
+                        cloudOffset += cloudDot + 1;
+                    }
                 }
                 break;
             }
@@ -247,11 +252,19 @@ internal sealed class CategorizedDomainIndex
                     if ((parentCat & (DnsCategory.HardBlockMask | DnsCategory.ProtectedAllowMask)) != 0)
                         return true;
                 }
-                else if ((parentCat & DnsCategory.HardBlockMask) != 0)
+                else if ((parentCat & DnsCategory.AnyBlockOrGrayMask) != 0)
                 {
-                    categories |= parentCat & DnsCategory.HardBlockMask;
+                    // SCR-20261222-08 / HIGH-51 (What/How/Why):
+                    // - What: Propagate ALL tiered parent block/gray flags (Gambling, DrugsViolence, DatingChat,
+                    //   PiracyWarez, ShortFormVideo, SocialMedia, DynDnsShortener, DualUseRequireDeepInspect,
+                    //   AdsTrackers, and HardBlockMask) onto subdomains classified only as non-protected categories.
+                    // - How: ORs parentCat & DnsCategory.AnyBlockOrGrayMask into categories and updates matchedStartOffset;
+                    //   explicit ProtectedAllowMask subdomains already exited early above.
+                    // - Why: Prevents static.casino.com (GlobalClean) from bypassing casino.com (Gambling / DualUse).
+                    categories |= parentCat & DnsCategory.AnyBlockOrGrayMask;
                     matchedStartOffset = nextOffset;
-                    return true;
+                    if ((parentCat & DnsCategory.HardBlockMask) != 0)
+                        return true;
                 }
             }
 

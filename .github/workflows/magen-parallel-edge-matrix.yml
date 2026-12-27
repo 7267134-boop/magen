@@ -8,6 +8,16 @@ on:
       - 'src/**'
       - 'tests/**'
       - '.github/workflows/magen-parallel-edge-matrix.yml'
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - '.github/workflows/magen-parallel-edge-matrix.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -95,13 +105,28 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
-      - name: Reassemble DictaBERT v2 INT8 ONNX
+      - name: Reassemble DictaBERT v2 INT8 ONNX & Verify SHA-256
         shell: pwsh
         run: |
+          # What/How/Why (SCR-20261226-23, LOW-58): Verify exact 24 chunks, byte size, and SHA-256 digest after reassembly.
           $ErrorActionPreference = 'Stop'
+          $target = Join-Path $env:GITHUB_WORKSPACE 'src\Magen.AI.Worker\models\text_dictabert_int8.onnx'
+          $expectedSha = '0eeb90693c9e7d0719e60a35ae6e2a9fe51b38d06618c0110ecb18592e9bd85f'
           $parts = Get-ChildItem -LiteralPath 'models-chunks\dictabert' -Filter 'text_dictabert_v2_int8.onnx.part*' | Sort-Object Name
-          $out = [System.IO.File]::Create('src\Magen.AI.Worker\models\text_dictabert_int8.onnx')
+          if ($parts.Count -ne 24) {
+            throw "Expected 24 DictaBERT chunks, found $($parts.Count)."
+          }
+          $out = [System.IO.File]::Create($target)
           try { foreach ($p in $parts) { $b = [System.IO.File]::ReadAllBytes($p.FullName); $out.Write($b, 0, $b.Length) } } finally { $out.Close() }
+          $len = (Get-Item -LiteralPath $target).Length
+          if ($len -ne 165346425) {
+            throw "DictaBERT size mismatch! Expected 165346425 bytes, got $len."
+          }
+          $actualSha = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualSha -ne $expectedSha) {
+            throw "DictaBERT SHA-256 mismatch! Expected $expectedSha, got $actualSha."
+          }
+          Write-Host "[OK] Verified text_dictabert_int8.onnx ($len B, SHA-256: $actualSha)"
 
       - name: Strict Build (Release | x64 | TreatWarningsAsErrors=true)
         shell: pwsh

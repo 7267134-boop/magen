@@ -50,6 +50,19 @@ internal sealed class MmfRingBufferChannel : IAiInferenceChannel, IDisposable
     private int _activeOps;
     private int _handlesReleased;
     private long _droppedLateResults;
+    private RingResultV2Metadata _lastReadV2Metadata;
+
+    /// <summary>
+    /// RingProtocol v2 response metadata captured during the most recent <see cref="ReadResult"/> call
+    /// (SCR-20261225-14, MED-42).
+    /// </summary>
+    internal readonly record struct RingResultV2Metadata(
+        int StatusCode,
+        float CalibratedLogOddsDelta,
+        uint PredictedClassBitmask,
+        float MaxSeverityScore);
+
+    internal RingResultV2Metadata LastReadV2Metadata => _lastReadV2Metadata;
 
     public MmfRingBufferChannel(
         int slotCount = 16,
@@ -65,7 +78,13 @@ internal sealed class MmfRingBufferChannel : IAiInferenceChannel, IDisposable
         _slotCount = slotCount;
         // AI-10: Clamp slow-path budget to [10ms, 60s] so grace/stale tick multiplication never overflows Int64.
         _deadline = TimeSpan.FromMilliseconds(Math.Clamp(slowPathBudgetMs, MinSlowPathBudgetMs, MaxSlowPathBudgetMs));
-        var name = string.IsNullOrWhiteSpace(ringName) ? RingProtocol.RingName : ringName;
+        var name = string.IsNullOrWhiteSpace(ringName) ? RingProtocol.RingName : ringName.Trim();
+        // LOW-16 (SCR-20261226-21): Reject malformed/traversal kernel ring names.
+        if (name.Length > 128 || name.Contains("..", StringComparison.Ordinal) ||
+            name.IndexOfAny(['\\', '/', '\0', '\r', '\n']) >= 0)
+        {
+            throw new ArgumentException($"Invalid ring name '{name}'.", nameof(ringName));
+        }
         _ringName = name;
         _rgb384Decoder = rgb384Decoder;
         _slotActive = new bool[slotCount];
@@ -298,11 +317,16 @@ internal sealed class MmfRingBufferChannel : IAiInferenceChannel, IDisposable
     }
 
     internal static bool HasEncodedImageMagic(ReadOnlySpan<byte> b) =>
-        b.Length >= 12 && (
-            (b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF) ||
-            (b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47) ||
-            (b[0] == (byte)'R' && b[1] == (byte)'I' && b[2] == (byte)'F' && b[3] == (byte)'F' && b[8] == (byte)'W' && b[9] == (byte)'E') ||
-            (b[0] == (byte)'G' && b[1] == (byte)'I' && b[2] == (byte)'F' && b[3] == (byte)'8'));
+        (b.Length >= 2 && b[0] == 0x42 && b[1] == 0x4D) || // BMP (INFO-04 SCR-20261226-21)
+        (b.Length >= 4 && (
+            (b[0] == 0x49 && b[1] == 0x49 && b[2] == 0x2A && b[3] == 0x00) || // TIFF LE
+            (b[0] == 0x4D && b[1] == 0x4D && b[2] == 0x00 && b[3] == 0x2A) || // TIFF BE
+            (b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF) ||                 // JPEG
+            (b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47) || // PNG
+            (b[0] == (byte)'G' && b[1] == (byte)'I' && b[2] == (byte)'F' && b[3] == (byte)'8'))) || // GIF
+        (b.Length >= 12 && (
+            (b[0] == (byte)'R' && b[1] == (byte)'I' && b[2] == (byte)'F' && b[3] == (byte)'F' && b[8] == (byte)'W' && b[9] == (byte)'E') || // WebP
+            (b[4] == (byte)'f' && b[5] == (byte)'t' && b[6] == (byte)'y' && b[7] == (byte)'p'))); // AVIF/HEIF ISO BMFF
 
     private async Task<UnifiedVerdict?> InferOversizedImageAsRgb384Async(
         Guid requestId,
@@ -460,8 +484,12 @@ internal sealed class MmfRingBufferChannel : IAiInferenceChannel, IDisposable
 
         // AI-09: Guard TryClaimSlot() inside try/catch(ObjectDisposedException) so concurrent Dispose() never throws unhandled.
         var slot = -1;
+        var slotConsumed = false;
         try
         {
+            // SCR-20261225-14 (MED-40): Propagate caller cancellation instead of returning null.
+            ct.ThrowIfCancellationRequested();
+
             // ── Atomically claim an Empty slot under lock (prevents slot-claim race) ──
             slot = TryClaimSlot();
             if (slot < 0)
@@ -478,6 +506,12 @@ internal sealed class MmfRingBufferChannel : IAiInferenceChannel, IDisposable
             _acc.Write(baseOffset + RingProtocol.OffBlockThreshold,
                 float.IsFinite(blockThreshold) ? Math.Clamp(blockThreshold, 0.05f, 0.95f) : 0.5f);
             _acc.Write(baseOffset + RingProtocol.OffResultJobTag, 0L);
+
+            // SCR-20261225-14 (MED-42): Clear stale RingProtocol v2 response fields before publishing Filled.
+            _acc.Write(baseOffset + RingProtocol.OffCalibratedLogOddsDelta, 0f);
+            _acc.Write(baseOffset + RingProtocol.OffPredictedClassBitmask, 0u);
+            _acc.Write(baseOffset + RingProtocol.OffMaxSeverityScore, 0f);
+            _acc.Write(baseOffset + RingProtocol.OffStatusCode, (int)RingStatusCode.Ok);
 
             var totalPayloadLen = textPayload.Length + mediaPayload.Length;
             _acc.Write(baseOffset + RingProtocol.OffPayloadLength, totalPayloadLen);
@@ -505,7 +539,10 @@ internal sealed class MmfRingBufferChannel : IAiInferenceChannel, IDisposable
             while (!ct.IsCancellationRequested && Volatile.Read(ref _disposed) == 0)
             {
                 if (RingProtocol.ReadStatus(_acc, slot) == (int)SlotStatus.Complete)
+                {
+                    slotConsumed = true;
                     return ReadResult(slot, requestId);
+                }
 
                 var remaining = _deadline - sw.Elapsed;
                 if (remaining <= TimeSpan.Zero)
@@ -514,12 +551,12 @@ internal sealed class MmfRingBufferChannel : IAiInferenceChannel, IDisposable
                 var wait = remaining < WaitSlice ? remaining : WaitSlice;
                 try
                 {
-                    await WaitAnyAsync(_slotEvents[slot], _resultReady, wait, ct)
-                        .ConfigureAwait(false);
-                }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested)
-                {
-                    return null;
+                    // INFO-04 (SCR-20261226-21): Wait strictly on the per-slot event when available to avoid spurious wakeups.
+                    var slotEvent = _slotEvents[slot];
+                    if (slotEvent is not null)
+                        await WaitSingleAsync(slotEvent, wait, ct).ConfigureAwait(false);
+                    else
+                        await WaitSingleAsync(_resultReady, wait, ct).ConfigureAwait(false);
                 }
                 catch (ObjectDisposedException) when (Volatile.Read(ref _disposed) != 0)
                 {
@@ -527,6 +564,8 @@ internal sealed class MmfRingBufferChannel : IAiInferenceChannel, IDisposable
                 }
             }
 
+            // SCR-20261225-14 (MED-40): Re-throw OCE when cancellation occurred between wait slices.
+            ct.ThrowIfCancellationRequested();
             return null;
         }
         catch (ObjectDisposedException) when (Volatile.Read(ref _disposed) != 0)
@@ -536,7 +575,24 @@ internal sealed class MmfRingBufferChannel : IAiInferenceChannel, IDisposable
         finally
         {
             if (slot >= 0)
-                ReleaseSlotOwnership(slot);
+            {
+                // SCR-20261225-14 (MED-41): Immediately roll back an unclaimed Filled slot to Empty
+                // on timeout/cancellation via atomic CAS so 8 consecutive timeouts never wedge the ring for 5s.
+                var reclaimedUnclaimed = false;
+                if (!slotConsumed && Volatile.Read(ref _disposed) == 0)
+                {
+                    try
+                    {
+                        reclaimedUnclaimed = NativeRingAtomics.TryCompareExchangeStatus(
+                            _acc, slot, (int)SlotStatus.Filled, (int)SlotStatus.Empty);
+                    }
+                    catch (ObjectDisposedException) when (Volatile.Read(ref _disposed) != 0)
+                    {
+                        reclaimedUnclaimed = false;
+                    }
+                }
+                ReleaseSlotOwnership(slot, reclaimedUnclaimed);
+            }
             ReleaseActiveOp();
         }
     }
@@ -566,10 +622,12 @@ internal sealed class MmfRingBufferChannel : IAiInferenceChannel, IDisposable
         }
     }
 
-    private void ReleaseSlotOwnership(int slot)
+    private void ReleaseSlotOwnership(int slot, bool resetSubmittedTicks = false)
     {
         lock (_slotClaimLock)
         {
+            if (resetSubmittedTicks)
+                _slotSubmittedTicks[slot] = 0;
             _slotActive[slot] = false;
         }
     }
@@ -627,17 +685,35 @@ internal sealed class MmfRingBufferChannel : IAiInferenceChannel, IDisposable
         }
 
         var rawScore = _acc.ReadSingle(baseOffset + RingProtocol.OffScore);
+        var rawLogOddsDelta = _acc.ReadSingle(baseOffset + RingProtocol.OffCalibratedLogOddsDelta);
+        var rawClassBitmask = _acc.ReadUInt32(baseOffset + RingProtocol.OffPredictedClassBitmask);
+        var rawMaxSeverity = _acc.ReadSingle(baseOffset + RingProtocol.OffMaxSeverityScore);
         var rawDirective = _acc.ReadInt32(baseOffset + RingProtocol.OffDirective);
         var rawReason = _acc.ReadInt32(baseOffset + RingProtocol.OffReason);
+        var rawStatusCode = _acc.ReadInt32(baseOffset + RingProtocol.OffStatusCode);
+
+        _lastReadV2Metadata = new RingResultV2Metadata(
+            rawStatusCode,
+            rawLogOddsDelta,
+            rawClassBitmask,
+            rawMaxSeverity);
 
         RingProtocol.WriteStatus(_acc, slot, (int)SlotStatus.Empty);
 
-        // AI-08: Trust-boundary validation for byte-backed ActionDirective & ReasonCode (avoids Enum.IsDefined(typeof, int) ArgumentException).
-        if (!float.IsFinite(rawScore) ||
+        // SCR-20261225-14 (MED-42): Validate RingProtocol v2 status code, finite v2 floats, severity range,
+        // and trust-boundary enums; reject contradictory Allow + FailClosedError combinations fail-closed.
+        var enumInvalid =
             rawDirective is < byte.MinValue or > byte.MaxValue ||
             !Enum.IsDefined((ActionDirective)(byte)rawDirective) ||
             rawReason is < byte.MinValue or > byte.MaxValue ||
-            !Enum.IsDefined((ReasonCode)(byte)rawReason))
+            !Enum.IsDefined((ReasonCode)(byte)rawReason);
+
+        if (!float.IsFinite(rawScore) ||
+            !float.IsFinite(rawLogOddsDelta) ||
+            !float.IsFinite(rawMaxSeverity) ||
+            rawMaxSeverity < 0f || rawMaxSeverity > 100.01f ||
+            rawStatusCode != (int)RingStatusCode.Ok ||
+            enumInvalid)
         {
             return UnifiedVerdict.CreateBlock(
                 expectedRequestId,
@@ -651,14 +727,29 @@ internal sealed class MmfRingBufferChannel : IAiInferenceChannel, IDisposable
         var directive = (ActionDirective)(byte)rawDirective;
         var reason = (ReasonCode)(byte)rawReason;
 
-        return directive == ActionDirective.Allow
-            ? UnifiedVerdict.CreateAllow(expectedRequestId, SourceLayer.AiModel, score)
-            : UnifiedVerdict.CreateBlock(
+        if (directive == ActionDirective.Allow && reason == ReasonCode.FailClosedError)
+        {
+            return UnifiedVerdict.CreateBlock(
                 expectedRequestId,
                 SourceLayer.AiModel,
-                score,
-                Constants.VerdictSeverityThresholdBlock,
-                reason);
+                prob: 1.0,
+                severity: Constants.VerdictSeverityFailClosed,
+                reason: ReasonCode.FailClosedError);
+        }
+
+        if (directive == ActionDirective.Allow)
+            return UnifiedVerdict.CreateAllow(expectedRequestId, SourceLayer.AiModel, score);
+
+        var blockSeverity = reason == ReasonCode.FailClosedError
+            ? Constants.VerdictSeverityFailClosed
+            : Constants.VerdictSeverityThresholdBlock;
+
+        return UnifiedVerdict.CreateBlock(
+            expectedRequestId,
+            SourceLayer.AiModel,
+            score,
+            blockSeverity,
+            reason);
     }
 
     /// <summary>
@@ -768,6 +859,43 @@ internal sealed class MmfRingBufferChannel : IAiInferenceChannel, IDisposable
     /// Non-blocking wait on two kernel EventWaitHandles using ThreadPool.RegisterWaitForSingleObject
     /// + TaskCompletionSource (zero ThreadPool thread starvation).
     /// </summary>
+    private static async Task<bool> WaitSingleAsync(
+        WaitHandle handle,
+        TimeSpan timeout,
+        CancellationToken ct)
+    {
+        if (timeout <= TimeSpan.Zero)
+            return false;
+
+        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        RegisteredWaitHandle? reg = null;
+        CancellationTokenRegistration ctr = default;
+
+        try
+        {
+            reg = ThreadPool.RegisterWaitForSingleObject(
+                handle,
+                static (state, timedOut) => ((TaskCompletionSource<bool>)state!).TrySetResult(!timedOut),
+                tcs,
+                timeout,
+                executeOnlyOnce: true);
+
+            if (ct.CanBeCanceled)
+            {
+                ctr = ct.Register(
+                    static state => ((TaskCompletionSource<bool>)state!).TrySetCanceled(),
+                    tcs);
+            }
+
+            return await tcs.Task.ConfigureAwait(false);
+        }
+        finally
+        {
+            ctr.Dispose();
+            reg?.Unregister(null);
+        }
+    }
+
     private static async Task<bool> WaitAnyAsync(
         WaitHandle first,
         WaitHandle second,
@@ -994,7 +1122,8 @@ internal sealed class MmfRingBufferChannel : IAiInferenceChannel, IDisposable
         var dacl = new DiscretionaryAcl(isContainer: false, isDS: false, capacity: 4);
         dacl.AddAccess(AccessControlType.Allow, systemSid, FileMapAllAccess, InheritanceFlags.None, PropagationFlags.None);
 
-        var currentUser = WindowsIdentity.GetCurrent().User;
+        using var currentIdentity = WindowsIdentity.GetCurrent();
+        var currentUser = currentIdentity.User;
         if (currentUser is not null && currentUser != systemSid)
         {
             dacl.AddAccess(AccessControlType.Allow, currentUser, FileMapAllAccess, InheritanceFlags.None, PropagationFlags.None);
@@ -1137,7 +1266,8 @@ internal sealed class MmfRingBufferChannel : IAiInferenceChannel, IDisposable
             EventWaitHandleRights.FullControl,
             AccessControlType.Allow));
 
-        var currentUser = WindowsIdentity.GetCurrent().User;
+        using var currentIdentity = WindowsIdentity.GetCurrent();
+        var currentUser = currentIdentity.User;
         if (currentUser is not null && currentUser != systemSid)
         {
             security.AddAccessRule(new EventWaitHandleAccessRule(

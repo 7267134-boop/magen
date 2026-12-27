@@ -164,63 +164,70 @@ internal sealed class DynamicStatePersistence
                 ? (_encryptionKey32 is not null ? DecryptEnvelope(raw, _encryptionKey32) : throw new CryptographicException("Missing key"))
                 : raw;
 
-            using var doc = JsonDocument.Parse(jsonBytes);
-            var root = doc.RootElement;
-            if (root.ValueKind != JsonValueKind.Object) return Fault();
+            try
+            {
+                using var doc = JsonDocument.Parse(jsonBytes);
+                var root = doc.RootElement;
+                if (root.ValueKind != JsonValueKind.Object) return Fault();
 
-            if (!root.TryGetProperty("SchemaVersion", out var v) ||
-                v.ValueKind != JsonValueKind.Number ||
-                !v.TryGetInt32(out var schemaVer))
+                if (!root.TryGetProperty("SchemaVersion", out var v) ||
+                    v.ValueKind != JsonValueKind.Number ||
+                    !v.TryGetInt32(out var schemaVer))
+                    return Fault();
+
+                if (schemaVer == CurrentSchemaVersion)
+                {
+                    if (_encryptionKey32 is not null && !isEncrypted) return Fault();
+                    var snap = root.Deserialize<StateSnapshot>(JsonOpts);
+                    return snap is null ? Fault() : Apply(store, snap.Whitelist, snap.Blacklist);
+                }
+
+                if (schemaVer == 1)
+                {
+                    if (_encryptionKey32 is not null && !isEncrypted) return Fault();
+                    var now = _nowTicks();
+                    var exp = now + MigrationDefaultTtl.Ticks;
+                    int count = 0;
+                    if (root.TryGetProperty("Whitelist", out var wl) && wl.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var el in wl.EnumerateArray())
+                        {
+                            if (el.ValueKind != JsonValueKind.String) continue;
+                            var d = el.GetString();
+                            if (!string.IsNullOrWhiteSpace(d) &&
+                                store.Add(ListKind.Whitelist, new DynamicListStore.DynamicEntry(
+                                    d, false, DynamicListStore.PriorityUser, "migrated-v1",
+                                    new DateTimeOffset(now, TimeSpan.Zero), new DateTimeOffset(exp, TimeSpan.Zero), "v1-migration"), now))
+                            {
+                                count++;
+                            }
+                        }
+                    }
+                    if (root.TryGetProperty("Blacklist", out var bl) && bl.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var el in bl.EnumerateArray())
+                        {
+                            if (el.ValueKind != JsonValueKind.String) continue;
+                            var d = el.GetString();
+                            if (!string.IsNullOrWhiteSpace(d) &&
+                                store.Add(ListKind.Blacklist, new DynamicListStore.DynamicEntry(
+                                    d, true, DynamicListStore.PriorityUser, "migrated-v1",
+                                    new DateTimeOffset(now, TimeSpan.Zero), new DateTimeOffset(exp, TimeSpan.Zero), "v1-migration"), now))
+                            {
+                                count++;
+                            }
+                        }
+                    }
+                    return count;
+                }
                 return Fault();
-
-            if (schemaVer == CurrentSchemaVersion)
-            {
-                // STOR-12: Reject unauthenticated plaintext v2 snapshots when encryption is active.
-                if (_encryptionKey32 is not null && !isEncrypted) return Fault();
-                var snap = root.Deserialize<StateSnapshot>(JsonOpts);
-                return snap is null ? Fault() : Apply(store, snap.Whitelist, snap.Blacklist);
             }
-
-            if (schemaVer == 1)
+            finally
             {
-                // STOR-12: Reject unauthenticated plaintext v1 downgrade snapshots when encryption is active.
-                if (_encryptionKey32 is not null && !isEncrypted) return Fault();
-                var now = _nowTicks();
-                var exp = now + MigrationDefaultTtl.Ticks;
-                int count = 0;
-                if (root.TryGetProperty("Whitelist", out var wl) && wl.ValueKind == JsonValueKind.Array)
-                {
-                    foreach (var el in wl.EnumerateArray())
-                    {
-                        if (el.ValueKind != JsonValueKind.String) continue;
-                        var d = el.GetString();
-                        if (!string.IsNullOrWhiteSpace(d) &&
-                            store.Add(ListKind.Whitelist, new DynamicListStore.DynamicEntry(
-                                d, false, DynamicListStore.PriorityUser, "migrated-v1",
-                                new DateTimeOffset(now, TimeSpan.Zero), new DateTimeOffset(exp, TimeSpan.Zero), "v1-migration"), now))
-                        {
-                            count++;
-                        }
-                    }
-                }
-                if (root.TryGetProperty("Blacklist", out var bl) && bl.ValueKind == JsonValueKind.Array)
-                {
-                    foreach (var el in bl.EnumerateArray())
-                    {
-                        if (el.ValueKind != JsonValueKind.String) continue;
-                        var d = el.GetString();
-                        if (!string.IsNullOrWhiteSpace(d) &&
-                            store.Add(ListKind.Blacklist, new DynamicListStore.DynamicEntry(
-                                d, true, DynamicListStore.PriorityUser, "migrated-v1",
-                                new DateTimeOffset(now, TimeSpan.Zero), new DateTimeOffset(exp, TimeSpan.Zero), "v1-migration"), now))
-                        {
-                            count++;
-                        }
-                    }
-                }
-                return count;
+                // LOW-37 (SCR-20261226-22): Zero decrypted plaintext JSON buffer before GC release.
+                if (isEncrypted)
+                    CryptographicOperations.ZeroMemory(jsonBytes);
             }
-            return Fault();
         }
         catch (Exception ex) when (ex is JsonException or IOException
                                         or UnauthorizedAccessException or CryptographicException)

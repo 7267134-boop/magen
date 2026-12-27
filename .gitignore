@@ -23,3 +23,8 @@ models-chunks/dictabert/text_dictabert_v2_int8.onnx
 # Installer build outputs & downloaded offline prerequisites
 installer-output/
 installer/prereqs/
+
+# Local private keys / recovery secrets (never commit — SCR-20261226-20, MED-139)
+generated_keys/
+recovery_private.pem
+*.key.pem

@@ -19,14 +19,18 @@ internal static class VisionRulesEngine
 
     public enum Verdict : byte { Allow = 0, Block = 1, AllowWithFlag = 2 }
 
-    private const double ShortCircuitPct = 1.5;
-    private const double BlockThresholdPct = 10.0;
-    private const double NoAiBlockPct = 25.0;
-    private const double FlagThresholdPct = 10.0;
+    private static readonly double ShortCircuitPct = 1.5;
+    private static readonly double BlockThresholdPct = 10.0;
+    private static readonly double NoAiBlockPct = 25.0;
+    private static readonly double FlagThresholdPct = 10.0;
 
     public static Verdict Combine(in PixelHeuristicsEngine.PixelHeuristicResult h,
         VisionLabel? label)
     {
+        // LOW-45 (SCR-20261226-22): Fail-closed on NaN/Infinity SkinPercent and honor VisionLabel.Background explicitly.
+        if (!double.IsFinite(h.SkinPercent))
+            return Verdict.Block;
+
         // Zero-FN (SCR-20261214-17): Evaluate explicit Vision AI Torso/OtherSkin labels BEFORE SkinPercent < 1.5 short-circuit.
         if (label is VisionLabel.Torso or VisionLabel.OtherSkin)
             return h.SkinPercent >= BlockThresholdPct
@@ -34,15 +38,14 @@ internal static class VisionRulesEngine
 
         if (h.SkinPercent < ShortCircuitPct) return Verdict.Allow;
 
-        if (label is VisionLabel.Face or VisionLabel.Hand)
+        if (label is VisionLabel.Face or VisionLabel.Hand or VisionLabel.Background)
             return Verdict.Allow; // legitimate skin ⟲ prompt
 
         // No AI verdict — degrade gracefully but always decide ⟲ fail-safe:
-        return h.SkinPercent switch
-        {
-            >= NoAiBlockPct => Verdict.Block,
-            >= FlagThresholdPct => Verdict.AllowWithFlag,
-            _ => Verdict.Allow,
-        };
+        if (h.SkinPercent >= NoAiBlockPct)
+            return Verdict.Block;
+        if (h.SkinPercent >= FlagThresholdPct)
+            return Verdict.AllowWithFlag;
+        return Verdict.Allow;
     }
 }

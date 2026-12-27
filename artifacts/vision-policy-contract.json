@@ -1,0 +1,122 @@
+{
+  "schema": "magen-vision-policy-contract/1",
+  "scr": "SCR-20261222-10",
+  "onnxInputName": "image",
+  "inputSize": 128,
+  "inputNorm": "div255_0_1",
+  "alphaCompositeBackgroundRgb": [
+    245,
+    245,
+    245
+  ],
+  "darkAlphaCompositeBackgroundRgb": [
+    16,
+    16,
+    16
+  ],
+  "resizeInterpolation": "bilinear",
+  "severityWeights": [
+    0.0,
+    2.0,
+    8.0,
+    15.0,
+    42.0,
+    65.0,
+    78.0,
+    96.0
+  ],
+  "tierBlockThresholds": {
+    "1": 0.78,
+    "2": 0.698,
+    "3": 0.52,
+    "4": 0.38,
+    "5": 0.24,
+    "6": 0.125,
+    "7": 0.095
+  },
+  "tierPerClassMaxProb": {
+    "1": [
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      0.85,
+      0.45
+    ],
+    "2": [
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      0.92,
+      0.72,
+      0.38
+    ],
+    "3": [
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      0.95,
+      0.78,
+      0.55,
+      0.3
+    ],
+    "4": [
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      0.8,
+      0.5,
+      0.4,
+      0.24
+    ],
+    "5": [
+      1.0,
+      1.0,
+      1.0,
+      0.92,
+      0.42,
+      0.36,
+      0.28,
+      0.18
+    ],
+    "6": [
+      1.0,
+      1.0,
+      1.0,
+      0.55,
+      0.32,
+      0.26,
+      0.2,
+      0.14
+    ],
+    "7": [
+      1.0,
+      1.0,
+      1.0,
+      0.38,
+      0.24,
+      0.2,
+      0.15,
+      0.1
+    ]
+  },
+  "yoloGate": {
+    "standardPersonThreshold": 0.25,
+    "strictTierPersonThreshold": 0.18,
+    "standardBorderlineRiskyMin": 0.34,
+    "strictBorderlineRiskyMin": 0.28,
+    "borderlineRiskyMax": 0.78,
+    "severeC7LockFloor": 0.45,
+    "severeC6LockFloor": 0.5,
+    "dampenC5Scale": 0.42,
+    "dampenC6Scale": 0.58,
+    "dampenC7Scale": 0.62,
+    "dampenC4Scale": 0.75
+  }
+}

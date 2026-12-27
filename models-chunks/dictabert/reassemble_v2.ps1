@@ -1,13 +1,29 @@
-# Magen 2.2 — Reassemble & Verify DictaBERT v2 INT8 ONNX + Signed Vocab
-# Reassembles 24 chunks (part01..part24) into text_dictabert_v2_int8.onnx
-# and verifies SHA-256 digests against text_dictabert_v2_int8.onnx.sha256 and vocab.txt.sha256.
+﻿# Magen 3.7.3 — Reassemble & Verify DictaBERT v2 INT8 ONNX + Signed Vocab
+# Reassembles 24 chunks (part01..part24) into src\Magen.AI.Worker\models\text_dictabert_int8.onnx
+# (default; overridable via -OutputPath) and verifies SHA-256 digests against
+# text_dictabert_v2_int8.onnx.sha256 and vocab.txt.sha256.
+
+[CmdletBinding()]
+param(
+    [string]$OutputPath = ''
+)
 
 $ErrorActionPreference = "Stop"
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$OutFile = Join-Path $ScriptDir "text_dictabert_v2_int8.onnx"
+$RepoRoot = Split-Path -Parent (Split-Path -Parent $ScriptDir)
+# What/How/Why (SCR-20261226-23, LOW-59): Output directly to the canonical runtime model path and filename.
+$OutFile = if ([string]::IsNullOrWhiteSpace($OutputPath)) {
+    Join-Path $RepoRoot "src\Magen.AI.Worker\models\text_dictabert_int8.onnx"
+} else {
+    $OutputPath
+}
+$outDir = Split-Path -Parent $OutFile
+if (-not [string]::IsNullOrWhiteSpace($outDir) -and -not (Test-Path -LiteralPath $outDir)) {
+    New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+}
 $ExpectedParts = 24
 
-Write-Host "Reassembling text_dictabert_v2_int8.onnx from $ExpectedParts chunks..." -ForegroundColor Cyan
+Write-Host "Reassembling $OutFile from $ExpectedParts chunks..." -ForegroundColor Cyan
 $outStream = [System.IO.File]::Create($OutFile)
 try {
     for ($i = 1; $i -le $ExpectedParts; $i++) {

@@ -60,7 +60,8 @@ internal sealed class DynamicStateHost : IHostedService, IDisposable
             if (_persistence.LastLoadFaults > 0)
             {
                 // Corrupt/current-incompatible snapshot ⇒ one legacy migration attempt.
-                var migrated = _persistence.LoadLegacyV1(_store);
+                // LOW-32 (SCR-20261226-22): Use LoadOrMigrate (supports encrypted v1 migration!) instead of plaintext-only LoadLegacyV1.
+                var migrated = _persistence.LoadOrMigrate(_store);
                 _logger.LogWarning(
                     "Dynamic-state snapshot unusable ({Faults} fault(s)); legacy-v1 migration restored {Migrated} entry(ies).",
                     _persistence.LastLoadFaults, migrated);
@@ -93,6 +94,8 @@ internal sealed class DynamicStateHost : IHostedService, IDisposable
             _logger.LogError(ex, "Unexpected fault restoring dynamic state - starting with empty lists.");
         }
 
+        // LOW-39 (SCR-20261226-22): Dispose any previous timer before starting a new one on restart.
+        _saveTimer?.Dispose();
         _saveTimer = new Timer(SaveTick, null, DueTime(), SaveInterval);
         return Task.CompletedTask;
     }

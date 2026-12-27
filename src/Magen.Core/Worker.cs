@@ -86,20 +86,72 @@ internal sealed class Worker : BackgroundService, ICoreMetricsSink
 
     internal void MarkAuthorizedUninstall() => Interlocked.Exchange(ref _authorizedUninstallRequested, 1);
 
+    /// <summary>
+    /// What/How/Why (SCR-20261222-11, MED-16):
+    /// Locks %ProgramData%\Magen\secrets, %ProgramData%\Magen\config, and dynamic-filtering.json
+    /// strictly to NT AUTHORITY\SYSTEM when running as a Windows service (!isUserInteractive).
+    /// Returns the list of locked targets for deterministic cross-platform verification.
+    /// </summary>
+    internal static IReadOnlyList<string> LockdownServiceDirectoriesOnStartup(
+        string? programDataRoot,
+        bool isUserInteractive,
+        Action<string>? lockSecretsDir = null,
+        Action<string>? lockConfigDir = null,
+        Action<string>? lockConfigFile = null)
+    {
+        var locked = new List<string>(3);
+        if (isUserInteractive || string.IsNullOrWhiteSpace(programDataRoot))
+            return locked;
+
+        bool hasInjectedDelegates = lockSecretsDir is not null || lockConfigDir is not null || lockConfigFile is not null;
+        if (!hasInjectedDelegates && !OperatingSystem.IsWindows())
+            return locked;
+
+        var secretsDir = Path.Combine(programDataRoot, "Magen", "secrets");
+        if (Directory.Exists(secretsDir))
+        {
+            if (lockSecretsDir is not null)
+                lockSecretsDir(secretsDir);
+            else if (OperatingSystem.IsWindows())
+                DpapiMachineSecretStore.LockDownDirectory(secretsDir);
+            locked.Add(secretsDir);
+        }
+
+        var configDir = Path.Combine(programDataRoot, "Magen", "config");
+        if (Directory.Exists(configDir))
+        {
+            if (lockConfigDir is not null)
+                lockConfigDir(configDir);
+            else if (OperatingSystem.IsWindows())
+                SecureDirectoryAcl.EnsureSystemOnlyDirectory(configDir, allowAdminDuringInstaller: false);
+            locked.Add(configDir);
+
+            var configFile = Path.Combine(configDir, "dynamic-filtering.json");
+            if (File.Exists(configFile))
+            {
+                if (lockConfigFile is not null)
+                    lockConfigFile(configFile);
+                else if (OperatingSystem.IsWindows())
+                    SecureDirectoryAcl.EnsureSystemOnlyFile(configFile);
+                locked.Add(configFile);
+            }
+        }
+
+        return locked;
+    }
+
     protected override async Task ExecuteAsync(CancellationToken ct)
     {
         try
         {
             // Phase 1: WFP base deny-all + conditional DACL lockdown (only if uninstall credential is seeded!)
             _wfp.InstallPersistentDenyAll();
-            if (!Environment.UserInteractive)
-            {
-                var secretsDir = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
-                    "Magen", "secrets");
-                if (Directory.Exists(secretsDir))
-                    DpapiMachineSecretStore.LockDownDirectory(secretsDir);
-            }
+            // What/How/Why (SCR-20261222-11, MED-16):
+            // Lock BOTH %ProgramData%\Magen\secrets AND %ProgramData%\Magen\config (plus dynamic-filtering.json)
+            // strictly to NT AUTHORITY\SYSTEM on service startup, removing installer BuiltinAdministrators ACE.
+            LockdownServiceDirectoriesOnStartup(
+                programDataRoot: Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                isUserInteractive: Environment.UserInteractive);
 
             bool hasSeededCredential = ServiceSecurity.IsUninstallCredentialSeeded();
             if (!Environment.UserInteractive &&

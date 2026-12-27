@@ -140,8 +140,8 @@ public sealed class StageWaterfallDistributionAndFunnelTests
                 nowUnixSeconds: () => Volatile.Read(ref _nowSec));
             Reputation = new SiteReputationStore(() => Volatile.Read(ref _nowSec));
             UrlPrefixRules = new UrlPrefixRuleStore();
-            UrlPrefixRules.AddRule("dualuse-hub.example", "/safe-torah/", ActionDirective.Allow, minIntensity: 0, maxIntensity: 100);
-            UrlPrefixRules.AddRule("dualuse-hub.example", "/adult-feed/", ActionDirective.BlockConnection, minIntensity: 0, maxIntensity: 100);
+            UrlPrefixRules.AddRule("dualuse-hub.example/safe-torah/", ActionDirective.Allow, intensityBucket: 50); // HIGH-97
+            UrlPrefixRules.AddRule("dualuse-hub.example/adult-feed/", ActionDirective.BlockConnection, intensityBucket: 50); // HIGH-97
 
 
             CatProvider = new CategorizedDnsIndexProvider();
@@ -629,9 +629,9 @@ public sealed class StageWaterfallDistributionAndFunnelTests
     public void Dns06Invariant_L1DnsBlockAlwaysBeatsUrlPrefixOrCacheAllow(string blockedHost, string path)
     {
         using var harness = new FunnelHarness(50);
-        harness.UrlPrefixRules.AddRule(blockedHost, "/safe-torah/", ActionDirective.Allow, 0, 100);
+        harness.UrlPrefixRules.AddRule(blockedHost + "/safe-torah/", ActionDirective.Allow, 50); // HIGH-97
         harness.Gate.RecordVerdictFeedback(blockedHost, path, ActionDirective.Allow, 50,
-            ComputeCostTier.L2DomText, ContentVolatility.Static, riskScore: 0.01);
+            ComputeCostTier.L2DomText, ContentVolatility.Immutable, riskScore: 0.01);
 
 
         var decision = harness.Gate.EvaluateUrlFast(blockedHost, path, 50);

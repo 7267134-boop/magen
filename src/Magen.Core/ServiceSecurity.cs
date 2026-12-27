@@ -455,9 +455,10 @@ internal static class ServiceSecurity
     [DllImport("advapi32.dll", SetLastError = true)]
     private static extern bool CloseServiceHandle(IntPtr handle);
 
+    // LOW-10 (SCR-20261226-21): PULONG is 32-bit unsigned (uint) on Windows x64, not pointer-sized IntPtr.
     [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     private static extern int ConvertStringSecurityDescriptorToSecurityDescriptor(
-        string sddl, uint rev, out IntPtr pSecDesc, out IntPtr len);
+        string sddl, uint rev, out IntPtr pSecDesc, out uint len);
 
     [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     private static extern int ConvertSecurityDescriptorToStringSecurityDescriptor(

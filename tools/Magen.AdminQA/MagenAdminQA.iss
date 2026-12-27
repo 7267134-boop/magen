@@ -15,7 +15,7 @@
 
 #define AppNameHe "מגן 3.7.3 — מעבדת מנהל ובדיקות QA"
 #define AppPublisher "Magen Security Project"
-#define AppURL "https://github.com/magen-project/magen"
+#define AppURL "https://github.com/7267134-boop/magen"
 #define AdminExe "Magen.AdminQA.exe"
 
 [Setup]
@@ -67,7 +67,9 @@ Source: "..\..\artifacts\admin-qa-publish\*"; DestDir: "{app}"; Flags: ignorever
 ; Complete offline Magen 3.7.3 runtime (so 1-click deploy works 100% offline inside any VM)
 Source: "..\..\artifacts\publish-staging\*"; DestDir: "{app}\magen-runtime"; Flags: ignoreversion recursesubdirs createallsubdirs
 ; Offline Microsoft VC++ 2015-2022 x64 Redistributable
+#if FileExists("..\..\installer\prereqs\vc_redist.x64.exe")
 Source: "..\..\installer\prereqs\vc_redist.x64.exe"; DestDir: "{app}\prereqs"; Flags: ignoreversion
+#endif
 ; Offline Trustee Recovery Portal & QA Guide
 Source: "..\..\recovery-portal\*"; DestDir: "{app}\recovery-portal"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\..\qa-admin-kit\README-QA-ADMIN-LAB-HE.md"; DestDir: "{app}"; Flags: ignoreversion
@@ -78,3 +80,12 @@ Name: "{commondesktop}\מגן 3.7.3 — תוכנת מנהל ובדיקות QA"; 
 
 [Run]
 Filename: "{app}\{#AdminExe}"; Description: "{cm:LaunchAdminQA}"; Flags: postinstall nowait skipifsilent
+
+[UninstallDelete]
+Type: filesandordirs; Name: "{app}\magen-runtime"
+Type: filesandordirs; Name: "{app}\prereqs"
+Type: filesandordirs; Name: "{app}\recovery-portal"
+Type: filesandordirs; Name: "{localappdata}\Magen-QA-Lab"
+; What/How/Why (SCR-20261226-23, LOW-57): Also purge any legacy ProgramData QA lab secret directories on uninstall.
+Type: filesandordirs; Name: "{commonappdata}\Magen\qa-lab"
+Type: filesandordirs; Name: "{commonappdata}\Magen-QA-Lab"

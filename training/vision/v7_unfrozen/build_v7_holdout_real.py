@@ -53,8 +53,8 @@ def aug_neon(im):
 
 def main():
     t0 = time.time()
-    c45 = np.load(SHARDS / "corpus_45k.npz", allow_pickle=True)
-    coco = np.load(SHARDS / "coco_5k.npz", allow_pickle=True)
+    c45 = np.load(SHARDS / "corpus_45k.npz", allow_pickle=False)
+    coco = np.load(SHARDS / "coco_5k.npz", allow_pickle=False)
 
     # Exact holdout keys
     coco_rk = softmax(coco["v47_logits"])[:, 5:].sum(axis=1)

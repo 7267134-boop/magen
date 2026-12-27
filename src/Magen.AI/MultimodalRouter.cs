@@ -126,22 +126,41 @@ internal sealed class IpcMultimodalAnalyzer : IAsyncMultimodalAnalyzer
             return new MultimodalEvidence(Modality, 1.0, false, null, AnalyzerId);
 
         var snapshot = _policyProvider?.Current;
-        var baseThreshold = snapshot is not null
-            ? Math.Clamp(snapshot.Ai.CalibratedModelThreshold0To100 / 100.0, 0.05, 0.95)
-            : 0.65;
+        var isVisualModality = Modality is Modality.Image or Modality.Video;
 
+        // What/How/Why (SCR-20261222-05, HIGH-35):
+        // - What: Strictly separates Text vs. Vision thresholds and eliminates double-counting of StageSignalContext
+        //   and bypass of the Mehadrin 0.12 Vision ceiling.
+        // - How: Compute FuseLogOdds ONCE. For Vision (Image/Video), use fusion.EffectiveThreshold directly
+        //   (which enforces ComputeVisionBlockThreshold + Mehadrin <= 0.12 hard ceiling). For Text, use
+        //   Halachic.TextBlockThreshold0To1 (0.45..0.85) without re-invoking ComputeEffectiveThreshold(signalContext).
+        // - Why: Prevents massive false-blocking of clean Hebrew text at Mehadrin (where Vision threshold is 0.105)
+        //   and preserves exact single-counted Bayesian prior propagation.
         var fusion = PipelinePriorFusion.FuseLogOdds(in signalContext, snapshot);
-        var effectiveThreshold = PipelinePriorFusion.ComputeEffectiveThreshold(baseThreshold, in signalContext);
+        var effectiveThreshold = isVisualModality
+            ? fusion.EffectiveThreshold
+            : (snapshot is not null
+                ? Math.Clamp(snapshot.Halachic.TextBlockThreshold0To1, 0.45, 0.85)
+                : Math.Clamp(
+                    HalachicModestyProfile.ComputeCanonicalTextThreshold0To1(
+                        (double.IsFinite(signalContext.PolicySensitivity) ? Math.Clamp(signalContext.PolicySensitivity, 0.0, 1.0) : 0.50) * 100.0),
+                    0.45, 0.85));
         var priorLogOdds = (float)fusion.FusedLogOdds;
         var thresholdFloat = (float)effectiveThreshold;
 
         var requestId = Guid.NewGuid();
         UnifiedVerdict? verdict;
-        var isVisualModality = Modality is Modality.Image or Modality.Video;
 
+        // What/How/Why (SCR-20261222-05, HIGH-35 / Shabbat Council Hardening):
+        // Derive activeIntensity from signalContext.PolicySensitivity when snapshot is null so
+        // thresholdFloat and activeIntensity sent over RingProtocol v2 stay coherent.
         var activeIntensity = snapshot is not null
             ? (int)Math.Clamp(Math.Round(snapshot.Intensity), 0, 100)
-            : 50;
+            : (int)Math.Clamp(
+                Math.Round((double.IsFinite(signalContext.PolicySensitivity)
+                    ? Math.Clamp(signalContext.PolicySensitivity, 0.0, 1.0)
+                    : 0.50) * 100.0),
+                0, 100);
 
         if (_channel is MmfRingBufferChannel mmf)
         {
@@ -164,17 +183,35 @@ internal sealed class IpcMultimodalAnalyzer : IAsyncMultimodalAnalyzer
                 var textJob = FilteringContextObject.Create(
                     pid: 0,
                     url: Encoding.UTF8.GetString(payload.Span),
-                    isHeadless: false) with { PriorProbability = fusion.FusedProbability };
+                    isHeadless: false) with
+                {
+                    PriorProbability = fusion.FusedProbability,
+                    EffectiveBlockThreshold = effectiveThreshold,
+                    Intensity = (byte)Math.Clamp(activeIntensity, 0, 100)
+                };
                 verdict = await ring.InferAsync(textJob, ct).ConfigureAwait(false);
             }
         }
+        else if (isVisualModality)
+        {
+            // SCR-20261225-14 (MED-50): Route visual modalities (Image/Video) to InferImageAsync on any
+            // custom IAiInferenceChannel wrapper instead of passing a dummy "image://payload/..." text job to InferAsync.
+            verdict = await _channel.InferImageAsync(
+                requestId, payload, ct, priorLogOdds, thresholdFloat, activeIntensity)
+                .ConfigureAwait(false);
+        }
         else
         {
-            var descriptor = isVisualModality
-                ? $"{Modality.ToString().ToLowerInvariant()}://payload/{payload.Length}"
-                : Encoding.UTF8.GetString(payload.Span);
-            var job = FilteringContextObject.Create(pid: 0, url: descriptor, isHeadless: false)
-                with { PriorProbability = fusion.FusedProbability };
+            var job = FilteringContextObject.Create(
+                pid: 0,
+                url: Encoding.UTF8.GetString(payload.Span),
+                isHeadless: false) with
+            {
+                RequestId = requestId,
+                PriorProbability = fusion.FusedProbability,
+                EffectiveBlockThreshold = effectiveThreshold,
+                Intensity = (byte)Math.Clamp(activeIntensity, 0, 100)
+            };
             verdict = await _channel.InferAsync(job, ct).ConfigureAwait(false);
         }
 
@@ -209,7 +246,13 @@ internal sealed class IpcMultimodalAnalyzer : IAsyncMultimodalAnalyzer
 
         var combinedLogOdds = Math.Clamp(fusion.FusedLogOdds + modelLlr, -8.0, 8.0);
         var combinedProb = PipelinePriorFusion.Sigmoid(combinedLogOdds);
-        var isDecisiveBlock = verdict.Reason == ReasonCode.FailClosedError
+        // What/How/Why (SCR-20261222-05, HIGH-34):
+        // - What: Honors explicit ActionDirective.BlockConnection from VisionScorer/TextScorer in isDecisiveBlock.
+        // - How: Short-circuits isDecisiveBlock = true when verdict.Directive == ActionDirective.BlockConnection.
+        // - Why: Eliminates Fail-Open downgrading when VisionScorer blocks by perClassMaxProb or modestWomenPolicy
+        //   with a weighted probability score below effectiveThreshold.
+        var isDecisiveBlock = verdict.Directive == ActionDirective.BlockConnection
+            || verdict.Reason == ReasonCode.FailClosedError
             || prob >= effectiveThreshold
             || combinedProb >= effectiveThreshold;
 

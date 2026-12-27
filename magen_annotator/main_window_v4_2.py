@@ -24,7 +24,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from dataset_store_v4_2 import CLASS_TAXONOMY, EightClassDatasetStore
+try:
+    from .dataset_store_v4_2 import CLASS_TAXONOMY, EightClassDatasetStore
+except ImportError:
+    from dataset_store_v4_2 import CLASS_TAXONOMY, EightClassDatasetStore
 
 
 class MagenV42AnnotatorWindow(QMainWindow):
@@ -73,21 +76,36 @@ class MagenV42AnnotatorWindow(QMainWindow):
         if Qt.Key_0 <= key <= Qt.Key_7:
             self._assign_class(key - Qt.Key_0)
             return
+        # Explicit Numpad / text digit fallback for keyboard layouts that emit keypad text tokens
+        txt = event.text()
+        if len(txt) == 1 and "0" <= txt <= "7":
+            self._assign_class(ord(txt) - ord("0"))
+            return
         super().keyPressEvent(event)
 
     def _assign_class(self, class_id: int) -> None:
         if not (0 <= self.idx < len(self.image_paths)):
             return
         path = self.image_paths[self.idx]
-        self.undo_stack.append((self.idx, path, None))
+        # SCR-20261226-20 (MED-138): Capture previous SQLite class_id so Undo reverts label accurately.
+        prev_label = self.store.get_class_label(path)
+        self.undo_stack.append((self.idx, path, prev_label))
         self.store.set_class_label(path, class_id)
-        self.idx = min(len(self.image_paths) - 1, self.idx + 1)
-        self._load_current()
+        if self.idx >= len(self.image_paths) - 1:
+            self._load_current()
+            self.status_lbl.setText(f"Completed {len(self.image_paths)} / {len(self.image_paths)} — {Path(path).name}")
+        else:
+            self.idx += 1
+            self._load_current()
 
     def _undo(self) -> None:
         if not self.undo_stack:
             return
-        prev_idx, _path, _ = self.undo_stack.pop()
+        prev_idx, path, prev_label = self.undo_stack.pop()
+        if prev_label is None:
+            self.store.clear_class_label(path)
+        else:
+            self.store.set_class_label(path, prev_label)
         self.idx = prev_idx
         self._load_current()
 
@@ -96,7 +114,10 @@ class MagenV42AnnotatorWindow(QMainWindow):
             return
         path = self.image_paths[self.idx]
         pix = QPixmap(path)
-        self.image_label.setPixmap(pix.scaled(900, 520, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        if pix.isNull():
+            self.image_label.setText(f"Failed to load image: {Path(path).name}")
+        else:
+            self.image_label.setPixmap(pix.scaled(900, 520, Qt.KeepAspectRatio, Qt.SmoothTransformation))
         warn = self.store.check_leakage_warning(path)
         if warn:
             self.leakage_badge.setText(f"LEAKAGE GUARD: {warn}")

@@ -22,9 +22,9 @@ public sealed class L1Dns793kAndPrefixTrieThroughputTests : IClassFixture<L1Dns7
     public sealed class L1Fixture : IDisposable
     {
         public string DatasetPath { get; }
-        public CategorizedDomainIndex Index793k { get; }
-        public CategorizedDnsIndexProvider Provider { get; }
-        public DomainVerdictEngine Engine { get; }
+        internal CategorizedDomainIndex Index793k { get; }
+        internal CategorizedDnsIndexProvider Provider { get; }
+        internal DomainVerdictEngine Engine { get; }
         public double ColdStartMs { get; }
         public double Ed25519VerifyMs { get; }
         public double IndexRamDeltaMb { get; }
@@ -35,7 +35,7 @@ public sealed class L1Dns793kAndPrefixTrieThroughputTests : IClassFixture<L1Dns7
         public string[] NxDomainMisses { get; }
         public string[] Deep8LevelNxMisses { get; }
 
-        public UrlPrefixRuleStore PrefixStore { get; }
+        internal UrlPrefixRuleStore PrefixStore { get; }
         public (string Host, string Path)[] PrefixHitQueries { get; }
         public (string Host, string Path)[] PrefixMissQueries { get; }
 
@@ -116,9 +116,10 @@ public sealed class L1Dns793kAndPrefixTrieThroughputTests : IClassFixture<L1Dns7
             Provider = new CategorizedDnsIndexProvider();
             Provider.Swap(Index793k);
             Engine = new DomainVerdictEngine(
-                allowList: new[] { "gov.il", "edu.il", "openu.ac.il" },
-                blockList: Array.Empty<string>(),
-                categorizedDns: Provider);
+                blockedFilter: BinaryFuseFilter.Create(Array.Empty<string>()),
+                rules: new RadixRuleSet(),
+                allowedFilter: BinaryFuseFilter.Create(new[] { "gov.il", "edu.il", "openu.ac.il" }),
+                categorizedIndex: Provider);
 
             ShortHitDomains = sampleHits.Take(1024).ToArray();
             Deep8LevelHitDomains = new string[1024];
@@ -191,7 +192,7 @@ public sealed class L1Dns793kAndPrefixTrieThroughputTests : IClassFixture<L1Dns7
     [Fact]
     public void Dns793k_Ed25519SignatureVerification_Latency()
     {
-        var rec = Lab02TelemetryHarness.MeasureSingleThread(SuiteName, "L1.Dns793k.Ed25519Verify", "DnsEd25519Verifier.VerifyFile(4.6MB)", 1, 5, _ => Assert.True(DnsEd25519Verifier.VerifyFile(_fx.DatasetPath, _fx.DatasetPath + ".sig")));
+        var rec = Lab02TelemetryHarness.MeasureSingleThread(SuiteName, "L1.Dns793k.Ed25519Verify", "DnsEd25519Verifier.VerifyFile(4.6MB)", 1, 5, __i => Assert.True(DnsEd25519Verifier.VerifyFile(_fx.DatasetPath, _fx.DatasetPath + ".sig")));
         Assert.True(rec.P99Us < 500_000.0);
     }
 
@@ -220,7 +221,7 @@ public sealed class L1Dns793kAndPrefixTrieThroughputTests : IClassFixture<L1Dns7
     [Fact]
     public void Dns793k_AtomicProviderSwap_ZeroLockOverhead()
     {
-        long alloc = Lab02TelemetryHarness.MeasureExactAllocatedBytes(1_000, 50_000, _ => Assert.Same(_fx.Index793k, _fx.Provider.Current));
+        long alloc = Lab02TelemetryHarness.MeasureExactAllocatedBytes(1_000, 50_000, __i => Assert.Same(_fx.Index793k, _fx.Provider.Current));
         Assert.Equal(0L, alloc);
     }
 
@@ -318,7 +319,7 @@ public sealed class L1Dns793kAndPrefixTrieThroughputTests : IClassFixture<L1Dns7
     [InlineData("xn--4dbrk0ce.co.il")]
     public void Dns793k_DepthAndPunycode_ZeroAllocLookup(string domain)
     {
-        long alloc = Lab02TelemetryHarness.MeasureExactAllocatedBytes(500, 10_000, _ => _ = _fx.Index793k.TryLookupWithSuffixes(domain.AsSpan(), out _, out _));
+        long alloc = Lab02TelemetryHarness.MeasureExactAllocatedBytes(500, 10_000, __i => _ = _fx.Index793k.TryLookupWithSuffixes(domain.AsSpan(), out _, out _));
         Assert.Equal(0L, alloc);
     }
 
@@ -331,7 +332,7 @@ public sealed class L1Dns793kAndPrefixTrieThroughputTests : IClassFixture<L1Dns7
     [InlineData("portal.gov.uk")]
     public void Dns793k_MultiTenantAndPublicSuffixGuard_ZeroAlloc(string domain)
     {
-        long alloc = Lab02TelemetryHarness.MeasureExactAllocatedBytes(500, 10_000, _ => _ = _fx.Index793k.TryLookupWithSuffixes(domain.AsSpan(), out _, out _));
+        long alloc = Lab02TelemetryHarness.MeasureExactAllocatedBytes(500, 10_000, __i => _ = _fx.Index793k.TryLookupWithSuffixes(domain.AsSpan(), out _, out _));
         Assert.Equal(0L, alloc);
     }
 
@@ -374,14 +375,14 @@ public sealed class L1Dns793kAndPrefixTrieThroughputTests : IClassFixture<L1Dns7
     public void DomainVerdictEngine_Normalize_AlreadyCanonicalAscii_ZeroAlloc()
     {
         const string canonical = "sub.example.co.il";
-        long alloc = Lab02TelemetryHarness.MeasureExactAllocatedBytes(1_000, 50_000, _ => Assert.Same(canonical, DomainVerdictEngine.Normalize(canonical)));
+        long alloc = Lab02TelemetryHarness.MeasureExactAllocatedBytes(1_000, 50_000, __i => Assert.Same(canonical, DomainVerdictEngine.Normalize(canonical)));
         Assert.Equal(0L, alloc);
     }
 
     [Fact]
     public void DomainVerdictEngine_AllowListFastHit_50kQps()
     {
-        var rec = Lab02TelemetryHarness.MeasureSingleThread(SuiteName, "L1.DomainVerdictEngine.AllowListFastHit.50k", "DomainVerdictEngine.Evaluate(AllowList)", 1_000, 50_000, _ => Assert.Equal(VerdictKind.Allow, _fx.Engine.Evaluate("openu.ac.il")), opsPerSample: 50);
+        var rec = Lab02TelemetryHarness.MeasureSingleThread(SuiteName, "L1.DomainVerdictEngine.AllowListFastHit.50k", "DomainVerdictEngine.Evaluate(AllowList)", 1_000, 50_000, __i => Assert.Equal(VerdictKind.Allow, _fx.Engine.Evaluate("openu.ac.il")), opsPerSample: 50);
         Assert.True(rec.OpsPerSec > 200_000);
     }
 
@@ -454,7 +455,7 @@ public sealed class L1Dns793kAndPrefixTrieThroughputTests : IClassFixture<L1Dns7
     [InlineData("SITE-0.PORTAL.EXAMPLE.ORG", "/CAT-0/SUB-0/ITEM-0?x=1", true)]
     public void UrlPrefixRuleStore_CaseInsensitiveAndPathDepth_ZeroAlloc(string host, string path, bool expectedHit)
     {
-        long alloc = Lab02TelemetryHarness.MeasureExactAllocatedBytes(500, 10_000, _ => Assert.Equal(expectedHit, _fx.PrefixStore.TryEvaluate(host, path, 50, out _)));
+        long alloc = Lab02TelemetryHarness.MeasureExactAllocatedBytes(500, 10_000, __i => Assert.Equal(expectedHit, _fx.PrefixStore.TryEvaluate(host, path, 50, out _)));
         Assert.Equal(0L, alloc);
     }
 
@@ -476,7 +477,7 @@ public sealed class L1Dns793kAndPrefixTrieThroughputTests : IClassFixture<L1Dns7
     public void UrlPrefixRuleStore_IntensityMonotonicity_ZeroAlloc(byte intensity)
     {
         var (h, p) = _fx.PrefixHitQueries[0];
-        long alloc = Lab02TelemetryHarness.MeasureExactAllocatedBytes(200, 5_000, _ => _ = _fx.PrefixStore.TryEvaluate(h, p, intensity, out _));
+        long alloc = Lab02TelemetryHarness.MeasureExactAllocatedBytes(200, 5_000, __i => _ = _fx.PrefixStore.TryEvaluate(h, p, intensity, out _));
         Assert.Equal(0L, alloc);
     }
 }

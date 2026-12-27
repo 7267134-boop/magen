@@ -11,9 +11,10 @@ on:
         options:
           - all
           - core-and-windows-native
+          - sla-gates
           - build-only
       run_publish_staging:
-        description: 'Run build.ps1 publish & verify 20/20 signed production assets'
+        description: 'Run build.ps1 publish & verify 24/24 signed production assets'
         type: boolean
         required: true
         default: true
@@ -25,9 +26,16 @@ on:
   push:
     branches:
       - main
+  pull_request:
+    branches:
+      - main
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   MAGEN_VM_VERIFIED: '1'
@@ -50,7 +58,8 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
-      - name: Setup Node.js 24 (for Lab 10 Crypto & UI checks)
+      # What/How/Why (SCR-20261226-23, LOW-66): Actively required by Wave09 Recovery Portal & QA Admin Kit V8 contract tests.
+      - name: Setup Node.js 24 (required by Wave09 V8 contract tests)
         uses: actions/setup-node@v7
         with:
           node-version: '24'
@@ -130,14 +139,62 @@ jobs:
           $junitOut = Join-Path $resultsDir 'magen-junit.xml'
           $logOut   = Join-Path $resultsDir 'test-console.log'
 
-          $testArgs = @('-result-xml', $xmlOut, '-result-junit', $junitOut, '-nologo')
+          $scope = if ([string]::IsNullOrWhiteSpace($env:TEST_SCOPE)) { 'all' } else { $env:TEST_SCOPE.Trim() }
+          $testArgs = @('-result-xml', $xmlOut, '-result-junit', $junitOut, '-noLogo', '-noColor', '-longRunning', '60')
+          $runIsolatedSoak = $false
+          switch ($scope) {
+            'all' {
+              $testArgs += @('-trait-', 'Category=SlaSoak')
+              $runIsolatedSoak = $true
+            }
+            'core-and-windows-native' {
+              $testArgs += @('-trait-', 'Category=AlgoBench', '-trait-', 'Category=SlaSoak')
+            }
+            'sla-gates' {
+              $testArgs += @('-namespace', 'Magen.Tests.SlaGates')
+            }
+            default {
+              throw "Unknown TEST_SCOPE: $scope"
+            }
+          }
 
-          Write-Host "Executing: $testExe $($testArgs -join ' ')"
+          Write-Host "Executing (TEST_SCOPE=$scope): $testExe $($testArgs -join ' ')"
           $ErrorActionPreference = 'Continue'
           & $testExe @testArgs 2>&1 | Tee-Object -FilePath $logOut
           $exitCode = $LASTEXITCODE
           Write-Host "xUnit v3 exit code: $exitCode"
-          exit $exitCode
+          if ($exitCode -ne 0) { exit $exitCode }
+          if (-not (Test-Path -LiteralPath $xmlOut)) {
+            throw "Expected xUnit XML output missing at $xmlOut"
+          }
+          [xml]$checkDoc = [System.IO.File]::ReadAllText($xmlOut, [System.Text.Encoding]::UTF8)
+          $checkTotal = [int]$checkDoc.assemblies.assembly.total
+          if ($checkTotal -le 0) {
+            throw "ZERO tests executed for TEST_SCOPE='$scope'!"
+          }
+          if ($runIsolatedSoak) {
+            $soakXmlOut   = Join-Path $resultsDir 'magen-xunit-soak.xml'
+            $soakJunitOut = Join-Path $resultsDir 'magen-junit-soak.xml'
+            $soakArgs = @('-trait', 'Category=SlaSoak', '-result-xml', $soakXmlOut, '-result-junit', $soakJunitOut, '-noLogo', '-noColor', '-longRunning', '60')
+            Write-Host "Executing isolated SlaSoak pass: $testExe $($soakArgs -join ' ')"
+            & $testExe @soakArgs 2>&1 | Tee-Object -FilePath $logOut -Append
+            $soakExit = $LASTEXITCODE
+            Write-Host "SlaSoak xUnit v3 exit code: $soakExit"
+            if ($soakExit -ne 0) { exit $soakExit }
+            if (-not (Test-Path -LiteralPath $soakXmlOut)) {
+              throw "Expected SlaSoak xUnit XML output missing at $soakXmlOut"
+            }
+            [xml]$soakDoc = [System.IO.File]::ReadAllText($soakXmlOut, [System.Text.Encoding]::UTF8)
+            $soakTotal = [int]$soakDoc.assemblies.assembly.total
+            if ($soakTotal -le 0) {
+              throw "ZERO SlaSoak tests executed in isolated pass!"
+            }
+            $checkTotal += $soakTotal
+            Write-Host "[OK] Executed $checkTotal tests including isolated SlaSoak ($soakTotal) (TEST_SCOPE=$scope)." -ForegroundColor Green
+          } else {
+            Write-Host "[OK] Executed $checkTotal tests (TEST_SCOPE=$scope)." -ForegroundColor Green
+          }
+          exit 0
 
       - name: Generate Test Summary Report
         if: always() && inputs.test_scope != 'build-only'
@@ -239,11 +296,24 @@ jobs:
           New-Item -ItemType Directory -Force -Path $prereqDir | Out-Null
           $vcRedistPath = Join-Path $prereqDir 'vc_redist.x64.exe'
           Invoke-WebRequest -Uri 'https://aka.ms/vs/17/release/vc_redist.x64.exe' -OutFile $vcRedistPath -UseBasicParsing
+          # HIGH-91 (SCR-20261222-10):
+          # What: Verify both Authenticode signature AND SHA-256 digest for vc_redist.x64.exe.
+          # How:  Computes SHA-256, checks pinned MAGEN_VCREDIST_SHA256 when provided (or writes verified .sha256 sidecar),
+          #       and rejects any non-Microsoft or invalidly signed binary.
+          # Why:  Prevents supply-chain tampering of downloaded prerequisites before bundling into offline installers.
           $sig = Get-AuthenticodeSignature -FilePath $vcRedistPath
           if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Microsoft Corporation') {
             throw "vc_redist.x64.exe Authenticode verification failed: Status=$($sig.Status), Subject=$($sig.SignerCertificate.Subject)"
           }
-          Write-Host "[OK] Verified Microsoft vc_redist.x64.exe ($((Get-Item $vcRedistPath).Length) B)" -ForegroundColor Green
+          $vcSha = (Get-FileHash -LiteralPath $vcRedistPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($vcSha -notmatch '^[0-9a-f]{64}$') {
+            throw "vc_redist.x64.exe SHA-256 computation failed."
+          }
+          if (-not [string]::IsNullOrWhiteSpace($env:MAGEN_VCREDIST_SHA256) -and ($vcSha -ne $env:MAGEN_VCREDIST_SHA256.Trim().ToLowerInvariant())) {
+            throw "vc_redist.x64.exe SHA-256 mismatch! Expected $($env:MAGEN_VCREDIST_SHA256), got $vcSha"
+          }
+          "$vcSha  vc_redist.x64.exe" | Out-File -FilePath "$vcRedistPath.sha256" -Encoding ascii
+          Write-Host "[OK] Verified Microsoft vc_redist.x64.exe ($((Get-Item $vcRedistPath).Length) B, SHA-256: $vcSha)" -ForegroundColor Green
 
           # Compile without /S signtool wrapper in unsigned CI smoke mode, with /DBundleVcRedist enabled
           $issRaw = Get-Content -LiteralPath 'installer\MagenSetup.iss' -Raw -Encoding UTF8
@@ -618,6 +688,11 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
 
+      # HIGH-91 (SCR-20261222-10):
+      # What: Gate public GitHub Release (v3.7.3-latest) on verified Authenticode code signing.
+      # How:  Verifies Get-AuthenticodeSignature on MagenSetup-3.7.3-x64.exe before promoting to --latest;
+      #       unsigned CI smoke installers remain restricted to workflow artifacts only.
+      # Why:  Prevents distributing unsigned installers to end-users under the production --latest release tag.
       - name: Publish Offline VM Installer to GitHub Release (Direct Login-Free Download)
         if: ${{ success() && (github.event_name == 'push' || (inputs.build_installers == true && inputs.run_publish_staging)) }}
         shell: pwsh
@@ -627,6 +702,15 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $tag = 'v3.7.3-latest'
           $setupExe = Join-Path $env:GITHUB_WORKSPACE 'installer-output\MagenSetup-3.7.3-x64.exe'
+          if (-not (Test-Path -LiteralPath $setupExe)) {
+            Write-Warning "[HIGH-91] Installer '$setupExe' not found; skipping public release promotion."
+            exit 0
+          }
+          $setupSig = Get-AuthenticodeSignature -FilePath $setupExe
+          if ($setupSig.Status -ne 'Valid') {
+            Write-Warning "HIGH-91 SIGNING GATE: MagenSetup-3.7.3-x64.exe is unsigned (Status=$($setupSig.Status)). Skipping public --latest GitHub Release promotion; installer remains available in CI workflow artifacts only."
+            exit 0
+          }
           $setupSha = Join-Path $env:GITHUB_WORKSPACE 'installer-output\MagenSetup-3.7.3-x64.exe.sha256'
           $checkPs1 = Join-Path $env:GITHUB_WORKSPACE 'installer\Check-MagenInstalled.ps1'
           $wsbTmpl  = Join-Path $env:GITHUB_WORKSPACE 'installer\MagenTest.wsb.template'
@@ -690,6 +774,20 @@ jobs:
           $setupShaForQa = Join-Path $env:GITHUB_WORKSPACE 'installer-output\MagenSetup-3.7.3-x64.exe.sha256'
           $qaReadme = Join-Path $env:GITHUB_WORKSPACE 'qa-admin-kit\README-QA-ADMIN-LAB-HE.md'
           $qaTag = 'v3.7.3-admin-qa-lab'
+
+          # SCR-20261226-20 (MED-130 / HIGH-91 parity): Gate QA release installer signature on push to main.
+          $adminSig = Get-AuthenticodeSignature -LiteralPath $adminSetupExe
+          if ($env:MAGEN_REQUIRE_SIGNED_RELEASE -eq '1' -and $adminSig.Status -ne 'Valid') {
+            throw "REFUSING to publish unsigned Admin QA installer ($($adminSig.Status))."
+          }
+          # SCR-20261226-20 (MED-122): Stamp real installer SHA-256 into staged recovery-portal\version.json copy.
+          $vpPath = Join-Path $stageFull 'recovery-portal\version.json'
+          if ((Test-Path -LiteralPath $vpPath) -and (Test-Path -LiteralPath $setupExeForQa)) {
+            $setupHashHex = (Get-FileHash -LiteralPath $setupExeForQa -Algorithm SHA256).Hash.ToLowerInvariant()
+            $vpObj = Get-Content -LiteralPath $vpPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            $vpObj.sha256 = $setupHashHex
+            [System.IO.File]::WriteAllText($vpPath, ($vpObj | ConvertTo-Json -Depth 5), [System.Text.UTF8Encoding]::new($false))
+          }
           $qaNotes = @(
             "## Magen v3.7.3 — Separate Native Admin & Live QA Testing Lab (NOT End-User Production)",
             "",

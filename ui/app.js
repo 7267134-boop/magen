@@ -1,20 +1,17 @@
-/* Magen 3.2 Unified — Local Dashboard Controller (100% Offline, 7-Tier Dynamic Calibration, Password Unlock) */
+/* Magen 3.7.3 Unified — Local Dashboard Controller (100% Offline, 7-Tier Dynamic Calibration, Password Unlock) */
 (function () {
   "use strict";
 
   const csrfMeta = document.querySelector('meta[name="magen-csrf"]');
-  const csrfToken = csrfMeta ? csrfMeta.getAttribute("content") : "";
+  let csrfToken = csrfMeta ? csrfMeta.getAttribute("content") : "";
   let unlockToken = "";
+  let unlockTimerId = null;
+  let pendingSaveAfterUnlock = false;
   let calibrationTiers = [];
   let calibrationCurve = [];
-  let currentConfig = {
-    intensity: 50,
-    failsafe: "closed",
-    resources: { historyMb: 32, scoreCacheMb: 64, whitelistKb: 256, blacklistKb: 1024, diskCacheMb: 1024 },
-    updates: { strictZeroOutboundMode: false, autoCheckVersionUpdates: false, autoUpdateDnsDatabases: true, dnsRefreshIntervalHours: 24, autoUpdateDictionariesAndModels: false },
-    whitelist: [],
-    blacklist: []
-  };
+  // SCR-20261222-09 (HIGH-84): Track whether initial GET /api/config succeeded before permitting PUT /api/config.
+  let configLoaded = false;
+  let currentConfig = null;
 
   function apiHeaders(includeUnlock) {
     const h = { "Content-Type": "application/json", "Accept": "application/json" };
@@ -23,10 +20,54 @@
     return h;
   }
 
+  // What/How/Why (SCR-20261226-19, MED-120): Catch fetch() network failures so UI never leaves unhandled rejections.
   async function apiFetch(path, opts) {
-    const res = await fetch(path, opts);
-    const data = await res.json().catch(() => ({}));
-    return { status: res.status, ok: res.ok, data };
+    try {
+      const res = await fetch(path, opts);
+      const data = await res.json().catch(() => ({}));
+      return { status: res.status, ok: res.ok, data };
+    } catch (err) {
+      return {
+        status: 0,
+        ok: false,
+        data: { error: (err && err.message) ? err.message : "שגיאת תקשורת מול שירות מגן" }
+      };
+    }
+  }
+
+  function clearUnlockSession(label) {
+    unlockToken = "";
+    if (unlockTimerId !== null && typeof clearTimeout !== "undefined") {
+      clearTimeout(unlockTimerId);
+      unlockTimerId = null;
+    }
+    const pill = document.getElementById("unlockPill");
+    if (pill) {
+      pill.textContent = label || "נעול בסיסמה";
+      pill.className = "pill pill-locked";
+    }
+    const lockBtn = document.getElementById("lockSessionBtn");
+    if (lockBtn) lockBtn.classList.add("hidden");
+  }
+
+  function activateUnlockSession(token) {
+    unlockToken = token;
+    if (unlockTimerId !== null && typeof clearTimeout !== "undefined") {
+      clearTimeout(unlockTimerId);
+      unlockTimerId = null;
+    }
+    if (typeof setTimeout !== "undefined") {
+      unlockTimerId = setTimeout(() => {
+        clearUnlockSession("פג תוקף הנעילה (5 דקות)");
+      }, 5 * 60 * 1000);
+    }
+    const pill = document.getElementById("unlockPill");
+    if (pill) {
+      pill.textContent = "פתוח ל-5 דקות (בזיכרון בלבד)";
+      pill.className = "pill pill-unlocked";
+    }
+    const lockBtn = document.getElementById("lockSessionBtn");
+    if (lockBtn) lockBtn.classList.remove("hidden");
   }
 
   function findTierForIntensity(val) {
@@ -48,7 +89,7 @@
       const card = document.createElement("div");
       card.className = "tier-card" + (t.id === activeTier.id ? " active" : "");
       card.innerHTML =
-        `<div class="t-range">דרגה ${t.tierIndex} (${t.range[0]}–${t.range[1]})</div>` +
+        `<div class="t-range">דרגה ${escapeHtml(t.tierIndex)} (${escapeHtml(t.range[0])}–${escapeHtml(t.range[1])})</div>` +
         `<div class="t-name">${escapeHtml(t.hebrewName)}</div>`;
       card.addEventListener("click", () => {
         const mid = Math.round((t.range[0] + t.range[1]) / 2);
@@ -81,11 +122,12 @@
     }
     const cx = pad + (activeVal / 100) * (w - 2 * pad);
     const cy = pad + (1 - lookupThr(activeVal)) * (h - 2 * pad);
+    // What/How/Why (SCR-20261226-23, LOW-51): Explicit LTR anchors prevent RTL clipping and align 0->100 with slider.
     svg.innerHTML =
       `<polyline fill="none" stroke="#0f766e" stroke-width="3" points="${pts.join(" ")}" />` +
       `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="6" fill="#115e59" />` +
-      `<text x="${pad}" y="14" font-size="11" fill="#475569">0 (בסיסי)</text>` +
-      `<text x="${w - 80}" y="14" font-size="11" fill="#475569">100 (מהדרין)</text>`;
+      `<text x="${pad}" y="14" text-anchor="start" font-size="11" fill="#475569">0 (בסיסי)</text>` +
+      `<text x="${w - pad}" y="14" text-anchor="end" font-size="11" fill="#475569">100 (מהדרין)</text>`;
   }
 
   function updateIntensityUI(val) {
@@ -97,10 +139,12 @@
     renderCurveSvg(val);
   }
 
+  // What/How/Why (SCR-20261226-19, MED-119): Use nullish coalescing so 0/false render, and escape single quotes.
   function escapeHtml(str) {
-    return String(str || "")
+    return String(str ?? "")
       .replace(/&/g, "&amp;").replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+      .replace(/>/g, "&gt;").replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   }
 
   async function loadAll() {
@@ -120,6 +164,9 @@
 
     if (cfgRes.ok && cfgRes.data) {
       currentConfig = cfgRes.data;
+      configLoaded = true;
+      const saveBtn = document.getElementById("saveConfigBtn");
+      if (saveBtn) saveBtn.disabled = false;
       document.getElementById("intensitySlider").value = String(currentConfig.intensity ?? 50);
       const diskMb = currentConfig.resources ? (currentConfig.resources.diskCacheMb ?? 1024) : 1024;
       document.getElementById("diskCacheSlider").value = String(diskMb);
@@ -140,13 +187,24 @@
         ["פרוטוקול שחזור", s.recoveryProtocol || "MAGEN-R2 (RSA-OAEP)"],
         ["שרשרת ביקורת HMAC", s.auditChainValid ? `תקינה (${s.auditChainCount} רשומות)` : `התראת חבלה: ${s.auditChainError}`]
       ].map(([k, v]) => `<div class="health-item"><strong>${escapeHtml(k)}</strong><span>${escapeHtml(v)}</span></div>`).join("");
+    } else {
+      const hp = document.getElementById("healthPill");
+      if (hp) {
+        hp.textContent = "השירות אינו זמין כעת";
+        hp.className = "pill pill-locked";
+      }
     }
 
     if (authRes.ok) {
+      const hasPwd = Boolean(authRes.data.hasPassword);
       document.getElementById("authStatusLine").textContent =
-        authRes.data.hasPassword
+        hasPwd
           ? `סיסמה פעילה · נאמן רשום: ${authRes.data.maskedRecoveryEmail || "לא הוגדר"}`
           : "טרם הוגדרה סיסמת מגן במחשב זה.";
+      const setupCard = document.getElementById("setupCard");
+      if (setupCard) {
+        setupCard.className = hasPwd ? "hidden mt-sm" : "mt-sm";
+      }
     }
 
     await loadAudit();
@@ -165,7 +223,7 @@
         : `התראת חבלה בשרשרת הביקורת: ${chainRes.data.error}`;
       const body = document.getElementById("auditChainBody");
       body.innerHTML = (chainRes.data.entries || []).map((e) =>
-        `<tr><td>${e.seq}</td><td>${escapeHtml(e.timestampUtc)}</td><td>${escapeHtml(e.category)}</td>` +
+        `<tr><td>${escapeHtml(e.seq)}</td><td>${escapeHtml(e.timestampUtc)}</td><td>${escapeHtml(e.category)}</td>` +
         `<td>${escapeHtml(e.action)}</td><td>${escapeHtml(e.detail)}</td><td><code>${escapeHtml((e.hmacSha256 || "").slice(0, 12))}…</code></td></tr>`
       ).join("") || `<tr><td colspan="6">אין אירועי ביקורת עדיין.</td></tr>`;
     }
@@ -178,43 +236,61 @@
     }
   }
 
+  let isSavingConfig = false;
+
   async function saveConfig() {
     const statusEl = document.getElementById("saveStatus");
-    const intensity = Number(document.getElementById("intensitySlider").value);
-    const diskCacheMb = Number(document.getElementById("diskCacheSlider").value);
-    const whitelist = document.getElementById("whitelistInput").value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
-    const blacklist = document.getElementById("blacklistInput").value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
-
-    const payload = {
-      intensity,
-      failsafe: "closed",
-      resources: Object.assign({}, currentConfig.resources || { historyMb: 32, scoreCacheMb: 64, whitelistKb: 256, blacklistKb: 1024 }, { diskCacheMb }),
-      updates: currentConfig.updates || { strictZeroOutboundMode: false, autoCheckVersionUpdates: false, autoUpdateDnsDatabases: true, dnsRefreshIntervalHours: 24, autoUpdateDictionariesAndModels: false },
-      whitelist,
-      blacklist
-    };
-
-    const res = await apiFetch("/api/config", {
-      method: "PUT",
-      headers: apiHeaders(true),
-      body: JSON.stringify(payload)
-    });
-
-    if (res.status === 403 && res.data && res.data.requiresUnlock) {
+    const saveBtn = document.getElementById("saveConfigBtn");
+    if (isSavingConfig) return;
+    if (!configLoaded || !currentConfig) {
       statusEl.className = "status-msg err";
-      statusEl.textContent = "נדרש אימות סיסמת מגן להקלת מדיניות.";
-      openUnlockModal();
+      statusEl.textContent = "יש להמתין לטעינת ההגדרות מהשירות לפני שמירה.";
       return;
     }
+    isSavingConfig = true;
+    if (saveBtn) saveBtn.disabled = true;
+    try {
+      const intensity = Number(document.getElementById("intensitySlider").value);
+      const diskCacheMb = Number(document.getElementById("diskCacheSlider").value);
+      const whitelist = document.getElementById("whitelistInput").value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+      const blacklist = document.getElementById("blacklistInput").value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
 
-    if (res.ok) {
-      currentConfig = payload;
-      statusEl.className = "status-msg ok";
-      statusEl.textContent = "המדיניות נשמרה והוצפנה ב-MGC2 בהצלחה!";
-      await loadAudit();
-    } else {
-      statusEl.className = "status-msg err";
-      statusEl.textContent = "שגיאה בשמירה: " + (res.data.error || res.status);
+      const payload = {
+        intensity,
+        failsafe: currentConfig.failsafe || "closed",
+        resources: Object.assign({}, currentConfig.resources || { historyMb: 32, scoreCacheMb: 64, whitelistKb: 256, blacklistKb: 1024 }, { diskCacheMb }),
+        updates: currentConfig.updates ? Object.assign({}, currentConfig.updates) : undefined,
+        whitelist,
+        blacklist
+      };
+
+      const res = await apiFetch("/api/config", {
+        method: "PUT",
+        headers: apiHeaders(true),
+        body: JSON.stringify(payload)
+      });
+
+      if (res.status === 403 && res.data && res.data.requiresUnlock) {
+        clearUnlockSession("נעול בסיסמה");
+        pendingSaveAfterUnlock = true;
+        statusEl.className = "status-msg err";
+        statusEl.textContent = "נדרש אימות סיסמת מגן להקלת מדיניות.";
+        openUnlockModal();
+        return;
+      }
+
+      if (res.ok) {
+        currentConfig = payload;
+        statusEl.className = "status-msg ok";
+        statusEl.textContent = "המדיניות נשמרה והוצפנה ב-MGC2 בהצלחה!";
+        await loadAudit();
+      } else {
+        statusEl.className = "status-msg err";
+        statusEl.textContent = "שגיאה בשמירה: " + (res.data.error || res.status);
+      }
+    } finally {
+      isSavingConfig = false;
+      if (saveBtn) saveBtn.disabled = !configLoaded;
     }
   }
 
@@ -229,20 +305,34 @@
   }
 
   async function confirmUnlock() {
-    const pw = document.getElementById("unlockPasswordInput").value;
+    const pwEl = document.getElementById("unlockPasswordInput");
+    const pw = pwEl.value;
     const errEl = document.getElementById("unlockError");
+    if (!csrfToken) {
+      const tokRes = await apiFetch("/api/auth/session-token", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Accept": "application/json" },
+        body: JSON.stringify({ password: pw })
+      });
+      if (tokRes.ok && tokRes.data && tokRes.data.sessionToken) {
+        csrfToken = tokRes.data.sessionToken;
+      }
+    }
     const res = await apiFetch("/api/auth/unlock", {
       method: "POST",
       headers: apiHeaders(false),
       body: JSON.stringify({ password: pw })
     });
     if (res.ok && res.data.unlockToken) {
-      unlockToken = res.data.unlockToken;
-      const pill = document.getElementById("unlockPill");
-      pill.textContent = "פתוח ל-5 דקות (בזיכרון בלבד)";
-      pill.className = "pill pill-unlocked";
+      pwEl.value = "";
+      activateUnlockSession(res.data.unlockToken);
       closeUnlockModal();
-      await loadAudit();
+      if (pendingSaveAfterUnlock) {
+        pendingSaveAfterUnlock = false;
+        await saveConfig();
+      } else {
+        await loadAudit();
+      }
     } else {
       errEl.textContent = res.data.error || "סיסמה שגויה";
     }
@@ -251,9 +341,13 @@
   // Event bindings
   document.querySelectorAll(".tab").forEach((btn) => {
     btn.addEventListener("click", () => {
-      document.querySelectorAll(".tab").forEach(b => b.classList.remove("active"));
+      document.querySelectorAll(".tab").forEach(b => {
+        b.classList.remove("active");
+        b.setAttribute("aria-selected", "false");
+      });
       document.querySelectorAll(".panel").forEach(p => p.classList.remove("active"));
       btn.classList.add("active");
+      btn.setAttribute("aria-selected", "true");
       document.getElementById("tab-" + btn.dataset.tab).classList.add("active");
     });
   });
@@ -262,11 +356,38 @@
   document.getElementById("diskCacheSlider").addEventListener("input", (e) => {
     document.getElementById("diskCacheLabel").textContent = `${e.target.value} MB`;
   });
-  document.getElementById("saveConfigBtn").addEventListener("click", saveConfig);
+  const saveConfigBtnEl = document.getElementById("saveConfigBtn");
+  if (saveConfigBtnEl) {
+    saveConfigBtnEl.disabled = true;
+    saveConfigBtnEl.addEventListener("click", saveConfig);
+  }
   document.getElementById("refreshAuditBtn").addEventListener("click", loadAudit);
   document.getElementById("openUnlockBtn").addEventListener("click", openUnlockModal);
-  document.getElementById("cancelUnlockBtn").addEventListener("click", closeUnlockModal);
+  const lockSessionBtnEl = document.getElementById("lockSessionBtn");
+  if (lockSessionBtnEl) {
+    lockSessionBtnEl.addEventListener("click", () => clearUnlockSession("נעול בסיסמה"));
+  }
+  document.getElementById("cancelUnlockBtn").addEventListener("click", () => {
+    pendingSaveAfterUnlock = false;
+    closeUnlockModal();
+  });
   document.getElementById("confirmUnlockBtn").addEventListener("click", confirmUnlock);
+  document.getElementById("unlockPasswordInput").addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") confirmUnlock();
+    else if (ev.key === "Escape") closeUnlockModal();
+  });
+  // What/How/Why (SCR-20261226-23, LOW-55): Allow Escape to close unlock modal regardless of inner focus.
+  if (typeof document.addEventListener === "function") {
+    document.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape") {
+        const modal = document.getElementById("unlockModal");
+        if (modal && !modal.classList.contains("hidden")) {
+          pendingSaveAfterUnlock = false;
+          closeUnlockModal();
+        }
+      }
+    });
+  }
 
   document.getElementById("runDryBtn").addEventListener("click", async () => {
     const url = document.getElementById("dryUrl").value.trim();
@@ -280,24 +401,146 @@
   });
 
   document.getElementById("issueChallengeBtn").addEventListener("click", async () => {
+    const msg = document.getElementById("recoveryMsg");
     const res = await apiFetch("/api/auth/recovery/challenge", { method: "POST", headers: apiHeaders(false), body: "{}" });
-    document.getElementById("challengeOut").value = res.ok ? res.data.challengeCode : (res.data.error || "שגיאה");
+    if (res.ok && res.data && res.data.challengeCode) {
+      document.getElementById("challengeOut").value = res.data.challengeCode;
+      msg.className = "status-msg ok";
+      msg.textContent = "אתגר MAGEN-R2 הופק. שלח אותו לנאמן הרשום.";
+    } else {
+      msg.className = "status-msg err";
+      msg.textContent = (res.data && res.data.error) || "שגיאה בהפקת אתגר שחזור";
+    }
   });
+
+  const setupBtn = document.getElementById("setupSubmitBtn");
+  if (setupBtn) {
+    setupBtn.addEventListener("click", async () => {
+      const msg = document.getElementById("setupMsg");
+      const pw = document.getElementById("setupPassword").value;
+      const confirmPw = document.getElementById("setupConfirmPassword").value;
+      const email = document.getElementById("setupTrusteeEmail").value.trim();
+      if (pw.length < 8) {
+        msg.className = "status-msg err";
+        msg.textContent = "הסיסמה חייבת להכיל לפחות 8 תווים.";
+        return;
+      }
+      if (pw !== confirmPw) {
+        msg.className = "status-msg err";
+        msg.textContent = "הסיסמאות אינן תואמות.";
+        return;
+      }
+      const res = await apiFetch("/api/auth/setup", {
+        method: "POST",
+        headers: apiHeaders(false),
+        body: JSON.stringify({ password: pw, recoveryEmail: email })
+      });
+      msg.className = "status-msg " + (res.ok ? "ok" : "err");
+      msg.textContent = res.ok ? "סיסמת הניהול הוגדרה בהצלחה!" : ((res.data && res.data.error) || "שגיאה בהגדרת סיסמה");
+      if (res.ok) {
+        document.getElementById("setupPassword").value = "";
+        document.getElementById("setupConfirmPassword").value = "";
+        await loadAll();
+      }
+    });
+  }
+
+  const changePwdBtn = document.getElementById("changePasswordBtn");
+  if (changePwdBtn) {
+    changePwdBtn.addEventListener("click", async () => {
+      const msg = document.getElementById("changePasswordMsg");
+      const cur = document.getElementById("changeCurrentPassword").value;
+      const next = document.getElementById("changeNewPassword").value;
+      const confirmNext = document.getElementById("changeConfirmPassword").value;
+      if (!cur || next.length < 8) {
+        msg.className = "status-msg err";
+        msg.textContent = "נא להזין סיסמה נוכחית וסיסמה חדשה (מינימום 8 תווים).";
+        return;
+      }
+      if (next !== confirmNext) {
+        msg.className = "status-msg err";
+        msg.textContent = "הסיסמה החדשה ואימות הסיסמה אינם תואמים.";
+        return;
+      }
+      const res = await apiFetch("/api/auth/change-password", {
+        method: "POST",
+        headers: apiHeaders(false),
+        body: JSON.stringify({ currentPassword: cur, newPassword: next })
+      });
+      msg.className = "status-msg " + (res.ok ? "ok" : "err");
+      msg.textContent = res.ok ? "הסיסמה עודכנה בהצלחה. הנעילה אופסה." : ((res.data && res.data.error) || "עדכון סיסמה נכשל");
+      if (res.ok) {
+        document.getElementById("changeCurrentPassword").value = "";
+        document.getElementById("changeNewPassword").value = "";
+        document.getElementById("changeConfirmPassword").value = "";
+        clearUnlockSession("נעול בסיסמה");
+      }
+    });
+  }
 
   document.getElementById("verifyResetBtn").addEventListener("click", async () => {
     const msg = document.getElementById("recoveryMsg");
+    const challengeCode = document.getElementById("challengeOut").value.trim();
+    const resetToken = document.getElementById("resetTokenInput").value.trim();
+    const newPassword = document.getElementById("resetNewPassword").value;
+    const confirmPassword = document.getElementById("resetConfirmPassword").value;
+    if (!challengeCode || !resetToken || newPassword.length < 8) {
+      msg.className = "status-msg err";
+      msg.textContent = "נא למלא אתגר MAGEN-R2, טוקן איפוס וסיסמה חדשה (לפחות 8 תווים).";
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      msg.className = "status-msg err";
+      msg.textContent = "הסיסמה החדשה ואימות הסיסמה אינם תואמים.";
+      return;
+    }
     const res = await apiFetch("/api/auth/recovery/verify", {
       method: "POST",
       headers: apiHeaders(false),
-      body: JSON.stringify({
-        challengeCode: document.getElementById("challengeOut").value.trim(),
-        resetToken: document.getElementById("resetTokenInput").value.trim(),
-        newPassword: document.getElementById("resetNewPassword").value
-      })
+      body: JSON.stringify({ challengeCode, resetToken, newPassword })
     });
     msg.className = "status-msg " + (res.ok ? "ok" : "err");
-    msg.textContent = res.ok ? "הסיסמה אופסה בהצלחה!" : (res.data.error || "אימות נכשל");
+    msg.textContent = res.ok ? "הסיסמה אופסה בהצלחה! יש לפתוח מחדש עם הסיסמה החדשה." : ((res.data && res.data.error) || "אימות נכשל");
+    if (res.ok) {
+      document.getElementById("resetNewPassword").value = "";
+      document.getElementById("resetConfirmPassword").value = "";
+      document.getElementById("resetTokenInput").value = "";
+      clearUnlockSession("נעול בסיסמה");
+    }
   });
+
+  const offlineResetBtn = document.getElementById("offlineResetBtn");
+  if (offlineResetBtn) {
+    offlineResetBtn.addEventListener("click", async () => {
+      const msg = document.getElementById("recoveryMsg");
+      const offlineKey = document.getElementById("offlineKeyInput").value.trim();
+      const newPassword = document.getElementById("offlineNewPassword").value;
+      const confirmPassword = document.getElementById("offlineConfirmPassword").value;
+      if (!offlineKey || newPassword.length < 8) {
+        msg.className = "status-msg err";
+        msg.textContent = "נא להזין מפתח שחזור לא-מקוון וסיסמה חדשה (לפחות 8 תווים).";
+        return;
+      }
+      if (newPassword !== confirmPassword) {
+        msg.className = "status-msg err";
+        msg.textContent = "הסיסמה החדשה ואימות הסיסמה אינם תואמים.";
+        return;
+      }
+      const res = await apiFetch("/api/auth/recovery/offline-key", {
+        method: "POST",
+        headers: apiHeaders(false),
+        body: JSON.stringify({ offlineKey, newPassword })
+      });
+      msg.className = "status-msg " + (res.ok ? "ok" : "err");
+      msg.textContent = res.ok ? "הסיסמה אופסה באמצעות מפתח אופליין בהצלחה!" : ((res.data && res.data.error) || "אימות מפתח אופליין נכשל");
+      if (res.ok) {
+        document.getElementById("offlineKeyInput").value = "";
+        document.getElementById("offlineNewPassword").value = "";
+        document.getElementById("offlineConfirmPassword").value = "";
+        clearUnlockSession("נעול בסיסמה");
+      }
+    });
+  }
 
   loadAll();
 })();

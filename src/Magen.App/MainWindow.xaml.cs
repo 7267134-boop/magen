@@ -12,11 +12,28 @@ public partial class MainWindow : Window
     private static readonly int PollIntervalSeconds = 3;
     private static readonly int MinPasswordLength = 8;
 
+    private static readonly SolidColorBrush BannerErrorBg = CreateFrozenBrush(127, 29, 29);
+    private static readonly SolidColorBrush BannerOkBg = CreateFrozenBrush(20, 83, 45);
+    private static readonly SolidColorBrush BannerErrorBorder = CreateFrozenBrush(239, 68, 68);
+    private static readonly SolidColorBrush BannerOkBorder = CreateFrozenBrush(34, 197, 94);
+    // What/How/Why (SCR-20261226-23, INFO-15): Reuse frozen brushes instead of allocating on every timer tick.
+    private static readonly SolidColorBrush ApiConnectedBrush = CreateFrozenBrush(22, 101, 52);
+    private static readonly SolidColorBrush ApiDisconnectedBrush = CreateFrozenBrush(127, 29, 29);
+
     private readonly MagenApiClient _api = new();
+    private readonly CancellationTokenSource _windowCts = new();
     private readonly DispatcherTimer _pollTimer;
     private DashboardConfigDto? _loadedConfig;
     private bool _suppressSliderEvents;
     private bool _isRefreshing;
+    private bool _refreshPending;
+
+    private static SolidColorBrush CreateFrozenBrush(byte r, byte g, byte b)
+    {
+        var br = new SolidColorBrush(Color.FromRgb(r, g, b));
+        br.Freeze();
+        return br;
+    }
 
     public MainWindow()
     {
@@ -25,7 +42,18 @@ public partial class MainWindow : Window
         {
             Interval = TimeSpan.FromSeconds(PollIntervalSeconds)
         };
-        _pollTimer.Tick += async (_, _) => await RefreshLiveStatusAsync();
+        // SCR-20261222-09 (HIGH-85): Guard async void timer tick so transient faults never terminate WPF Dispatcher.
+        _pollTimer.Tick += async (_, _) =>
+        {
+            try
+            {
+                await RefreshLiveStatusAsync();
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"[Magen.App] PollTimer fault: {ex.Message}");
+            }
+        };
 
         Loaded += MainWindow_Loaded;
         Closed += MainWindow_Closed;
@@ -54,26 +82,39 @@ public partial class MainWindow : Window
     private void MainWindow_Closed(object? sender, EventArgs e)
     {
         _pollTimer.Stop();
+        // What/How/Why (SCR-20261226-19, MED-104): Cancel in-flight window operations before disposing HttpClient.
+        _windowCts.Cancel();
         _api.Dispose();
+        _windowCts.Dispose();
     }
 
     private async Task RefreshAllAsync()
     {
-        await RefreshLiveStatusAsync();
+        // What/How/Why (SCR-20261226-23, LOW-53): Load details exactly once on startup/explicit refresh (no duplicate call).
+        await RefreshLiveStatusAsync(loadInitialDetails: false, queueIfBusy: true);
         await LoadConfigIntoUiAsync();
         await RefreshLogsAndAuditAsync();
         await RefreshAuthSummaryAsync();
     }
 
-    private async Task RefreshLiveStatusAsync()
+    private async Task RefreshLiveStatusAsync(bool loadInitialDetails = true, bool queueIfBusy = false)
     {
-        if (_isRefreshing) return;
+        if (_isRefreshing)
+        {
+            if (queueIfBusy) _refreshPending = true;
+            return;
+        }
         _isRefreshing = true;
         try
         {
-            var coreSvc = MagenApiClient.QueryServiceState("MagenCore");
-            var watchdogSvc = MagenApiClient.QueryServiceState("MagenWatchdog");
-            var (proxyOn, proxySrv) = MagenApiClient.ReadCurrentUserProxy();
+            // What/How/Why (SCR-20261226-19, MED-105): Offload synchronous SCM/Registry RPCs from the UI thread.
+            var (coreSvc, watchdogSvc, proxyOn, proxySrv) = await Task.Run(() =>
+            {
+                var c = MagenApiClient.QueryServiceState("MagenCore");
+                var w = MagenApiClient.QueryServiceState("MagenWatchdog");
+                var (pOn, pSrv) = MagenApiClient.ReadCurrentUserProxy();
+                return (c, w, pOn, pSrv);
+            }, _windowCts.Token);
 
             TxtCoreSvc.Text = $"שירות ליבה: {coreSvc}";
             TxtCoreSvc.Foreground = coreSvc == "פעיל" ? Brushes.LightGreen : Brushes.Salmon;
@@ -114,8 +155,8 @@ public partial class MainWindow : Window
             if (status is not null)
             {
                 TxtApiState.Text = $"מחובר — מגן {status.Version} ({status.Status})";
-                BadgeApi.Background = new SolidColorBrush(Color.FromRgb(22, 101, 52));
-                if (_loadedConfig is null)
+                BadgeApi.Background = ApiConnectedBrush;
+                if (loadInitialDetails && _loadedConfig is null)
                 {
                     await LoadConfigIntoUiAsync();
                     await RefreshLogsAndAuditAsync();
@@ -125,7 +166,7 @@ public partial class MainWindow : Window
             else
             {
                 TxtApiState.Text = "לא מחובר ל-127.0.0.1:8099";
-                BadgeApi.Background = new SolidColorBrush(Color.FromRgb(127, 29, 29));
+                BadgeApi.Background = ApiDisconnectedBrush;
             }
 
             TxtFooterTime.Text = $"עודכן: {DateTime.Now:HH:mm:ss}";
@@ -137,6 +178,11 @@ public partial class MainWindow : Window
         finally
         {
             _isRefreshing = false;
+            if (_refreshPending)
+            {
+                _refreshPending = false;
+                _ = RefreshLiveStatusAsync(loadInitialDetails: true, queueIfBusy: false);
+            }
         }
     }
 
@@ -147,6 +193,7 @@ public partial class MainWindow : Window
             return;
 
         _loadedConfig = cfg;
+        BtnSaveConfig.IsEnabled = true;
         _suppressSliderEvents = true;
         try
         {
@@ -193,8 +240,11 @@ public partial class MainWindow : Window
 
         var email = string.IsNullOrWhiteSpace(auth.MaskedRecoveryEmail) ? "לא הוגדר" : auth.MaskedRecoveryEmail;
         var lockText = auth.IsLockedOut ? $"נעול זמנית ({auth.LockoutRemainingSeconds} שנ׳)" : "פעיל (ללא נעילה)";
+        var hasPwd = auth.HasPassword;
+        if (SetupPasswordCard is not null)
+            SetupPasswordCard.Visibility = hasPwd ? Visibility.Collapsed : Visibility.Visible;
         TxtAuthSummary.Text =
-            $"סיסמה מוגדרת: {(auth.HasPassword ? "כן ✅" : "לא")}  |  " +
+            $"סיסמה מוגדרת: {(hasPwd ? "כן ✅" : "לא")}  |  " +
             $"הצפנת הגדרות MGC2: {(auth.ConfigEncrypted ? "פעילה ✅" : "לא")}  |  " +
             $"אימייל נאמן: {email}  |  " +
             $"סטטוס נעילה: {lockText}";
@@ -288,19 +338,43 @@ public partial class MainWindow : Window
         return true;
     }
 
+    // SCR-20261222-09 (HIGH-84): Pure config payload builder that preserves existing Updates & Failsafe preferences.
+    internal static DashboardConfigDto BuildConfigSavePayload(
+        DashboardConfigDto loadedConfig,
+        int intensity,
+        int diskCacheMb,
+        string[] whitelist,
+        string[] blacklist)
+    {
+        ArgumentNullException.ThrowIfNull(loadedConfig);
+        var baseResources = loadedConfig.Resources ?? new ResourceLimitsDto(32, 64, 256, 1024, 1024);
+        return new DashboardConfigDto(
+            Intensity: Math.Clamp(intensity, 0, 100),
+            Resources: baseResources with { DiskCacheMb = Math.Clamp(diskCacheMb, 0, 4096) },
+            Failsafe: string.IsNullOrWhiteSpace(loadedConfig.Failsafe) ? "closed" : loadedConfig.Failsafe,
+            Whitelist: whitelist ?? Array.Empty<string>(),
+            Blacklist: blacklist ?? Array.Empty<string>(),
+            Updates: loadedConfig.Updates);
+    }
+
     private async void BtnSaveConfig_Click(object sender, RoutedEventArgs e)
     {
         try
         {
+            // SCR-20261222-09 (HIGH-84): Refuse to save before initial GET /api/config completes to prevent wiping Updates/preferences.
+            if (_loadedConfig is null)
+            {
+                ShowBanner("יש להמתין לטעינת ההגדרות מהשירות לפני שמירה.", isError: true);
+                return;
+            }
+
             BtnSaveConfig.IsEnabled = false;
-            var baseResources = _loadedConfig?.Resources ?? new ResourceLimitsDto(32, 64, 256, 1024, 1024);
-            var payload = new DashboardConfigDto(
-                Intensity: (int)Math.Round(SliderIntensity.Value),
-                Resources: baseResources with { DiskCacheMb = (int)Math.Round(SliderDiskCache.Value) },
-                Failsafe: "closed",
-                Whitelist: ParseDomainLines(TxtWhitelist.Text),
-                Blacklist: ParseDomainLines(TxtBlacklist.Text),
-                Updates: _loadedConfig?.Updates);
+            var payload = BuildConfigSavePayload(
+                _loadedConfig,
+                (int)Math.Round(SliderIntensity.Value),
+                (int)Math.Round(SliderDiskCache.Value),
+                ParseDomainLines(TxtWhitelist.Text),
+                ParseDomainLines(TxtBlacklist.Text));
 
             var res = await _api.SaveConfigAsync(payload);
             if (!res.Ok && res.RequiresUnlock)
@@ -334,7 +408,7 @@ public partial class MainWindow : Window
         }
         finally
         {
-            BtnSaveConfig.IsEnabled = true;
+            BtnSaveConfig.IsEnabled = _loadedConfig is not null;
         }
     }
 
@@ -382,7 +456,8 @@ public partial class MainWindow : Window
     {
         try
         {
-            if (PwdNew.Password.Length < MinPasswordLength)
+            // What/How/Why (SCR-20261226-23, LOW-55): Reject whitespace-only passwords in change flow.
+            if (string.IsNullOrWhiteSpace(PwdNew.Password) || PwdNew.Password.Length < MinPasswordLength)
             {
                 ShowBanner("הסיסמה החדשה חייבת להכיל לפחות 8 תווים.", isError: true);
                 return;
@@ -442,8 +517,51 @@ public partial class MainWindow : Window
     {
         if (!string.IsNullOrWhiteSpace(TxtChallengeOut.Text))
         {
-            Clipboard.SetText(TxtChallengeOut.Text);
-            ShowBanner("קוד האתגר הועתק ללוח.", isError: false);
+            try
+            {
+                // SCR-20261222-09 (HIGH-85): Guard Clipboard.SetText against COMException (CLIPBRD_E_CANT_OPEN).
+                Clipboard.SetText(TxtChallengeOut.Text);
+                ShowBanner("קוד האתגר הועתק ללוח.", isError: false);
+            }
+            catch (Exception ex)
+            {
+                ShowBanner($"לא ניתן להעתיק ללוח כרגע ({ex.Message}) — העתק ידנית מהתיבה.", isError: true);
+            }
+        }
+    }
+
+    private async void BtnSetupPassword_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            // What/How/Why (SCR-20261226-23, LOW-55): Reject whitespace-only passwords in initial setup flow.
+            if (string.IsNullOrWhiteSpace(PwdSetupNew.Password) || PwdSetupNew.Password.Length < MinPasswordLength)
+            {
+                ShowBanner("יש להזין סיסמה חדשה באורך 8 תווים לפחות.", isError: true);
+                return;
+            }
+            if (PwdSetupNew.Password != PwdSetupConfirm.Password)
+            {
+                ShowBanner("אימות הסיסמה אינו תואם.", isError: true);
+                return;
+            }
+            var res = await _api.SetupPasswordAsync(PwdSetupNew.Password, TxtSetupTrusteeEmail.Text.Trim(), _windowCts.Token);
+            if (res.Ok)
+            {
+                PwdSetupNew.Clear();
+                PwdSetupConfirm.Clear();
+                SetupPasswordCard.Visibility = Visibility.Collapsed;
+                await RefreshAuthSummaryAsync();
+                ShowBanner("✅ סיסמת הניהול הראשונית הוגדרה בהצלחה.", isError: false);
+            }
+            else
+            {
+                ShowBanner($"הגדרת הסיסמה הראשונית נכשלה: {res.Error}", isError: true);
+            }
+        }
+        catch (Exception ex)
+        {
+            ShowBanner($"שגיאה בהגדרת סיסמה ראשונית: {ex.Message}", isError: true);
         }
     }
 
@@ -451,16 +569,31 @@ public partial class MainWindow : Window
     {
         try
         {
-            if (PwdRecoveryNew.Password.Length < MinPasswordLength)
+            if (string.IsNullOrWhiteSpace(TxtChallengeOut.Text) || string.IsNullOrWhiteSpace(TxtRecoveryToken.Text))
+            {
+                ShowBanner("יש למלא את קוד האתגר MAGEN-R2 ואת טוקן האיפוס.", isError: true);
+                return;
+            }
+            // What/How/Why (SCR-20261226-23, LOW-55): Reject whitespace-only passwords in recovery flows.
+            if (string.IsNullOrWhiteSpace(PwdRecoveryNew.Password) || PwdRecoveryNew.Password.Length < MinPasswordLength)
             {
                 ShowBanner("יש להזין סיסמה חדשה באורך 8 תווים לפחות.", isError: true);
                 return;
             }
-            var res = await _api.VerifyRecoveryTokenAsync(TxtChallengeOut.Text.Trim(), TxtRecoveryToken.Text.Trim(), PwdRecoveryNew.Password);
+            if (PwdRecoveryNew.Password != PwdRecoveryNewConfirm.Password)
+            {
+                ShowBanner("הסיסמה החדשה ואימות הסיסמה אינם תואמים.", isError: true);
+                return;
+            }
+            var res = await _api.VerifyRecoveryTokenAsync(TxtChallengeOut.Text.Trim(), TxtRecoveryToken.Text.Trim(), PwdRecoveryNew.Password, _windowCts.Token);
             if (res.Ok)
             {
                 PwdRecoveryNew.Clear();
+                PwdRecoveryNewConfirm.Clear();
                 TxtRecoveryToken.Clear();
+                _api.LockSession();
+                await RefreshAuthSummaryAsync();
+                await RefreshLiveStatusAsync();
                 ShowBanner("✅ הסיסמה אופסה בהצלחה באמצעות טוקן הנאמן.", isError: false);
             }
             else
@@ -478,16 +611,31 @@ public partial class MainWindow : Window
     {
         try
         {
-            if (PwdRecoveryNew.Password.Length < MinPasswordLength)
+            if (string.IsNullOrWhiteSpace(TxtRecoveryToken.Text))
+            {
+                ShowBanner("יש להזין את מפתח השחזור הלא-מקוון.", isError: true);
+                return;
+            }
+            // What/How/Why (SCR-20261226-23, LOW-55): Reject whitespace-only passwords in recovery flows.
+            if (string.IsNullOrWhiteSpace(PwdRecoveryNew.Password) || PwdRecoveryNew.Password.Length < MinPasswordLength)
             {
                 ShowBanner("יש להזין סיסמה חדשה באורך 8 תווים לפחות.", isError: true);
                 return;
             }
-            var res = await _api.ResetWithOfflineKeyAsync(TxtRecoveryToken.Text.Trim(), PwdRecoveryNew.Password);
+            if (PwdRecoveryNew.Password != PwdRecoveryNewConfirm.Password)
+            {
+                ShowBanner("הסיסמה החדשה ואימות הסיסמה אינם תואמים.", isError: true);
+                return;
+            }
+            var res = await _api.ResetWithOfflineKeyAsync(TxtRecoveryToken.Text.Trim(), PwdRecoveryNew.Password, _windowCts.Token);
             if (res.Ok)
             {
                 PwdRecoveryNew.Clear();
+                PwdRecoveryNewConfirm.Clear();
                 TxtRecoveryToken.Clear();
+                _api.LockSession();
+                await RefreshAuthSummaryAsync();
+                await RefreshLiveStatusAsync();
                 ShowBanner("✅ הסיסמה אופסה בהצלחה באמצעות מפתח השחזור הלא-מקוון.", isError: false);
             }
             else
@@ -511,12 +659,8 @@ public partial class MainWindow : Window
     private void ShowBanner(string message, bool isError)
     {
         BannerText.Text = message;
-        BannerBox.Background = isError
-            ? new SolidColorBrush(Color.FromRgb(127, 29, 29))
-            : new SolidColorBrush(Color.FromRgb(20, 83, 45));
-        BannerBox.BorderBrush = isError
-            ? new SolidColorBrush(Color.FromRgb(239, 68, 68))
-            : new SolidColorBrush(Color.FromRgb(34, 197, 94));
+        BannerBox.Background = isError ? BannerErrorBg : BannerOkBg;
+        BannerBox.BorderBrush = isError ? BannerErrorBorder : BannerOkBorder;
         BannerBox.Visibility = Visibility.Visible;
     }
 }

@@ -14,6 +14,9 @@ internal sealed class MagenFileLoggerProvider : ILoggerProvider
     private static readonly long MaxFileBytes = 4L * 1024L * 1024L;
     private readonly string _logPath;
     private readonly object _writeLock = new();
+    // LOW-11 (SCR-20261226-21): Reuse a persistent StreamWriter (FileShare.ReadWrite) instead of open/close per log line.
+    private StreamWriter? _writer;
+    private long _currentBytes;
     private volatile bool _disposed;
 
     public MagenFileLoggerProvider(string? logFilePath = null)
@@ -65,25 +68,37 @@ internal sealed class MagenFileLoggerProvider : ILoggerProvider
 
             try
             {
-                var dir = Path.GetDirectoryName(_logPath);
-                if (!string.IsNullOrWhiteSpace(dir))
-                    Directory.CreateDirectory(dir);
+                if (_writer is null)
+                {
+                    var dir = Path.GetDirectoryName(_logPath);
+                    if (!string.IsNullOrWhiteSpace(dir))
+                        Directory.CreateDirectory(dir);
+                    var fs = new FileStream(_logPath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite);
+                    _currentBytes = fs.Length;
+                    _writer = new StreamWriter(fs, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false)) { AutoFlush = true };
+                }
 
-                if (File.Exists(_logPath) && new FileInfo(_logPath).Length >= MaxFileBytes)
+                if (_currentBytes >= MaxFileBytes)
                 {
                     var backup = _logPath + ".1";
                     try
                     {
+                        _writer.Dispose();
+                        _writer = null;
                         if (File.Exists(backup)) File.Delete(backup);
                         File.Move(_logPath, backup);
                     }
                     catch
                     {
-                        // Best-effort rotation; continue appending if locked.
+                        // Best-effort rotation; reopen and continue appending if locked.
                     }
+                    var fs = new FileStream(_logPath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite);
+                    _currentBytes = fs.Length;
+                    _writer = new StreamWriter(fs, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false)) { AutoFlush = true };
                 }
 
-                File.AppendAllText(_logPath, line, Encoding.UTF8);
+                _writer.Write(line);
+                _currentBytes += Encoding.UTF8.GetByteCount(line);
             }
             catch
             {
@@ -94,7 +109,12 @@ internal sealed class MagenFileLoggerProvider : ILoggerProvider
 
     public void Dispose()
     {
-        _disposed = true;
+        lock (_writeLock)
+        {
+            _disposed = true;
+            try { _writer?.Dispose(); } catch { /* best-effort */ }
+            _writer = null;
+        }
     }
 
     private sealed class MagenFileLogger(MagenFileLoggerProvider provider, string category) : ILogger

@@ -119,6 +119,15 @@ public static class Constants
     /// <summary>Unified base prior log-odds shared by both PipelinePriorFusion and PipelineEvidenceEnvelope.</summary>
     public const double FusionBasePriorLogOdds = -0.85;
 
+    /// <summary>
+    /// What/How/Why (SCR-20261222-05, CRIT-10 / HIGH-33): Single-source-of-truth Pre-Model Bayesian
+    /// block/allow threshold bases on the pre-model log-odds probability scale, strictly separated from
+    /// the L4 8-class Vision severity threshold (0.105..0.880). Prevents clean L3 images (p=0.0..0.05)
+    /// clamped at MultiSpectrumNegativeFloorLogOdds (-1.60 -> 0.1680) from false-blocking at intensity >= 75.
+    /// </summary>
+    public const double FusionPreModelBlockBase = 0.72;
+    public const double FusionPreModelAllowBase = 0.22;
+
     /// <summary>Unified signed domain prior log-odds scale [-1,+1] -> [-2.40,+2.40].</summary>
     public const double FusionDomainPriorScale = 2.40;
 
@@ -164,11 +173,11 @@ public static class Constants
     public const double DnsCategorySocialMediaMinIntensity = 76.0;
     public const double DnsCategoryStandardAllowMaxIntensity = 85.0;
 
-    // ── Thresholds (⟲ legacy FilteringThresholds values) ─────────────
+    // ── Thresholds (⟲ legacy FilteringThresholds values; MED-46 headless stricter than GUI) ──
     public const double PageBlockThresholdGui = 0.85;
     public const double PageBlockThresholdHeadless = 0.70;
     public const double PageAllowThresholdGui = 0.10;
-    public const double PageAllowThresholdHeadless = 0.15;
+    public const double PageAllowThresholdHeadless = 0.08;
     public const double ObjectBlockThreshold = 0.80;
 
     // ── Verdict cache (03.7 ⟲ asymmetric TTL policy) ─────────────────
@@ -250,7 +259,7 @@ public static class Constants
     public const uint EncryptedPageMagic = 0x4D474535u;
     /// <summary>Encrypted 4 KB SSD page wire format version.</summary>
     public const byte EncryptedPageFormatVersion = 2;
-    /// <summary>Plaintext prefix bytes before AES-GCM nonce (Magic 2B + Ver 1B + Flags 1B).</summary>
+    /// <summary>Plaintext prefix bytes before AES-GCM nonce (Magic 4B 'MGE5').</summary>
     public const int EncryptedPagePrefixBytes = 4;
     /// <summary>AES-256-GCM 96-bit nonce size in bytes.</summary>
     public const int EncryptedPageNonceBytes = 12;
@@ -409,7 +418,8 @@ public static class Constants
     public const double SkinCrMin = 133, SkinCrMax = 173;
     public const double SkinHueMinLow = 0.0, SkinHueMaxLow = 25.0;
     public const double SkinHueMinHigh = 335.0, SkinHueMaxHigh = 360.0;
-    public const double SkinSatMin = 0.20, SkinSatMax = 0.60;
+    // LOW-16 (SCR-20261226-21): Unified with canonical HalachicModestyProfile / PixelHeuristicsEngine saturation bounds.
+    public const double SkinSatMin = 0.14, SkinSatMax = 0.68;
 
     // ── Config search paths ──────────────────────────────────────────
     // Wave 44: Include AppContext.BaseDirectory\artifacts\ so Windows Services (CWD=System32)

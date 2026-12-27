@@ -83,7 +83,9 @@ internal static class DictionaryIngestion
                     result.TotalTerms++;
                     result.SeverityByTerm[term] = cat.Severity;
 
-                    switch (cat.DefaultAction)
+                    // SCR-20261226-17 (MED-81): Case-insensitive DefaultAction with loud failure on unknown action.
+                    string action = (cat.DefaultAction ?? string.Empty).Trim().ToLowerInvariant();
+                    switch (action)
                     {
                         case "block":
                             blockTerms.Add(term);
@@ -93,11 +95,12 @@ internal static class DictionaryIngestion
                             break;
                         case "allow":
                             result.AllowlistTerms.Add(term);
-                            // Allowlist terms live in radix when domain-shaped; word-level
-                            // allowlist is handled by TextScoringEngine's boundary checks.
-                            if (term.Contains('.'))
-                                result.Rules.Allow(term);
+                            // Promote to RadixRuleSet ONLY if term is a syntactically valid non-public-suffix domain.
+                            if (TryExtractValidDomainRule(term, out var normDomain))
+                                result.Rules.Allow(normDomain);
                             break;
+                        default:
+                            throw new InvalidDataException($"Unknown dictionary default_action '{cat.DefaultAction}' in category '{cat.Id}'.");
                     }
                 }
             }
@@ -109,6 +112,39 @@ internal static class DictionaryIngestion
         foreach (var t in blockTerms) result.BlockFilter.Add(t);
 
         return result;
+    }
+
+    private static bool TryExtractValidDomainRule(string rawTerm, out string normDomain)
+    {
+        normDomain = string.Empty;
+        if (!rawTerm.Contains('.') || rawTerm.EndsWith('.') || rawTerm.StartsWith('.') || rawTerm.Contains(' ') || rawTerm.Contains('\t'))
+            return false;
+
+        string candidate = DomainVerdictEngine.Normalize(rawTerm);
+        if (candidate.Length < 3 || !candidate.Contains('.'))
+            return false;
+        if (System.Net.IPAddress.TryParse(candidate, out _))
+            return false;
+        if (UrlPrefixRuleStore.IsBarePublicSuffix(candidate.AsSpan()))
+            return false;
+
+        var labels = candidate.Split('.');
+        if (labels.Length < 2)
+            return false;
+
+        string tld = labels[^1];
+        if (tld.Length < 2)
+            return false;
+
+        for (int i = 0; i < labels.Length; i++)
+        {
+            var lbl = labels[i];
+            if (lbl.Length == 0 || lbl.Length > 63 || lbl[0] == '-' || lbl[^1] == '-')
+                return false;
+        }
+
+        normDomain = candidate;
+        return true;
     }
 
     /// <summary>Convenience: load + ingest in one call.</summary>

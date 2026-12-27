@@ -280,8 +280,8 @@ public sealed class VisionGeo_PhashUnificationAndOomFailClosed_Tests
         ulong origHash = 0x1122_3344_5566_7788UL;
         ulong mirrorHash = 0x8877_6655_4433_2210UL;
 
-        index.Index(origHash, ActionDirective.Allow, intensityBucket: 80, TimeSpan.FromMinutes(10));
-        index.Index(mirrorHash, ActionDirective.BlockConnection, intensityBucket: 40, TimeSpan.FromMinutes(10));
+        index.IndexPHash(origHash, ActionDirective.Allow, intensityBucket: 80, TimeSpan.FromMinutes(10));
+        index.IndexPHash(mirrorHash, ActionDirective.BlockConnection, intensityBucket: 40, TimeSpan.FromMinutes(10));
 
         var channel = new ImagePhashChannel(perceptualHashIndex: index);
         bool hit = channel.TryLookupMirrorInvariant(origHash, mirrorHash, activeIntensity: 60, out var verdict, out _);
@@ -300,8 +300,8 @@ public sealed class VisionGeo_PhashUnificationAndOomFailClosed_Tests
 
         channel.IndexMirrorInvariant(h, m, ActionDirective.BlockConnection, 50, TimeSpan.FromMinutes(5));
 
-        Assert.True(index.TryFindNearMatch(h, 50, 0, out var v1, out _));
-        Assert.True(index.TryFindNearMatch(m, 50, 0, out var v2, out _));
+        Assert.True(index.TryFindNearMatchPHash(h, 50, 0, out var v1, out _));
+        Assert.True(index.TryFindNearMatchPHash(m, 50, 0, out var v2, out _));
         Assert.Equal(ActionDirective.BlockConnection, v1);
         Assert.Equal(ActionDirective.BlockConnection, v2);
     }

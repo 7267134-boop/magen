@@ -217,7 +217,7 @@
     {
       "id": "os-defender-platform",
       "matchType": "pathPrefix",
-      "pattern": "c:\\programdata\\microsoft\\windows defender platform\\",
+      "pattern": "c:\\programdata\\microsoft\\windows defender\\platform\\",
       "grantedTrust": "TrustedSystem",
       "requireSignature": true
     },

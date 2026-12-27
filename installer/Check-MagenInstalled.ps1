@@ -32,15 +32,27 @@ $coreFiles = @(
     'Magen.Core.exe',
     'Magen.Watchdog.exe',
     'Magen.AI.Worker.exe',
+    'Magen.App.exe',
     'appsettings.json',
     'ui\index.html',
     'artifacts\trust-policy.json',
+    'artifacts\sni-bypass-il.json',
     'artifacts\modesty-calibration-0-100.json',
+    'artifacts\modesty-calibration-0-100.json.sig',
     'artifacts\dns\magen-dns-v3.2-categorized.tsv.gz',
+    'artifacts\dns\magen-dns-v3.2-categorized.tsv.gz.sig',
+    'artifacts\dns\magen-dns-signing.pub',
     'models\dictionary_v2.mdic',
+    'models\magen-dict-signing.pub',
+    'models\vocab.txt',
+    'models\vocab.txt.sig',
+    'models\magen-model-signing.pub',
     'models\text_dictabert_int8.onnx',
+    'models\text_dictabert_int8.onnx.sig',
     'models\magen-vision-v7.0-ultra-int8-fast.onnx',
-    'models\vision_mobilenetv3_v4_1_qa_int8.onnx'
+    'models\magen-vision-v7.0-ultra-int8-fast.onnx.sig',
+    'models\vision_mobilenetv3_v4_1_qa_int8.onnx',
+    'models\vision_mobilenetv3_v4_1_qa_int8.onnx.sig'
 )
 $missingFiles = @()
 foreach ($rel in $coreFiles) {
@@ -79,7 +91,8 @@ $ca = Get-ChildItem Cert:\LocalMachine\Root -ErrorAction SilentlyContinue | Wher
 if ($ca) {
     Add-Check 'TLS' 'RootCA' 'PASS' "Found in LocalMachine\Root (Thumbprint=$($ca[0].Thumbprint))"
 } else {
-    Add-Check 'TLS' 'RootCA' 'WARN' 'Magen Local Filtering CA not found in LocalMachine\Root'
+    # What/How/Why (SCR-20261226-23, LOW-62): Missing Root CA MUST FAIL health check (non-zero exit), not WARN.
+    Add-Check 'TLS' 'RootCA' 'FAIL' 'Magen Local Filtering CA not found in LocalMachine\Root'
 }
 
 # 5. Zero SafeBoot keys
@@ -103,11 +116,31 @@ try {
     Add-Check 'Dashboard' 'LoopbackUI' 'FAIL' "Dashboard unreachable: $($_.Exception.Message)"
 }
 
+# What/How/Why (SCR-20261226-20, MED-123): Require explicit HTTP 401/403 (never PASS on offline/timeout/5xx).
 try {
-    Invoke-RestMethod -Method Put -Uri "$baseUrl/api/config" -Body '{"intensity":0,"failsafe":"closed"}' -ContentType 'application/json' -TimeoutSec 5 | Out-Null
+    $reqPut = [System.Net.WebRequest]::Create("$baseUrl/api/config")
+    $reqPut.Method = 'PUT'
+    $reqPut.Proxy = $null
+    $reqPut.Timeout = 5000
+    $reqPut.ContentType = 'application/json'
+    $putBytes = [System.Text.Encoding]::UTF8.GetBytes('{"intensity":0,"failsafe":"closed"}')
+    $reqPut.ContentLength = $putBytes.Length
+    $rs = $reqPut.GetRequestStream()
+    try { $rs.Write($putBytes, 0, $putBytes.Length) } finally { $rs.Dispose() }
+    $respPut = $reqPut.GetResponse()
+    $respPut.Dispose()
     Add-Check 'Security' 'UnauthPutBlocked' 'FAIL' 'Unauthenticated PUT /api/config succeeded!'
+} catch [System.Net.WebException] {
+    $httpResp = $_.Exception.Response
+    $statusCode = if ($null -ne $httpResp) { [int]$httpResp.StatusCode } else { 0 }
+    if ($null -ne $httpResp) { $httpResp.Dispose() }
+    if ($statusCode -in @(401, 403)) {
+        Add-Check 'Security' 'UnauthPutBlocked' 'PASS' "Unauthenticated PUT /api/config rejected (HTTP $statusCode)"
+    } else {
+        Add-Check 'Security' 'UnauthPutBlocked' 'FAIL' "Unexpected failure/offline status (HTTP $statusCode): $($_.Exception.Message)"
+    }
 } catch {
-    Add-Check 'Security' 'UnauthPutBlocked' 'PASS' 'Unauthenticated PUT /api/config rejected as required'
+    Add-Check 'Security' 'UnauthPutBlocked' 'FAIL' "Unexpected error: $($_.Exception.Message)"
 }
 
 $failed = @($results | Where-Object { $_.Status -eq 'FAIL' }).Count

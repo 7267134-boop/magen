@@ -221,24 +221,65 @@ internal sealed class CacheKeyHierarchy : IDisposable
         }
     }
 
-    private static void LoadOrCreateSealedBlob(string keyPath, byte[] entropy, byte[] destination32)
+    private static readonly int MaxKeyReadRetries = 5;
+    private static readonly int InitialKeyReadBackoffMs = 15;
+
+    internal static void LoadOrCreateSealedBlob(string keyPath, byte[] entropy, byte[] destination32)
     {
         if (File.Exists(keyPath))
         {
-            try
+            byte[]? sealedBytes = null;
+            bool missing = false;
+            for (int attempt = 0; attempt <= MaxKeyReadRetries; attempt++)
             {
-                byte[] sealedBytes = File.ReadAllBytes(keyPath);
-                byte[]? unwrapped = TryUnseal(sealedBytes, entropy);
-                if (unwrapped is not null && unwrapped.Length == Constants.CacheCryptoKeyBytes)
+                try
                 {
-                    Buffer.BlockCopy(unwrapped, 0, destination32, 0, Constants.CacheCryptoKeyBytes);
-                    CryptographicOperations.ZeroMemory(unwrapped);
-                    return;
+                    using var fs = new FileStream(
+                        keyPath,
+                        FileMode.Open,
+                        FileAccess.Read,
+                        FileShare.ReadWrite | FileShare.Delete);
+                    using var ms = new MemoryStream();
+                    fs.CopyTo(ms);
+                    sealedBytes = ms.ToArray();
+                    break;
+                }
+                catch (FileNotFoundException)
+                {
+                    missing = true;
+                    break;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // SCR-20261226-17 (MED-75): Never overwrite an existing master key on transient AV/sharing locks.
+                    if (attempt == MaxKeyReadRetries)
+                        throw;
+                    Thread.Sleep(InitialKeyReadBackoffMs << attempt);
                 }
             }
-            catch (Exception)
+
+            if (!missing && sealedBytes is not null)
             {
-                // Corrupt or unreadable key file -> generate fresh key (old pages fail AAD/GCM -> clean miss).
+                try
+                {
+                    byte[]? unwrapped = TryUnseal(sealedBytes, entropy);
+                    if (unwrapped is not null && unwrapped.Length == Constants.CacheCryptoKeyBytes)
+                    {
+                        Buffer.BlockCopy(unwrapped, 0, destination32, 0, Constants.CacheCryptoKeyBytes);
+                        CryptographicOperations.ZeroMemory(unwrapped);
+                        return;
+                    }
+                    if (unwrapped is not null)
+                        CryptographicOperations.ZeroMemory(unwrapped);
+                }
+                catch (CryptographicException)
+                {
+                    // Permanent corruption in sealed blob -> regenerate fresh key below.
+                }
+                finally
+                {
+                    CryptographicOperations.ZeroMemory(sealedBytes);
+                }
             }
         }
 
@@ -247,7 +288,12 @@ internal sealed class CacheKeyHierarchy : IDisposable
         {
             byte[] sealedBytes = Seal(destination32, entropy);
             string tmp = $"{keyPath}.{Guid.NewGuid():N}.tmp";
-            File.WriteAllBytes(tmp, sealedBytes);
+            using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                fs.Write(sealedBytes, 0, sealedBytes.Length);
+                fs.Flush(flushToDisk: true);
+            }
+            CryptographicOperations.ZeroMemory(sealedBytes);
             File.Move(tmp, keyPath, overwrite: true);
         }
         catch (Exception)

@@ -100,7 +100,7 @@ public sealed class CryptographicArtifactEd25519BitFlipMatrixTests : IDisposable
         Assert.True(File.Exists(VisionModelPath));
         Assert.True(File.Exists(VisionModelPath + ".sig"));
         Assert.Equal(64, new FileInfo(VisionModelPath + ".sig").Length);
-        Assert.True(WorkerModelIntegrity.TryVerifyAndReadModel(VisionModelPath, out byte[]? bytes, out _));
+        Assert.True(WorkerModelIntegrity.TryLoadVerifiedModel(VisionModelPath, out byte[]? bytes, out _));
         Assert.NotNull(bytes);
         Assert.True(bytes!.Length > 100_000);
     }
@@ -109,8 +109,8 @@ public sealed class CryptographicArtifactEd25519BitFlipMatrixTests : IDisposable
     [Fact]
     public void Baseline_VocabAndManifest_VerifyCleanly()
     {
-        Assert.True(WorkerModelIntegrity.VerifyCompanionFile(VocabPath));
-        Assert.True(WorkerModelIntegrity.VerifyCompanionFile(ManifestPath));
+        Assert.True(WorkerModelIntegrity.VerifyCompanionFile(VocabPath, out _));
+        Assert.True(WorkerModelIntegrity.VerifyCompanionFile(ManifestPath, out _));
     }
 
 
@@ -148,7 +148,7 @@ public sealed class CryptographicArtifactEd25519BitFlipMatrixTests : IDisposable
     {
         string copy = CopyWithSidecars(VisionModelPath, $"vis_body_{offset}_{bit}");
         FlipSingleBit(copy, offset, bit);
-        Assert.False(WorkerModelIntegrity.TryVerifyAndReadModel(copy, out _, out _));
+        Assert.False(WorkerModelIntegrity.TryLoadVerifiedModel(copy, out _, out _));
     }
 
 
@@ -197,7 +197,7 @@ public sealed class CryptographicArtifactEd25519BitFlipMatrixTests : IDisposable
     {
         string copy = CopyWithSidecars(VisionModelPath, $"vis_sig_{sigByte}_{bit}");
         FlipSingleBit(copy + ".sig", sigByte, bit);
-        Assert.False(WorkerModelIntegrity.TryVerifyAndReadModel(copy, out _, out _));
+        Assert.False(WorkerModelIntegrity.TryLoadVerifiedModel(copy, out _, out _));
     }
 
 
@@ -222,7 +222,7 @@ public sealed class CryptographicArtifactEd25519BitFlipMatrixTests : IDisposable
     {
         string copy = CopyWithSidecars(VisionModelPath, "swap_vocab_to_vis");
         File.Copy(VocabPath + ".sig", copy + ".sig", overwrite: true);
-        Assert.False(WorkerModelIntegrity.TryVerifyAndReadModel(copy, out _, out _));
+        Assert.False(WorkerModelIntegrity.TryLoadVerifiedModel(copy, out _, out _));
     }
 
 
@@ -231,7 +231,7 @@ public sealed class CryptographicArtifactEd25519BitFlipMatrixTests : IDisposable
     {
         string copy = CopyWithSidecars(VocabPath, "swap_vis_to_vocab");
         File.Copy(VisionModelPath + ".sig", copy + ".sig", overwrite: true);
-        Assert.False(WorkerModelIntegrity.VerifyCompanionFile(copy));
+        Assert.False(WorkerModelIntegrity.VerifyCompanionFile(copy, out _));
     }
 
 
@@ -240,7 +240,7 @@ public sealed class CryptographicArtifactEd25519BitFlipMatrixTests : IDisposable
     {
         string copy = CopyWithSidecars(VisionModelPath, "swap_dns_to_vis");
         File.Copy(DnsPath + ".sig", copy + ".sig", overwrite: true);
-        Assert.False(WorkerModelIntegrity.TryVerifyAndReadModel(copy, out _, out _));
+        Assert.False(WorkerModelIntegrity.TryLoadVerifiedModel(copy, out _, out _));
     }
 
 
@@ -257,7 +257,7 @@ public sealed class CryptographicArtifactEd25519BitFlipMatrixTests : IDisposable
     {
         string copy = CopyWithSidecars(VisionModelPath, "del_vis_sig");
         File.Delete(copy + ".sig");
-        Assert.False(WorkerModelIntegrity.TryVerifyAndReadModel(copy, out _, out _));
+        Assert.False(WorkerModelIntegrity.TryLoadVerifiedModel(copy, out _, out _));
     }
 
 
@@ -276,7 +276,7 @@ public sealed class CryptographicArtifactEd25519BitFlipMatrixTests : IDisposable
         string vis = CopyWithSidecars(VisionModelPath, "trunc_vis");
         byte[] s = File.ReadAllBytes(vis + ".sig");
         File.WriteAllBytes(vis + ".sig", s[..63]);
-        Assert.False(WorkerModelIntegrity.TryVerifyAndReadModel(vis, out _, out _));
+        Assert.False(WorkerModelIntegrity.TryLoadVerifiedModel(vis, out _, out _));
         Assert.False(DnsEd25519Verifier.VerifyFile(DnsPath, vis + ".sig"));
     }
 
@@ -287,7 +287,7 @@ public sealed class CryptographicArtifactEd25519BitFlipMatrixTests : IDisposable
         string vis = CopyWithSidecars(VisionModelPath, "over_vis");
         byte[] s = File.ReadAllBytes(vis + ".sig");
         File.WriteAllBytes(vis + ".sig", s.Concat(new byte[] { 0x00 }).ToArray());
-        Assert.False(WorkerModelIntegrity.TryVerifyAndReadModel(vis, out _, out _));
+        Assert.False(WorkerModelIntegrity.TryLoadVerifiedModel(vis, out _, out _));
         Assert.False(DnsEd25519Verifier.VerifyFile(DnsPath, vis + ".sig"));
     }
 
@@ -298,7 +298,7 @@ public sealed class CryptographicArtifactEd25519BitFlipMatrixTests : IDisposable
         string copy = CopyWithSidecars(VisionModelPath, "downgrade_stub");
         // Replace model bytes with a tiny fabricated older model while keeping genuine .sig
         File.WriteAllBytes(copy, RandomNumberGenerator.GetBytes(4096));
-        Assert.False(WorkerModelIntegrity.TryVerifyAndReadModel(copy, out _, out _));
+        Assert.False(WorkerModelIntegrity.TryLoadVerifiedModel(copy, out _, out _));
     }
 
 

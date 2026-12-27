@@ -70,19 +70,21 @@ public class ModestyCalibrationAndVideoTests
     }
 
     [Theory]
-    [InlineData(0, "basic_safe")]
-    [InlineData(15, "basic_safe")]
-    [InlineData(16, "traditional_family")]
-    [InlineData(35, "traditional_family")]
-    [InlineData(36, "religious_national")]
-    [InlineData(55, "religious_national")]
-    [InlineData(56, "torani_strict")]
-    [InlineData(75, "torani_strict")]
-    [InlineData(76, "haredi_mehadrin")]
-    [InlineData(90, "haredi_mehadrin")]
-    [InlineData(91, "mehadrin_absolute")]
-    [InlineData(100, "mehadrin_absolute")]
-    public void CalibrationTable_Maps_Six_Halachic_Tiers_Accurately(int intensity, string expectedTierId)
+    [InlineData(0, "basic_clean")]
+    [InlineData(14, "basic_clean")]
+    [InlineData(15, "family_protected")]
+    [InlineData(29, "family_protected")]
+    [InlineData(30, "traditional_advanced")]
+    [InlineData(44, "traditional_advanced")]
+    [InlineData(45, "religious_national")]
+    [InlineData(59, "religious_national")]
+    [InlineData(60, "torani_hermetic")]
+    [InlineData(74, "torani_hermetic")]
+    [InlineData(75, "haredi_etrog")]
+    [InlineData(89, "haredi_etrog")]
+    [InlineData(90, "mehadrin_netfree")]
+    [InlineData(100, "mehadrin_netfree")]
+    public void CalibrationTable_Maps_Seven_Halachic_Tiers_Accurately(int intensity, string expectedTierId)
     {
         var pt = ModestyCalibrationTable.Default.Lookup(intensity);
         Assert.Equal(expectedTierId, pt.TierId);
@@ -103,7 +105,8 @@ public class ModestyCalibrationAndVideoTests
 
         Assert.Equal(0.0, table.Lookup(-25.0).Intensity);
         Assert.Equal(100.0, table.Lookup(250.0).Intensity);
-        Assert.Equal(0.0, table.Lookup(double.NaN).Intensity);
+        // SCR-20261226-20 (MED-135): Fail-closed NaN -> DefaultNeutralIntensity (50.0).
+        Assert.Equal(Constants.DefaultNeutralIntensity, table.Lookup(double.NaN).Intensity);
     }
 
     [Fact]

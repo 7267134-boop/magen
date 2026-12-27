@@ -20,8 +20,8 @@ public sealed class L2AhoCorasickDomAndUnicodeSpeedTests : IClassFixture<L2AhoCo
 
     public sealed class L2Fixture
     {
-        public AhoCorasickMatcher Matcher { get; }
-        public TextScoringEngine ScoringEngine { get; }
+        internal AhoCorasickMatcher Matcher { get; }
+        internal TextScoringEngine ScoringEngine { get; }
         public string[] MdicTerms { get; }
 
         public string Html4Kb { get; }
@@ -87,7 +87,7 @@ public sealed class L2AhoCorasickDomAndUnicodeSpeedTests : IClassFixture<L2AhoCo
 
         long alloc = Lab02TelemetryHarness.MeasureExactAllocatedBytes(
             warmup, Math.Min(20, measured),
-            _ =>
+            _op =>
             {
                 var en = _fx.Matcher.Scan(payload.AsSpan());
                 while (en.MoveNext()) matches++;
@@ -98,7 +98,7 @@ public sealed class L2AhoCorasickDomAndUnicodeSpeedTests : IClassFixture<L2AhoCo
             $"L2.AhoCorasick.Scan.{sizeKb}KB",
             "AhoCorasickMatcher.Scan(ReadOnlySpan)",
             warmup, measured,
-            _ =>
+            _op =>
             {
                 var en = _fx.Matcher.Scan(payload.AsSpan());
                 while (en.MoveNext()) matches++;
@@ -121,7 +121,7 @@ public sealed class L2AhoCorasickDomAndUnicodeSpeedTests : IClassFixture<L2AhoCo
 
         long alloc = Lab02TelemetryHarness.MeasureExactAllocatedBytes(
             10, 100,
-            _ =>
+            _op =>
             {
                 var en = _fx.Matcher.Scan(storm.AsSpan());
                 while (en.MoveNext()) total++;
@@ -158,7 +158,7 @@ public sealed class L2AhoCorasickDomAndUnicodeSpeedTests : IClassFixture<L2AhoCo
     {
         var rec = Lab02TelemetryHarness.MeasureSingleThread(
             SuiteName, "L2.AhoCorasick.Build1500", "AhoCorasickMatcher.Build",
-            1, 5, _ =>
+            1, 5, _op =>
             {
                 var m = new AhoCorasickMatcher();
                 foreach (var t in _fx.MdicTerms) m.AddPattern(t);
@@ -199,7 +199,7 @@ public sealed class L2AhoCorasickDomAndUnicodeSpeedTests : IClassFixture<L2AhoCo
         var rec = Lab02TelemetryHarness.MeasureSingleThread(
             SuiteName, $"L2.TextScoringEngine.AnalyzeText.{sizeKb}KB", "TextScoringEngine.AnalyzeText",
             warmupOps: 3, measuredOps: measured,
-            _ => _ = _fx.ScoringEngine.AnalyzeText(text),
+            _op => _ = _fx.ScoringEngine.AnalyzeText(text),
             bytesPerOp: text.Length * sizeof(char));
 
         Assert.True(rec.ThroughputMBps > 2.0);
@@ -212,7 +212,7 @@ public sealed class L2AhoCorasickDomAndUnicodeSpeedTests : IClassFixture<L2AhoCo
         const int chunkSize = 4096;
         var rec = Lab02TelemetryHarness.MeasureSingleThread(
             SuiteName, "L2.TextScoringEngine.Streaming128KB", "TextScoringEngine.CountFlaggedWordsStreaming",
-            2, 20, _ =>
+            2, 20, _op =>
             {
                 string carry = string.Empty;
                 int total = 0;
@@ -234,7 +234,7 @@ public sealed class L2AhoCorasickDomAndUnicodeSpeedTests : IClassFixture<L2AhoCo
         char[] dst = new char[256];
         long alloc = Lab02TelemetryHarness.MeasureExactAllocatedBytes(
             1_000, 50_000,
-            _ => Assert.True(TextScoringEngine.DecodeHtmlEntitiesInPlace(input.AsSpan(), dst) > 0));
+            _op => Assert.True(TextScoringEngine.DecodeHtmlEntitiesInPlace(input.AsSpan(), dst) > 0));
         Assert.Equal(0L, alloc);
     }
 
@@ -250,7 +250,7 @@ public sealed class L2AhoCorasickDomAndUnicodeSpeedTests : IClassFixture<L2AhoCo
     public void TextScoringEngine_UnicodeAndObfuscation_Latency(string sample)
     {
         var analysis = _fx.ScoringEngine.AnalyzeText(sample);
-        Assert.True(analysis.RiskProbability >= 0.0 && analysis.RiskProbability <= 1.0);
+        Assert.True(analysis.RiskScore >= 0.0 && analysis.RiskScore <= 1.0);
     }
 
     // 3. DomTreeSurgicalFilter.FilterHtmlWithCsp (4KB..2MB + Cold vs Warm Cache) (18 tests)
@@ -279,11 +279,11 @@ public sealed class L2AhoCorasickDomAndUnicodeSpeedTests : IClassFixture<L2AhoCo
             $"L2.DomSurgicalFilter.FilterHtmlWithCsp.{sizeKb}KB",
             "DomTreeSurgicalFilter.FilterHtmlWithCsp",
             warmup, measured,
-            _ =>
+            _op =>
             {
                 var res = filter.FilterHtmlWithCsp(html, _fx.Snapshot85, out string nonce);
                 Assert.False(string.IsNullOrEmpty(nonce));
-                Assert.True(res.FilteredHtml.Length > 0);
+                Assert.True(res.Html.Length > 0);
             },
             bytesPerOp: Encoding.UTF8.GetByteCount(html));
 
@@ -307,9 +307,9 @@ public sealed class L2AhoCorasickDomAndUnicodeSpeedTests : IClassFixture<L2AhoCo
         var coldFilter = new DomTreeSurgicalFilter(coldCache);
         var coldRec = Lab02TelemetryHarness.MeasureSingleThread(
             SuiteName, $"L2.DomBlockCache.ColdExtract.{sizeKb}KB", "DomTreeSurgicalFilter.ExtractUnseenBlocks(Cold)",
-            0, 1, _ =>
+            0, 1, _op =>
             {
-                string unseen = coldFilter.ExtractUnseenBlocksForScoring(html, 50, out var fps, out _, out _);
+                string unseen = coldFilter.ExtractUnseenBlocksForScoring(html, 50, out _, out _, out var fps);
                 Assert.True(unseen.Length > 0);
                 coldFilter.RecordBlockFingerprints(fps, ActionDirective.Allow, 50);
             }, bytesPerOp: html.Length * sizeof(char));
@@ -317,9 +317,9 @@ public sealed class L2AhoCorasickDomAndUnicodeSpeedTests : IClassFixture<L2AhoCo
         int warmSkipped = 0;
         var warmRec = Lab02TelemetryHarness.MeasureSingleThread(
             SuiteName, $"L2.DomBlockCache.WarmRepeatExtract.{sizeKb}KB", "DomTreeSurgicalFilter.ExtractUnseenBlocks(Warm)",
-            2, 20, _ =>
+            2, 20, _op =>
             {
-                string unseen = coldFilter.ExtractUnseenBlocksForScoring(html, 50, out _, out _, out int skipped);
+                string unseen = coldFilter.ExtractUnseenBlocksForScoring(html, 50, out int skipped, out _, out _);
                 warmSkipped = skipped;
                 Assert.Equal(0, unseen.Length);
             }, bytesPerOp: html.Length * sizeof(char),
@@ -333,15 +333,15 @@ public sealed class L2AhoCorasickDomAndUnicodeSpeedTests : IClassFixture<L2AhoCo
     public void DomBlockFingerprintCache_ComputeBlockFingerprint_100kCalls_ZeroAlloc()
     {
         var cache = new DomBlockFingerprintCache();
-        ReadOnlySpan<char> block = "המערכת בודקת דפי אינטרנט במהירות גבוהה ותוך שמירה על אפס הקצאות.".AsSpan();
+        string blockStr = "המערכת בודקת דפי אינטרנט במהירות גבוהה ותוך שמירה על אפס הקצאות.";
         long alloc = Lab02TelemetryHarness.MeasureExactAllocatedBytes(
             2_000, 100_000,
-            _ => _ = cache.ComputeBlockFingerprint(block));
+            _op => _ = cache.ComputeBlockFingerprint(blockStr));
 
         var rec = Lab02TelemetryHarness.MeasureSingleThread(
             SuiteName, "L2.DomBlockCache.ComputeFingerprint.100k", "DomBlockFingerprintCache.ComputeBlockFingerprint",
             2_000, 100_000,
-            _ => _ = cache.ComputeBlockFingerprint("המערכת בודקת דפי אינטרנט במהירות גבוהה ותוך שמירה על אפס הקצאות.".AsSpan()),
+            _op => _ = cache.ComputeBlockFingerprint("המערכת בודקת דפי אינטרנט במהירות גבוהה ותוך שמירה על אפס הקצאות.".AsSpan()),
             opsPerSample: 50, notes: $"ExactAlloc100k={alloc}B");
 
         Assert.Equal(0L, alloc);
@@ -360,7 +360,7 @@ public sealed class L2AhoCorasickDomAndUnicodeSpeedTests : IClassFixture<L2AhoCo
         var filter = new DomTreeSurgicalFilter();
         var res = filter.FilterHtmlWithCsp(_fx.Html32Kb, snap, out string nonce);
         Assert.False(string.IsNullOrEmpty(nonce));
-        Assert.True(res.FilteredHtml.Length > 0);
+        Assert.True(res.Html.Length > 0);
     }
 
     [Theory]
@@ -387,8 +387,8 @@ public sealed class L2AhoCorasickDomAndUnicodeSpeedTests : IClassFixture<L2AhoCo
         string small = string.Concat(Enumerable.Repeat("<div>", 2_000));
         string large = string.Concat(Enumerable.Repeat("<div>", 8_000));
 
-        var rSmall = Lab02TelemetryHarness.MeasureSingleThread(SuiteName, "L2.AntiO2.NestedTags.2k", "DomTreeSurgicalFilter(Adversarial)", 2, 10, _ => _ = filter.FilterHtml(small, _fx.Snapshot85));
-        var rLarge = Lab02TelemetryHarness.MeasureSingleThread(SuiteName, "L2.AntiO2.NestedTags.8k", "DomTreeSurgicalFilter(Adversarial)", 2, 10, _ => _ = filter.FilterHtml(large, _fx.Snapshot85));
+        var rSmall = Lab02TelemetryHarness.MeasureSingleThread(SuiteName, "L2.AntiO2.NestedTags.2k", "DomTreeSurgicalFilter(Adversarial)", 2, 10, _op => _ = filter.FilterHtml(small, _fx.Snapshot85));
+        var rLarge = Lab02TelemetryHarness.MeasureSingleThread(SuiteName, "L2.AntiO2.NestedTags.8k", "DomTreeSurgicalFilter(Adversarial)", 2, 10, _op => _ = filter.FilterHtml(large, _fx.Snapshot85));
 
         double ratio = rLarge.P50Us / Math.Max(1.0, rSmall.P50Us);
         Assert.True(ratio < 10.0, $"Suspected O(N^2) blowup on nested tags: 4x input gave {ratio:F2}x latency");
@@ -401,8 +401,8 @@ public sealed class L2AhoCorasickDomAndUnicodeSpeedTests : IClassFixture<L2AhoCo
         string small = "<div data-x=\"" + new string('a', 8_000);
         string large = "<div data-x=\"" + new string('a', 32_000);
 
-        var rSmall = Lab02TelemetryHarness.MeasureSingleThread(SuiteName, "L2.AntiO2.UnclosedQuote.8k", "DomTreeSurgicalFilter(Adversarial)", 2, 15, _ => _ = filter.FilterHtml(small, _fx.Snapshot85));
-        var rLarge = Lab02TelemetryHarness.MeasureSingleThread(SuiteName, "L2.AntiO2.UnclosedQuote.32k", "DomTreeSurgicalFilter(Adversarial)", 2, 15, _ => _ = filter.FilterHtml(large, _fx.Snapshot85));
+        var rSmall = Lab02TelemetryHarness.MeasureSingleThread(SuiteName, "L2.AntiO2.UnclosedQuote.8k", "DomTreeSurgicalFilter(Adversarial)", 2, 15, _op => _ = filter.FilterHtml(small, _fx.Snapshot85));
+        var rLarge = Lab02TelemetryHarness.MeasureSingleThread(SuiteName, "L2.AntiO2.UnclosedQuote.32k", "DomTreeSurgicalFilter(Adversarial)", 2, 15, _op => _ = filter.FilterHtml(large, _fx.Snapshot85));
 
         double ratio = rLarge.P50Us / Math.Max(1.0, rSmall.P50Us);
         Assert.True(ratio < 10.0, $"Suspected O(N^2) blowup on unclosed quote: {ratio:F2}x");
@@ -416,8 +416,8 @@ public sealed class L2AhoCorasickDomAndUnicodeSpeedTests : IClassFixture<L2AhoCo
         string small = string.Concat(Enumerable.Repeat(unit, 300));
         string large = string.Concat(Enumerable.Repeat(unit, 1_200));
 
-        var rSmall = Lab02TelemetryHarness.MeasureSingleThread(SuiteName, "L2.AntiO2.CssBgStorm.300", "DomTreeSurgicalFilter(Adversarial)", 2, 10, _ => _ = filter.FilterHtml(small, _fx.Snapshot85));
-        var rLarge = Lab02TelemetryHarness.MeasureSingleThread(SuiteName, "L2.AntiO2.CssBgStorm.1200", "DomTreeSurgicalFilter(Adversarial)", 2, 10, _ => _ = filter.FilterHtml(large, _fx.Snapshot85));
+        var rSmall = Lab02TelemetryHarness.MeasureSingleThread(SuiteName, "L2.AntiO2.CssBgStorm.300", "DomTreeSurgicalFilter(Adversarial)", 2, 10, _op => _ = filter.FilterHtml(small, _fx.Snapshot85));
+        var rLarge = Lab02TelemetryHarness.MeasureSingleThread(SuiteName, "L2.AntiO2.CssBgStorm.1200", "DomTreeSurgicalFilter(Adversarial)", 2, 10, _op => _ = filter.FilterHtml(large, _fx.Snapshot85));
 
         double ratio = rLarge.P50Us / Math.Max(1.0, rSmall.P50Us);
         Assert.True(ratio < 10.0, $"Suspected O(N^2) blowup on CSS bg storm: {ratio:F2}x");
@@ -431,8 +431,8 @@ public sealed class L2AhoCorasickDomAndUnicodeSpeedTests : IClassFixture<L2AhoCo
         char[] dstSmall = new char[small.Length + 16];
         char[] dstLarge = new char[large.Length + 16];
 
-        var rSmall = Lab02TelemetryHarness.MeasureSingleThread(SuiteName, "L2.AntiO2.HtmlEntities.5k", "TextScoringEngine.DecodeHtmlEntitiesInPlace", 5, 30, _ => _ = TextScoringEngine.DecodeHtmlEntitiesInPlace(small.AsSpan(), dstSmall));
-        var rLarge = Lab02TelemetryHarness.MeasureSingleThread(SuiteName, "L2.AntiO2.HtmlEntities.20k", "TextScoringEngine.DecodeHtmlEntitiesInPlace", 5, 30, _ => _ = TextScoringEngine.DecodeHtmlEntitiesInPlace(large.AsSpan(), dstLarge));
+        var rSmall = Lab02TelemetryHarness.MeasureSingleThread(SuiteName, "L2.AntiO2.HtmlEntities.5k", "TextScoringEngine.DecodeHtmlEntitiesInPlace", 5, 30, _op => _ = TextScoringEngine.DecodeHtmlEntitiesInPlace(small.AsSpan(), dstSmall));
+        var rLarge = Lab02TelemetryHarness.MeasureSingleThread(SuiteName, "L2.AntiO2.HtmlEntities.20k", "TextScoringEngine.DecodeHtmlEntitiesInPlace", 5, 30, _op => _ = TextScoringEngine.DecodeHtmlEntitiesInPlace(large.AsSpan(), dstLarge));
 
         double ratio = rLarge.P50Us / Math.Max(1.0, rSmall.P50Us);
         Assert.True(ratio < 10.0, $"Suspected O(N^2) blowup on HTML entities: {ratio:F2}x");
@@ -447,7 +447,7 @@ public sealed class L2AhoCorasickDomAndUnicodeSpeedTests : IClassFixture<L2AhoCo
         var filter = new DomTreeSurgicalFilter();
         string payload = "<html><body><!-- " + new string('-', length) + " <img src=\"x.jpg\"></body></html>";
         var res = filter.FilterHtml(payload, _fx.Snapshot85);
-        Assert.True(res.FilteredHtml.Length > 0);
+        Assert.True(res.Html.Length > 0);
     }
 
     [Theory]
@@ -459,7 +459,7 @@ public sealed class L2AhoCorasickDomAndUnicodeSpeedTests : IClassFixture<L2AhoCo
         var filter = new DomTreeSurgicalFilter();
         string payload = "<html><body><script>var s=\"" + new string('x', length) + "\";</script><p>ok</p></body></html>";
         var res = filter.FilterHtml(payload, _fx.Snapshot85);
-        Assert.Contains("<p>ok</p>", res.FilteredHtml);
+        Assert.Contains("<p>ok</p>", res.Html);
     }
 
     [Fact]
@@ -467,8 +467,8 @@ public sealed class L2AhoCorasickDomAndUnicodeSpeedTests : IClassFixture<L2AhoCo
     {
         string small = new string('a', 16_000);
         string large = new string('a', 64_000);
-        var rSmall = Lab02TelemetryHarness.MeasureSingleThread(SuiteName, "L2.AntiO2.AhoCorasick.16k", "AhoCorasickMatcher.Scan", 5, 50, _ => { var e = _fx.Matcher.Scan(small.AsSpan()); while (e.MoveNext()) { } });
-        var rLarge = Lab02TelemetryHarness.MeasureSingleThread(SuiteName, "L2.AntiO2.AhoCorasick.64k", "AhoCorasickMatcher.Scan", 5, 50, _ => { var e = _fx.Matcher.Scan(large.AsSpan()); while (e.MoveNext()) { } });
+        var rSmall = Lab02TelemetryHarness.MeasureSingleThread(SuiteName, "L2.AntiO2.AhoCorasick.16k", "AhoCorasickMatcher.Scan", 5, 50, _op => { var e = _fx.Matcher.Scan(small.AsSpan()); while (e.MoveNext()) { } });
+        var rLarge = Lab02TelemetryHarness.MeasureSingleThread(SuiteName, "L2.AntiO2.AhoCorasick.64k", "AhoCorasickMatcher.Scan", 5, 50, _op => { var e = _fx.Matcher.Scan(large.AsSpan()); while (e.MoveNext()) { } });
         double ratio = rLarge.P50Us / Math.Max(1.0, rSmall.P50Us);
         Assert.True(ratio < 10.0, $"Suspected O(N^2) blowup on AhoCorasick: {ratio:F2}x");
     }
@@ -479,7 +479,7 @@ public sealed class L2AhoCorasickDomAndUnicodeSpeedTests : IClassFixture<L2AhoCo
         var rec = Lab02TelemetryHarness.MeasureSingleThread(
             SuiteName, "L2.DomSurgicalFilter.RewriteCspHeader.20k", "DomTreeSurgicalFilter.RewriteCspHeaderForNonce",
             1_000, 20_000,
-            _ => Assert.Contains("nonce-abc123", DomTreeSurgicalFilter.RewriteCspHeaderForNonce("default-src 'self'; style-src 'self'", "abc123")),
+            _op => Assert.Contains("nonce-abc123", DomTreeSurgicalFilter.RewriteCspHeaderForNonce("default-src 'self'; style-src 'self'", "abc123")),
             opsPerSample: 20);
         Assert.True(rec.P99Us < 50.0);
     }

@@ -70,12 +70,12 @@ internal sealed class WordPieceTokenizer
         _stripHebrewNiqqud = stripHebrewNiqqud;
         _maxInputCharsPerWord = maxInputCharsPerWord;
 
-        // Resolve special token IDs dynamically from vocab.txt (DictaBERT vocab.txt uses
+        // Resolve special token IDs dynamically from vocab.txt (INFO-06 SCR-20261226-21: fallback matches DictaBERT order:
         // [UNK]=0, [CLS]=1, [SEP]=2, [PAD]=3, [MASK]=4; mBERT uses 0, 100, 101, 102, 103).
-        PadId = ResolveSpecialToken(DefaultPadToken, fallbackId: 0);
-        UnkId = ResolveSpecialToken(DefaultUnkToken, fallbackId: 1);
-        ClsId = ResolveSpecialToken(DefaultClsToken, fallbackId: 2);
-        SepId = ResolveSpecialToken(DefaultSepToken, fallbackId: 3);
+        UnkId = ResolveSpecialToken(DefaultUnkToken, fallbackId: 0);
+        ClsId = ResolveSpecialToken(DefaultClsToken, fallbackId: 1);
+        SepId = ResolveSpecialToken(DefaultSepToken, fallbackId: 2);
+        PadId = ResolveSpecialToken(DefaultPadToken, fallbackId: 3);
         MaskId = ResolveSpecialToken(DefaultMaskToken, fallbackId: 4);
     }
 
@@ -230,18 +230,23 @@ internal sealed class WordPieceTokenizer
                     wordSpan = normOwned.AsSpan();
                 }
 
-                // Split on punctuation without allocating List<string>
+                // SCR-20261225-15 (MED-55): Split on punctuation via Rune so non-BMP surrogate pairs
+                // (emoji/math punctuation) are never corrupted or misclassified.
                 int segStart = 0;
-                for (int p = 0; p < wordSpan.Length && pos < maxBodyEnd; p++)
+                int p = 0;
+                while (p < wordSpan.Length && pos < maxBodyEnd)
                 {
-                    if (IsPunctuationChar(wordSpan[p]))
+                    var decodeStatus = Rune.DecodeFromUtf16(wordSpan[p..], out var rune, out int consumed);
+                    if (consumed <= 0) consumed = 1;
+                    if (decodeStatus == OperationStatus.Done && IsPunctuation(rune))
                     {
                         if (p > segStart)
                             pos += WordPieceSpanToIds(wordSpan[segStart..p], inputIds[pos..maxBodyEnd], spanLookup, probeBuf);
                         if (pos < maxBodyEnd)
-                            pos += WordPieceSpanToIds(wordSpan.Slice(p, 1), inputIds[pos..maxBodyEnd], spanLookup, probeBuf);
-                        segStart = p + 1;
+                            pos += WordPieceSpanToIds(wordSpan.Slice(p, consumed), inputIds[pos..maxBodyEnd], spanLookup, probeBuf);
+                        segStart = p + consumed;
                     }
+                    p += consumed;
                 }
                 if (segStart < wordSpan.Length && pos < maxBodyEnd)
                     pos += WordPieceSpanToIds(wordSpan[segStart..], inputIds[pos..maxBodyEnd], spanLookup, probeBuf);
@@ -290,6 +295,7 @@ internal sealed class WordPieceTokenizer
         while (start < tokenSpan.Length)
         {
             int end = tokenSpan.Length;
+            bool found = false;
             int foundId = -1;
 
             while (start < end)
@@ -297,14 +303,22 @@ internal sealed class WordPieceTokenizer
                 var slice = tokenSpan[start..end];
                 if (start == 0)
                 {
-                    if (spanLookup.TryGetValue(slice, out foundId))
+                    if (spanLookup.TryGetValue(slice, out int candidateId))
+                    {
+                        foundId = candidateId;
+                        found = true;
                         break;
+                    }
                 }
                 else if (slice.Length + 2 <= probeBuf.Length)
                 {
                     slice.CopyTo(probeBuf[2..]);
-                    if (spanLookup.TryGetValue(probeBuf[..(slice.Length + 2)], out foundId))
+                    if (spanLookup.TryGetValue(probeBuf[..(slice.Length + 2)], out int candidateId))
+                    {
+                        foundId = candidateId;
+                        found = true;
                         break;
+                    }
                 }
                 else
                 {
@@ -314,8 +328,12 @@ internal sealed class WordPieceTokenizer
                         rented[0] = '#';
                         rented[1] = '#';
                         slice.CopyTo(rented.AsSpan(2));
-                        if (spanLookup.TryGetValue(rented.AsSpan(0, slice.Length + 2), out foundId))
+                        if (spanLookup.TryGetValue(rented.AsSpan(0, slice.Length + 2), out int candidateId))
+                        {
+                            foundId = candidateId;
+                            found = true;
                             break;
+                        }
                     }
                     finally
                     {
@@ -329,7 +347,7 @@ internal sealed class WordPieceTokenizer
                     end--;
             }
 
-            if (foundId < 0)
+            if (!found)
             {
                 isBad = true;
                 break;
@@ -422,7 +440,9 @@ internal sealed class WordPieceTokenizer
 
     private string CleanAndNormalizeText(string text)
     {
-        var normalized = SafeNormalize(text, NormalizationForm.FormC);
+        // SCR-20261225-15 (MED-55): Apply FormKC so fullwidth (ｃａｓｉｎｏ) and math-alphanumeric (𝐚𝐛𝐜)
+        // evasion characters fold cleanly to canonical WordPiece characters while preserving Hebrew/Latin vocab.
+        var normalized = SafeNormalize(text, NormalizationForm.FormKC);
         var sb = new StringBuilder(normalized.Length + 16);
         Span<char> runeBuf = stackalloc char[2];
 

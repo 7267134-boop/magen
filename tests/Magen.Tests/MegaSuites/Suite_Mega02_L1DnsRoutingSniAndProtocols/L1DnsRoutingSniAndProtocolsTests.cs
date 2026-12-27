@@ -996,12 +996,12 @@ public sealed class L1DnsRoutingSniAndProtocolsTests
     [InlineData(FlowInfo.ProtoUdp, 443, 1234u, false, RouteAction.DropQuic)]
     [InlineData(FlowInfo.ProtoUdp, 53, 1234u, false, RouteAction.RedirectToDnsSinkhole)]
     [InlineData(FlowInfo.ProtoTcp, 53, 1234u, false, RouteAction.RedirectToDnsSinkhole)]
-    [InlineData(FlowInfo.ProtoTcp, 853, 1234u, false, RouteAction.RedirectToDnsSinkhole)]
-    [InlineData(FlowInfo.ProtoUdp, 853, 1234u, false, RouteAction.RedirectToDnsSinkhole)]
+    [InlineData(FlowInfo.ProtoTcp, 853, 1234u, false, RouteAction.PolicyDrop)]
+    [InlineData(FlowInfo.ProtoUdp, 853, 1234u, false, RouteAction.PolicyDrop)]
     [InlineData(FlowInfo.ProtoTcp, 80, 1234u, false, RouteAction.RedirectToMitm)]
     [InlineData(FlowInfo.ProtoTcp, 443, 1234u, false, RouteAction.RedirectToMitm)]
     [InlineData(FlowInfo.ProtoTcp, 443, 0u, true, RouteAction.RedirectToMitm)]
-    [InlineData(FlowInfo.ProtoTcp, 443, 1234u, true, RouteAction.PassThrough)]
+    [InlineData(FlowInfo.ProtoTcp, 443, 1234u, true, RouteAction.RedirectToMitm)]
     [InlineData(FlowInfo.ProtoTcp, 22, 1234u, false, RouteAction.PassThrough)]
     [InlineData(FlowInfo.ProtoUdp, 123, 1234u, false, RouteAction.PassThrough)]
     public void M02_044_TrafficRouter_RouteDecisionMatrixAcrossProtocolsAndPorts(
@@ -1511,8 +1511,8 @@ public sealed class L1DnsRoutingSniAndProtocolsTests
 
     [Theory]
     [InlineData(FlowInfo.ProtoUdp, 443, RouteAction.DropQuic)]
-    [InlineData(FlowInfo.ProtoUdp, 853, RouteAction.RedirectToDnsSinkhole)]
-    [InlineData(FlowInfo.ProtoTcp, 853, RouteAction.RedirectToDnsSinkhole)]
+    [InlineData(FlowInfo.ProtoUdp, 853, RouteAction.PolicyDrop)]
+    [InlineData(FlowInfo.ProtoTcp, 853, RouteAction.PolicyDrop)]
     [InlineData(FlowInfo.ProtoUdp, 53, RouteAction.RedirectToDnsSinkhole)]
     [InlineData(FlowInfo.ProtoTcp, 53, RouteAction.RedirectToDnsSinkhole)]
     public void M02_067_TrafficRouter_RouteWithTrust_QuicDoQDoTNeverBypassEvenForHeadlessOrKnownApp(

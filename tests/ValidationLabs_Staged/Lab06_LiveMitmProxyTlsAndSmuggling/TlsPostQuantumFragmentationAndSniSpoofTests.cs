@@ -86,7 +86,7 @@ public sealed class TlsPostQuantumFragmentationAndSniSpoofTests
             var peeked = await SniExtractor.PeekClientHelloAsync(server, cts.Token);
             await sendTask;
 
-            bool ok = SniExtractor.TryExtractSniStrict(peeked, out var extracted, out var isMalformed);
+            bool ok = SniExtractor.TryExtractSniStrict(peeked.Buffer.AsSpan(0, peeked.Length), out var extracted, out var isMalformed);
             Assert.True(ok);
             Assert.False(isMalformed);
             Assert.Equal(expectedSni, extracted);
@@ -129,7 +129,7 @@ public sealed class TlsPostQuantumFragmentationAndSniSpoofTests
             var peeked = await SniExtractor.PeekClientHelloAsync(server, cts.Token);
             await sendTask;
 
-            bool ok = SniExtractor.TryExtractSniStrict(peeked, out var extracted, out var isMalformed);
+            bool ok = SniExtractor.TryExtractSniStrict(peeked.Buffer.AsSpan(0, peeked.Length), out var extracted, out var isMalformed);
             Assert.True(ok);
             Assert.False(isMalformed);
             Assert.Equal(expectedSni, extracted);

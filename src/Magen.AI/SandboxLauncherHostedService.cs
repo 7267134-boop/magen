@@ -199,6 +199,8 @@ internal sealed class SandboxRestartPolicy
                 InLockdown = false;
                 LockdownUntil = null;
                 _recent.Clear();
+                // LOW-19 (SCR-20261226-21): Count the post-cooldown recovery attempt toward the fresh failure window.
+                _recent.Enqueue(nowUtc);
                 return true;
             }
             return false;
@@ -206,7 +208,8 @@ internal sealed class SandboxRestartPolicy
 
         _recent.Enqueue(nowUtc);
         Trim(nowUtc);
-        if (_recent.Count > MaxLaunchesPerWindow)
+        // LOW-19 (SCR-20261226-21): Lock down on exactly MaxLaunchesPerWindow (5), not 6.
+        if (_recent.Count >= MaxLaunchesPerWindow)
         {
             InLockdown = true;
             LockdownUntil = nowUtc + LockdownCooldown;

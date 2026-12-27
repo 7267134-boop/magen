@@ -1,4 +1,4 @@
-# Runs the Magen 2.1 unit-test suite with a TRX logger for reliable results.
+# Runs the Magen 3.7.3 unit-test suite with a TRX logger for reliable results.
 # Usage: run_tests.ps1 [-Filter <xunit-filter>] [-Root <repo-root>]
 [CmdletBinding()]
 param(
@@ -37,11 +37,15 @@ $resultsDir = Join-Path $dir "TestResults"
 $dotnetArgs = @(
     "test", $proj,
     "-c", "Release",
+    "-p:Platform=x64",
     "--nologo",
     "-v", "q",
     "--results-directory", $resultsDir,
     "--logger", "trx;LogFileName=review.trx"
 )
+if (-not [System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([System.Runtime.InteropServices.OSPlatform]::Windows)) {
+    $dotnetArgs += "-p:EnableWindowsTargeting=true"
+}
 if ($Filter -ne "") {
     $dotnetArgs += @("--filter", $Filter)
 }

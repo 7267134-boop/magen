@@ -1,6 +1,6 @@
 ﻿# Magen 3.7.3 — Reassemble text_dictabert_int8.onnx from 24 Drive/Git chunks (SCR-20261213-01, F-072)
 param(
-    [string]$ChunksDir = (Join-Path $PSScriptRoot '..\..\..\..\models-chunks\dictabert'),
+    [string]$ChunksDir = (Join-Path $PSScriptRoot '..\..\..\models-chunks\dictabert'),
     [string]$OutFile = (Join-Path $PSScriptRoot 'text_dictabert_int8.onnx')
 )
 $ErrorActionPreference = 'Stop'
@@ -21,7 +21,18 @@ try {
 $hash = (Get-FileHash -LiteralPath $OutFile -Algorithm SHA256).Hash.ToLowerInvariant()
 Write-Host "Reassembled SHA-256: $hash -> $OutFile"
 if ($hash -eq "0eeb90693c9e7d0719e60a35ae6e2a9fe51b38d06618c0110ecb18592e9bd85f") {
-    Write-Host "OK: Exact SHA-256 match (165,346,425 B)! Verify Ed25519 with magen-model-signing.pub and text_dictabert_int8.onnx.sig."
+    $sigFile = "$OutFile.sig"
+    if (Test-Path -LiteralPath $sigFile) {
+        $sigLen = (Get-Item -LiteralPath $sigFile).Length
+        if ($sigLen -ne 64) {
+            Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue
+            throw "Ed25519 signature sidecar '$sigFile' invalid length ($sigLen B; expected 64 B). Deleted reassembled file."
+        }
+        Write-Host "OK: Exact SHA-256 match (165,346,425 B) and 64-byte Ed25519 signature sidecar present! Verify signature with magen-model-signing.pub before production use."
+    } else {
+        Write-Host "OK: Exact SHA-256 match (165,346,425 B)! WARNING: Missing $sigFile — verify Ed25519 signature before loading."
+    }
 } else {
-    throw "SHA-256 MISMATCH! Expected 0eeb90693c9e7d0719e60a35ae6e2a9fe51b38d06618c0110ecb18592e9bd85f, got $hash"
+    Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue
+    throw "SHA-256 MISMATCH! Expected 0eeb90693c9e7d0719e60a35ae6e2a9fe51b38d06618c0110ecb18592e9bd85f, got $hash. Corrupt file removed."
 }

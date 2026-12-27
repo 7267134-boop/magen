@@ -25,6 +25,11 @@ internal sealed class RingBufferChannel : IAiInferenceChannel, IDisposable
 
     public RingBufferChannel(int capacity = 8, int slowPathBudgetMs = 200)
     {
+        // LOW-18 (SCR-20261226-21): Validate constructor bounds.
+        if (capacity <= 0)
+            throw new ArgumentOutOfRangeException(nameof(capacity), "Capacity must be positive.");
+        if (slowPathBudgetMs <= 0)
+            throw new ArgumentOutOfRangeException(nameof(slowPathBudgetMs), "Slow-path budget must be positive.");
         _capacity = capacity;
         _deadline = TimeSpan.FromMilliseconds(slowPathBudgetMs);
     }

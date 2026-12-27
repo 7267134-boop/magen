@@ -1,5 +1,6 @@
 namespace Magen.App;
 
+using System.ComponentModel;
 using System.IO;
 using System.Net.Http;
 using System.Runtime.InteropServices;
@@ -88,6 +89,9 @@ internal sealed class MagenApiClient : IDisposable
     };
 
     private readonly HttpClient _http;
+    // What/How/Why (SCR-20261226-19, MED-104): Synchronize mutable token/expiry state (16-byte DateTimeOffset!)
+    // so concurrent UI & thread-pool reads/writes can never tear or leak stale unlock sessions.
+    private readonly object _authLock = new();
     private string? _csrfToken;
     private string? _unlockToken;
     private DateTimeOffset _unlockExpiresUtc = DateTimeOffset.MinValue;
@@ -105,16 +109,57 @@ internal sealed class MagenApiClient : IDisposable
         };
     }
 
-    public bool IsUnlocked =>
-        !string.IsNullOrEmpty(_unlockToken) && DateTimeOffset.UtcNow < _unlockExpiresUtc;
+    public bool IsUnlocked
+    {
+        get
+        {
+            lock (_authLock)
+            {
+                return !string.IsNullOrEmpty(_unlockToken) && DateTimeOffset.UtcNow < _unlockExpiresUtc;
+            }
+        }
+    }
 
-    public int UnlockRemainingSeconds =>
-        IsUnlocked ? Math.Max(0, (int)(_unlockExpiresUtc - DateTimeOffset.UtcNow).TotalSeconds) : 0;
+    public int UnlockRemainingSeconds
+    {
+        get
+        {
+            lock (_authLock)
+            {
+                if (string.IsNullOrEmpty(_unlockToken) || DateTimeOffset.UtcNow >= _unlockExpiresUtc)
+                    return 0;
+                return Math.Max(0, (int)(_unlockExpiresUtc - DateTimeOffset.UtcNow).TotalSeconds);
+            }
+        }
+    }
 
     public void LockSession()
     {
-        _unlockToken = null;
-        _unlockExpiresUtc = DateTimeOffset.MinValue;
+        lock (_authLock)
+        {
+            _unlockToken = null;
+            _unlockExpiresUtc = DateTimeOffset.MinValue;
+        }
+    }
+
+    private string? GetCsrfToken()
+    {
+        lock (_authLock) { return _csrfToken; }
+    }
+
+    private void SetCsrfToken(string? token)
+    {
+        lock (_authLock) { _csrfToken = token; }
+    }
+
+    private string? GetActiveUnlockToken()
+    {
+        lock (_authLock)
+        {
+            if (string.IsNullOrEmpty(_unlockToken) || DateTimeOffset.UtcNow >= _unlockExpiresUtc)
+                return null;
+            return _unlockToken;
+        }
     }
 
     private static byte[] BuildGetUiSessionTokenMsgPack()
@@ -163,20 +208,23 @@ internal sealed class MagenApiClient : IDisposable
     {
         try
         {
+            using var pipeTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            pipeTimeoutCts.CancelAfter(TimeSpan.FromSeconds(5));
+            var pct = pipeTimeoutCts.Token;
             using var client = new NamedPipeClientStream(".", CommandPipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
-            await client.ConnectAsync(2000, ct).ConfigureAwait(false);
+            await client.ConnectAsync(2000, pct).ConfigureAwait(false);
 
             var lenBuf = new byte[4];
             BinaryPrimitives.WriteInt32BigEndian(lenBuf, GetUiSessionTokenFrame.Length);
-            await client.WriteAsync(lenBuf, ct).ConfigureAwait(false);
-            await client.WriteAsync(GetUiSessionTokenFrame, ct).ConfigureAwait(false);
-            await client.FlushAsync(ct).ConfigureAwait(false);
+            await client.WriteAsync(lenBuf, pct).ConfigureAwait(false);
+            await client.WriteAsync(GetUiSessionTokenFrame, pct).ConfigureAwait(false);
+            await client.FlushAsync(pct).ConfigureAwait(false);
 
             var respLenBuf = new byte[4];
             int lenRead = 0;
             while (lenRead < 4)
             {
-                int r = await client.ReadAsync(respLenBuf.AsMemory(lenRead), ct).ConfigureAwait(false);
+                int r = await client.ReadAsync(respLenBuf.AsMemory(lenRead), pct).ConfigureAwait(false);
                 if (r <= 0) return false;
                 lenRead += r;
             }
@@ -188,14 +236,14 @@ internal sealed class MagenApiClient : IDisposable
             int total = 0;
             while (total < respLen)
             {
-                int n = await client.ReadAsync(respBuf.AsMemory(total), ct).ConfigureAwait(false);
+                int n = await client.ReadAsync(respBuf.AsMemory(total), pct).ConfigureAwait(false);
                 if (n <= 0) break;
                 total += n;
             }
 
             if (total == respLen && TryParseIpcResponseFrame(respBuf, out var ok, out var token) && ok && !string.IsNullOrWhiteSpace(token))
             {
-                _csrfToken = token.Trim();
+                SetCsrfToken(token.Trim());
                 return true;
             }
         }
@@ -214,7 +262,7 @@ internal sealed class MagenApiClient : IDisposable
                 var tok = (await File.ReadAllTextAsync(tokenPath, ct).ConfigureAwait(false)).Trim();
                 if (!string.IsNullOrEmpty(tok))
                 {
-                    _csrfToken = tok;
+                    SetCsrfToken(tok);
                     return true;
                 }
             }
@@ -247,7 +295,7 @@ internal sealed class MagenApiClient : IDisposable
                 var tok = tokEl.GetString();
                 if (!string.IsNullOrWhiteSpace(tok))
                 {
-                    _csrfToken = tok.Trim();
+                    SetCsrfToken(tok.Trim());
                     return true;
                 }
             }
@@ -261,7 +309,7 @@ internal sealed class MagenApiClient : IDisposable
     public async Task<ApiCallResult> SendJsonAsync(
         HttpMethod method, string path, object? payload = null, CancellationToken ct = default)
     {
-        if (string.IsNullOrEmpty(_csrfToken))
+        if (string.IsNullOrEmpty(GetCsrfToken()))
         {
             var gotToken = await RefreshCsrfTokenAsync(ct).ConfigureAwait(false);
             if (!gotToken)
@@ -286,10 +334,12 @@ internal sealed class MagenApiClient : IDisposable
         {
             using var req = new HttpRequestMessage(method, BaseUrl + path);
             req.Headers.ConnectionClose = true;
-            if (!string.IsNullOrEmpty(_csrfToken))
-                req.Headers.TryAddWithoutValidation("X-Magen-Token", _csrfToken);
-            if (IsUnlocked && !string.IsNullOrEmpty(_unlockToken))
-                req.Headers.TryAddWithoutValidation("X-Magen-Unlock", _unlockToken);
+            var csrf = GetCsrfToken();
+            if (!string.IsNullOrEmpty(csrf))
+                req.Headers.TryAddWithoutValidation("X-Magen-Token", csrf);
+            var unlock = GetActiveUnlockToken();
+            if (!string.IsNullOrEmpty(unlock))
+                req.Headers.TryAddWithoutValidation("X-Magen-Unlock", unlock);
 
             if (payload is not null)
             {
@@ -346,24 +396,41 @@ internal sealed class MagenApiClient : IDisposable
 
     public async Task<ApiCallResult> UnlockAsync(string password, CancellationToken ct = default)
     {
+        // What/How/Why (SCR-20261226-19, MED-104/MED-109): Fallback to password-bootstrapped session token
+        // when the named pipe is inaccessible (non-admin interactive desktop user).
+        if (string.IsNullOrEmpty(GetCsrfToken()) && !await RefreshCsrfTokenAsync(ct).ConfigureAwait(false))
+        {
+            await AuthenticateSessionWithPasswordAsync(password, ct).ConfigureAwait(false);
+        }
+
         var r = await SendJsonAsync(HttpMethod.Post, "/api/auth/unlock", new { password }, ct).ConfigureAwait(false);
         if (r.Ok)
         {
             try
             {
                 using var doc = JsonDocument.Parse(r.Body);
-                if (doc.RootElement.TryGetProperty("unlockToken", out var tok))
-                    _unlockToken = tok.GetString();
-                var ttl = doc.RootElement.TryGetProperty("expiresInSeconds", out var exp) ? exp.GetInt32() : 300;
-                _unlockExpiresUtc = DateTimeOffset.UtcNow.AddSeconds(ttl);
+                var tok = doc.RootElement.TryGetProperty("unlockToken", out var tokEl) ? tokEl.GetString() : null;
+                if (!string.IsNullOrWhiteSpace(tok))
+                {
+                    var ttl = doc.RootElement.TryGetProperty("expiresInSeconds", out var exp) ? exp.GetInt32() : 300;
+                    var safeTtl = Math.Max(0, ttl - 5);
+                    lock (_authLock)
+                    {
+                        _unlockToken = tok;
+                        _unlockExpiresUtc = DateTimeOffset.UtcNow.AddSeconds(safeTtl);
+                    }
+                }
             }
             catch
             {
-                // Ignore parse glitch
+                // Keep session locked on malformed unlock JSON.
             }
         }
         return r;
     }
+
+    public Task<ApiCallResult> SetupPasswordAsync(string password, string recoveryEmail, CancellationToken ct = default)
+        => SendJsonAsync(HttpMethod.Post, "/api/auth/setup", new { password, recoveryEmail }, ct);
 
     public async Task<AuthStatusDto?> GetAuthStatusAsync(CancellationToken ct = default)
     {
@@ -384,9 +451,11 @@ internal sealed class MagenApiClient : IDisposable
             if (doc.RootElement.ValueKind != JsonValueKind.Array) return rows;
             foreach (var item in doc.RootElement.EnumerateArray())
             {
-                var ts = item.TryGetProperty("timestamp", out var t) ? t.GetString() ?? "" : "";
+                var ts = item.TryGetProperty("timestamp", out var t) ? t.GetString() ?? "" :
+                         (item.TryGetProperty("timestampUtc", out var tu) ? tu.GetString() ?? "" : "");
                 var host = item.TryGetProperty("host", out var h) ? h.GetString() ?? "" : "";
-                var dir = item.TryGetProperty("directive", out var d) ? d.GetString() ?? "" : "";
+                var dir = item.TryGetProperty("directive", out var d) ? d.GetString() ?? "" :
+                          (item.TryGetProperty("action", out var a) ? a.GetString() ?? "" : "");
                 var reason = item.TryGetProperty("reason", out var rs) ? rs.GetString() ?? "" : "";
                 rows.Add(new RecentBlockRow(FormatShortTime(ts), host, dir, reason));
             }
@@ -397,24 +466,40 @@ internal sealed class MagenApiClient : IDisposable
 
     public async Task<(bool Valid, int Total, List<AuditChainRow> Rows)> GetAuditChainAsync(int limit = 100, CancellationToken ct = default)
     {
-        var rows = new List<AuditChainRow>();
         var r = await SendJsonAsync(HttpMethod.Get, $"/api/audit/chain?n={limit}", null, ct).ConfigureAwait(false);
-        if (!r.Ok) return (false, 0, rows);
+        if (!r.Ok) return (false, 0, new List<AuditChainRow>());
+        return ParseAuditChainJson(r.Body);
+    }
+
+    // SCR-20261222-09 (HIGH-83): Pure audit-chain JSON parser matching TamperEvidentAuditChain.AuditEntry ("seq" & "action")
+    // with backwards-compatible fallbacks ("sequence", "event", "eventType").
+    internal static (bool Valid, int Total, List<AuditChainRow> Rows) ParseAuditChainJson(string json)
+    {
+        var rows = new List<AuditChainRow>();
+        if (string.IsNullOrWhiteSpace(json)) return (false, 0, rows);
 
         try
         {
-            using var doc = JsonDocument.Parse(r.Body);
-            var valid = doc.RootElement.TryGetProperty("valid", out var v) && v.GetBoolean();
-            var total = doc.RootElement.TryGetProperty("totalCount", out var tc) ? tc.GetInt32() : 0;
+            using var doc = JsonDocument.Parse(json);
+            var valid = doc.RootElement.TryGetProperty("valid", out var v) && v.ValueKind == JsonValueKind.True;
+            var total = doc.RootElement.TryGetProperty("totalCount", out var tc) && tc.ValueKind == JsonValueKind.Number
+                ? tc.GetInt32()
+                : 0;
             if (doc.RootElement.TryGetProperty("entries", out var arr) && arr.ValueKind == JsonValueKind.Array)
             {
                 foreach (var item in arr.EnumerateArray())
                 {
-                    var seq = item.TryGetProperty("sequence", out var sq) ? sq.GetInt64() : 0;
+                    long seq = 0;
+                    if (item.TryGetProperty("seq", out var sqNew) && sqNew.ValueKind == JsonValueKind.Number)
+                        seq = sqNew.GetInt64();
+                    else if (item.TryGetProperty("sequence", out var sqOld) && sqOld.ValueKind == JsonValueKind.Number)
+                        seq = sqOld.GetInt64();
+
                     var ts = item.TryGetProperty("timestampUtc", out var t) ? t.GetString() ?? "" : "";
                     var cat = item.TryGetProperty("category", out var c) ? c.GetString() ?? "" : "";
-                    var ev = item.TryGetProperty("event", out var e) ? e.GetString() ?? "" :
-                             (item.TryGetProperty("eventType", out var et) ? et.GetString() ?? "" : "");
+                    var ev = item.TryGetProperty("action", out var act) ? act.GetString() ?? "" :
+                             (item.TryGetProperty("event", out var e) ? e.GetString() ?? "" :
+                             (item.TryGetProperty("eventType", out var et) ? et.GetString() ?? "" : ""));
                     var det = item.TryGetProperty("detail", out var d) ? d.GetString() ?? "" : "";
                     rows.Add(new AuditChainRow(seq, FormatShortTime(ts), cat, ev, det));
                 }
@@ -456,9 +541,22 @@ internal sealed class MagenApiClient : IDisposable
                 _ => sc.Status.ToString()
             };
         }
+        catch (InvalidOperationException ex) when (ex.InnerException is Win32Exception w32 && w32.NativeErrorCode == 1060)
+        {
+            // What/How/Why (SCR-20261226-23, INFO-15): Distinguish missing service from access denied or SCM faults.
+            return "לא מותקן";
+        }
+        catch (InvalidOperationException ex) when (ex.InnerException is Win32Exception w32 && w32.NativeErrorCode == 5)
+        {
+            return "אין הרשאה";
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return "אין הרשאה";
+        }
         catch
         {
-            return "לא מותקן";
+            return "שגיאה";
         }
     }
 
@@ -501,8 +599,21 @@ internal sealed class MagenApiClient : IDisposable
 
         try
         {
+            // What/How/Why (SCR-20261226-19, MED-105): Seek directly to the last 64 KiB tail instead
+            // of streaming multi-MB magen-core.log from byte 0 on every UI refresh tick.
+            long maxTailBytes = 65_536;
             using var fs = new FileStream(logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            bool truncated = false;
+            if (fs.Length > maxTailBytes)
+            {
+                fs.Seek(-maxTailBytes, SeekOrigin.End);
+                truncated = true;
+            }
             using var sr = new StreamReader(fs, Encoding.UTF8);
+            if (truncated)
+            {
+                _ = sr.ReadLine(); // Discard partial leading line
+            }
             var queue = new Queue<string>(maxLines + 2);
             while (sr.ReadLine() is { } line)
             {

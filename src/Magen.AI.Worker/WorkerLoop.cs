@@ -118,11 +118,11 @@ internal static class WorkerMain
     };
 
     public static Task<int> RunAsync(string[] args) =>
-        Task.Factory.StartNew(() => RunCoreAsync(args), CancellationToken.None,
-            TaskCreationOptions.LongRunning, TaskScheduler.Default)
-            .Unwrap();
+        Task.Factory.StartNew(() => RunCoreSync(args), CancellationToken.None,
+            TaskCreationOptions.LongRunning, TaskScheduler.Default);
 
-    private static async Task<int> RunCoreAsync(string[] args)
+    // LOW-22 (SCR-20261226-21): Keep LongRunning worker on its dedicated OS thread instead of hopping onto ThreadPool after Task.Delay.
+    private static int RunCoreSync(string[] args)
     {
         var ringName = RingProtocol.RingName;
         for (var i = 0; i < args.Length - 1; i++)
@@ -132,7 +132,7 @@ internal static class WorkerMain
         for (var attempt = 0; attempt < 50 && mmf is null; attempt++)
         {
             try { mmf = MemoryMappedFile.OpenExisting(ringName, MemoryMappedFileRights.ReadWrite); }
-            catch (FileNotFoundException) { await Task.Delay(200).ConfigureAwait(false); }
+            catch (FileNotFoundException) { Thread.Sleep(200); }
         }
         if (mmf is null) return 2; // no ring => nothing to serve
 
@@ -302,6 +302,9 @@ internal static class WorkerMain
         var candidate = string.IsNullOrWhiteSpace(envValue) ? defaultFileName : envValue.Trim();
 
         if (Path.IsPathRooted(candidate) ||
+            candidate.StartsWith("\\\\", StringComparison.Ordinal) ||
+            candidate.StartsWith("//", StringComparison.Ordinal) ||
+            candidate.IndexOf('\0') >= 0 ||
             candidate.Contains("..", StringComparison.Ordinal) ||
             candidate.IndexOf(':') >= 0)
         {
@@ -334,6 +337,26 @@ internal static class WorkerMain
 
         try
         {
+            // LOW-22 (SCR-20261226-21): Reject reparse points / symlinks on ANY intermediate directory segment from modelsRoot to target.
+            string curCheck = Path.GetDirectoryName(fullPath) ?? modelsRoot;
+            while (!string.IsNullOrEmpty(curCheck) &&
+                   curCheck.Length >= modelsRoot.Length &&
+                   curCheck.StartsWith(modelsRoot, StringComparison.OrdinalIgnoreCase))
+            {
+                if (Directory.Exists(curCheck) &&
+                    (File.GetAttributes(curCheck) & FileAttributes.ReparsePoint) != 0)
+                {
+                    error = $"model path '{candidate}' traverses a reparse-point directory";
+                    return false;
+                }
+                if (string.Equals(curCheck.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                                  modelsRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                                  StringComparison.OrdinalIgnoreCase))
+                {
+                    break;
+                }
+                curCheck = Path.GetDirectoryName(curCheck) ?? string.Empty;
+            }
             if (File.Exists(fullPath) &&
                 (File.GetAttributes(fullPath) & FileAttributes.ReparsePoint) != 0)
             {
@@ -618,9 +641,30 @@ internal static class WorkerMain
     }
 
     /// <summary>
-    /// [SCR-20261214-14] Resolves and cryptographically verifies the companion YOLO-1C person detector
-    /// for the lazy non-human false-positive gate. Strictly Fail-Closed: returns null on missing/unsigned/error,
-    /// leaving the primary vision scorer fully active with zero relaxation.
+    /// HIGH-92 (SCR-20261222-10): Explicit observability status for the companion YOLO-1C person gate.
+    /// </summary>
+    internal enum YoloGateStatus
+    {
+        Uninitialized = 0,
+        Active = 1,
+        MissingModel = 2,
+        PathRejected = 3,
+        IntegrityFailure = 4,
+        InitFailed = 5
+    }
+
+    internal static YoloGateStatus LastYoloGateStatus { get; private set; } = YoloGateStatus.Uninitialized;
+    internal static string LastYoloGateDiagnostic { get; private set; } = string.Empty;
+
+    /// <summary>
+    /// [SCR-20261214-14] + HIGH-92 (SCR-20261222-10):
+    /// What: Resolves and cryptographically verifies the companion YOLO-1C person detector with explicit
+    ///       status/diagnostic reporting instead of silent disablement.
+    /// How:  Searches MAGEN_YOLO_MODEL or DefaultYoloModelCandidates under the vision model directory,
+    ///       enforces requireSignature: true (Ed25519 + SHA-256), and records LastYoloGateStatus + stderr warning
+    ///       on any degradation.
+    /// Why:  Prevents silent production degradation of the non-human false-positive gate while keeping
+    ///       Release Fail-Closed with zero unsigned-model bypasses (Rule10).
     /// </summary>
     internal static MagenV34YoloAndMediaEngine? TryCreateVerifiedYoloEngine(string visionModelPath)
     {
@@ -632,7 +676,9 @@ internal static class WorkerMain
             {
                 if (!TryResolveModelPath(envPath, DefaultYoloModelCandidates[0], out var safeYoloPath, out var pathError))
                 {
-                    Console.Error.WriteLine($"[magen-ai] YOLO-1C PATH REJECTED (Fail-Closed): {pathError}");
+                    LastYoloGateStatus = YoloGateStatus.PathRejected;
+                    LastYoloGateDiagnostic = pathError;
+                    Console.Error.WriteLine($"[magen-ai] [CRITICAL-DEGRADATION] YOLO-1C PATH REJECTED (Fail-Closed): {pathError}");
                     return null;
                 }
                 candidatePath = safeYoloPath;
@@ -655,19 +701,31 @@ internal static class WorkerMain
             }
 
             if (string.IsNullOrWhiteSpace(candidatePath) || !File.Exists(candidatePath))
-                return null;
-
-            if (!ModelIntegrity.TryLoadVerifiedModel(candidatePath, out var verifiedYoloBytes, out var error, requireSignature: true))
             {
-                Console.Error.WriteLine($"[magen-ai] YOLO-1C GATE DISABLED (Fail-Closed): '{candidatePath}' failed integrity check: {error}");
+                LastYoloGateStatus = YoloGateStatus.MissingModel;
+                LastYoloGateDiagnostic = $"Companion YOLO-1C model not found near '{visionModelPath}'.";
+                Console.Error.WriteLine($"[magen-ai] [CRITICAL-DEGRADATION] YOLO-1C GATE INACTIVE (Fail-Closed): {LastYoloGateDiagnostic}");
                 return null;
             }
 
-            return new MagenV34YoloAndMediaEngine(verifiedYoloBytes);
+            if (!ModelIntegrity.TryLoadVerifiedModel(candidatePath, out var verifiedYoloBytes, out var error, requireSignature: true))
+            {
+                LastYoloGateStatus = YoloGateStatus.IntegrityFailure;
+                LastYoloGateDiagnostic = $"'{candidatePath}' failed integrity check: {error}";
+                Console.Error.WriteLine($"[magen-ai] [CRITICAL-DEGRADATION] YOLO-1C GATE DISABLED (Fail-Closed): {LastYoloGateDiagnostic}");
+                return null;
+            }
+
+            var engine = new MagenV34YoloAndMediaEngine(verifiedYoloBytes);
+            LastYoloGateStatus = YoloGateStatus.Active;
+            LastYoloGateDiagnostic = $"Verified Ed25519 YOLO-1C active from '{candidatePath}'.";
+            return engine;
         }
         catch (Exception ex)
         {
-            Console.Error.WriteLine($"[magen-ai] YOLO-1C GATE INIT FAILED (Fail-Closed): {ex.Message}");
+            LastYoloGateStatus = YoloGateStatus.InitFailed;
+            LastYoloGateDiagnostic = ex.Message;
+            Console.Error.WriteLine($"[magen-ai] [CRITICAL-DEGRADATION] YOLO-1C GATE INIT FAILED (Fail-Closed): {ex.Message}");
             return null;
         }
     }
@@ -687,10 +745,16 @@ internal static class WorkerMain
     /// Atomically claims a Filled slot via Interlocked.CompareExchange (Filled -> Processing)
     /// directly in shared memory (1C-BUG-06).
     /// </summary>
+    private static int _nextScanSlot;
+
     internal static int FindAndClaimFilledSlot(MemoryMappedViewAccessor acc, int slotCount)
     {
-        for (var i = 0; i < slotCount; i++)
+        if (slotCount <= 0) return -1;
+        // CrossWave IPC-05: Round-robin cursor prevents starvation of high-indexed slots under heavy contention.
+        int start = (int)((uint)Interlocked.Increment(ref _nextScanSlot) % (uint)slotCount);
+        for (var offset = 0; offset < slotCount; offset++)
         {
+            int i = (start + offset) % slotCount;
             if (RingProtocol.ReadStatus(acc, i) != (int)SlotStatus.Filled) continue;
             if (NativeRingAtomics.TryCompareExchangeStatus(
                 acc, i, (int)SlotStatus.Filled, (int)SlotStatus.Processing))
@@ -782,7 +846,7 @@ internal static class WorkerMain
             && mediaLength >= 0
             && mediaLength <= RingProtocol.MaxMediaPayloadBytes
             && combinedLength <= RingProtocol.PayloadCapacity
-            && (totalLength == 0 || combinedLength == totalLength);
+            && combinedLength == totalLength;
 
         InferenceResult result;
         RingStatusCode statusCode = RingStatusCode.Ok;
@@ -794,7 +858,7 @@ internal static class WorkerMain
         }
         else if (contentType == RingProtocol.ContentTypeText)
         {
-            result = ScoreTextRegion(acc, baseOffset + RingProtocol.OffPayload, textLength, textScorer, ref statusCode);
+            result = ScoreTextRegion(acc, baseOffset + RingProtocol.OffPayload, textLength, textScorer, effectiveThreshold, ref statusCode);
         }
         else if (contentType == RingProtocol.ContentTypeImage)
         {
@@ -817,14 +881,15 @@ internal static class WorkerMain
                 mediaWidthOrCodec, mediaHeightOrExtra, visionScorer, effectiveThreshold, tierIndex, ref statusCode);
         }
 
-        // Preserve explicit FailClosedError and tier-aware decisions from VisionScorers (including SevereOnlyOnTiles Allow);
-        // apply scalar effectiveThreshold fallback only for non-vision paths.
-        bool isVisionPath = contentType == RingProtocol.ContentTypeImage
+        // SCR-20261225-15 (MED-54): Preserve explicit FailClosedError and tier/threshold-aware decisions from
+        // VisionScorers AND Multimodal paths (including SevereOnlyOnTiles Allow in Tiers 1-3).
+        bool isVisionOrMultimodalPath = contentType == RingProtocol.ContentTypeImage
             || contentType == RingProtocol.ContentTypeRgb384
-            || contentType == RingProtocol.ContentTypeVideoKeyframe;
+            || contentType == RingProtocol.ContentTypeVideoKeyframe
+            || contentType == RingProtocol.ContentTypeMultimodal;
         if (result.Reason != ReasonCode.FailClosedError && float.IsFinite(result.Probability))
         {
-            if (result.Directive == ActionDirective.BlockConnection || (!isVisionPath && result.Probability >= effectiveThreshold))
+            if (result.Directive == ActionDirective.BlockConnection || (!isVisionOrMultimodalPath && result.Probability >= effectiveThreshold))
             {
                 result = new InferenceResult(
                     Math.Clamp(result.Probability, 0.0f, 1.0f),
@@ -849,7 +914,10 @@ internal static class WorkerMain
         float calibratedDelta = float.IsFinite(posteriorLogOdds - safePriorLogOdds)
             ? Math.Clamp(posteriorLogOdds - safePriorLogOdds, -10.0f, 10.0f)
             : 0f;
-        uint classBitmask = result.Directive == ActionDirective.BlockConnection ? 1u << 7 : 0u;
+        // LOW-22 (SCR-20261226-21): Preserve genuine predicted ClassBitmask when provided by scorer.
+        uint classBitmask = result.ClassBitmask != 0u
+            ? result.ClassBitmask
+            : (result.Directive == ActionDirective.BlockConnection ? (1u << 7) : 0u);
         float maxSeverityScore = clampedProb * 100.0f;
 
         // RingProtocol v2 atomic commit: verifies JobId twice and writes OffResultJobTag at offset 104.
@@ -872,11 +940,12 @@ internal static class WorkerMain
         long payloadOffset,
         int textLength,
         IPayloadScorer textScorer,
+        float effectiveThreshold,
         ref RingStatusCode statusCode)
     {
         if (textLength == 0)
         {
-            try { return textScorer.Score(string.Empty); }
+            try { return textScorer.Score(string.Empty, effectiveThreshold); }
             catch (Exception)
             {
                 statusCode = RingStatusCode.InternalError;
@@ -889,7 +958,7 @@ internal static class WorkerMain
         {
             acc.ReadArray(payloadOffset, rented, 0, textLength);
             var text = Encoding.UTF8.GetString(rented, 0, textLength);
-            return textScorer.Score(text);
+            return textScorer.Score(text, effectiveThreshold);
         }
         catch (Exception)
         {
@@ -993,7 +1062,7 @@ internal static class WorkerMain
 
         if (textLength > 0)
         {
-            var textRes = ScoreTextRegion(acc, baseOffset + RingProtocol.OffPayload, textLength, textScorer, ref statusCode);
+            var textRes = ScoreTextRegion(acc, baseOffset + RingProtocol.OffPayload, textLength, textScorer, effectiveThreshold, ref statusCode);
             if (textRes.Reason == ReasonCode.FailClosedError ||
                 textRes.Directive == ActionDirective.BlockConnection ||
                 textRes.Probability >= effectiveThreshold)
@@ -1011,9 +1080,10 @@ internal static class WorkerMain
                 ? ScoreRgb384Region(acc, mediaOffset, mediaLength, visionScorer, effectiveThreshold, tierIndex, ref statusCode)
                 : ScoreRawImageRegion(acc, mediaOffset, mediaLength, visionScorer, effectiveThreshold, tierIndex, ref statusCode);
 
+            // SCR-20261225-15 (MED-54): Respect VisionScorers tier decisions (including SevereOnlyOnTiles Allow)
+            // instead of overriding with scalar effectiveThreshold in multimodal mode.
             if (mediaRes.Reason == ReasonCode.FailClosedError ||
-                mediaRes.Directive == ActionDirective.BlockConnection ||
-                mediaRes.Probability >= effectiveThreshold)
+                mediaRes.Directive == ActionDirective.BlockConnection)
             {
                 return mediaRes;
             }
@@ -1063,7 +1133,11 @@ internal static class WorkerMain
                 out int decH,
                 out _))
             {
-                return visionScorer.ScoreRgb24(decodedRgb24!, decW, decH, effectiveThreshold, tierIndex);
+                var rgbRes = visionScorer.ScoreRgb24(decodedRgb24!, decW, decH, effectiveThreshold, tierIndex);
+                // LOW-22 (SCR-20261226-21): Propagate DecodeFailed on FailClosedError matching ScoreRgb384Region.
+                if (rgbRes.Reason == ReasonCode.FailClosedError)
+                    statusCode = RingStatusCode.DecodeFailed;
+                return rgbRes;
             }
 
             // Fallback: still-frame JPEG/PNG/WebP keyframe if not raw H.264/HEVC NALU
@@ -1134,9 +1208,10 @@ internal static class WorkerMain
                     name,
                     EventWaitHandleRights.Modify | EventWaitHandleRights.Synchronize);
             }
-            catch (WaitHandleCannotBeOpenedException)
+            catch (WaitHandleCannotBeOpenedException) when (Environment.GetEnvironmentVariable("MAGEN_ALLOW_STANDALONE_EVENTS") == "1")
             {
-                // Standalone/unit-test fallback when host has not pre-created ACL'd events.
+                // Explicit opt-in standalone/unit-test fallback only; AppContainer must fail closed instead of creating an isolated event (LOW-22).
+                return new EventWaitHandle(false, EventResetMode.AutoReset, name);
             }
         }
         return new EventWaitHandle(false, EventResetMode.AutoReset, name);

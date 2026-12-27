@@ -169,7 +169,7 @@ public sealed class Wave2ARegressionTests
 
         const string html =
             "<html><head>" +
-            "<style>.hero { background-image: url('bg.png'); }</style>" +
+            "<style>.title { color: navy; } .hero { background-image: url('bg.png'); }</style>" +
             "<script>window.__NEXT_DATA__ = { tpl: '<img src=\"x.jpg\" style=\"background:url(a.png)\">' };</script>" +
             "</head><body>" +
             "<!-- <img src=\"comment.jpg\"> -->" +
@@ -179,9 +179,10 @@ public sealed class Wave2ARegressionTests
 
         var result = filter.FilterHtml(html, snap);
 
-        // Script, style, and comments MUST be preserved verbatim
+        // Script, safe style rules, and comments MUST be preserved; Wave 06 HIGH-64 sanitizes background-image url(...) at I=85
         Assert.Contains("window.__NEXT_DATA__ = { tpl: '<img src=\"x.jpg\" style=\"background:url(a.png)\">' };", result.Html);
-        Assert.Contains(".hero { background-image: url('bg.png'); }", result.Html);
+        Assert.Contains(".title { color: navy; }", result.Html);
+        Assert.DoesNotContain("url('bg.png')", result.Html);
         Assert.Contains("<!-- <img src=\"comment.jpg\"> -->", result.Html);
 
         // Real <img> and nested <svg> MUST be filtered cleanly with no orphan </svg>

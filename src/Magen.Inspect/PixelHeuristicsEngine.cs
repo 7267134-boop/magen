@@ -150,7 +150,8 @@ internal sealed class ModestyCalibrationTable
     /// </summary>
     public PixelCalibrationPoint Lookup(double intensity)
     {
-        var clamped = double.IsNaN(intensity) ? 0.0 : Math.Clamp(intensity, 0.0, 100.0);
+        // What/How/Why (SCR-20261226-20, MED-135): Fail-closed NaN -> DefaultNeutralIntensity (50.0), matching HalachicModestyProfile.
+        var clamped = double.IsNaN(intensity) ? Constants.DefaultNeutralIntensity : Math.Clamp(intensity, 0.0, 100.0);
         var loIdx = (int)Math.Floor(clamped);
         var hiIdx = (int)Math.Ceiling(clamped);
         if (loIdx == hiIdx)
@@ -197,7 +198,11 @@ internal sealed class ModestyCalibrationTable
 
         foreach (var item in curveEl.EnumerateArray())
         {
-            var idx = item.GetProperty("intensity").GetInt32();
+            // INFO-10 (SCR-20261226-22): Accept decimal JSON intensity values (e.g., 50.0) without throwing.
+            var intEl = item.GetProperty("intensity");
+            int idx = intEl.TryGetInt32(out var exactIdx)
+                ? exactIdx
+                : (int)Math.Round(intEl.GetDouble());
             if ((uint)idx > 100u)
                 continue;
 
@@ -244,9 +249,9 @@ internal sealed class ModestyCalibrationTable
             var k = i / 100.0;
             // Magen 2.2: Aligned k^0.90 exponent matching HalachicModestyProfile embedded fallback exactly.
             var kp = Math.Pow(k, 0.90);
-            var blockCutoff = Math.Round(78.0 - 64.0 * kp, 2);
-            // Magen 2.4 Fix 2: proportional gray cutoff prevents collapse to 4.00 at Intensity >= 75.
-            var grayCutoff = Math.Round(Math.Max(9.5, blockCutoff * 0.58), 2);
+            // SCR-20261225-14 (MED-43): Match canonical v2 HalachicModestyProfile curve (88.0..10.5).
+            var blockCutoff = Math.Round(HalachicModestyProfile.ComputeCanonicalVisionThreshold0To1(i) * 100.0, 2);
+            var grayCutoff = Math.Round(blockCutoff * 0.58, 2);
             var modelThresh = blockCutoff;
             var skinRatioBlock = Math.Round(0.45 - 0.37 * kp, 4);
             var skinRatioGray = Math.Round(Math.Max(0.065, skinRatioBlock * 0.65), 4);
@@ -275,24 +280,27 @@ internal sealed class ModestyCalibrationTable
         return new ModestyCalibrationTable(points);
     }
 
+    // What/How/Why (SCR-20261226-20, MED-135): Canonical 7-tier Halachic spectrum matching artifacts/modesty-calibration-0-100.json.
     private static string ResolveTierId(int intensity) => intensity switch
     {
-        <= 15 => "basic_safe",
-        <= 35 => "traditional_family",
-        <= 55 => "religious_national",
-        <= 75 => "torani_strict",
-        <= 90 => "haredi_mehadrin",
-        _ => "mehadrin_absolute"
+        <= 14 => "basic_clean",
+        <= 29 => "family_protected",
+        <= 44 => "traditional_advanced",
+        <= 59 => "religious_national",
+        <= 74 => "torani_hermetic",
+        <= 89 => "haredi_etrog",
+        _ => "mehadrin_netfree"
     };
 
     private static string ResolveTierHebrew(int intensity) => intensity switch
     {
-        <= 15 => "בסיסי / מוגן-קל",
-        <= 35 => "מסורתי / משפחה",
-        <= 55 => "דתי-לאומי / מאוזן",
-        <= 75 => "תורני / מוקפד",
-        <= 90 => "חרדי / מהדרין",
-        _ => "מהדרין-מוחלט / טקסט-תחילה"
+        <= 14 => "בסיסי / נקי (מקביל לרימון בסיסי)",
+        <= 29 => "מוגן משפחתי (מקביל לרימון בינוני / נטספארק בסיסי)",
+        <= 44 => "מתקדם מסורתי (מקביל לרימון גבוה / נטספארק משפחתי)",
+        <= 59 => "דתי-לאומי מאוזן (מקביל לרימון מוגן+ / נטספארק דתי)",
+        <= 74 => "תורני מוקפד (מקביל לרימון הרמטי)",
+        <= 89 => "חרדי (מקביל לאתרוג — בד\"צ בני ברק)",
+        _ => "מהדרין מוחלט (מקביל לנטפרי / הרמטי-מוחלט)"
     };
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -668,9 +676,11 @@ internal sealed class PixelHeuristicsEngine
             // Pass 4 (Magen 3.3 P0): Production-wired overlapping 16x16 Peak-Cell border-dilution & C6 crowd guard
             var peakCellSkinRatio = ComputePeak4x4CellSkinRatio(rgba64x64, in cal);
 
-            // Guard 0a/0b (SCR-20261214-17): Early-Allow pure solid color tiles & bimodal B&W documents (0 AI leakage).
-            bool isPureSolidTile = lumEntropy < 0.25 && skinRatio < 0.02;
-            bool isBimodalDocument = lumEntropy < 1.65 && skinRatio < 0.015 && anomalyRatio < 0.02;
+            // Guard 0a/0b (SCR-20261214-17) + SCR-20261226-18 (MED-95):
+            // Never allow pure-solid or bimodal early-Allow guards to bypass peakCellSkinRatio concentration protection.
+            double peakCellGuardThreshold = Math.Max(0.35, cal.SkinRatioBlock);
+            bool isPureSolidTile = lumEntropy < 0.25 && skinRatio < 0.02 && peakCellSkinRatio < peakCellGuardThreshold;
+            bool isBimodalDocument = lumEntropy < 1.65 && skinRatio < 0.015 && anomalyRatio < 0.02 && peakCellSkinRatio < peakCellGuardThreshold;
 
             // Guard 1: Flat-shaded warm cartoon zero-Laplacian guard
             var flatCartoonRejected = interiorSkinCount >= 16
@@ -862,7 +872,11 @@ internal sealed class PixelHeuristicsEngine
             using var small = source.Resize(targetInfo, FastHeuristicSampling);
             if (small is null) return false;
 
-            var pixelBytes = small.GetPixelSpan();
+            // What/How/Why (SCR-20261226-18, MED-97):
+            // Apply EXIF EncodedOrigin strictly on the tiny 64x64 downscaled bitmap so UpperThirdRows
+            // portrait damping and pHash never misorient rotated photos or spike memory.
+            using var oriented = ApplyExifOrientation(small, codec.EncodedOrigin, out bool ownsOriented);
+            var pixelBytes = (ownsOriented ? oriented : small).GetPixelSpan();
             if (pixelBytes.Length < TotalPixels * 4)
                 return false;
 
@@ -927,19 +941,104 @@ internal sealed class PixelHeuristicsEngine
             return (bytes[20] & 0x02) != 0 ||
                    bytes.Slice(16, Math.Min(48, bytes.Length - 16)).IndexOf("ANIM"u8) >= 0;
         }
-        // APNG: PNG signature + "acTL" chunk within first 128 bytes
-        if (bytes.Length >= 36 &&
-            bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47)
+        // What/How/Why (SCR-20261226-18, MED-96):
+        // Walk PNG chunk headers from offset 8 until acTL (APNG) or IDAT/IEND instead of a fixed 128-byte scan,
+        // so APNGs carrying large iCCP/tEXt/eXIf metadata chunks before acTL are detected properly.
+        if (bytes.Length >= 33 &&
+            bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47 &&
+            bytes[4] == 0x0D && bytes[5] == 0x0A && bytes[6] == 0x1A && bytes[7] == 0x0A)
         {
-            int limit = Math.Min(bytes.Length - 4, 128);
-            for (int i = 8; i <= limit; i++)
+            int offset = 8;
+            for (int chunks = 0; chunks < 256 && offset + 12 <= bytes.Length; chunks++)
             {
-                if (bytes[i] == (byte)'a' && bytes[i + 1] == (byte)'c' &&
-                    bytes[i + 2] == (byte)'T' && bytes[i + 3] == (byte)'L')
+                uint chunkLen = System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(bytes.Slice(offset, 4));
+                byte t0 = bytes[offset + 4];
+                byte t1 = bytes[offset + 5];
+                byte t2 = bytes[offset + 6];
+                byte t3 = bytes[offset + 7];
+
+                if (t0 == (byte)'a' && t1 == (byte)'c' && t2 == (byte)'T' && t3 == (byte)'L')
                     return true;
+                if ((t0 == (byte)'I' && t1 == (byte)'D' && t2 == (byte)'A' && t3 == (byte)'T') ||
+                    (t0 == (byte)'I' && t1 == (byte)'E' && t2 == (byte)'N' && t3 == (byte)'D'))
+                    return false;
+
+                long next = (long)offset + 12L + chunkLen;
+                if (next <= offset || next > bytes.Length)
+                    return false;
+                offset = (int)next;
             }
         }
         return false;
+    }
+
+    /// <summary>
+    /// What/How/Why (SCR-20261226-18, MED-97):
+    /// Applies all 8 EXIF <see cref="SKEncodedOrigin"/> orientations onto an already-downscaled small bitmap
+    /// (zero large-frame allocation risk). Returns the original bitmap with <paramref name="ownsReturned"/>=false
+    /// when origin is <see cref="SKEncodedOrigin.TopLeft"/> or <see cref="SKEncodedOrigin.Default"/>.
+    /// </summary>
+    internal static SKBitmap ApplyExifOrientation(SKBitmap source, SKEncodedOrigin origin, out bool ownsReturned)
+    {
+        if (origin is SKEncodedOrigin.Default or SKEncodedOrigin.TopLeft)
+        {
+            ownsReturned = false;
+            return source;
+        }
+
+        int w = source.Width;
+        int h = source.Height;
+        bool swap = origin is SKEncodedOrigin.LeftTop or SKEncodedOrigin.RightTop or
+            SKEncodedOrigin.RightBottom or SKEncodedOrigin.LeftBottom;
+        int dstW = swap ? h : w;
+        int dstH = swap ? w : h;
+
+        var info = new SKImageInfo(dstW, dstH, source.ColorType, source.AlphaType);
+        var target = new SKBitmap(info);
+        using (var canvas = new SKCanvas(target))
+        {
+            canvas.Clear(SKColors.Transparent);
+            switch (origin)
+            {
+                case SKEncodedOrigin.TopRight:
+                    canvas.Translate(dstW, 0);
+                    canvas.Scale(-1, 1);
+                    break;
+                case SKEncodedOrigin.BottomRight:
+                    canvas.Translate(dstW, dstH);
+                    canvas.RotateDegrees(180);
+                    break;
+                case SKEncodedOrigin.BottomLeft:
+                    canvas.Translate(0, dstH);
+                    canvas.Scale(1, -1);
+                    break;
+                case SKEncodedOrigin.LeftTop:
+                    canvas.Translate(dstW, 0);
+                    canvas.RotateDegrees(90);
+                    canvas.Translate(0, h);
+                    canvas.Scale(1, -1);
+                    break;
+                case SKEncodedOrigin.RightTop:
+                    canvas.Translate(dstW, 0);
+                    canvas.RotateDegrees(90);
+                    break;
+                case SKEncodedOrigin.RightBottom:
+                    canvas.Translate(0, dstH);
+                    canvas.RotateDegrees(270);
+                    canvas.Translate(0, h);
+                    canvas.Scale(1, -1);
+                    break;
+                case SKEncodedOrigin.LeftBottom:
+                    canvas.Translate(0, dstH);
+                    canvas.RotateDegrees(270);
+                    break;
+            }
+            using var sourceImg = SKImage.FromBitmap(source);
+            canvas.DrawImage(sourceImg, 0, 0, FastHeuristicSampling);
+        }
+
+        ownsReturned = true;
+        return target;
     }
 
     /// <summary>
@@ -1000,7 +1099,11 @@ internal sealed class PixelHeuristicsEngine
 
         if (y < 75.0)
         {
+            // LOW-41 (SCR-20261226-22): Apply HSV hue separation guard on dark skin path too (rejects olive/brown foliage & purple shadows).
             if (r <= g || g < b || (r - b) < 8)
+                return false;
+            int gbDark = (int)g - b;
+            if (chroma > 0 && gbDark >= 0 && 6 * gbDark > 5 * chroma)
                 return false;
 
             var darkSat = (double)chroma / Math.Max((int)max, 64);
@@ -1010,7 +1113,11 @@ internal sealed class PixelHeuristicsEngine
 
         if (y >= 215.0)
         {
+            // LOW-41 (SCR-20261226-22): Apply HSV hue separation guard on bright skin path too.
             if (r <= g || g < b || (r - b) < 10)
+                return false;
+            int gbBright = (int)g - b;
+            if (chroma > 0 && gbBright >= 0 && 6 * gbBright > 5 * chroma)
                 return false;
 
             var brightSat = (double)chroma / max;
@@ -1319,7 +1426,32 @@ internal sealed class PixelHeuristicsEngine
     // =========================================================================
 
     private static readonly int AnimatedSampleCount = 12; // Enhanced beyond fixed 6 frames
-    private static readonly int MaxDependencyChainDepth = 64;
+    // What/How/Why (SCR-20261222-07, HIGH-72):
+    // Replace 64-frame dependency chain truncation with sequential forward compositing bounded by explicit DoS budgets.
+    internal static readonly int MaxAnimatedFrameCount = 512;
+    internal static readonly long MaxAnimatedCompositePixelBudget = 120_000_000L;
+    private static readonly long MaxAnimatedSingleFramePixels = 8_388_608L;
+
+    private static PixelHeuristicVerdict FailClosedAnimated(double intensity, string reason) =>
+        new(PixelVerdictAction.GrayEscalateToAi, 50.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, intensity, reason, false, false);
+
+    internal static SKRectI ResolveClampedFrameRect(
+        SKCodecFrameInfo[]? frameInfos,
+        int frameIndex,
+        int canvasWidth,
+        int canvasHeight)
+    {
+        var full = new SKRectI(0, 0, canvasWidth, canvasHeight);
+        if (frameInfos is null || (uint)frameIndex >= (uint)frameInfos.Length)
+            return full;
+
+        var rect = frameInfos[frameIndex].FrameRect;
+        if (rect.Width <= 0 || rect.Height <= 0)
+            return full;
+
+        rect.Intersect(full);
+        return rect.Width > 0 && rect.Height > 0 ? rect : SKRectI.Empty;
+    }
     private static readonly int Rgb384Dimension = 384;
     internal static readonly int Rgb384ByteCount = 384 * 384 * 3;
     private static readonly SKSamplingOptions Rgb384Sampling =
@@ -1360,7 +1492,10 @@ internal sealed class PixelHeuristicsEngine
         }
         catch
         {
-            return false;
+            // What/How/Why (SCR-20261222-07, HIGH-72):
+            // Never fall back to frame-0 static decode when multi-frame animation decoding throws.
+            verdict = FailClosedAnimated(intensity, "animated-decode-exception");
+            return true;
         }
     }
 
@@ -1389,138 +1524,193 @@ internal sealed class PixelHeuristicsEngine
         }
         catch
         {
-            return AnalyzeSingleEncodedFrame(imageBytes, intensity);
+            // What/How/Why (SCR-20261222-07, HIGH-72): fail closed instead of silently falling back to frame 0.
+            return FailClosedAnimated(intensity, "animated-decode-exception");
         }
     }
 
     private PixelHeuristicVerdict EvaluateAnimatedCodec(SKCodec codec, ReadOnlySpan<byte> imageBytes, double intensity)
     {
+        _ = imageBytes;
         var info = codec.Info;
+        long singleFramePixels = (long)info.Width * info.Height;
         if (info.Width <= 0 || info.Height <= 0 ||
             info.Width > 16384 || info.Height > 16384 ||
-            (long)info.Width * info.Height > MaxDecodedPixels)
+            singleFramePixels > MaxDecodedPixels ||
+            singleFramePixels > MaxAnimatedSingleFramePixels)
         {
-            return AnalyzeSingleEncodedFrame(imageBytes, intensity);
+            // What/How/Why (SCR-20261222-07, HIGH-72): oversized multi-frame canvases fail closed instead of frame-0 fallback.
+            return FailClosedAnimated(intensity, "animated-budget-exceeded");
         }
 
         int frameCount = codec.FrameCount;
+        if (frameCount <= 0 || frameCount > MaxAnimatedFrameCount)
+        {
+            return FailClosedAnimated(intensity, "animated-budget-exceeded");
+        }
+
         Span<int> indices = stackalloc int[AnimatedSampleCount];
         int sampleCount = BuildUniformAnimatedFrameIndices(frameCount, indices);
+        if (sampleCount <= 0)
+        {
+            return FailClosedAnimated(intensity, "animated-no-evaluated-frame");
+        }
+
+        int maxTargetFrame = indices[sampleCount - 1];
+        if (singleFramePixels * (maxTargetFrame + 1L) > MaxAnimatedCompositePixelBudget)
+        {
+            return FailClosedAnimated(intensity, "animated-budget-exceeded");
+        }
 
         var frameInfos = codec.FrameInfo;
         var decodeInfo = new SKImageInfo(info.Width, info.Height, SKColorType.Rgba8888, SKAlphaType.Unpremul);
-        if ((long)decodeInfo.Width * decodeInfo.Height > 8_388_608L)
-            return AnalyzeSingleEncodedFrame(imageBytes, intensity);
 
         using var canvas = new SKBitmap(decodeInfo);
+        IntPtr canvasPtr = canvas.GetPixels();
+        if (canvasPtr == IntPtr.Zero)
+        {
+            return FailClosedAnimated(intensity, "animated-alloc-failed");
+        }
         canvas.Erase(SKColors.Transparent);
+
+        int canvasByteCount = canvas.ByteCount;
+        if (canvasByteCount <= 0)
+        {
+            return FailClosedAnimated(intensity, "animated-alloc-failed");
+        }
 
         var targetInfo = new SKImageInfo(Grid, Grid, SKColorType.Rgba8888, SKAlphaType.Unpremul);
         var rgba64 = ArrayPool<byte>.Shared.Rent(TotalPixels * 4);
-        int fullFrameBytes = decodeInfo.Width * decodeInfo.Height * 4;
         byte[]? restoreBackup = null;
         PixelHeuristicVerdict? worst = null;
 
         try
         {
-            Span<int> depChain = stackalloc int[MaxDependencyChainDepth];
+            // What/How/Why (SCR-20261222-07, HIGH-72):
+            // Sequential forward compositing from frame 0 through maxTargetFrame eliminates the 64-frame
+            // RequiredFrame truncation, enforces SKCodecResult error checks, and honors sub-rect RestoreBackgroundColor.
             int materializedFrame = -1;
+            bool sawIncompleteInput = false;
+            int samplePos = 0;
 
-            for (int s = 0; s < sampleCount; s++)
+            for (int f = 0; f <= maxTargetFrame && samplePos < sampleCount; f++)
             {
-                int targetFrame = indices[s];
-                int chainLen = ResolveFrameDependencyChain(frameInfos, targetFrame, depChain);
+                bool hasFrameInfo = frameInfos is not null && (uint)f < (uint)frameInfos.Length;
+                var disposal = hasFrameInfo
+                    ? frameInfos![f].DisposalMethod
+                    : SKCodecAnimationDisposalMethod.Keep;
+                int req = hasFrameInfo
+                    ? frameInfos![f].RequiredFrame
+                    : -1;
 
-                // Find if our currently materialized canvas frame already satisfies a prefix of the dependency chain.
-                int startPos = 0;
-                for (int c = 0; c < chainLen; c++)
+                if (req < -1 || req >= f)
                 {
-                    if (depChain[c] == materializedFrame && materializedFrame >= 0)
-                    {
-                        startPos = c + 1;
-                        break;
-                    }
+                    return FailClosedAnimated(intensity, "animated-invalid-req-frame");
                 }
 
-                // If we cannot reuse the materialized canvas, clear it before decoding from the chain root.
-                if (startPos == 0)
+                // What/How/Why (SCR-20261222-07, HIGH-72 Round-2):
+                // Capture RestorePrevious backup BEFORE clearing canvas on req == -1 so prior canvas state is preserved.
+                bool hasRestoreBackup = false;
+                int prevMaterializedFrame = materializedFrame;
+                if (disposal == SKCodecAnimationDisposalMethod.RestorePrevious)
+                {
+                    restoreBackup ??= ArrayPool<byte>.Shared.Rent(canvasByteCount);
+                    canvas.GetPixelSpan().Slice(0, canvasByteCount).CopyTo(restoreBackup);
+                    hasRestoreBackup = true;
+                }
+
+                if (req == -1)
                 {
                     canvas.Erase(SKColors.Transparent);
                     materializedFrame = -1;
                 }
 
-                bool hasRestoreBackup = false;
-                for (int c = startPos; c < chainLen; c++)
+                var opts = (req >= 0 && materializedFrame == req)
+                    ? new SKCodecOptions(f, req)
+                    : new SKCodecOptions(f);
+
+                var res = codec.GetPixels(decodeInfo, canvasPtr, opts);
+                if (res == SKCodecResult.Success)
                 {
-                    int f = depChain[c];
-                    var disposal = (frameInfos is not null && f < frameInfos.Length)
-                        ? frameInfos[f].DisposalMethod
-                        : SKCodecAnimationDisposalMethod.Keep;
+                    materializedFrame = f;
+                }
+                else if (res == SKCodecResult.IncompleteInput)
+                {
+                    sawIncompleteInput = true;
+                    materializedFrame = f;
+                }
+                else
+                {
+                    // Hard decode failure (ErrorInInput, InvalidInput, CouldNotRewind, etc.) — fail closed immediately.
+                    return FailClosedAnimated(intensity, "animated-decode-failed");
+                }
 
-                    if (disposal == SKCodecAnimationDisposalMethod.RestorePrevious)
+                // Evaluate the sampled frame BEFORE applying post-frame disposal.
+                if (f == indices[samplePos])
+                {
+                    using var small = canvas.Resize(targetInfo, FastHeuristicSampling);
+                    if (small is null)
                     {
-                        restoreBackup ??= ArrayPool<byte>.Shared.Rent(fullFrameBytes);
-                        canvas.GetPixelSpan().Slice(0, fullFrameBytes).CopyTo(restoreBackup);
-                        hasRestoreBackup = true;
+                        return FailClosedAnimated(intensity, "animated-resize-failed");
                     }
 
-                    int req = (frameInfos is not null && f < frameInfos.Length)
-                        ? frameInfos[f].RequiredFrame
-                        : -1;
-                    var opts = (req >= 0 && materializedFrame == req)
-                        ? new SKCodecOptions(f, materializedFrame)
-                        : new SKCodecOptions(f);
-
-                    var res = codec.GetPixels(decodeInfo, canvas.GetPixels(), opts);
-                    if (res is SKCodecResult.Success or SKCodecResult.IncompleteInput)
+                    using var oriented = ApplyExifOrientation(small, codec.EncodedOrigin, out _);
+                    var span = oriented.GetPixelSpan();
+                    if (span.Length < TotalPixels * 4)
                     {
-                        materializedFrame = f;
+                        return FailClosedAnimated(intensity, "animated-resize-failed");
                     }
 
-                    // Evaluate the target frame BEFORE applying post-frame disposal!
-                    if (f == targetFrame)
+                    var dest64 = rgba64.AsSpan(0, TotalPixels * 4);
+                    span.Slice(0, TotalPixels * 4).CopyTo(dest64);
+                    CompositeUnpremulOntoWhite(dest64);
+                    var frameResult = AnalyzeRgba64x64(dest64, intensity);
+
+                    if (worst is null ||
+                        frameResult.Action > worst.Value.Action ||
+                        (frameResult.Action == worst.Value.Action && frameResult.ExposureScore0To100 > worst.Value.ExposureScore0To100))
                     {
-                        using var small = canvas.Resize(targetInfo, FastHeuristicSampling);
-                        if (small is not null)
-                        {
-                            var span = small.GetPixelSpan();
-                            if (span.Length >= TotalPixels * 4)
-                            {
-                                var dest64 = rgba64.AsSpan(0, TotalPixels * 4);
-                                span.Slice(0, TotalPixels * 4).CopyTo(dest64);
-                                CompositeUnpremulOntoWhite(dest64);
-                                var frameResult = AnalyzeRgba64x64(dest64, intensity);
-
-                                if (worst is null ||
-                                    frameResult.Action > worst.Value.Action ||
-                                    (frameResult.Action == worst.Value.Action && frameResult.ExposureScore0To100 > worst.Value.ExposureScore0To100))
-                                {
-                                    worst = frameResult;
-                                }
-
-                                if (worst.Value.Action == PixelVerdictAction.Block)
-                                    return worst.Value;
-                            }
-                        }
+                        worst = frameResult;
                     }
 
-                    // Apply post-frame DisposalMethod for subsequent frames.
-                    if (disposal == SKCodecAnimationDisposalMethod.RestoreBackgroundColor)
+                    if (worst.Value.Action == PixelVerdictAction.Block)
+                        return worst.Value;
+
+                    samplePos++;
+                }
+
+                if (samplePos >= sampleCount)
+                    break;
+
+                // Apply post-frame DisposalMethod for subsequent frames.
+                if (disposal == SKCodecAnimationDisposalMethod.RestoreBackgroundColor)
+                {
+                    var rect = ResolveClampedFrameRect(frameInfos, f, decodeInfo.Width, decodeInfo.Height);
+                    if (rect.Left == 0 && rect.Top == 0 && rect.Width == decodeInfo.Width && rect.Height == decodeInfo.Height)
                     {
                         canvas.Erase(SKColors.Transparent);
                         materializedFrame = -1;
                     }
-                    else if (disposal == SKCodecAnimationDisposalMethod.RestorePrevious && hasRestoreBackup && restoreBackup is not null)
+                    else if (!rect.IsEmpty)
                     {
-                        restoreBackup.AsSpan(0, fullFrameBytes).CopyTo(canvas.GetPixelSpan());
-                        hasRestoreBackup = false;
-                        // materializedFrame reverts to the prior frame (no longer f)
-                        materializedFrame = req;
+                        canvas.Erase(SKColors.Transparent, rect);
+                        // Canvas retains prior pixels outside rect; keep materializedFrame aligned for delta compositing.
                     }
+                }
+                else if (disposal == SKCodecAnimationDisposalMethod.RestorePrevious && hasRestoreBackup && restoreBackup is not null)
+                {
+                    restoreBackup.AsSpan(0, canvasByteCount).CopyTo(canvas.GetPixelSpan().Slice(0, canvasByteCount));
+                    materializedFrame = prevMaterializedFrame;
                 }
             }
 
-            return worst ?? AnalyzeSingleEncodedFrame(imageBytes, intensity);
+            if (worst is null)
+                return FailClosedAnimated(intensity, "animated-no-evaluated-frame");
+
+            if (sawIncompleteInput && worst.Value.Action == PixelVerdictAction.Allow)
+                return FailClosedAnimated(intensity, "animated-incomplete-input");
+
+            return worst.Value;
         }
         finally
         {
@@ -1566,6 +1756,47 @@ internal sealed class PixelHeuristicsEngine
     }
 
     /// <summary>
+    /// Resolves the <c>RequiredFrame</c> dependency chain and reports whether <paramref name="dest"/> truncated the chain.
+    /// </summary>
+    internal static bool TryResolveFrameDependencyChain(
+        SKCodecFrameInfo[]? frameInfos,
+        int targetFrame,
+        Span<int> dest,
+        out int count,
+        out bool truncated)
+    {
+        count = 0;
+        truncated = false;
+        if (dest.IsEmpty || targetFrame < 0)
+            return false;
+
+        if (frameInfos is null || targetFrame >= frameInfos.Length)
+        {
+            dest[0] = targetFrame;
+            count = 1;
+            return true;
+        }
+
+        int cur = targetFrame;
+        while (cur >= 0)
+        {
+            if (count >= dest.Length)
+            {
+                truncated = true;
+                break;
+            }
+            dest[count++] = cur;
+            int req = cur < frameInfos.Length ? frameInfos[cur].RequiredFrame : -1;
+            if (req < 0 || req >= cur)
+                break;
+            cur = req;
+        }
+
+        dest.Slice(0, count).Reverse();
+        return count > 0;
+    }
+
+    /// <summary>
     /// Computes up to <paramref name="dest"/>.Length deduplicated, sorted frame indices spanning
     /// [0, frameCount - 1] (always including {0, 1, N-1} plus uniform intermediate samples).
     /// Supports both legacy 6-slot spans and enhanced 12+ slot spans.
@@ -1600,8 +1831,8 @@ internal sealed class PixelHeuristicsEngine
         TryAddTo(dest, ref count, frameCount, 1);
         TryAddTo(dest, ref count, frameCount, frameCount - 1);
 
-        // Fill remaining slots uniformly across [0, frameCount - 1].
-        int interiorSlots = maxSamples - 2;
+        // LOW-42 (SCR-20261226-22): 3 anchor frames (0, 1, N-1) are already placed, so interior slots = maxSamples - 3.
+        int interiorSlots = maxSamples - 3;
         if (interiorSlots > 0)
         {
             for (int k = 1; k <= interiorSlots && count < maxSamples; k++)
@@ -1756,7 +1987,8 @@ internal sealed class PixelHeuristicsEngine
             using var resized = srcBmp.Resize(dstInfo, Rgb384Sampling);
             if (resized is null) return false;
 
-            var rgba = resized.GetPixelSpan();
+            using var oriented = ApplyExifOrientation(resized, codec.EncodedOrigin, out _);
+            var rgba = oriented.GetPixelSpan();
             if (rgba.Length < Rgb384Dimension * Rgb384Dimension * 4) return false;
 
             int dst = 0;

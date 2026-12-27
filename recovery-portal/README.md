@@ -1,22 +1,30 @@
-# פורטל השחזור המאובטח של מגן 3.2 מאוחד (`MAGEN-R2`)
+# Magen 3.7.3 — Recovery Portal Deployment (100% Free, Zero-Trust MAGEN-R2)
 
-## אזהרת אבטחה קריטית ושינויים מ-2.6.2 (`[R07-P0-05]`)
-בגרסה `2.6.2`, פרוטוקול `MAGEN-R1` איפשר לכל גורם שיודע את כתובת ה-`EXEC_URL` לשלוח אתגר שרירותי עם כתובת אימייל משלו ולקבל חתימת RSA-2048 תקפה (Signing Oracle), וכן לרוקן את מכסת 100 המיילים היומית של Gmail בתוך שניות.
+This directory contains the hardened **Magen 3.7.3** trustee password-recovery backend (`apps-script/Code.gs`) and static web portal (`index.html`), updated for **Wave 09 (`SCR-20261222-09`)**.
 
-ב-**Magen 3.2 Unified** הוטמעו 4 שכבות הגנה מחייבות:
-1. **פרוטוקול `MAGEN-R2` (אימייל נאמן מוצפן ב-`RSA-OAEP-SHA256`):** כתובת הנאמן מוצפנת מקומית במפתח הציבורי של שרת השחזור בתוך קוד האתגר עצמו.
-2. **נעילה אטומית `LockService.getScriptLock().waitLock(5000)`:** מונעת מרוצי תהליכים (`TOCTOU`) על מוני Rate-Limit ו-Nonce.
-3. **הגנת מכסת Gmail יומית (`MAX_DAILY_EMAILS = 85`) ו-Cooldown של 15 דקות לנאמן.**
-4. **אימות `MAGEN_PORTAL_HMAC_SECRET`:** הגדרת מפתח HMAC של 256 ביט ב-Script Properties חוסמת לחלוטין בקשות לא מורשות להצפת הפורטל.
+## Security Guarantees
+- **MAGEN-R2 Only (`HIGH-77`):** Legacy `MAGEN-R1` is permanently disabled in both `doPost()` and `pollRecoveryInbox()` (zero signing oracle).
+- **Cryptographic Key Separation (`HIGH-78`):** Separate RSA private keys for OAEP-SHA256 decryption (`MAGEN_RSA_DECRYPT_PRIVATE_KEY_PEM`) and PKCS#1 v1.5 SHA-256 signing (`MAGEN_RSA_SIGNING_PRIVATE_KEY_PEM`), with automatic PKCS#1 -> PKCS#8 wrapping (`ensurePkcs8Pem_`).
+- **Apps Script CacheService Compliance (`CRIT-22`):** Every `CacheService.put()` TTL is strictly `<= 21600` seconds (6 hours), and the 24-hour daily email quota counter is stored durably in `PropertiesService.getScriptProperties()`.
+- **Fail-Closed Web `doPost()` Anti-Spam/DoS (`HIGH-75`, `HIGH-76`):** `doPost()` refuses unauthenticated requests unless protected by **Cloudflare Turnstile** (`MAGEN_TURNSTILE_SECRET`) or **HMAC-SHA256 `deviceProof`** (`MAGEN_PORTAL_HMAC_SECRET`).
 
-## שלבי פריסה
-1. הפק זוג מפתחות ומפתח HMAC:
-   ```bash
-   python3 tools/generate_recovery_keypair.py
-   ```
-2. העתק את `generated_keys/recovery_public.pem` אל `%ProgramData%\Magen\secrets\recovery_public.pem` (הרשאות `SYSTEM` בלבד).
-3. הדבק ב-Google Apps Script -> **Project Settings -> Script Properties**:
-   - `MAGEN_RSA_PRIVATE_KEY_PEM` = תוכן `recovery_private.pem`
-   - `MAGEN_PORTAL_HMAC_SECRET` = תוכן `portal_hmac_secret.txt`
-4. מחק מיד את `recovery_private.pem` ו-`portal_hmac_secret.txt` מהמחשב המקומי.
-5. פרוס את `Code.gs` והעדכן את `APPS_SCRIPT_WEBAPP_URL` ב-`recovery-portal/index.html`. להיקפים גבוהים מ-85 שחזורים/יום מומלץ להעביר את אותו ה-Handler ל-Cloudflare Worker + Resend/AWS SES.
+## Deployment Steps (Recommended: Email-Initiated Zero-DoS Mode)
+
+1. Generate **two separate 2048-bit RSA key pairs** in PKCS#8 PEM format (one for OAEP decryption, one for reset-token signing):
+   - Embed the decryption public key + signing public key (or run `python scripts/generate_recovery_keypair.py` for single-key backward-compatible setups).
+2. Open [script.google.com](https://script.google.com) -> **New Project** -> paste `apps-script/Code.gs`.
+3. In **Project Settings -> Script Properties**, set:
+   - `MAGEN_RSA_DECRYPT_PRIVATE_KEY_PEM` = PKCS#8 private key PEM for decrypting `MAGEN-R2.` challenges.
+   - `MAGEN_RSA_SIGNING_PRIVATE_KEY_PEM` = Dedicated PKCS#8 private key PEM for signing reset tokens.
+     *(Legacy fallback: `MAGEN_RSA_PRIVATE_KEY_PEM` is still accepted if separate keys are not yet migrated.)*
+   - `MAGEN_RECOVERY_SENDER_NAME` = `Magen 3.7.3 Recovery` (optional).
+4. **Choose your recovery channel:**
+   - **Option A — Email-Initiated Recovery (Recommended, Zero Web DoS):**
+     Run `setupInboxPollingTrigger()` once in the Apps Script editor. Trustees email their `MAGEN-R2.` challenge directly to the recovery inbox; `pollRecoveryInbox()` verifies the sender matches the RSA-OAEP encrypted trustee email and replies with the signed token within 1 minute.
+   - **Option B — Web Portal (`index.html` + `doPost()`):**
+     - Set `MAGEN_TURNSTILE_SECRET` (Cloudflare Turnstile secret key) in Script Properties, **or** set `MAGEN_PORTAL_HMAC_SECRET` for programmatic clients that compute `deviceProof = HMAC-SHA256(challengeCode, secret)`.
+     - Deploy as **Web App** (`Execute as: Me`, `Who has access: Anyone`).
+     - Update `APPS_SCRIPT_WEB_APP_URL` and `PORTAL_AUTH_MODE` (`"turnstile"` or `"hmac"`) in `recovery-portal/index.html`, and host `index.html` on GitHub Pages / Cloudflare Pages.
+     - **Important:** Do NOT leave both `MAGEN_TURNSTILE_SECRET` and `MAGEN_PORTAL_HMAC_SECRET` unset if you intend to use `doPost()` — the backend fails closed by design to prevent Gmail daily-quota DoS.
+
+> **Client Compatibility Note (`ARCH-2`):** `Magen.Core` (`UninstallProtection.cs`) currently uses a single-key verifier (`%ProgramData%\Magen\secrets\recovery_public.pem`). Keep `MAGEN_RSA_PRIVATE_KEY_PEM` (single key) unless your client build explicitly distributes a matching `recovery_signing_public.pem` for `MAGEN_RSA_SIGNING_PRIVATE_KEY_PEM`.

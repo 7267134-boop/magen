@@ -66,9 +66,12 @@ public sealed class DomainVerdictAndHeuristicTests
             using var engine = new DomainVerdictEngine(BinaryFuseFilter.Create([]), rules, diskVerdictStore: disk);
 
             // Allow stored at lenient bucket 20 MUST NOT be cached and returned for Mehadrin 95!
+            // SCR-20261222-08 / HIGH-49: Mehadrin 95 derives WhitelistOnlyMode=true even when policyProvider is null,
+            // so an un-whitelisted domain returns Block (and strictly not Allow from bucket 20), while bucket 70 returns Unclear.
             engine.RecordLearnedVerdict("mixed-portal.org", ActionDirective.Allow, intensityBucket: 20);
             Assert.Equal(VerdictKind.Allow, engine.EvaluateDomain("mixed-portal.org", activeIntensity: 20));
-            Assert.Equal(VerdictKind.Unclear, engine.EvaluateDomain("mixed-portal.org", activeIntensity: 95));
+            Assert.Equal(VerdictKind.Unclear, engine.EvaluateDomain("mixed-portal.org", activeIntensity: 70));
+            Assert.Equal(VerdictKind.Block, engine.EvaluateDomain("mixed-portal.org", activeIntensity: 95));
         }
         finally
         {

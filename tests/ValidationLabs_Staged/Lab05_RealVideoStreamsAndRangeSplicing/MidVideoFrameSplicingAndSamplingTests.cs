@@ -291,9 +291,13 @@ public sealed class MidVideoFrameSplicingAndSamplingTests
             SkinRatio: 0.45,
             LargestBlobRatio: 0.30,
             SkinSmoothness: 0.85,
+            AnomalyRatio: 0.0,
+            UpperThirdSkinShare: 0.30,
+            LowerTwoThirdsSkinShare: 0.70,
+            AppliedIntensity: 50.0,
+            TierId: "tier4",
             TextureRejected: false,
-            PortraitDamped: false,
-            PeakCellSkinRatio: 0.60);
+            PortraitDamped: false);
 
         PixelVerdictAction lastAction = PixelVerdictAction.Allow;
         for (int i = 1; i <= expectedBurstToBlock; i++)
@@ -316,9 +320,13 @@ public sealed class MidVideoFrameSplicingAndSamplingTests
             SkinRatio: 0.40,
             LargestBlobRatio: 0.25,
             SkinSmoothness: 0.80,
+            AnomalyRatio: 0.0,
+            UpperThirdSkinShare: 0.30,
+            LowerTwoThirdsSkinShare: 0.70,
+            AppliedIntensity: 60.0,
+            TierId: "Medium",
             TextureRejected: false,
-            PortraitDamped: false,
-            PeakCellSkinRatio: 0.55);
+            PortraitDamped: false);
 
         acc.Push(in severe, in cal, out double emaBefore, out int burstBefore, out _);
         Assert.Equal(1, burstBefore);

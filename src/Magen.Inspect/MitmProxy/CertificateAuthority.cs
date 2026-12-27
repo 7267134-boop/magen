@@ -32,7 +32,11 @@ internal sealed class CertificateAuthority : IDisposable
     internal const int CacheCap = 5000;
     internal const int MaxRetiredCerts = 256;
     private static readonly TimeSpan ExpiryRenewalMargin = TimeSpan.FromHours(24);
-    private static readonly TimeSpan RetiredDisposeGrace = TimeSpan.FromSeconds(60);
+    internal static readonly TimeSpan RetiredDisposeGrace = TimeSpan.FromSeconds(60);
+    // What/How/Why (SCR-20261222-11, MED-08):
+    // Emergency retired-cert grace window (25s) strictly exceeds MitmProxyCore.HandshakeTimeout (15s) + 10s margin
+    // so high cert churn (> 1024 retired) never disposes a cert mid-TLS handshake (ObjectDisposedException).
+    internal static readonly TimeSpan EmergencyRetiredDisposeGrace = TimeSpan.FromSeconds(25);
     private static readonly long HotEntryProtectionMs = 30_000; // 30s second-chance LRU window
 
     private sealed class LeafCacheEntry
@@ -56,7 +60,12 @@ internal sealed class CertificateAuthority : IDisposable
     private readonly ECDsa _sharedLeafEcdsa = ECDsa.Create(ECCurve.NamedCurves.nistP256);
     private readonly ConcurrentQueue<string> _evictionQueue = new();
     private readonly object _evictionLock = new();
-    private readonly ConcurrentQueue<(X509Certificate2 Cert, DateTimeOffset RetiredAt)> _retired = new();
+    private readonly object _retiredLock = new();
+    private readonly Queue<(X509Certificate2 Cert, DateTimeOffset RetiredAt)> _retired = new();
+    // Wave 04 (HIGH-09): Lifecycle RW lock prevents Dispose() racing with active ForgeServerCertificate() calls;
+    // _signingLock serializes access to shared _sharedLeafEcdsa and _rootCa signing handles across threads.
+    private readonly ReaderWriterLockSlim _lifecycleLock = new(LockRecursionPolicy.NoRecursion);
+    private readonly object _signingLock = new();
     private int _retiredCount;
     private int _disposed;
 
@@ -66,11 +75,25 @@ internal sealed class CertificateAuthority : IDisposable
     /// [R12-P1-02] Read-only check verifying whether this instance's Root CA is trusted in LocalMachine\Root.
     /// Allows /api/status and the UI to surface a clear warning instead of failing silently with an ephemeral CA.
     /// </summary>
-    public bool IsRootCaTrustedInMachineStore()
+    private void EnterLifecycleReadLockOrThrowDisposed()
     {
         ThrowIfDisposed();
         try
         {
+            _lifecycleLock.EnterReadLock();
+        }
+        catch (ObjectDisposedException)
+        {
+            throw new ObjectDisposedException(nameof(CertificateAuthority));
+        }
+    }
+
+    public bool IsRootCaTrustedInMachineStore()
+    {
+        EnterLifecycleReadLockOrThrowDisposed();
+        try
+        {
+            ThrowIfDisposed();
             using var rootStore = new X509Store(StoreName.Root, StoreLocation.LocalMachine);
             rootStore.Open(OpenFlags.ReadOnly);
             var matches = rootStore.Certificates.Find(
@@ -79,9 +102,17 @@ internal sealed class CertificateAuthority : IDisposable
             foreach (var c in matches) c.Dispose();
             return trusted;
         }
+        catch (ObjectDisposedException)
+        {
+            throw;
+        }
         catch
         {
             return false;
+        }
+        finally
+        {
+            _lifecycleLock.ExitReadLock();
         }
     }
 
@@ -116,10 +147,21 @@ internal sealed class CertificateAuthority : IDisposable
         {
             if (autoInstallRootCaAtRuntime)
             {
-                if (rootStoreInstaller is not null)
-                    rootStoreInstaller(existing);
-                else
-                    TryEnsurePublicCertInRootStore(existing);
+                try
+                {
+                    if (OperatingSystem.IsWindows())
+                        TryLockPrivateKeyToSystemOnly(existing, throwOnFailure: throwOnStoreFailure);
+
+                    if (rootStoreInstaller is not null)
+                        rootStoreInstaller(existing);
+                    else
+                        TryEnsurePublicCertInRootStore(existing, throwOnFailure: throwOnStoreFailure);
+                }
+                catch
+                {
+                    existing.Dispose();
+                    throw;
+                }
             }
             return existing;
         }
@@ -165,20 +207,47 @@ internal sealed class CertificateAuthority : IDisposable
                 CryptographicOperations.ZeroMemory(pfxBytes);
             }
 
-            using (var myStore = new X509Store(StoreName.My, StoreLocation.LocalMachine))
+            bool addedToMyStore = false;
+            try
             {
-                myStore.Open(OpenFlags.ReadWrite);
-                myStore.Add(persisted);
+                // Wave 04 (HIGH-08): Lock private key ACL to SYSTEM-only BEFORE adding to LocalMachine\My
+                // to close the TOCTOU window, and propagate failures when throwOnStoreFailure is true.
+                if (OperatingSystem.IsWindows())
+                    TryLockPrivateKeyToSystemOnly(persisted, throwOnFailure: throwOnStoreFailure);
+
+                using (var myStore = new X509Store(StoreName.My, StoreLocation.LocalMachine))
+                {
+                    myStore.Open(OpenFlags.ReadWrite);
+                    myStore.Add(persisted);
+                    addedToMyStore = true;
+                }
+
+                // Install PUBLIC-ONLY cert (zero private key) into LocalMachine\Root.
+                if (rootStoreInstaller is not null)
+                    rootStoreInstaller(persisted);
+                else
+                    TryEnsurePublicCertInRootStore(persisted, throwOnFailure: throwOnStoreFailure);
             }
-
-            if (OperatingSystem.IsWindows())
-                TryLockPrivateKeyToSystemOnly(persisted);
-
-            // Install PUBLIC-ONLY cert (zero private key) into LocalMachine\Root.
-            if (rootStoreInstaller is not null)
-                rootStoreInstaller(persisted);
-            else
-                TryEnsurePublicCertInRootStore(persisted);
+            catch
+            {
+                if (addedToMyStore)
+                {
+                    try
+                    {
+                        using var cleanupStore = new X509Store(StoreName.My, StoreLocation.LocalMachine);
+                        cleanupStore.Open(OpenFlags.ReadWrite);
+                        var matches = cleanupStore.Certificates.Find(X509FindType.FindByThumbprint, persisted.Thumbprint, validOnly: false);
+                        foreach (var c in matches)
+                        {
+                            try { cleanupStore.Remove(c); } finally { c.Dispose(); }
+                        }
+                    }
+                    catch { /* best-effort rollback on failed root store install */ }
+                }
+                // Shabbat Council P1 (HIGH-08): Never leak the persisted cert handle on install failure.
+                persisted.Dispose();
+                throw;
+            }
 
             // Dispose ephemeral cert now that persisted copy owns the handle.
             ephemeral.Dispose();
@@ -265,6 +334,128 @@ internal sealed class CertificateAuthority : IDisposable
         }
     }
 
+    /// <summary>
+    /// What/How/Why (SCR-20261222-11, MED-11):
+    /// Extracts the exact Common Name (OID 2.5.4.3) strictly from the X.500 Subject DN without
+    /// falling back to SAN entries as X509Certificate2.GetNameInfo(SimpleName) does.
+    /// </summary>
+    internal static string? TryExtractExactSubjectCommonName(X509Certificate2 cert)
+    {
+        if (cert is null) return null;
+        string? found = null;
+        foreach (var rdn in cert.SubjectName.EnumerateRelativeDistinguishedNames())
+        {
+            if (rdn.HasMultipleElements)
+                return null;
+            var oid = rdn.GetSingleElementType();
+            if (string.Equals(oid.Value, "2.5.4.3", StringComparison.Ordinal))
+            {
+                if (found is not null)
+                    return null; // Reject duplicate CN RDNs
+                found = rdn.GetSingleElementValue();
+            }
+        }
+        return found;
+    }
+
+    /// <summary>
+    /// What/How/Why (SCR-20261222-11, MED-11):
+    /// Verifies exact Subject CN == CaCommonName, self-signed (SubjectName DER == IssuerName DER),
+    /// BasicConstraints.CertificateAuthority == true, and KeyUsage.KeyCertSign.
+    /// </summary>
+    internal static bool IsExactMagenRootCaCertificate(X509Certificate2 cert)
+    {
+        if (cert is null) return false;
+        var cn = TryExtractExactSubjectCommonName(cert);
+        if (!string.Equals(cn, CaCommonName, StringComparison.Ordinal))
+            return false;
+        if (!cert.SubjectName.RawData.AsSpan().SequenceEqual(cert.IssuerName.RawData.AsSpan()))
+            return false;
+        var isCa = cert.Extensions.OfType<X509BasicConstraintsExtension>().Any(e => e.CertificateAuthority);
+        if (!isCa)
+            return false;
+        var hasKeyCertSign = cert.Extensions.OfType<X509KeyUsageExtension>()
+            .Any(e => (e.KeyUsages & X509KeyUsageFlags.KeyCertSign) != 0);
+        if (!hasKeyCertSign)
+            return false;
+
+        // What/How/Why (SCR-20261222-11 v2, MED-11):
+        // Cryptographically verify that the certificate's signature validates under its own public key,
+        // blocking forged certificates that copy SubjectName == IssuerName without being truly self-signed.
+        return VerifySelfSignedSignature(cert);
+    }
+
+    private static bool VerifySelfSignedSignature(X509Certificate2 cert)
+    {
+        try
+        {
+            // What/How/Why (SCR-20261222-11 v2, MED-11):
+            // Directly verify the X.509 DER tbsCertificate signature against cert's own public key
+            // using AsnReader (X509Chain skips signature verification on trust anchors themselves).
+            var reader = new System.Formats.Asn1.AsnReader(cert.RawData, System.Formats.Asn1.AsnEncodingRules.DER);
+            var certSeq = reader.ReadSequence();
+            var tbsBytes = certSeq.ReadEncodedValue();
+            var algSeq = certSeq.ReadSequence();
+            var sigOid = algSeq.ReadObjectIdentifier();
+            var sigBytes = certSeq.ReadBitString(out int unusedBits);
+            if (unusedBits != 0 || sigBytes.Length == 0)
+                return false;
+
+            HashAlgorithmName hashAlg = sigOid switch
+            {
+                "1.2.840.10045.4.3.2" or "1.2.840.113549.1.1.11" => HashAlgorithmName.SHA256,
+                "1.2.840.10045.4.3.3" or "1.2.840.113549.1.1.12" => HashAlgorithmName.SHA384,
+                "1.2.840.10045.4.3.4" or "1.2.840.113549.1.1.13" => HashAlgorithmName.SHA512,
+                _ => default
+            };
+            if (string.IsNullOrEmpty(hashAlg.Name))
+                return false;
+
+            using var ecdsa = cert.GetECDsaPublicKey();
+            if (ecdsa is not null)
+                return ecdsa.VerifyData(tbsBytes.Span, sigBytes, hashAlg, DSASignatureFormat.Rfc3279DerSequence);
+
+            using var rsa = cert.GetRSAPublicKey();
+            if (rsa is not null)
+                return rsa.VerifyData(tbsBytes.Span, sigBytes, hashAlg, RSASignaturePadding.Pkcs1);
+
+            return false;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// What/How/Why (SCR-20261222-11, MED-09 &amp; MED-11):
+    /// Evaluates whether a stored Root CA certificate is valid for runtime use.
+    /// Accepts any non-expired trusted Root CA (NotAfter &gt; utcNow) instead of prematurely rejecting
+    /// it 30 days before expiry (which caused fallback to an untrusted ephemeral CA), while setting
+    /// <paramref name="renewalWarning"/> when &lt;= 30 days remain.
+    /// </summary>
+    internal static bool IsValidRootCaCandidate(
+        X509Certificate2 cert,
+        DateTime utcNow,
+        out bool renewalWarning,
+        bool requirePrivateKey = true)
+    {
+        renewalWarning = false;
+        if (!IsExactMagenRootCaCertificate(cert))
+            return false;
+        if (requirePrivateKey && (!cert.HasPrivateKey || !CanAccessPrivateKey(cert)))
+            return false;
+        var notBeforeUtc = cert.NotBefore.ToUniversalTime();
+        var notAfterUtc = cert.NotAfter.ToUniversalTime();
+        if (notBeforeUtc > utcNow || notAfterUtc <= utcNow)
+            return false;
+        renewalWarning = notAfterUtc <= utcNow.AddDays(30);
+        return true;
+    }
+
+    internal static bool LastLoadedRootCaNearExpiry { get; private set; }
+    internal static Action<string>? RenewalWarningSink { get; set; }
+
     private static int RemoveExactCaFromStore(StoreName storeName, StoreLocation storeLocation)
     {
         var removed = 0;
@@ -279,8 +470,7 @@ internal sealed class CertificateAuthority : IDisposable
             {
                 try
                 {
-                    var simpleName = cert.GetNameInfo(X509NameType.SimpleName, forIssuer: false);
-                    if (string.Equals(simpleName, CaCommonName, StringComparison.Ordinal))
+                    if (IsExactMagenRootCaCertificate(cert))
                     {
                         store.Remove(cert);
                         removed++;
@@ -309,26 +499,37 @@ internal sealed class CertificateAuthority : IDisposable
             var matches = store.Certificates.Find(
                 X509FindType.FindBySubjectName, CaCommonName, validOnly: false);
 
+            var utcNow = DateTime.UtcNow;
             X509Certificate2? selected = null;
+            bool selectedRenewalWarning = false;
             foreach (var cert in matches)
             {
-                // Exact SimpleName (CN) match prevents substring spoofing in LocalMachine\My.
-                var simpleName = cert.GetNameInfo(X509NameType.SimpleName, forIssuer: false);
-                // MITM-08: Verify NotBefore <= now and BasicConstraints.CertificateAuthority == true.
-                var isCa = cert.Extensions.OfType<X509BasicConstraintsExtension>().Any(e => e.CertificateAuthority);
-                if (selected is null &&
-                    string.Equals(simpleName, CaCommonName, StringComparison.Ordinal) &&
-                    cert.HasPrivateKey &&
-                    isCa &&
-                    cert.NotBefore.ToUniversalTime() <= DateTime.UtcNow &&
-                    cert.NotAfter.ToUniversalTime() > DateTime.UtcNow.AddDays(30))
+                if (IsValidRootCaCandidate(cert, utcNow, out var renewalWarn, requirePrivateKey: true))
                 {
-                    selected = cert;
+                    // Prefer the valid Root CA with the longest remaining validity window.
+                    if (selected is null || cert.NotAfter.ToUniversalTime() > selected.NotAfter.ToUniversalTime())
+                    {
+                        selected?.Dispose();
+                        selected = cert;
+                        selectedRenewalWarning = renewalWarn;
+                    }
+                    else
+                    {
+                        cert.Dispose();
+                    }
                 }
                 else
                 {
                     cert.Dispose();
                 }
+            }
+
+            LastLoadedRootCaNearExpiry = selected is not null && selectedRenewalWarning;
+            if (LastLoadedRootCaNearExpiry && selected is not null)
+            {
+                var warnMsg = $"[Magen CA] Root CA '{CaCommonName}' expires on {selected.NotAfter.ToUniversalTime():O} (<= 30 days remaining); schedule renewal.";
+                System.Diagnostics.Trace.TraceWarning(warnMsg);
+                RenewalWarningSink?.Invoke(warnMsg);
             }
             return selected;
         }
@@ -342,7 +543,22 @@ internal sealed class CertificateAuthority : IDisposable
     /// Exports ONLY the public certificate (DER X509ContentType.Cert — NO private key)
     /// and ensures it is present in LocalMachine\Root.
     /// </summary>
-    private static void TryEnsurePublicCertInRootStore(X509Certificate2 caCert)
+    private static bool CanAccessPrivateKey(X509Certificate2 cert)
+    {
+        try
+        {
+            using var rsa = cert.GetRSAPrivateKey();
+            if (rsa is not null) return true;
+            using var ecdsa = cert.GetECDsaPrivateKey();
+            return ecdsa is not null;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    private static void TryEnsurePublicCertInRootStore(X509Certificate2 caCert, bool throwOnFailure = false)
     {
         try
         {
@@ -363,27 +579,49 @@ internal sealed class CertificateAuthority : IDisposable
         }
         catch (Exception)
         {
+            if (throwOnFailure)
+                throw;
             // Best-effort when non-elevated.
         }
+    }
+
+    /// <summary>
+    /// Wave 04 (HIGH-08): Extracts the persisted Windows CNG or CAPI unique key container filename
+    /// across RSACng, RSACryptoServiceProvider, and ECDsaCng providers.
+    /// </summary>
+    [SupportedOSPlatform("windows")]
+    internal static string? TryGetWindowsUniqueKeyName(X509Certificate2 cert)
+    {
+        using (var rsa = cert.GetRSAPrivateKey())
+        {
+            if (rsa is RSACng cng && !string.IsNullOrWhiteSpace(cng.Key.UniqueName))
+                return cng.Key.UniqueName;
+            if (rsa is RSACryptoServiceProvider csp && !string.IsNullOrWhiteSpace(csp.CspKeyContainerInfo?.UniqueKeyContainerName))
+                return csp.CspKeyContainerInfo.UniqueKeyContainerName;
+        }
+        using (var ecdsa = cert.GetECDsaPrivateKey())
+        {
+            if (ecdsa is ECDsaCng ecCng && !string.IsNullOrWhiteSpace(ecCng.Key.UniqueName))
+                return ecCng.Key.UniqueName;
+        }
+        return null;
     }
 
     /// <summary>
     /// Restricts the persisted Windows CNG/CAPI private key file ACL strictly to NT AUTHORITY\SYSTEM.
     /// </summary>
     [SupportedOSPlatform("windows")]
-    private static void TryLockPrivateKeyToSystemOnly(X509Certificate2 cert)
+    private static bool TryLockPrivateKeyToSystemOnly(X509Certificate2 cert, bool throwOnFailure = false)
     {
         try
         {
-            string? uniqueKeyName = null;
-            using (var rsa = cert.GetRSAPrivateKey())
-            {
-                if (rsa is RSACng cng)
-                    uniqueKeyName = cng.Key.UniqueName;
-            }
-
+            var uniqueKeyName = TryGetWindowsUniqueKeyName(cert);
             if (string.IsNullOrWhiteSpace(uniqueKeyName))
-                return;
+            {
+                if (throwOnFailure)
+                    throw new CryptographicException("Root CA private key container name could not be resolved for ACL hardening.");
+                return false;
+            }
 
             var commonAppData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
             string[] candidateDirs =
@@ -403,19 +641,37 @@ internal sealed class CertificateAuthority : IDisposable
                 security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
 
                 var systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
-                security.SetOwner(systemSid);
+                bool isSystem = false;
+                try
+                {
+                    using var identity = WindowsIdentity.GetCurrent();
+                    isSystem = identity.IsSystem;
+                }
+                catch
+                {
+                    isSystem = false;
+                }
+                if (isSystem)
+                    security.SetOwner(systemSid);
                 security.AddAccessRule(new FileSystemAccessRule(
                     systemSid,
                     FileSystemRights.FullControl,
                     AccessControlType.Allow));
 
                 fileInfo.SetAccessControl(security);
-                break;
+                return true;
             }
+
+            if (throwOnFailure)
+                throw new CryptographicException($"Persisted private key file '{uniqueKeyName}' was not found in Windows Crypto key stores.");
+            return false;
         }
         catch (Exception)
         {
+            if (throwOnFailure)
+                throw;
             // Non-admin or non-persisted key container -> skip silently.
+            return false;
         }
     }
 
@@ -427,7 +683,20 @@ internal sealed class CertificateAuthority : IDisposable
     /// </summary>
     public X509Certificate2 ForgeServerCertificate(string hostname)
     {
-        ThrowIfDisposed();
+        EnterLifecycleReadLockOrThrowDisposed();
+        try
+        {
+            ThrowIfDisposed();
+            return ForgeServerCertificateCore(hostname);
+        }
+        finally
+        {
+            _lifecycleLock.ExitReadLock();
+        }
+    }
+
+    private X509Certificate2 ForgeServerCertificateCore(string hostname)
+    {
         SweepRetiredCerts();
 
         var (normalizedHost, isIp, ipAddress) = NormalizeAndSanitizeHost(hostname);
@@ -500,8 +769,6 @@ internal sealed class CertificateAuthority : IDisposable
 
     private X509Certificate2 CreateSignedLeafCert(string normalizedHost, bool isIp, IPAddress? ipAddress)
     {
-        // [R12-P2-02] Reuse per-instance ECDSA P-256 leaf key (~15x faster signing & smaller TLS Certificate messages).
-        var leafEcdsa = _sharedLeafEcdsa;
         var sanBuilder = new SubjectAlternativeNameBuilder();
         if (isIp && ipAddress is not null)
             sanBuilder.AddIpAddress(ipAddress);
@@ -512,56 +779,67 @@ internal sealed class CertificateAuthority : IDisposable
         var cnValue = normalizedHost.Length > 64 ? normalizedHost[..64] : normalizedHost;
         var dnBuilder = new X500DistinguishedNameBuilder();
         dnBuilder.AddCommonName(cnValue);
-
-        var req = new CertificateRequest(dnBuilder.Build(), leafEcdsa, HashAlgorithmName.SHA256);
-        req.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, true));
-        req.CertificateExtensions.Add(sanBuilder.Build());
-        req.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(
-            new OidCollection { new("1.3.6.1.5.5.7.3.1") }, true));
+        var subjectDn = dnBuilder.Build();
+        var sanExt = sanBuilder.Build();
 
         var serial = RandomNumberGenerator.GetBytes(16);
         serial[0] &= 0x7F; // positive ASN.1 integer per RFC 5280
 
-        // Ensure leaf validity window is strictly within the Root CA validity period (NotBefore -1d, NotAfter +90d <= 397d).
-        var nowUtc = DateTimeOffset.UtcNow;
-        var rootNotBefore = new DateTimeOffset(_rootCa.NotBefore.ToUniversalTime(), TimeSpan.Zero);
-        var rootNotAfter = new DateTimeOffset(_rootCa.NotAfter.ToUniversalTime(), TimeSpan.Zero);
-        var leafNotBefore = nowUtc.AddDays(-1);
-        if (leafNotBefore < rootNotBefore)
-            leafNotBefore = rootNotBefore;
-        var leafNotAfter = nowUtc.AddDays(90);
-        if (leafNotAfter > rootNotAfter)
-            leafNotAfter = rootNotAfter;
+        byte[] pfx;
+        // Wave 04 (HIGH-09): Serialize all access to shared _sharedLeafEcdsa and _rootCa signing handles
+        // so 64+ concurrent forging threads never race on native CNG/OpenSSL handles.
+        lock (_signingLock)
+        {
+            ThrowIfDisposed();
 
-        if (leafNotBefore >= leafNotAfter)
-            throw new InvalidOperationException("Root CA certificate is expired or has no remaining validity window.");
+            var req = new CertificateRequest(subjectDn, _sharedLeafEcdsa, HashAlgorithmName.SHA256);
+            req.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, true));
+            req.CertificateExtensions.Add(sanExt);
+            req.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(
+                new OidCollection { new("1.3.6.1.5.5.7.3.1") }, true));
 
-        X509SignatureGenerator issuerGen;
-        using var rootRsa = _rootCa.GetRSAPrivateKey();
-        using var rootEcdsa = rootRsa is null ? _rootCa.GetECDsaPrivateKey() : null;
-        if (rootRsa is not null)
-            issuerGen = X509SignatureGenerator.CreateForRSA(rootRsa, RSASignaturePadding.Pkcs1);
-        else if (rootEcdsa is not null)
-            issuerGen = X509SignatureGenerator.CreateForECDsa(rootEcdsa);
-        else
-            throw new InvalidOperationException("Root CA certificate does not expose an RSA or ECDSA private key.");
+            // Ensure leaf validity window is strictly within the Root CA validity period (NotBefore -1d, NotAfter +90d <= 397d).
+            var nowUtc = DateTimeOffset.UtcNow;
+            var rootNotBefore = new DateTimeOffset(_rootCa.NotBefore.ToUniversalTime(), TimeSpan.Zero);
+            var rootNotAfter = new DateTimeOffset(_rootCa.NotAfter.ToUniversalTime(), TimeSpan.Zero);
+            var leafNotBefore = nowUtc.AddDays(-1);
+            if (leafNotBefore < rootNotBefore)
+                leafNotBefore = rootNotBefore;
+            var leafNotAfter = nowUtc.AddDays(90);
+            if (leafNotAfter > rootNotAfter)
+                leafNotAfter = rootNotAfter;
 
-        using var signedPublic = req.Create(
-            _rootCa.SubjectName,
-            issuerGen,
-            leafNotBefore,
-            leafNotAfter,
-            serial);
-        using var signedWithKey = signedPublic.CopyWithPrivateKey(leafEcdsa);
+            if (leafNotBefore >= leafNotAfter)
+                throw new InvalidOperationException("Root CA certificate is expired or has no remaining validity window.");
 
-        var pfx = signedWithKey.Export(X509ContentType.Pfx);
+            X509SignatureGenerator issuerGen;
+            using var rootRsa = _rootCa.GetRSAPrivateKey();
+            using var rootEcdsa = rootRsa is null ? _rootCa.GetECDsaPrivateKey() : null;
+            if (rootRsa is not null)
+                issuerGen = X509SignatureGenerator.CreateForRSA(rootRsa, RSASignaturePadding.Pkcs1);
+            else if (rootEcdsa is not null)
+                issuerGen = X509SignatureGenerator.CreateForECDsa(rootEcdsa);
+            else
+                throw new InvalidOperationException("Root CA certificate does not expose an RSA or ECDSA private key.");
+
+            using var signedPublic = req.Create(
+                _rootCa.SubjectName,
+                issuerGen,
+                leafNotBefore,
+                leafNotAfter,
+                serial);
+            using var signedWithKey = signedPublic.CopyWithPrivateKey(_sharedLeafEcdsa);
+
+            pfx = signedWithKey.Export(X509ContentType.Pfx);
+        }
+
         try
         {
             // SCR-20261213-02: Windows Schannel (SslStream.AuthenticateAsServerAsync) rejects
             // certificates loaded with X509KeyStorageFlags.EphemeralKeySet (SEC_E_NO_CREDENTIALS),
             // causing immediate TLS EOF on every intercepted HTTPS connection.
-            // Use non-persisted UserKeySet (fallback MachineKeySet for profile-less service tokens)
-            // on Windows so Schannel can sign handshakes and Dispose() removes the temp key container.
+            // Use non-persisted UserKeySet (fallback MachineKeySet with immediate SYSTEM-only ACL lock
+            // for profile-less service tokens) on Windows so Schannel can sign handshakes and Dispose() removes temp keys.
             if (OperatingSystem.IsWindows())
             {
                 try
@@ -573,10 +851,17 @@ internal sealed class CertificateAuthority : IDisposable
                 }
                 catch (CryptographicException)
                 {
-                    return X509CertificateLoader.LoadPkcs12(
+                    var machineLeaf = X509CertificateLoader.LoadPkcs12(
                         pfx,
                         password: null,
                         keyStorageFlags: X509KeyStorageFlags.MachineKeySet);
+                    // Shabbat Council Defense (Windows CI): Only lock ephemeral MachineKeySet leaf
+                    // strictly to SYSTEM when running as SYSTEM so non-SYSTEM elevated contexts
+                    // (e.g. CI runneradmin) do not lose SChannel read access to their own leaf key.
+                    using var identity = WindowsIdentity.GetCurrent();
+                    if (identity.IsSystem)
+                        TryLockPrivateKeyToSystemOnly(machineLeaf, throwOnFailure: false);
+                    return machineLeaf;
                 }
             }
 
@@ -643,7 +928,14 @@ internal sealed class CertificateAuthority : IDisposable
         }
     }
 
-    private static (string Host, bool IsIp, IPAddress? Ip) NormalizeAndSanitizeHost(string? rawHost)
+    /// <summary>
+    /// What/How/Why (SCR-20261222-11, MED-10):
+    /// Validates RFC 1035 / RFC 1123 DNS syntax strictly without stripping invalid characters
+    /// (which previously merged 'foo!bar.com' into 'foobar.com' and allowed '..', leading/trailing '-',
+    /// or >63-char labels that threw ArgumentException in SubjectAlternativeNameBuilder.AddDnsName).
+    /// Any invalid hostname falls back safely to "unknown.localhost".
+    /// </summary>
+    internal static (string Host, bool IsIp, IPAddress? Ip) NormalizeAndSanitizeHost(string? rawHost)
     {
         var trimmed = (rawHost ?? string.Empty).Trim();
         if (trimmed.Length == 0)
@@ -653,63 +945,113 @@ internal sealed class CertificateAuthority : IDisposable
         if (trimmed.StartsWith('[') && trimmed.EndsWith(']') && trimmed.Length > 2)
             trimmed = trimmed[1..^1];
 
-        if (IPAddress.TryParse(trimmed, out var ip))
-            return (ip.ToString(), true, ip);
+        // Reject IPv6 zone IDs (e.g. fe80::1%eth0 or fe80::1%12) before IPAddress.TryParse,
+        // because on Linux unknown interface names can parse with ScopeId == 0.
+        if (trimmed.Contains('%'))
+            return ("unknown.localhost", false, null);
 
-        // Strip any characters disallowed in DNS names (prevents X.500 DN injection & malformed SANs).
-        var sb = new StringBuilder(trimmed.Length);
-        foreach (var ch in trimmed)
+        if (IPAddress.TryParse(trimmed, out var ip))
         {
-            if ((ch >= 'a' && ch <= 'z') ||
-                (ch >= 'A' && ch <= 'Z') ||
-                (ch >= '0' && ch <= '9') ||
-                ch == '.' || ch == '-' || ch == '_')
+            if (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 && ip.ScopeId != 0)
+                return ("unknown.localhost", false, null);
+            return (ip.ToString(), true, ip);
+        }
+
+        // Allow at most one trailing FQDN root dot (e.g., "example.com.")
+        if (trimmed.EndsWith('.'))
+            trimmed = trimmed[..^1];
+
+        if (trimmed.Length == 0 || trimmed.Length > 253)
+            return ("unknown.localhost", false, null);
+
+        if (trimmed[0] == '.' || trimmed[^1] == '.')
+            return ("unknown.localhost", false, null);
+
+        // Validate every RFC 1035/1123 label: 1..63 chars, [a-zA-Z0-9-], no leading/trailing '-'.
+        int labelStart = 0;
+        var lowered = new char[trimmed.Length];
+        for (int i = 0; i <= trimmed.Length; i++)
+        {
+            if (i == trimmed.Length || trimmed[i] == '.')
             {
-                sb.Append(char.ToLowerInvariant(ch));
+                int labelLen = i - labelStart;
+                if (labelLen <= 0 || labelLen > 63)
+                    return ("unknown.localhost", false, null);
+                if (trimmed[labelStart] == '-' || trimmed[i - 1] == '-')
+                    return ("unknown.localhost", false, null);
+                if (i < trimmed.Length)
+                    lowered[i] = '.';
+                labelStart = i + 1;
+            }
+            else
+            {
+                char ch = trimmed[i];
+                if (ch >= 'A' && ch <= 'Z')
+                    lowered[i] = (char)(ch + 32);
+                else if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-')
+                    lowered[i] = ch;
+                else
+                    return ("unknown.localhost", false, null);
             }
         }
 
-        var sanitized = sb.ToString().Trim('.');
-        if (sanitized.Length == 0 || sanitized.Length > 253)
-            return ("unknown.localhost", false, null);
+        return (new string(lowered), false, null);
+    }
 
-        return (sanitized, false, null);
+    internal int RetiredCount => Volatile.Read(ref _retiredCount);
+
+    internal void RetireCertForTesting(X509Certificate2 cert, DateTimeOffset retiredAtUtc)
+    {
+        lock (_retiredLock)
+        {
+            _retired.Enqueue((cert, retiredAtUtc));
+            _retiredCount = _retired.Count;
+        }
     }
 
     private void RetireCert(X509Certificate2 cert)
     {
-        _retired.Enqueue((cert, DateTimeOffset.UtcNow));
-        Interlocked.Increment(ref _retiredCount);
-        SweepRetiredCerts();
+        var now = DateTimeOffset.UtcNow;
+        lock (_retiredLock)
+        {
+            _retired.Enqueue((cert, now));
+            _retiredCount = _retired.Count;
+        }
+        SweepRetiredCerts(now);
     }
 
-    private void SweepRetiredCerts()
-    {
-        var cutoff = DateTimeOffset.UtcNow - RetiredDisposeGrace;
+    private void SweepRetiredCerts() => SweepRetiredCerts(DateTimeOffset.UtcNow);
 
-        // 1) Dispose retired certs past the 60s grace window.
-        while (_retired.TryPeek(out var head) && head.RetiredAt <= cutoff)
+    internal void SweepRetiredCerts(DateTimeOffset nowUtc)
+    {
+        List<X509Certificate2>? toDispose = null;
+        var cutoff = nowUtc - RetiredDisposeGrace;
+        var emergencyCutoff = nowUtc - EmergencyRetiredDisposeGrace;
+
+        // What/How/Why (SCR-20261222-11 v2, MED-08):
+        // Serialize peek+dequeue under _retiredLock to eliminate the TryPeek/TryDequeue TOCTOU race
+        // that could otherwise dispose a newly retired cert still inside the 25s handshake grace window.
+        lock (_retiredLock)
         {
-            if (_retired.TryDequeue(out var item))
+            while (_retired.Count > 0 && _retired.Peek().RetiredAt <= cutoff)
             {
-                Interlocked.Decrement(ref _retiredCount);
-                try { item.Cert.Dispose(); } catch { }
+                (toDispose ??= new List<X509Certificate2>()).Add(_retired.Dequeue().Cert);
             }
+
+            while (_retired.Count > MaxRetiredCerts * 4 && _retired.Peek().RetiredAt <= emergencyCutoff)
+            {
+                (toDispose ??= new List<X509Certificate2>()).Add(_retired.Dequeue().Cert);
+            }
+
+            _retiredCount = _retired.Count;
         }
 
-        // BUG-09 fix: never prematurely dispose certs still within RetiredDisposeGrace (prevents
-        // ObjectDisposedException on in-flight SslStream.AuthenticateAsServerAsync handshakes).
-        // Only trim beyond 4x MaxRetiredCerts if retired at least 5 seconds ago.
-        var emergencyCutoff = DateTimeOffset.UtcNow - TimeSpan.FromSeconds(5);
-        while (Volatile.Read(ref _retiredCount) > MaxRetiredCerts * 4 &&
-               _retired.TryPeek(out var emergencyHead) && emergencyHead.RetiredAt <= emergencyCutoff)
+        if (toDispose is not null)
         {
-            if (_retired.TryDequeue(out var item))
+            foreach (var cert in toDispose)
             {
-                Interlocked.Decrement(ref _retiredCount);
-                try { item.Cert.Dispose(); } catch { }
+                try { cert.Dispose(); } catch { }
             }
-            else break;
         }
     }
 
@@ -723,27 +1065,46 @@ internal sealed class CertificateAuthority : IDisposable
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
             return;
-        try { _sharedLeafEcdsa.Dispose(); } catch { }
 
-        foreach (var kvp in _leafCache)
+        _lifecycleLock.EnterWriteLock();
+        try
         {
-            if (_leafCache.TryRemove(kvp))
+            lock (_signingLock)
             {
-                try { kvp.Value.Cert.Dispose(); } catch { }
+                try { _sharedLeafEcdsa.Dispose(); } catch { }
+                try { _rootCa.Dispose(); } catch { }
+            }
+
+            foreach (var kvp in _leafCache)
+            {
+                if (_leafCache.TryRemove(kvp))
+                {
+                    try { kvp.Value.Cert.Dispose(); } catch { }
+                }
+            }
+
+            List<X509Certificate2> retiredToDispose;
+            lock (_retiredLock)
+            {
+                retiredToDispose = new List<X509Certificate2>(_retired.Count);
+                while (_retired.Count > 0)
+                    retiredToDispose.Add(_retired.Dequeue().Cert);
+                _retiredCount = 0;
+            }
+            foreach (var cert in retiredToDispose)
+            {
+                try { cert.Dispose(); } catch { }
+            }
+
+            for (int i = 0; i < _hostForgeStripes.Length; i++)
+            {
+                try { _hostForgeStripes[i].Dispose(); } catch { }
             }
         }
-
-        while (_retired.TryDequeue(out var item))
+        finally
         {
-            Interlocked.Decrement(ref _retiredCount);
-            try { item.Cert.Dispose(); } catch { }
+            _lifecycleLock.ExitWriteLock();
+            _lifecycleLock.Dispose();
         }
-
-        for (int i = 0; i < _hostForgeStripes.Length; i++)
-        {
-            try { _hostForgeStripes[i].Dispose(); } catch { }
-        }
-
-        try { _rootCa.Dispose(); } catch { }
     }
 }

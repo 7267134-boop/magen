@@ -109,9 +109,9 @@ public class InterceptionWireTests
 
     [Theory]
     [InlineData(FlowInfo.ProtoTcp, true, false, 53, RouteAction.RedirectToDnsSinkhole)]
-    [InlineData(FlowInfo.ProtoTcp, true, false, 853, RouteAction.RedirectToDnsSinkhole)]
+    [InlineData(FlowInfo.ProtoTcp, true, false, 853, RouteAction.PolicyDrop)]
     [InlineData(FlowInfo.ProtoUdp, false, true, 53, RouteAction.RedirectToDnsSinkhole)]
-    [InlineData(FlowInfo.ProtoUdp, false, true, 853, RouteAction.RedirectToDnsSinkhole)]
+    [InlineData(FlowInfo.ProtoUdp, false, true, 853, RouteAction.PolicyDrop)]
     [InlineData(FlowInfo.ProtoUdp, false, true, 443, RouteAction.DropQuic)]
     public void TrafficRouter_Routes_DnsTcp53_DotTcp853_And_Quic(
         byte proto, bool isTcp, bool isUdp, ushort dstPort, RouteAction expected)
@@ -133,10 +133,10 @@ public class InterceptionWireTests
     [Theory]
     [InlineData(FlowInfo.ProtoTcp, true, false, 443, false, RouteAction.RedirectToMitm)]
     [InlineData(FlowInfo.ProtoTcp, true, false, 80, false, RouteAction.RedirectToMitm)]
-    [InlineData(FlowInfo.ProtoTcp, true, false, 443, true, RouteAction.PassThrough)]
+    [InlineData(FlowInfo.ProtoTcp, true, false, 443, true, RouteAction.RedirectToMitm)]
     [InlineData(FlowInfo.ProtoUdp, false, true, 443, false, RouteAction.DropQuic)]
     [InlineData(FlowInfo.ProtoTcp, true, false, 53, false, RouteAction.RedirectToDnsSinkhole)]
-    [InlineData(FlowInfo.ProtoTcp, true, false, 853, false, RouteAction.RedirectToDnsSinkhole)]
+    [InlineData(FlowInfo.ProtoTcp, true, false, 853, false, RouteAction.PolicyDrop)]
     public void TrafficRouter_Routes_Ipv6Style_Flows_Consistently(
         byte proto, bool isTcp, bool isUdp, ushort dstPort, bool isHeadless, RouteAction expected)
     {

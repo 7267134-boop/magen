@@ -46,6 +46,32 @@ internal sealed class MagenInspectV3Bridge : IFastVideoFrameScannerSink, IDispos
     private HalachicModestyProfile _activeProfile;
     private VideoFrameVerdict? _lastVerdict;
     private int _disposed;
+    private int _activeCalls;
+    private int _gateDisposed;
+
+    private void EnterActiveCall()
+    {
+        Interlocked.Increment(ref _activeCalls);
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            ExitActiveCall();
+            throw new ObjectDisposedException(nameof(MagenInspectV3Bridge));
+        }
+    }
+
+    private void ExitActiveCall()
+    {
+        if (Interlocked.Decrement(ref _activeCalls) == 0 && Volatile.Read(ref _disposed) != 0)
+            TryDisposeScanGate();
+    }
+
+    private void TryDisposeScanGate()
+    {
+        if (Interlocked.Exchange(ref _gateDisposed, 1) == 0)
+        {
+            try { _scanGate.Dispose(); } catch { }
+        }
+    }
 
     /// <summary>
     /// Creates a v3 video inspection bridge bound to the specified extractor, scanner,
@@ -169,18 +195,29 @@ internal sealed class MagenInspectV3Bridge : IFastVideoFrameScannerSink, IDispos
         Stream networkStream,
         CancellationToken cancellationToken = default)
     {
-        ThrowIfDisposed();
         ArgumentNullException.ThrowIfNull(networkStream);
-
-        await _scanGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        // SCR-20261225-15 (MED-83): Ref-count active calls so Dispose() never tears down _scanGate mid-scan.
+        EnterActiveCall();
         try
         {
-            ResetStream();
-            return await _extractor.ExtractAndScanAsync(networkStream, this, cancellationToken).ConfigureAwait(false);
+            await _scanGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                ResetStream();
+                // What/How/Why (SCR-20261222-07, CRIT-16):
+                // Parity with ScanBufferedSpanCore: fail closed (Block) on zero-scanned compressed streams under strict policies.
+                bool failClosedWhenUnscanned = ActiveProfile.HumanPresencePolicy is
+                    HumanPresencePolicy.DenyBiasUnverifiedFigures or HumanPresencePolicy.WhitelistOnlyImages;
+                return await _extractor.ExtractAndScanAsync(networkStream, this, failClosedWhenUnscanned, cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                _scanGate.Release();
+            }
         }
         finally
         {
-            _scanGate.Release();
+            ExitActiveCall();
         }
     }
 
@@ -192,24 +229,32 @@ internal sealed class MagenInspectV3Bridge : IFastVideoFrameScannerSink, IDispos
         double intensity,
         CancellationToken cancellationToken = default)
     {
-        ThrowIfDisposed();
         ArgumentNullException.ThrowIfNull(networkStream);
-
-        await _scanGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        EnterActiveCall();
         try
         {
-            HalachicModestyProfile resolved = _policyBinder.Resolve(intensity);
-            lock (_syncLock)
+            await _scanGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
             {
-                _activeProfile = resolved;
-                _scanner.ResetStream();
-                _lastVerdict = null;
+                HalachicModestyProfile resolved = _policyBinder.Resolve(intensity);
+                lock (_syncLock)
+                {
+                    _activeProfile = resolved;
+                    _scanner.ResetStream();
+                    _lastVerdict = null;
+                }
+                bool failClosedWhenUnscanned = resolved.HumanPresencePolicy is
+                    HumanPresencePolicy.DenyBiasUnverifiedFigures or HumanPresencePolicy.WhitelistOnlyImages;
+                return await _extractor.ExtractAndScanAsync(networkStream, this, failClosedWhenUnscanned, cancellationToken).ConfigureAwait(false);
             }
-            return await _extractor.ExtractAndScanAsync(networkStream, this, cancellationToken).ConfigureAwait(false);
+            finally
+            {
+                _scanGate.Release();
+            }
         }
         finally
         {
-            _scanGate.Release();
+            ExitActiveCall();
         }
     }
 
@@ -222,30 +267,36 @@ internal sealed class MagenInspectV3Bridge : IFastVideoFrameScannerSink, IDispos
         double? intensityOverride = null,
         CancellationToken cancellationToken = default)
     {
-        ThrowIfDisposed();
-
-        _scanGate.Wait(cancellationToken);
+        EnterActiveCall();
         try
         {
-            if (intensityOverride.HasValue)
+            _scanGate.Wait(cancellationToken);
+            try
             {
-                HalachicModestyProfile resolved = _policyBinder.Resolve(intensityOverride.Value);
-                lock (_syncLock)
+                if (intensityOverride.HasValue)
                 {
-                    _activeProfile = resolved;
-                    _scanner.ResetStream();
-                    _lastVerdict = null;
+                    HalachicModestyProfile resolved = _policyBinder.Resolve(intensityOverride.Value);
+                    lock (_syncLock)
+                    {
+                        _activeProfile = resolved;
+                        _scanner.ResetStream();
+                        _lastVerdict = null;
+                    }
                 }
+                else
+                {
+                    ResetStream();
+                }
+                return ScanBufferedSpanCore(payload, cancellationToken);
             }
-            else
+            finally
             {
-                ResetStream();
+                _scanGate.Release();
             }
-            return ScanBufferedSpanCore(payload, cancellationToken);
         }
         finally
         {
-            _scanGate.Release();
+            ExitActiveCall();
         }
     }
 
@@ -418,11 +469,12 @@ internal sealed class MagenInspectV3Bridge : IFastVideoFrameScannerSink, IDispos
     }
 
     /// <summary>
-    /// Computes a monotonic synthetic timestamp (ms) aligned to the active profile's
-    /// video sampling cadence so bounded extracted keyframes are never falsely dropped.
+    /// Computes a monotonic overflow-safe synthetic timestamp (ms) aligned to the active profile's
+    /// video sampling cadence so malicious MP4 <c>mvhd</c> headers never wrap to <c>long.MinValue</c>
+    /// (SCR-20261225-15, MED-84).
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static long ComputeFrameTimestampMs(
+    internal static long ComputeFrameTimestampMs(
         in VideoFrameDescriptor descriptor,
         in VideoStreamMetadata streamMetadata,
         in HalachicModestyProfile profile)
@@ -430,18 +482,23 @@ internal sealed class MagenInspectV3Bridge : IFastVideoFrameScannerSink, IDispos
         int fps = Math.Clamp(profile.IntensityProfile.FrameSampleCount, 1, 4);
         int scannerMinStepMs = (int)Math.Ceiling(1000.0 / fps);
         int stepMs = Math.Max(profile.VideoSampling.SampleIntervalMs, scannerMinStepMs);
+        double maxSafeMs = long.MaxValue / 2.0;
 
         if (streamMetadata.Timescale > 0 && streamMetadata.DurationUnits > 0 && descriptor.FrameIndex > 0)
         {
             double durationMs = (double)streamMetadata.DurationUnits * 1000.0 / streamMetadata.Timescale;
             if (double.IsFinite(durationMs) && durationMs > 0.0)
             {
-                long scaledStep = (long)Math.Max(stepMs, durationMs / Math.Max(1, streamMetadata.SyncSampleCount));
-                return Math.Min((long)descriptor.FrameIndex * scaledStep, long.MaxValue / 2);
+                double rawStep = Math.Max(stepMs, Math.Min(durationMs / Math.Max(1, streamMetadata.SyncSampleCount), maxSafeMs));
+                double totalMs = (double)descriptor.FrameIndex * rawStep;
+                if (!double.IsFinite(totalMs) || totalMs >= maxSafeMs)
+                    return long.MaxValue / 2;
+                return (long)totalMs;
             }
         }
 
-        return (long)Math.Max(0, descriptor.FrameIndex) * stepMs;
+        double fallbackMs = (double)Math.Max(0, descriptor.FrameIndex) * stepMs;
+        return fallbackMs >= maxSafeMs ? long.MaxValue / 2 : (long)fallbackMs;
     }
 
     /// <summary>
@@ -492,7 +549,8 @@ internal sealed class MagenInspectV3Bridge : IFastVideoFrameScannerSink, IDispos
             _lastVerdict = null;
         }
 
-        // INSP-10: Dispose SemaphoreSlim wait handle cleanly on teardown.
-        try { _scanGate.Dispose(); } catch { }
+        // SCR-20261225-15 (MED-83): Only dispose _scanGate once zero active calls remain.
+        if (Volatile.Read(ref _activeCalls) == 0)
+            TryDisposeScanGate();
     }
 }

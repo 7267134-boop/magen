@@ -16,6 +16,7 @@ using Microsoft.Win32;
 public partial class MainWindow : Window
 {
     private readonly AdminQaEngine _engine = new();
+    private readonly CancellationTokenSource _windowCts = new();
     private readonly DispatcherTimer _liveTimer;
     private readonly ObservableCollection<ExperimentFeedRow> _feed = new();
     private readonly Random _rng = new();
@@ -46,20 +47,43 @@ public partial class MainWindow : Window
         "stackoverflow.com"
     };
 
+    private static readonly SolidColorBrush ModeDeepBrush = CreateFrozenBrush(124, 58, 237);
+    private static readonly SolidColorBrush ModeFocusedBrush = CreateFrozenBrush(79, 70, 229);
+    private static readonly SolidColorBrush LiveOnBrush = CreateFrozenBrush(21, 128, 61);
+    private static readonly SolidColorBrush LivePausedBrush = CreateFrozenBrush(100, 116, 139);
+
     private QaApiConfig? _cachedConfig;
     private bool _deepMode;
     private bool _liveEnabled = true;
     private bool _suppressSlider;
     private bool _polling;
+    private bool _pollPending;
+
+    private static SolidColorBrush CreateFrozenBrush(byte r, byte g, byte b)
+    {
+        var br = new SolidColorBrush(Color.FromRgb(r, g, b));
+        br.Freeze();
+        return br;
+    }
 
     public MainWindow()
     {
         InitializeComponent();
         GridExperimentFeed.ItemsSource = _feed;
-        TxtLabPassword.Text = _engine.LabPassword;
+        PwdLabPassword.Password = _engine.LabPassword;
 
         _liveTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
-        _liveTimer.Tick += async (_, _) => await PollLiveTelemetryAsync();
+        _liveTimer.Tick += async (_, _) =>
+        {
+            try
+            {
+                await PollLiveTelemetryAsync();
+            }
+            catch (Exception ex)
+            {
+                ShowBanner($"שגיאה בעדכון טלמטריה: {ex.Message}", true);
+            }
+        };
 
         Loaded += MainWindow_Loaded;
         Closed += MainWindow_Closed;
@@ -69,7 +93,8 @@ public partial class MainWindow : Window
     {
         try
         {
-            await PollLiveTelemetryAsync();
+            // What/How/Why (SCR-20261226-23, LOW-53): Load config once on startup instead of twice.
+            await PollLiveTelemetryAsync(loadInitialConfig: false, queueIfBusy: true);
             await LoadConfigIntoUiAsync();
             _liveTimer.Start();
         }
@@ -82,12 +107,19 @@ public partial class MainWindow : Window
     private void MainWindow_Closed(object? sender, EventArgs e)
     {
         _liveTimer.Stop();
+        // What/How/Why (SCR-20261226-19, MED-104): Cancel pending UI operations before disposing HttpClient.
+        _windowCts.Cancel();
         _engine.Dispose();
+        _windowCts.Dispose();
     }
 
-    private async Task PollLiveTelemetryAsync()
+    private async Task PollLiveTelemetryAsync(bool loadInitialConfig = true, bool queueIfBusy = false)
     {
-        if (_polling) return;
+        if (_polling)
+        {
+            if (queueIfBusy) _pollPending = true;
+            return;
+        }
         _polling = true;
         try
         {
@@ -116,7 +148,7 @@ public partial class MainWindow : Window
             {
                 PillApi.Text = $"API :8099 OK ({apiRes.LatencyMs:F0} ms)";
                 PillApi.Foreground = Brushes.LightGreen;
-                if (_cachedConfig is null)
+                if (loadInitialConfig && _cachedConfig is null)
                     await LoadConfigIntoUiAsync();
             }
             else
@@ -144,6 +176,11 @@ public partial class MainWindow : Window
         finally
         {
             _polling = false;
+            if (_pollPending)
+            {
+                _pollPending = false;
+                _ = PollLiveTelemetryAsync(loadInitialConfig: true, queueIfBusy: false);
+            }
         }
     }
 
@@ -152,6 +189,7 @@ public partial class MainWindow : Window
         var cfg = await _engine.GetConfigAsync();
         if (cfg is null) return;
         _cachedConfig = cfg;
+        BtnQaSaveConfig.IsEnabled = true;
         _suppressSlider = true;
         try
         {
@@ -170,9 +208,7 @@ public partial class MainWindow : Window
     {
         _deepMode = !_deepMode;
         BtnToggleMode.Content = _deepMode ? "🔬 מצב עומק מלא (EventLog+)" : "🎯 מצב ממוקד (לחץ לעומק)";
-        BtnToggleMode.Background = _deepMode
-            ? new SolidColorBrush(Color.FromRgb(124, 58, 237))
-            : new SolidColorBrush(Color.FromRgb(79, 70, 229));
+        BtnToggleMode.Background = _deepMode ? ModeDeepBrush : ModeFocusedBrush;
     }
 
     private void BtnToggleLive_Click(object sender, RoutedEventArgs e)
@@ -182,13 +218,13 @@ public partial class MainWindow : Window
         {
             _liveTimer.Start();
             BtnToggleLive.Content = "🟢 LIVE 2s";
-            BtnToggleLive.Background = new SolidColorBrush(Color.FromRgb(21, 128, 61));
+            BtnToggleLive.Background = LiveOnBrush;
         }
         else
         {
             _liveTimer.Stop();
             BtnToggleLive.Content = "⏸️ מושהה";
-            BtnToggleLive.Background = new SolidColorBrush(Color.FromRgb(100, 116, 139));
+            BtnToggleLive.Background = LivePausedBrush;
         }
     }
 
@@ -219,17 +255,21 @@ public partial class MainWindow : Window
         try
         {
             BtnDeployInstant.IsEnabled = false;
-            _engine.LabPassword = TxtLabPassword.Text.Trim();
+            var enteredPwd = PwdLabPassword.Password.Trim();
+            if (!string.IsNullOrWhiteSpace(enteredPwd))
+                _engine.LabPassword = enteredPwd;
             TxtDeployLog.Clear();
             var intensity = (int)Math.Round(SliderQaIntensity.Value);
             var (ok, _) = await _engine.DeployMagenInstantAsync(intensity, line =>
             {
-                Dispatcher.Invoke(() =>
+                if (_windowCts.IsCancellationRequested) return;
+                Dispatcher.BeginInvoke(() =>
                 {
+                    if (_windowCts.IsCancellationRequested) return;
                     TxtDeployLog.AppendText(line + Environment.NewLine);
                     TxtDeployLog.ScrollToEnd();
                 });
-            });
+            }, _windowCts.Token);
 
             ShowBanner(ok ? "✅ מגן 3.7.3 + Magen.App.exe הותקנו והופעלו במיידי!" : "⚠️ ההתקנה הסתיימה עם אזהרות — ראה לוג למעלה.", !ok);
             await PollLiveTelemetryAsync();
@@ -250,16 +290,20 @@ public partial class MainWindow : Window
         try
         {
             BtnCleanUninstall.IsEnabled = false;
-            _engine.LabPassword = TxtLabPassword.Text.Trim();
+            var enteredPwd = PwdLabPassword.Password.Trim();
+            if (!string.IsNullOrWhiteSpace(enteredPwd))
+                _engine.LabPassword = enteredPwd;
             TxtDeployLog.Clear();
             var (ok, _) = await _engine.UninstallMagenCleanAsync(line =>
             {
-                Dispatcher.Invoke(() =>
+                if (_windowCts.IsCancellationRequested) return;
+                Dispatcher.BeginInvoke(() =>
                 {
+                    if (_windowCts.IsCancellationRequested) return;
                     TxtDeployLog.AppendText(line + Environment.NewLine);
                     TxtDeployLog.ScrollToEnd();
                 });
-            });
+            }, _windowCts.Token);
             ShowBanner(ok ? "✅ השירותים הוסרו והפרוקסי אופס באופן נקי." : "⚠️ שגיאה בהסרה.", !ok);
             await PollLiveTelemetryAsync();
         }
@@ -293,28 +337,44 @@ public partial class MainWindow : Window
 
     private void BtnLaunchUserApp_Click(object sender, RoutedEventArgs e)
     {
-        var appPath = Path.Combine(AdminQaEngine.DefaultInstallDir, "Magen.App.exe");
-        if (!File.Exists(appPath))
+        try
         {
-            ShowBanner($"לא נמצא {appPath}. הפעל קודם 'התקן והפעל מגן מיד'.", true);
-            return;
+            var appPath = Path.Combine(AdminQaEngine.DefaultInstallDir, "Magen.App.exe");
+            if (!File.Exists(appPath))
+            {
+                ShowBanner($"לא נמצא {appPath}. הפעל קודם 'התקן והפעל מגן מיד'.", true);
+                return;
+            }
+            Process.Start(new ProcessStartInfo(appPath) { UseShellExecute = true });
         }
-        Process.Start(new ProcessStartInfo(appPath) { UseShellExecute = true });
+        catch (Exception ex)
+        {
+            ShowBanner($"שגיאה בהפעלת Magen.App: {ex.Message}", true);
+        }
     }
 
     private async void BtnQaSaveConfig_Click(object sender, RoutedEventArgs e)
     {
         try
         {
-            _engine.LabPassword = TxtLabPassword.Text.Trim();
-            _engine.SaveQaState();
-            var resObj = _cachedConfig?.Resources ?? new QaApiResources(32, 64, 256, 1024, 1024);
-            var cfg = new QaApiConfig(
-                Intensity: (int)Math.Round(SliderQaIntensity.Value),
-                Resources: resObj,
-                Failsafe: "closed",
-                Whitelist: ParseLines(TxtQaWhitelist.Text),
-                Blacklist: ParseLines(TxtQaBlacklist.Text));
+            // SCR-20261222-09 (HIGH-84): Refuse to save before initial config load to preserve Updates preferences.
+            if (_cachedConfig is null)
+            {
+                ShowBanner("יש להמתין לטעינת ההגדרות מהשירות לפני שמירה.", true);
+                return;
+            }
+
+            var enteredPwd = PwdLabPassword.Password.Trim();
+            if (!string.IsNullOrWhiteSpace(enteredPwd))
+            {
+                _engine.LabPassword = enteredPwd;
+                _engine.SaveQaState();
+            }
+            var cfg = AdminQaEngine.BuildSaveConfigPayload(
+                _cachedConfig,
+                (int)Math.Round(SliderQaIntensity.Value),
+                ParseLines(TxtQaWhitelist.Text),
+                ParseLines(TxtQaBlacklist.Text));
 
             var (ok, detail) = await _engine.SaveConfigAsync(cfg);
             if (ok) _cachedConfig = cfg;
@@ -329,8 +389,15 @@ public partial class MainWindow : Window
 
     private async void BtnQaReloadConfig_Click(object sender, RoutedEventArgs e)
     {
-        await LoadConfigIntoUiAsync();
-        ShowBanner("ההגדרות נטענו מהשירות.", false);
+        try
+        {
+            await LoadConfigIntoUiAsync();
+            ShowBanner("ההגדרות נטענו מהשירות.", false);
+        }
+        catch (Exception ex)
+        {
+            ShowBanner($"שגיאה בטעינת הגדרות: {ex.Message}", true);
+        }
     }
 
     // ── Tab 2 Actions: Live DNS Batch, Live Images & Random Web Search ──
@@ -567,41 +634,76 @@ public partial class MainWindow : Window
 
     private async void BtnApplyProxyAll_Click(object sender, RoutedEventArgs e)
     {
-        var count = AdminQaEngine.EnableProxyAllUsers();
-        ShowBanner($"✅ פרוקסי 127.0.0.1:8080 הוחל על {count} כוורות משתמש.", false);
-        await PollLiveTelemetryAsync();
+        try
+        {
+            var count = AdminQaEngine.EnableProxyAllUsers();
+            ShowBanner($"✅ פרוקסי 127.0.0.1:8080 הוחל על {count} כוורות משתמש.", false);
+            await PollLiveTelemetryAsync();
+        }
+        catch (Exception ex)
+        {
+            ShowBanner($"שגיאה בהחלת פרוקסי: {ex.Message}", true);
+        }
     }
 
     private async void BtnRescueDisableProxy_Click(object sender, RoutedEventArgs e)
     {
-        var count = AdminQaEngine.DisableProxyAllUsers();
-        ShowBanner($"🛟 מצב חילוץ: פרוקסי המערכת בוטל (ProxyEnable=0) ב-{count} כוורות משתמש.", false);
-        await PollLiveTelemetryAsync();
+        try
+        {
+            var count = AdminQaEngine.DisableProxyAllUsers();
+            ShowBanner($"🛟 מצב חילוץ: פרוקסי המערכת בוטל (ProxyEnable=0) ב-{count} כוורות משתמש.", false);
+            await PollLiveTelemetryAsync();
+        }
+        catch (Exception ex)
+        {
+            ShowBanner($"שגיאה בביטול פרוקסי: {ex.Message}", true);
+        }
     }
 
     private async void BtnFlushDns_Click(object sender, RoutedEventArgs e)
     {
-        var msg = await AdminQaEngine.FlushDnsCacheAsync();
-        ShowBanner(msg, false);
+        try
+        {
+            var msg = await AdminQaEngine.FlushDnsCacheAsync();
+            ShowBanner(msg, false);
+        }
+        catch (Exception ex)
+        {
+            ShowBanner($"שגיאה בניקוי DNS: {ex.Message}", true);
+        }
     }
 
     private void BtnClearVerdictCache_Click(object sender, RoutedEventArgs e)
     {
-        var msg = AdminQaEngine.ClearVerdictCacheDir();
-        ShowBanner(msg, false);
+        try
+        {
+            var msg = AdminQaEngine.ClearVerdictCacheDir();
+            ShowBanner(msg, false);
+        }
+        catch (Exception ex)
+        {
+            ShowBanner($"שגיאה בניקוי מטמון: {ex.Message}", true);
+        }
     }
 
     private async void BtnSwitchMode_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is not Button b || b.Tag is not string mode) return;
-        if (AdminQaEngine.SetInterceptionModeOnDisk(mode))
+        try
         {
-            ShowBanner($"Interception.Mode עודכן ל-{mode}. הפעל מחדש את השירותים להחלה.", false);
-            await PollLiveTelemetryAsync();
+            if (sender is not Button b || b.Tag is not string mode) return;
+            if (AdminQaEngine.SetInterceptionModeOnDisk(mode))
+            {
+                ShowBanner($"Interception.Mode עודכן ל-{mode}. הפעל מחדש את השירותים להחלה.", false);
+                await PollLiveTelemetryAsync();
+            }
+            else
+            {
+                ShowBanner("לא נמצא C:\\Program Files\\Magen\\appsettings.json.", true);
+            }
         }
-        else
+        catch (Exception ex)
         {
-            ShowBanner("לא נמצא C:\\Program Files\\Magen\\appsettings.json.", true);
+            ShowBanner($"שגיאה בהחלפת מצב יירוט: {ex.Message}", true);
         }
     }
 
@@ -609,8 +711,15 @@ public partial class MainWindow : Window
 
     private async void BtnRefreshLogsNow_Click(object sender, RoutedEventArgs e)
     {
-        var logs = await _engine.CollectLiveLogsAsync(TxtLogFilter.Text, _deepMode);
-        GridLiveLogs.ItemsSource = logs;
+        try
+        {
+            var logs = await _engine.CollectLiveLogsAsync(TxtLogFilter.Text, _deepMode);
+            GridLiveLogs.ItemsSource = logs;
+        }
+        catch (Exception ex)
+        {
+            ShowBanner($"שגיאה בריענון לוגים: {ex.Message}", true);
+        }
     }
 
     private async void BtnSearch793k_Click(object sender, RoutedEventArgs e)
@@ -630,15 +739,15 @@ public partial class MainWindow : Window
 
     private async void BtnExportReport_Click(object sender, RoutedEventArgs e)
     {
-        var dlg = new SaveFileDialog
-        {
-            Title = "שמור דוח QA מלא",
-            FileName = $"magen-qa-report-{DateTime.Now:yyyyMMdd-HHmmss}.json",
-            Filter = "JSON Report|*.json"
-        };
-        if (dlg.ShowDialog() != true) return;
         try
         {
+            var dlg = new SaveFileDialog
+            {
+                Title = "שמור דוח QA מלא",
+                FileName = $"magen-qa-report-{DateTime.Now:yyyyMMdd-HHmmss}.json",
+                Filter = "JSON Report|*.json"
+            };
+            if (dlg.ShowDialog() != true) return;
             var report = new
             {
                 exportedAtUtc = DateTimeOffset.UtcNow,

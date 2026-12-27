@@ -16,7 +16,8 @@ $ErrorActionPreference = "Stop"
 
 $logical = [Environment]::ProcessorCount
 $effectiveCores = [Math]::Min([Math]::Max(1, $Cores), $logical)
-$affinityMask = [IntPtr]([int64]((1L -shl $effectiveCores) - 1L))
+# What/How/Why (SCR-20261226-23, LOW-61): Guard against 64-bit shift wraparound when effectiveCores == 64.
+$affinityMask = if ($effectiveCores -ge 64) { [IntPtr]([int64]-1L) } else { [IntPtr]([int64]((1L -shl $effectiveCores) - 1L)) }
 
 $osCaption = (Get-CimInstance Win32_OperatingSystem).Caption
 $totalRamGb = [Math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB, 2)

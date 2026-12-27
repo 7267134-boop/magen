@@ -160,7 +160,8 @@ public readonly record struct AiEscalationPolicy(
     double ObjectBlockThreshold,
     int MaxInFlight,
     int SlowPathBudgetMs,
-    bool DenyBiasOnGrayZone)
+    bool DenyBiasOnGrayZone,
+    double PageBlockThresholdHeadless = Constants.PageBlockThresholdHeadless)
 {
     public static AiEscalationPolicy FromHalachicProfile(in HalachicModestyProfile profile) =>
         new(
@@ -171,7 +172,8 @@ public readonly record struct AiEscalationPolicy(
             ObjectBlockThreshold: profile.ObjectBlockThreshold,
             MaxInFlight: profile.IntensityProfile.AiMaxInFlight,
             SlowPathBudgetMs: profile.SlowPathBudgetMs,
-            DenyBiasOnGrayZone: profile.Tier >= HalachicTier.HarediMehadrin);
+            DenyBiasOnGrayZone: profile.Tier >= HalachicTier.HarediMehadrin,
+            PageBlockThresholdHeadless: Math.Max(0.40, Math.Round(profile.PageBlockThreshold - 0.15, 3)));
 }
 
 /// <summary>
@@ -302,22 +304,15 @@ public sealed class UnifiedPolicyCoordinator : IUnifiedPolicyProvider
                 binder: _binder);
             Volatile.Write(ref _current, next);
             handlers = PolicyChanged;
-            if (handlers is not null)
+        }
+
+        // SCR-20261225-14 (MED-52): Invoke subscriber callbacks OUTSIDE _updateLock to prevent re-entrant deadlocks.
+        if (handlers is not null)
+        {
+            foreach (Delegate d in handlers.GetInvocationList())
             {
-                var list = handlers.GetInvocationList();
-                if (list.Length == 1)
-                {
-                    try { PolicyChanged?.Invoke(next); }
-                    catch { /* Isolate faulty subscriber */ }
-                }
-                else
-                {
-                    foreach (Delegate d in list)
-                    {
-                        try { ((Action<UnifiedPolicySnapshot>)d)(next); }
-                        catch { /* Isolate faulty subscriber */ }
-                    }
-                }
+                try { ((Action<UnifiedPolicySnapshot>)d)(next); }
+                catch { /* Isolate faulty subscriber */ }
             }
         }
 

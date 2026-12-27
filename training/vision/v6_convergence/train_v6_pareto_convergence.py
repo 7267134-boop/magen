@@ -19,10 +19,16 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from train_v6_convergence_loop import (
-    WORK, SHARDS, MODELS, V47_ONNX, V60_FP32,
-    MagenNonLinearHead, eval_ucs_fast, export_v60_onnx,
-)
+# SCR-20261226-20 (MED-137): Guard missing legacy loop module with clear actionable ImportError.
+try:
+    from train_v6_convergence_loop import (
+        WORK, SHARDS, MODELS, V47_ONNX, V60_FP32,
+        MagenNonLinearHead, eval_ucs_fast, export_v60_onnx,
+    )
+except ModuleNotFoundError as _exc:
+    raise ModuleNotFoundError(
+        "Missing companion module 'train_v6_convergence_loop.py'. Provide it via PYTHONPATH or run the v7 training pipeline."
+    ) from _exc
 
 torch.set_num_threads(2)
 
@@ -168,9 +174,9 @@ def main():
     init_map = {it.name: numpy_helper.to_array(it) for it in m47.graph.initializer}
     v47_c6, v47_c7 = float(init_map["class_bias"][6]), float(init_map["class_bias"][7])
 
-    d_corp = np.load(SHARDS / "corpus_45k.npz", allow_pickle=True)
-    d_coco = np.load(SHARDS / "coco_5k.npz", allow_pickle=True)
-    d_edge = np.load(SHARDS / "edge_aug_12k.npz", allow_pickle=True)
+    d_corp = np.load(SHARDS / "corpus_45k.npz", allow_pickle=False)
+    d_coco = np.load(SHARDS / "coco_5k.npz", allow_pickle=False)
+    d_edge = np.load(SHARDS / "edge_aug_12k.npz", allow_pickle=False)
 
     tr_c, ho_c = ~d_corp["is_holdout"], d_corp["is_holdout"]
     tr_k, ho_k = ~d_coco["is_holdout"], d_coco["is_holdout"]

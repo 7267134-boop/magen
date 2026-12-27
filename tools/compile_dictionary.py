@@ -236,9 +236,11 @@ def build_curated_entries() -> list[DictEntry]:
     for severity in (3, 2, 1, 0):
         for raw in raw_tiers[severity]:
             norm = normalize_term(raw)
-            if not (2 <= len(norm) <= 64):
-                continue
             script = detect_script(norm)
+            # What/How/Why (SCR-20261226-23, LOW-65): Allow valid single-character CJK ideographic terms while keeping >=2 for alphabetic/abjad scripts.
+            min_len = 1 if script == SCRIPT_CJK else 2
+            if not (min_len <= len(norm) <= 64):
+                continue
             whole_word = script in (SCRIPT_LATIN, SCRIPT_HEBREW, SCRIPT_CYRILLIC, SCRIPT_ARABIC)
             prefix_allowed = script == SCRIPT_HEBREW
             seen[norm] = DictEntry(

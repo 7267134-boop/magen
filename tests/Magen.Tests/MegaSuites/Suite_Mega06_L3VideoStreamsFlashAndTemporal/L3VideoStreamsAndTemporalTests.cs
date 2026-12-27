@@ -86,9 +86,16 @@ public sealed class L3VideoStreamsAndTemporalTests
         ushort expectedCodecTag)
     {
         byte[] payload = new byte[] { 0x01, 0x64, 0x00, 0x1F, 0xFF, 0xE1, 0x00, 0x04 };
-        byte[] box = BuildMp4Box(boxFourCc, payload);
+        byte[] codecBox = BuildMp4Box(boxFourCc, payload);
+        // SCR-20261226-18 (MED-94): TryExtractMp4CodecExtradata enforces strict ISOBMFF box hierarchy
+        // (moov -> trak -> mdia -> minf -> stbl -> stsd -> VisualSampleEntry[78B] -> codecBox).
+        byte[] sampleEntryPayload = new byte[78 + codecBox.Length];
+        codecBox.CopyTo(sampleEntryPayload, 78);
+        byte[] visualEntry = BuildMp4Box("avc1", sampleEntryPayload);
+        byte[] stsdPayload = Concat(new byte[4], new byte[] { 0x00, 0x00, 0x00, 0x01 }, visualEntry);
+        byte[] mp4 = BuildMp4Box("moov", BuildMp4Box("trak", BuildMp4Box("mdia", BuildMp4Box("minf", BuildMp4Box("stbl", BuildMp4Box("stsd", stsdPayload))))));
 
-        bool ok = VideoStreamExtractor.TryExtractMp4CodecExtradata(box, out byte[] extradata, out ushort codecTag);
+        bool ok = VideoStreamExtractor.TryExtractMp4CodecExtradata(mp4, out byte[] extradata, out ushort codecTag);
 
         // Expected: TryExtractMp4CodecExtradata extracts exact codec config bytes and canonical Media Foundation codecTag for avcC/hvcC/vpcC/av1C.
         Assert.True(ok);
@@ -308,7 +315,7 @@ public sealed class L3VideoStreamsAndTemporalTests
         var cache = new VideoResourceSessionCache(maxEntries: 64, ttl: TimeSpan.FromMinutes(10), utcTicksProvider: () => fakeTicks);
 
         cache.Record("https://cdn.example/bad.mp4", VideoResourceSessionCache.VideoVerdictState.Blocked);
-        cache.Record("https://cdn.example/good.mp4", VideoResourceSessionCache.VideoVerdictState.Clean);
+        cache.Record("https://cdn.example/good.mp4", VideoResourceSessionCache.VideoVerdictState.Clean, codecExtradata: null, intensity: 50);
 
         bool blockedProbe = cache.ShouldFailClosedOrProbeHttp206("https://cdn.example/bad.mp4", 65536, 50, out bool immBlock);
         bool cleanProbe = cache.ShouldFailClosedOrProbeHttp206("https://cdn.example/good.mp4", 65536, 50, out bool cleanImmBlock);

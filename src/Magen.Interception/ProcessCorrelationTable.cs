@@ -60,10 +60,10 @@ internal sealed class ProcessCorrelationTable : IDisposable
     }
 
     private readonly ConcurrentDictionary<(uint src, ushort port, byte proto), CorrelationEntry> _bySource = new();
-    private readonly ConcurrentQueue<(uint src, ushort port, byte proto)> _insertionOrder = new();
+    private readonly ConcurrentQueue<((uint src, ushort port, byte proto) Key, CorrelationEntry Entry)> _insertionOrder = new();
     // [R08-P1-03 / HIGH-30] Dual-Stack IPv6 correlation table keyed by allocation-free UInt128 address.
     private readonly ConcurrentDictionary<(UInt128 srcV6, ushort port, byte proto), CorrelationEntry> _bySourceV6 = new();
-    private readonly ConcurrentQueue<(UInt128 srcV6, ushort port, byte proto)> _insertionOrderV6 = new();
+    private readonly ConcurrentQueue<((UInt128 srcV6, ushort port, byte proto) Key, CorrelationEntry Entry)> _insertionOrderV6 = new();
 
     // SCR-20261221-03 (CRIT-19): Synchronous self-outbound socket sets registered by Magen.Core BEFORE ConnectAsync/SendAsync
     // so WinDivertBoundary.HandlePacket NEVER races with async SocketContextCapture and NEVER loops Magen's own upstream traffic.
@@ -264,8 +264,9 @@ internal sealed class ProcessCorrelationTable : IDisposable
     {
         EnsureCapacityV6(nowTicks);
         var key = (srcV6, srcPort, proto);
-        _bySourceV6[key] = new CorrelationEntry(pid, isHeadless, isTrustedSystem, nowTicks);
-        EnqueueBoundedV6(key);
+        var entry = new CorrelationEntry(pid, isHeadless, isTrustedSystem, nowTicks);
+        _bySourceV6[key] = entry;
+        EnqueueBoundedV6(key, entry);
     }
 
     /// <summary>PID-guarded async TrustDecision backfill for IPv6 flows (HIGH-30).</summary>
@@ -360,6 +361,25 @@ internal sealed class ProcessCorrelationTable : IDisposable
     public bool RemoveV6(UInt128 srcV6, ushort srcPort, byte proto)
         => _bySourceV6.TryRemove((srcV6, srcPort, proto), out _);
 
+    /// <summary>
+    /// Removes an IPv6 flow entry and, for UDP sockets bound with wildcard ::, cleans up the
+    /// matching (::, srcPort, UDP) entry when owned by <paramref name="expectedPid"/> (SCR-20261225-13, MED-39).
+    /// </summary>
+    public bool RemoveV6WithWildcardCleanup(UInt128 srcV6, ushort srcPort, byte proto, uint? expectedPid = null)
+    {
+        bool removed = _bySourceV6.TryRemove((srcV6, srcPort, proto), out _);
+        if (proto == FlowInfo.ProtoUdp && srcV6 != UInt128.Zero)
+        {
+            var wildcardKey = (UInt128.Zero, srcPort, proto);
+            if (_bySourceV6.TryGetValue(wildcardKey, out var wEntry) &&
+                (!expectedPid.HasValue || expectedPid.Value == 0 || wEntry.ProcessId == expectedPid.Value))
+            {
+                removed |= _bySourceV6.TryRemove(new KeyValuePair<(UInt128, ushort, byte), CorrelationEntry>(wildcardKey, wEntry));
+            }
+        }
+        return removed;
+    }
+
     public ProcessCorrelationTable(
         Func<uint, bool>? classifyHeadless = null,
         TimeSpan? ttl = null,
@@ -391,17 +411,37 @@ internal sealed class ProcessCorrelationTable : IDisposable
     {
         EnsureCapacity(nowTicks);
         var key = (srcAddr, srcPort, proto);
-        _bySource[key] = new CorrelationEntry(
+        var entry = new CorrelationEntry(
             pid,
             _classifyHeadless(pid),
             trustedOrKnown: false,
             nowTicks);
-        EnqueueBounded(key);
+        _bySource[key] = entry;
+        EnqueueBounded(key, entry);
     }
 
     /// <summary>Removes a closed socket entry immediately on WINDIVERT_EVENT_SOCKET_CLOSE (BUG-06).</summary>
     public bool Remove(uint srcAddr, ushort srcPort, byte proto)
         => _bySource.TryRemove((srcAddr, srcPort, proto), out _);
+
+    /// <summary>
+    /// Removes an IPv4 flow entry and, for UDP sockets bound with wildcard 0.0.0.0, cleans up the
+    /// matching (0, srcPort, UDP) entry when owned by <paramref name="expectedPid"/> (SCR-20261225-13, MED-39).
+    /// </summary>
+    public bool RemoveWithWildcardCleanup(uint srcAddr, ushort srcPort, byte proto, uint? expectedPid = null)
+    {
+        bool removed = _bySource.TryRemove((srcAddr, srcPort, proto), out _);
+        if (proto == FlowInfo.ProtoUdp && srcAddr != 0u)
+        {
+            var wildcardKey = (0u, srcPort, proto);
+            if (_bySource.TryGetValue(wildcardKey, out var wEntry) &&
+                (!expectedPid.HasValue || expectedPid.Value == 0 || wEntry.ProcessId == expectedPid.Value))
+            {
+                removed |= _bySource.TryRemove(new KeyValuePair<(uint, ushort, byte), CorrelationEntry>(wildcardKey, wEntry));
+            }
+        }
+        return removed;
+    }
 
     /// <summary>Updates the cached TrustDecision on an existing flow entry asynchronously (BUG-06/BUG-10).</summary>
     public void UpdateDecision(uint srcAddr, ushort srcPort, byte proto, in TrustDecision decision)
@@ -486,12 +526,13 @@ internal sealed class ProcessCorrelationTable : IDisposable
     {
         EnsureCapacity(nowTicks);
         var key = (srcAddr, srcPort, proto);
-        _bySource[key] = new CorrelationEntry(
+        var entry = new CorrelationEntry(
             pid,
             isHeadless,
             isTrustedSystem,
             nowTicks);
-        EnqueueBounded(key);
+        _bySource[key] = entry;
+        EnqueueBounded(key, entry);
     }
 
     /// <summary>Registers full flow metadata including the resolved <see cref="TrustDecision"/> (BUG-10).</summary>
@@ -500,13 +541,14 @@ internal sealed class ProcessCorrelationTable : IDisposable
     {
         EnsureCapacity(nowTicks);
         var key = (srcAddr, srcPort, proto);
-        _bySource[key] = new CorrelationEntry(
+        var entry = new CorrelationEntry(
             pid,
             isHeadless,
             decision.IsTrustedSystemOnly(),
             nowTicks,
             decision);
-        EnqueueBounded(key);
+        _bySource[key] = entry;
+        EnqueueBounded(key, entry);
     }
 
     public bool TryGetDetailed(uint srcAddr, ushort srcPort, byte proto, long nowTicks,
@@ -596,7 +638,7 @@ internal sealed class ProcessCorrelationTable : IDisposable
     }
 
     /// <summary>Bounds _insertionOrder growth under high-churn Remove()/expiry workloads (INT-13).</summary>
-    private void EnqueueBounded((uint src, ushort port, byte proto) key)
+    private void EnqueueBounded((uint src, ushort port, byte proto) key, CorrelationEntry entry)
     {
         int maxQueue = Math.Max(64, _capacity * 2);
         if (_insertionOrder.Count >= maxQueue)
@@ -604,12 +646,12 @@ internal sealed class ProcessCorrelationTable : IDisposable
             int budget = Math.Max(16, _capacity / 4);
             while (budget-- > 0 && _insertionOrder.Count >= maxQueue && _insertionOrder.TryDequeue(out _)) { }
         }
-        _insertionOrder.Enqueue(key);
+        _insertionOrder.Enqueue((key, entry));
     }
 
     /// <summary>
-    /// BUG-12 fix: O(1)-amortized ring/FIFO batch eviction guarded by Interlocked.CompareExchange.
-    /// Eliminates O(N^2) full-dictionary scans under high connection churn.
+    /// BUG-12 + MED-39 (SCR-20261225-13): O(1)-amortized FIFO batch eviction using value-checked
+    /// TryRemove(KeyValuePair) so stale queue nodes never evict freshly re-registered entries on the same port.
     /// </summary>
     private void EnsureCapacity(long nowTicks)
     {
@@ -619,8 +661,8 @@ internal sealed class ProcessCorrelationTable : IDisposable
         {
             if (count >= _capacity + Math.Max(16, _capacity / 4))
             {
-                for (int k = 0; k < 2 && _insertionOrder.TryDequeue(out var oldKey); k++)
-                    _bySource.TryRemove(oldKey, out _);
+                for (int k = 0; k < 2 && _insertionOrder.TryDequeue(out var oldItem); k++)
+                    _bySource.TryRemove(new KeyValuePair<(uint, ushort, byte), CorrelationEntry>(oldItem.Key, oldItem.Entry));
             }
             return;
         }
@@ -631,9 +673,9 @@ internal sealed class ProcessCorrelationTable : IDisposable
             int targetRemove = excess + Math.Max(1, _capacity / 10);
             int removed = 0;
 
-            while (removed < targetRemove && _insertionOrder.TryDequeue(out var key))
+            while (removed < targetRemove && _insertionOrder.TryDequeue(out var item))
             {
-                if (_bySource.TryRemove(key, out _))
+                if (_bySource.TryRemove(new KeyValuePair<(uint, ushort, byte), CorrelationEntry>(item.Key, item.Entry)))
                     removed++;
             }
 
@@ -656,7 +698,7 @@ internal sealed class ProcessCorrelationTable : IDisposable
         }
     }
 
-    private void EnqueueBoundedV6((UInt128 srcV6, ushort port, byte proto) key)
+    private void EnqueueBoundedV6((UInt128 srcV6, ushort port, byte proto) key, CorrelationEntry entry)
     {
         int maxQueue = Math.Max(64, _capacity * 2);
         if (_insertionOrderV6.Count >= maxQueue)
@@ -664,7 +706,7 @@ internal sealed class ProcessCorrelationTable : IDisposable
             int budget = Math.Max(16, _capacity / 4);
             while (budget-- > 0 && _insertionOrderV6.Count >= maxQueue && _insertionOrderV6.TryDequeue(out _)) { }
         }
-        _insertionOrderV6.Enqueue(key);
+        _insertionOrderV6.Enqueue((key, entry));
     }
 
     private void EnsureCapacityV6(long nowTicks)
@@ -675,8 +717,8 @@ internal sealed class ProcessCorrelationTable : IDisposable
         {
             if (count >= _capacity + Math.Max(16, _capacity / 4))
             {
-                for (int k = 0; k < 2 && _insertionOrderV6.TryDequeue(out var oldKey); k++)
-                    _bySourceV6.TryRemove(oldKey, out _);
+                for (int k = 0; k < 2 && _insertionOrderV6.TryDequeue(out var oldItem); k++)
+                    _bySourceV6.TryRemove(new KeyValuePair<(UInt128, ushort, byte), CorrelationEntry>(oldItem.Key, oldItem.Entry));
             }
             return;
         }
@@ -687,9 +729,9 @@ internal sealed class ProcessCorrelationTable : IDisposable
             int targetRemove = excess + Math.Max(1, _capacity / 10);
             int removed = 0;
 
-            while (removed < targetRemove && _insertionOrderV6.TryDequeue(out var key))
+            while (removed < targetRemove && _insertionOrderV6.TryDequeue(out var item))
             {
-                if (_bySourceV6.TryRemove(key, out _))
+                if (_bySourceV6.TryRemove(new KeyValuePair<(UInt128, ushort, byte), CorrelationEntry>(item.Key, item.Entry)))
                     removed++;
             }
 

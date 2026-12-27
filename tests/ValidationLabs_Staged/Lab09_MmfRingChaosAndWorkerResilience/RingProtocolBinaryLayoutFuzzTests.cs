@@ -1,3 +1,4 @@
+using System.Diagnostics;
 ﻿// ============================================================================
 // Magen 3.2 Unified — Validation Lab 09 (Suite 5 of 5)
 // Target Path: tests/Magen.Tests/ValidationLabs/Lab09_MmfRingChaosAndWorkerResilience/
@@ -30,13 +31,13 @@ public sealed class RingProtocolBinaryLayoutFuzzTests
     private const int Slots = 16;
 
 
-    private static (MemoryMappedFile Mmf, MemoryMappedViewAccessor Acc) CreateEphemeralRing(string tag)
+    private static DisposableRingPair CreateEphemeralRing(string tag)
     {
         string name = $"MagenLab09_Fuzz_{tag}_{Guid.NewGuid():N}";
         var mmf = MemoryMappedFile.CreateOrOpen(name, RingProtocol.TotalBytes(Slots));
         var acc = mmf.CreateViewAccessor();
         RingProtocol.EnsureHeader(acc, Slots);
-        return (mmf, acc);
+        return new DisposableRingPair(mmf, acc);
     }
 
 
@@ -57,7 +58,7 @@ public sealed class RingProtocolBinaryLayoutFuzzTests
             long baseOff = RingProtocol.StatusBase(0);
             acc.WriteArray(baseOff, rawHeader, 0, 128);
             // Must never throw regardless of arbitrary 128-byte adversarial contents
-            _ = NativeRingAtomics.TryClaimFilledSlot(acc, 0, out _);
+            _ = Lab09RingTestHelpers.TryClaimFilledSlot(acc, 0, out _);
         }, iter: 1_000);
     }
 
@@ -82,9 +83,10 @@ public sealed class RingProtocolBinaryLayoutFuzzTests
                 bool committed = NativeRingAtomics.TryCommitVerdictV2(
                     acc, 1, callerJob,
                     rawScore, 0f, 0, 0f,
-                    (ActionDirective)rawDir,
-                    ReasonCode.Clean,
-                    RingStatusCode.Ok);
+                    rawDir,
+                    (int)ReasonCode.None,
+                    (int)RingStatusCode.Ok,
+                    Stopwatch.GetTimestamp());
 
 
                 bool expected = initialStatus == (int)SlotStatus.Processing && matchingJobId;
@@ -96,14 +98,14 @@ public sealed class RingProtocolBinaryLayoutFuzzTests
     [Fact]
     public void CsCheck_JobTagFunction_DeterministicAndCollisionFreeAcrossRandomGuids()
     {
-        var seen = new HashSet<ulong>();
+        var seen = new System.Collections.Concurrent.ConcurrentDictionary<ulong, byte>();
         Gen.Byte.Array[16].Sample(bytes =>
         {
             var g = new Guid(bytes);
-            ulong t1 = RingProtocol.ComputeJobTag(g);
-            ulong t2 = RingProtocol.ComputeJobTag(g);
+            long t1 = RingProtocol.ComputeJobTag(g);
+            long t2 = RingProtocol.ComputeJobTag(g);
             Assert.Equal(t1, t2);
-            seen.Add(t1);
+            seen.TryAdd(unchecked((ulong)t1), 0);
         }, iter: 2_000);
         Assert.True(seen.Count >= 1_999);
     }
@@ -160,7 +162,7 @@ public sealed class RingProtocolBinaryLayoutFuzzTests
             int winners = 0;
             Parallel.For(0, 8, _ =>
             {
-                if (NativeRingAtomics.TryClaimFilledSlot(acc, 2, out Guid claimed) && claimed == job)
+                if (Lab09RingTestHelpers.TryClaimFilledSlot(acc, 2, out Guid claimed) && claimed == job)
                     Interlocked.Increment(ref winners);
             });
 
@@ -215,7 +217,7 @@ public sealed class RingProtocolBinaryLayoutFuzzTests
 
 
         // Slot 1 must remain 100% intact
-        Assert.True(NativeRingAtomics.TryClaimFilledSlot(acc, 1, out Guid readNeighbor));
+        Assert.True(Lab09RingTestHelpers.TryClaimFilledSlot(acc, 1, out Guid readNeighbor));
         Assert.Equal(neighborJob, readNeighbor);
     }
 
@@ -226,7 +228,7 @@ public sealed class RingProtocolBinaryLayoutFuzzTests
         using var pair = CreateEphemeralRing("committing_lock");
         var acc = pair.Acc;
         RingProtocol.WriteStatus(acc, 3, (int)SlotStatus.Committing);
-        Assert.False(NativeRingAtomics.TryClaimFilledSlot(acc, 3, out _));
+        Assert.False(Lab09RingTestHelpers.TryClaimFilledSlot(acc, 3, out _));
     }
 
 

@@ -1,3 +1,4 @@
+using Magen.Inspect;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
@@ -36,7 +37,7 @@ internal sealed class Lab06ProxyTestHarness : IAsyncDisposable
     {
         CertificateAuthority = ca;
         Proxy = proxy;
-        _proxyRunTask = Task.Run(() => Proxy.StartAsync(_cts.Token));
+        _proxyRunTask = Task.Run(() => Proxy.Start()); // HIGH-97
     }
 
     /// <summary>
@@ -50,9 +51,11 @@ internal sealed class Lab06ProxyTestHarness : IAsyncDisposable
     {
         var ca = new CertificateAuthority(autoInstallRootCaAtRuntime: false);
         var proxy = new MitmProxyCore(
-            certificateAuthority: ca,
+            ca: ca,
+            scoring: new TextScoringEngine(),
+            logger: null,
             listenPort: 0,
-            allowLoopbackUpstreamForTesting: allowLoopbackUpstreamForTesting);
+            allowLoopbackUpstreamForTesting: allowLoopbackUpstreamForTesting); // HIGH-97
 
         if (maxHtmlBufferBytes.HasValue)
         {
@@ -87,11 +90,7 @@ internal sealed class Lab06ProxyTestHarness : IAsyncDisposable
             // Expected on cancellation
         }
 
-        if (Proxy is IAsyncDisposable asyncProxy)
-        {
-            await asyncProxy.DisposeAsync();
-        }
-        else if (Proxy is IDisposable dispProxy)
+        if (Proxy is IDisposable dispProxy)
         {
             dispProxy.Dispose();
         }

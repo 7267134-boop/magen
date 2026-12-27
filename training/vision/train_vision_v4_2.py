@@ -127,8 +127,8 @@ def export_fp32_with_metadata(model: MagenVisionV42Net, out_path: Path) -> None:
     dummy = torch.randn(1, 3, IMG_SIZE, IMG_SIZE)
     torch.onnx.export(
         model, dummy, str(out_path),
-        input_names=["images"], output_names=["logits"],
-        dynamic_axes={"images": {0: "batch"}, "logits": {0: "batch"}},
+        input_names=["image"], output_names=["logits"],
+        dynamic_axes={"image": {0: "batch"}, "logits": {0: "batch"}},
         opset_version=17, do_constant_folding=True,
     )
     m = onnx.load(str(out_path))

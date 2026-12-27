@@ -181,26 +181,24 @@ public class ArchitectureTests
 
     private static readonly HashSet<string> ConstWhitelist = new()
     {
+        // SCR-20261226-20 (MED-141): Removed 5 stale zero-match entries (Heartbeat.cs, ProcessAuthenticator.cs,
+        // RingProtocol.cs, StreamingRewriter.cs, VisionScorers.cs) and added anti-stale enforcement below.
         "TrafficRouter.cs",
         "Engines.cs",
-        "Heartbeat.cs",
         "UninstallProtection.cs",
         "HeartbeatEmitterService.cs",
         "SandboxLauncher.cs",
         "ServiceSecurity.cs",
-        "ProcessAuthenticator.cs",
         "IpcCommandListener.cs",
+        "MmfRingBufferChannel.cs",
         "LoopbackConfigApi.cs",
         "AdminAuditApi.cs",
-        "RingProtocol.cs",
-        "MmfRingBufferChannel.cs",
         "DnsSourceFetcher.cs",
         "WatchdogArbiter.cs",
         "DnsSinkholeResponder.cs",
         "DomainVerdictEngine.cs",
         "BinaryFuseFilter.cs",
         "DynamicListStore.cs",
-        "StreamingRewriter.cs",
         "Http11Filter.cs",
         "KestrelMitmProxy.cs",
         "SniExtractor.cs",
@@ -210,12 +208,11 @@ public class ArchitectureTests
         "DynamicStatePersistence.cs",
         "Program.cs",
         "WorkerLoop.cs",
-        "VisionScorers.cs",
         "ModelIntegrity.cs",
         "ImagePhashChannel.cs",
         "PixelHeuristicsEngine.cs",
         "DualScoringEngine.cs",
-        "VisionRulesEngine.cs",
+        // SCR-20261226-23 (LOW-45 cleanup): Removed stale VisionRulesEngine.cs (0 numeric const literals).
         "WfpFailClosedManager.cs",
         "WfpNative.cs",
         "WinDivertNative.cs",
@@ -236,17 +233,36 @@ public class ArchitectureTests
     public void Rule5_ConstNumericLiterals_OnlyIn_ConstantsCs()
     {
         var violations = new List<string>();
+        var whitelistHits = new HashSet<string>(StringComparer.Ordinal);
         foreach (var file in SourceFilesUnder("src"))
         {
             var name = Path.GetFileName(file);
-            if (name == "Constants.cs" || ConstWhitelist.Contains(name)) continue;
+            if (name == "Constants.cs") continue;
+            bool hasHit = false;
+            string? firstHit = null;
             foreach (var line in File.ReadLines(file))
+            {
                 if (Regex.IsMatch(
                     line, @"\bconst\s+(ushort|uint|int|long|ulong|byte|sbyte|double|float|decimal)\s+\w+\s*=\s*\d"))
-                { violations.Add($"{name}: {line.Trim()}"); break; }
+                {
+                    hasHit = true;
+                    firstHit = line.Trim();
+                    break;
+                }
+            }
+            if (!hasHit) continue;
+            if (ConstWhitelist.Contains(name))
+            {
+                whitelistHits.Add(name);
+                continue;
+            }
+            violations.Add($"{name}: {firstHit}");
         }
         Assert.True(violations.Count == 0,
             "Const literals outside Constants.cs: " + string.Join(" | ", violations));
+        var staleWhitelist = ConstWhitelist.Except(whitelistHits, StringComparer.Ordinal).OrderBy(x => x).ToList();
+        Assert.True(staleWhitelist.Count == 0,
+            "Stale ConstWhitelist entries with 0 numeric const literals (remove them!): " + string.Join(", ", staleWhitelist));
     }
 
     // ========================================================================
@@ -971,6 +987,33 @@ public class ArchitectureTests
         Assert.Contains("OffIntensity", workerSrc, StringComparison.Ordinal);
         Assert.Contains("ContentTypeRgb384", workerSrc, StringComparison.Ordinal);
         Assert.Contains("ContentTypeVideoKeyframe", workerSrc, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Rule 13 (SCR-20261226-20, MED-134): Permanently forbids hollow x || !x tautology assertions across tests/.
+    /// </summary>
+    [Fact]
+    public void Rule13_ZeroTautologyAssertionsInTests()
+    {
+        var tautologyRx = new Regex(
+            @"Assert\.True\s*\(\s*(?:(\w+)\s*\|\|\s*!\1|!(\w+)\s*\|\|\s*\2)\s*\)",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        var violations = new List<string>();
+        var sep = Path.DirectorySeparatorChar;
+        var root = FindRepoRootCanonical();
+        foreach (var file in Directory.GetFiles(Path.Combine(root, "tests"), "*.cs", SearchOption.AllDirectories))
+        {
+            if (file.Contains($"{sep}obj{sep}") || file.Contains($"{sep}bin{sep}")) continue;
+            if (Path.GetFileName(file).Equals("ArchitectureTests.cs", StringComparison.OrdinalIgnoreCase)) continue;
+            var lines = File.ReadAllLines(file);
+            for (int i = 0; i < lines.Length; i++)
+            {
+                if (tautologyRx.IsMatch(lines[i]))
+                    violations.Add($"{Path.GetRelativePath(root, file)}:{i + 1}: {lines[i].Trim()}");
+            }
+        }
+        Assert.True(violations.Count == 0,
+            "Tautology assertions forbidden:\n" + string.Join("\n", violations));
     }
 
     private static string FindRepoRootCanonical()

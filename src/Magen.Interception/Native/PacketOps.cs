@@ -144,6 +144,18 @@ internal static class PacketOps
     }
 
     /// <summary>
+    /// What/How/Why (SCR-20261225-13, MED-35):
+    /// True when the IPv4 packet is ANY fragment (either MF=1 first fragment or FragmentOffset > 0 subsequent fragment).
+    /// </summary>
+    public static bool IsIpv4Fragmented(ReadOnlySpan<byte> p)
+    {
+        if (p.Length < Ipv4MinHeaderLength || (p[OffIhl] >> 4) != 4)
+            return false;
+        ushort fragField = BinaryPrimitives.ReadUInt16BigEndian(p.Slice(OffFlagsFragment, 2));
+        return (fragField & (Ipv4MoreFragmentsMask | Ipv4FragOffsetMask)) != 0;
+    }
+
+    /// <summary>
     /// True when the frame is a structurally valid IPv6 packet carrying TCP (6) or UDP (17),
     /// walking standard IPv6 extension headers with strict bounds so IPv6 flows can be
     /// inspected or blocked fail-closed rather than bypassed.

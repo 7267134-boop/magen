@@ -70,7 +70,7 @@ public sealed class ExtremeConcurrency64Producers16SlotsTortureTests
                     bool processedAny = false;
                     for (int s = 0; s < slotCount && !ct.IsCancellationRequested; s++)
                     {
-                        if (!NativeRingAtomics.TryClaimFilledSlot(acc, s, out Guid jobId))
+                        if (!Lab09RingTestHelpers.TryClaimFilledSlot(acc, s, out Guid jobId))
                             continue;
 
 
@@ -90,21 +90,22 @@ public sealed class ExtremeConcurrency64Producers16SlotsTortureTests
                         var verdict = handler is not null
                             ? handler(s, jobId, contentType, textLen, mediaLen)
                             : ((firstByte & 1) == 0
-                                ? (0.12f, ActionDirective.Allow, ReasonCode.Clean)
-                                : (0.91f, ActionDirective.BlockConnection, ReasonCode.AiTextBlocked));
+                                ? (0.12f, ActionDirective.Allow, ReasonCode.None)
+                                : (0.91f, ActionDirective.BlockConnection, ReasonCode.ThresholdBlock));
 
 
                         NativeRingAtomics.TryCommitVerdictV2(
                             acc,
                             s,
                             jobId,
-                            verdict.Score,
-                            calibratedLogOddsDelta: verdict.Score > 0.5f ? 2.5f : -2.5f,
-                            predictedClassBitmask: verdict.Score > 0.5f ? (byte)0x01 : (byte)0x00,
-                            maxSeverityScore: verdict.Score,
-                            verdict.Dir,
-                            verdict.Reason,
-                            RingStatusCode.Ok);
+                            verdict.Item1,
+                            calibratedLogOddsDelta: verdict.Item1 > 0.5f ? 2.5f : -2.5f,
+                            predictedClassBitmask: verdict.Item1 > 0.5f ? (byte)0x01 : (byte)0x00,
+                            maxSeverityScore: verdict.Item1,
+                            (int)verdict.Item2,
+                            (int)verdict.Item3,
+                            (int)RingStatusCode.Ok,
+                            Stopwatch.GetTimestamp());
 
 
                         slotEvents[s].Set();
@@ -162,19 +163,9 @@ public sealed class ExtremeConcurrency64Producers16SlotsTortureTests
                 bool expectBlock = (reqId.ToByteArray()[0] & 1) == 1;
 
 
-                var job = new FilteringContextObject
+                var job = new FilteringContextObject(reqId, 0, $"https://lab09.magen.local/p{p}/j{i}", DateTimeOffset.UtcNow, 0.5, false)
                 {
-                    RequestId = reqId,
-                    Url = $"https://lab09.magen.local/p{p}/j{i}",
                     TextSample = kind is 0 or 3 ? $"Sample Hebrew/English payload p={p} i={i}" : null,
-                    MediaBytes = kind switch
-                    {
-                        1 => rawImg,
-                        2 => rgb384,
-                        3 => rawImg,
-                        4 => rawImg,
-                        _ => null
-                    },
                     Intensity = 50
                 };
 
@@ -263,12 +254,9 @@ public sealed class ExtremeConcurrency64Producers16SlotsTortureTests
             {
                 var id = Guid.NewGuid();
                 bool expectBlock = (id.ToByteArray()[0] & 1) == 1;
-                var job = new FilteringContextObject
+                var job = new FilteringContextObject(id, 0, $"https://matrix.magen.local/{jobKind}/{p}/{j}", DateTimeOffset.UtcNow, 0.5, false)
                 {
-                    RequestId = id,
-                    Url = $"https://matrix.magen.local/{jobKind}/{p}/{j}",
                     TextSample = jobKind is 0 or 3 ? $"matrix-text-{p}-{j}" : null,
-                    MediaBytes = jobKind == 0 ? null : media,
                     Intensity = 60
                 };
 
@@ -329,10 +317,8 @@ public sealed class ExtremeConcurrency64Producers16SlotsTortureTests
             using var reqCts = new CancellationTokenSource(cancelAfterMs);
             try
             {
-                await channel.InferAsync(new FilteringContextObject
+                await channel.InferAsync(new FilteringContextObject(Guid.NewGuid(), 0, "https://cancel.magen.local/test", DateTimeOffset.UtcNow, 0.5, false)
                 {
-                    RequestId = Guid.NewGuid(),
-                    Url = "https://cancel.magen.local/test",
                     TextSample = "cancel-probe"
                 }, reqCts.Token).ConfigureAwait(false);
             }
@@ -348,10 +334,8 @@ public sealed class ExtremeConcurrency64Producers16SlotsTortureTests
         int postCancelSuccess = 0;
         for (int i = 0; i < DefaultSlots; i++)
         {
-            var res = await channel.InferAsync(new FilteringContextObject
-            {
-                RequestId = Guid.NewGuid(),
-                Url = $"https://postcancel.magen.local/{i}",
+            var res = await channel.InferAsync(new FilteringContextObject(Guid.NewGuid(), 0, $"https://postcancel.magen.local/{i}", DateTimeOffset.UtcNow, 0.5, false)
+                {
                 TextSample = $"post-cancel-{i}"
             }, CancellationToken.None);
 

@@ -22,25 +22,7 @@ using Magen.Shared;
 /// </remarks>
 internal sealed class SiteReputationStore : ISiteReputationStore
 {
-    // Multi-tenant CDN, cloud storage, and shared hosting suffixes that MUST NEVER receive domain-wide FastAllow.
-    private static readonly string[] MultiTenantSharedHostSuffixes =
-    [
-        "cloudfront.net", "amazonaws.com", "googleapis.com", "googleusercontent.com",
-        "gstatic.com", "jsdelivr.net", "unpkg.com", "cdnjs.cloudflare.com",
-        "githubusercontent.com", "github.io", "gitlab.io", "pages.dev", "workers.dev",
-        "vercel.app", "netlify.app", "web.app", "firebaseapp.com", "azurewebsites.net",
-        "appspot.com", "herokuapp.com", "blogspot.com", "wordpress.com", "wixsite.com",
-        "squarespace.com", "shopify.com", "tumblr.com", "medium.com", "substack.com",
-        "dropbox.com", "dropboxusercontent.com", "notion.so", "notion.site", "drive.google.com",
-        "docs.google.com", "sites.google.com", "storage.googleapis.com", "r2.dev", "blob.core.windows.net",
-        "cdn.discordapp.com", "discordapp.com", "discord.com", "telegra.ph", "t.me", "telegram.org",
-        "fly.dev", "onrender.com", "railway.app", "replit.app", "glitch.me",
-        "digitaloceanspaces.com", "backblazeb2.com", "b-cdn.net", "akamaized.net", "fastly.net",
-        "pastebin.com"
-    ];
-
-    private static readonly FrozenSet<string> MultiTenantHostSet =
-        MultiTenantSharedHostSuffixes.ToFrozenSet(StringComparer.Ordinal);
+    // SCR-20261226-16 (MED-64): Multi-tenant CDN, cloud storage, and shared hosting suffixes centralized in SharedDomainLists.
 
     private sealed class MutableSiteState
     {
@@ -87,27 +69,8 @@ internal sealed class SiteReputationStore : ISiteReputationStore
     };
 
     /// <summary>Returns true if host matches or is a subdomain of a multi-tenant CDN / shared-hosting suffix.</summary>
-    internal static bool IsMultiTenantSharedHost(string canonicalHost)
-    {
-        if (string.IsNullOrEmpty(canonicalHost))
-            return false;
-
-        var span = canonicalHost.AsSpan();
-        var lookup = MultiTenantHostSet.GetAlternateLookup<ReadOnlySpan<char>>();
-        if (lookup.Contains(span))
-            return true;
-
-        int pos = 0;
-        while (true)
-        {
-            int dot = span.Slice(pos).IndexOf('.');
-            if (dot < 0) break;
-            pos += dot + 1;
-            if (pos < span.Length && lookup.Contains(span.Slice(pos)))
-                return true;
-        }
-        return false;
-    }
+    internal static bool IsMultiTenantSharedHost(string canonicalHost) =>
+        SharedDomainLists.IsMultiTenantCloudSuffix(canonicalHost.AsSpan());
 
     public SiteReputationSnapshot GetReputation(string host, string pathPrefix = "/") =>
         GetReputationForIntensity(host, pathPrefix, activeIntensity: 50);
@@ -289,14 +252,63 @@ internal sealed class SiteReputationStore : ISiteReputationStore
                         lock (hostState.Sync)
                         {
                             ApplyTimeDecayLocked(hostState, now);
+
+                            // SCR-20261222-08 / HIGH-57 (What/How/Why):
+                            // - What: Preserve Tier monotonicity, EWMA risk, and Safe/Unsafe PathSpread when
+                            //   propagating sub-path observations to the root host/ state.
+                            // - How: Updates HasTierObservation/MinEvaluatedTier (recalibrating on tier escalation),
+                            //   EwmaRisk, SeenSafePathWindowKeys/DistinctSafePathHashes/DistinctSafeTimeBuckets,
+                            //   and DistinctUnsafePathHashes under hostState.Sync.
+                            // - Why: Ensures intensity-monotonicity checks in GetReputationForIntensity apply to
+                            //   propagated roots and distinct blocked sub-paths contribute to FastBlock quorum.
+                            if (hostState.HasTierObservation && tier > hostState.MinEvaluatedTier)
+                            {
+                                hostState.AlphaSafe = Constants.ReputationPriorAlpha;
+                                hostState.SeenSafePathWindowKeys.Clear();
+                                hostState.DistinctSafePathHashes.Clear();
+                                hostState.DistinctSafeTimeBuckets.Clear();
+                                if (hostState.State == SiteReputationState.FastAllow)
+                                    hostState.State = SiteReputationState.Graylist;
+                                hostState.MinEvaluatedTier = tier;
+                            }
+                            else if (!hostState.HasTierObservation)
+                            {
+                                hostState.MinEvaluatedTier = tier;
+                                hostState.HasTierObservation = true;
+                            }
+                            else if (isSafe && tier < hostState.MinEvaluatedTier)
+                            {
+                                hostState.MinEvaluatedTier = tier;
+                            }
+
                             if (isSafe)
                             {
-                                if (isFreshSafeSample)
+                                if (hostState.SeenSafePathWindowKeys.Count >= MaxSeenSafePathWindowKeys)
+                                {
+                                    EvictOldestSafePathWindowKeysLocked(hostState, timeBucket);
+                                }
+                                bool hostFreshSafe = isFreshSafeSample &&
+                                                     hostState.SeenSafePathWindowKeys.Count < MaxSeenSafePathWindowKeys &&
+                                                     hostState.SeenSafePathWindowKeys.Add(dedupKey);
+                                if (hostState.DistinctSafePathHashes.Count < 64)
+                                    hostState.DistinctSafePathHashes.Add(pathHash);
+                                if (hostState.DistinctSafeTimeBuckets.Count < 32)
+                                    hostState.DistinctSafeTimeBuckets.Add(timeBucket);
+
+                                if (hostFreshSafe)
+                                {
                                     hostState.AlphaSafe += evidenceWeight * 0.5;
+                                    hostState.EwmaRisk = Constants.ReputationEwmaLambdaAllow * clampedRisk
+                                        + (1.0 - Constants.ReputationEwmaLambdaAllow) * hostState.EwmaRisk;
+                                }
                             }
                             else
                             {
+                                if (hostState.DistinctUnsafePathHashes.Count < 64)
+                                    hostState.DistinctUnsafePathHashes.Add(pathHash);
                                 hostState.BetaUnsafe += evidenceWeight;
+                                hostState.EwmaRisk = Constants.ReputationEwmaLambdaBlock * Math.Max(clampedRisk, 0.85)
+                                    + (1.0 - Constants.ReputationEwmaLambdaBlock) * hostState.EwmaRisk;
                             }
                             hostState.TotalVisits++;
                             Volatile.Write(ref hostState.LastUpdatedUnixSeconds, now);
@@ -412,8 +424,10 @@ internal sealed class SiteReputationStore : ISiteReputationStore
 
         // Multi-tenant CDNs and shared hosting platforms can NEVER attain domain-wide FastAllow.
         // Require either distinct path spread (>= 2 paths) OR time spread (>= 2 distinct 5-minute buckets).
+        // SCR-20261222-08 / HIGH-58: NEVER return FastAllow when lastObservationSafe is false (immediate demotion on block).
         bool hasSafeSpread = state.DistinctSafePathHashes.Count >= 2 || state.DistinctSafeTimeBuckets.Count >= 2;
-        if (!isMultiTenant &&
+        if (lastObservationSafe &&
+            !isMultiTenant &&
             hasSafeSpread &&
             l95 >= Constants.ReputationFastAllowLowerBound &&
             nEff >= Constants.ReputationMinEffectiveObservations &&

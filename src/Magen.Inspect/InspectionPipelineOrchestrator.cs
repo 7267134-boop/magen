@@ -61,11 +61,32 @@ internal sealed class InspectionPipelineOrchestrator : IPipelineOrchestrator
         _fastAccessGate = fastAccessGate;
     }
 
+    // [SCR-20261222-06 / HIGH-67] Ensure legacy code pages (windows-1255, iso-8859-8) resolve in .NET 10.
+    static InspectionPipelineOrchestrator()
+    {
+        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+    }
+
     public async Task<UnifiedVerdict> ProcessAsync(FilteringContextObject ctx,
         Stream body, CancellationToken ct)
     {
         try
         {
+            // [SCR-20261222-06 / CRIT-15]
+            // What: Fail closed immediately when the text dictionary failed to load (!DictionaryLoaded).
+            // How: Return UnifiedVerdict.CreateBlock with ReasonCode.FailClosedError before any fast-gate/L2 Allow.
+            // Why: Prevents missing/corrupt/unsigned dictionaries from silently passing all HTTP text as Allow.
+            if (!_scoring.DictionaryLoaded)
+            {
+                double safeProb = double.IsFinite(ctx.PriorProbability)
+                    ? Math.Clamp(ctx.PriorProbability, 0.5, 1.0)
+                    : 1.0;
+                return UnifiedVerdict.CreateBlock(
+                    ctx.RequestId, SourceLayer.StaticRules,
+                    prob: safeProb, Constants.VerdictSeverityFailClosed,
+                    ReasonCode.FailClosedError);
+            }
+
             // Magen 2.5 Phase 1 Unified Fast-Access Gate check (L1 DNS + Site Reputation + L0.5 Encrypted Cache)
             // BEFORE allocating streaming buffers or running L2/L3/L4 AI!
             double? grayPriorFromGate = null;
@@ -75,7 +96,8 @@ internal sealed class InspectionPipelineOrchestrator : IPipelineOrchestrator
                 byte activeIntensity = _policyProvider is not null
                     ? (byte)Math.Clamp((int)Math.Round(_policyProvider().Intensity), 0, 100)
                     : (byte)50;
-                var fastDecision = _fastAccessGate.EvaluateUrlFast(fastUri.Host, fastUri.PathAndQuery, activeIntensity);
+                // [SCR-20261222-06 / HIGH-67] Normalize trailing FQDN dot (example.com. -> example.com).
+                var fastDecision = _fastAccessGate.EvaluateUrlFast(fastUri.Host.TrimEnd('.'), fastUri.PathAndQuery, activeIntensity);
                 if (fastDecision.IsResolved)
                 {
                     return fastDecision.Directive == ActionDirective.Allow
@@ -87,13 +109,20 @@ internal sealed class InspectionPipelineOrchestrator : IPipelineOrchestrator
                 grayPriorFromGate = fastDecision.ContinuousRiskPrior;
             }
 
+            // [SCR-20261222-06 / HIGH-67]
+            // What: Sniff BOM / <meta charset=...> (windows-1255, iso-8859-8, utf-16, utf-8), stream via the
+            //       5-parameter CountFlaggedWordsStreaming overload (isFinal: false in loop, isFinal: true at EOF),
+            //       normalize trailing dot on host, and never record transient error verdicts to _fastAccessGate.
+            // How: Read initial chunk before creating Decoder, detect charset, rent appropriately sized charBuf,
+            //      pass carryScannedLen across chunks, and guard RecordVerdictFeedback against FailClosedError/SafeDefaultOverload.
+            // Why: Fixes Hebrew legacy-charset corruption, chunk-boundary HTML entity splitting, trailing-dot fast-path
+            //      bypass, and reputation poisoning of clean sites on transient AI timeouts.
             var byteBuf = System.Buffers.ArrayPool<byte>.Shared.Rent(8192);
-            var charBuf = System.Buffers.ArrayPool<char>.Shared.Rent(
-                Encoding.UTF8.GetMaxCharCount(8192));
+            char[]? charBuf = null;
             try
             {
-                var decoder = Encoding.UTF8.GetDecoder();
                 var carry = string.Empty;
+                int carryScannedLen = 0;
                 var seenPatterns = new HashSet<int>();
                 var totalHits = 0;
                 long totalBytes = 0;
@@ -101,14 +130,14 @@ internal sealed class InspectionPipelineOrchestrator : IPipelineOrchestrator
                 var headBuilder = new StringBuilder(MaxTextSampleHeadChars);
                 var tailBuilder = new StringBuilder(MaxTextSampleTailChars);
 
-                static void AppendHeadTail(StringBuilder head, StringBuilder tailBuf, string chunk)
+                static void AppendHeadTail(StringBuilder head, StringBuilder tailBuf, ReadOnlySpan<char> chunk)
                 {
-                    if (string.IsNullOrEmpty(chunk)) return;
+                    if (chunk.IsEmpty) return;
                     int offset = 0;
                     if (head.Length < MaxTextSampleHeadChars)
                     {
                         int take = Math.Min(chunk.Length, MaxTextSampleHeadChars - head.Length);
-                        head.Append(chunk, 0, take);
+                        head.Append(chunk.Slice(0, take));
                         offset = take;
                     }
                     if (offset < chunk.Length)
@@ -117,36 +146,55 @@ internal sealed class InspectionPipelineOrchestrator : IPipelineOrchestrator
                         if (remLen >= MaxTextSampleTailChars)
                         {
                             tailBuf.Clear();
-                            tailBuf.Append(chunk, chunk.Length - MaxTextSampleTailChars, MaxTextSampleTailChars);
+                            tailBuf.Append(chunk.Slice(chunk.Length - MaxTextSampleTailChars, MaxTextSampleTailChars));
                         }
                         else
                         {
                             int overflow = (tailBuf.Length + remLen) - MaxTextSampleTailChars;
                             if (overflow > 0)
                                 tailBuf.Remove(0, overflow);
-                            tailBuf.Append(chunk, offset, remLen);
+                            tailBuf.Append(chunk.Slice(offset, remLen));
                         }
                     }
                 }
 
-                int read;
-                while ((read = await body.ReadAsync(byteBuf, ct)) > 0)
+                int firstRead = await body.ReadAsync(byteBuf.AsMemory(0, 8192), ct);
+                int bomLen = 0;
+                Encoding encoding = firstRead > 0
+                    ? SniffEncoding(byteBuf.AsSpan(0, firstRead), out bomLen)
+                    : Encoding.UTF8;
+
+                charBuf = System.Buffers.ArrayPool<char>.Shared.Rent(
+                    Math.Max(encoding.GetMaxCharCount(8192), 8192));
+                var decoder = encoding.GetDecoder();
+
+                int read = firstRead;
+                int startOffset = bomLen;
+                while (read > 0)
                 {
                     totalBytes += read;
-                    var chars = decoder.GetChars(byteBuf, 0, read, charBuf, 0, flush: false);
-                    if (chars <= 0) continue;
-                    var chunkText = new string(charBuf, 0, chars);
-                    totalHits += _scoring.CountFlaggedWordsStreaming(chunkText, ref carry, seenPatterns);
-                    AppendHeadTail(headBuilder, tailBuilder, chunkText);
+                    int byteCount = read - startOffset;
+                    if (byteCount > 0)
+                    {
+                        var chars = decoder.GetChars(byteBuf, startOffset, byteCount, charBuf, 0, flush: false);
+                        if (chars > 0)
+                        {
+                            var chunkSpan = charBuf.AsSpan(0, chars);
+                            totalHits += _scoring.CountFlaggedWordsStreaming(
+                                chunkSpan, ref carry, seenPatterns, isFinal: false, ref carryScannedLen);
+                            AppendHeadTail(headBuilder, tailBuilder, chunkSpan);
+                        }
+                    }
+                    startOffset = 0;
+                    read = await body.ReadAsync(byteBuf.AsMemory(0, 8192), ct);
                 }
 
                 var tail = decoder.GetChars(byteBuf, 0, 0, charBuf, 0, flush: true);
+                var finalSpan = tail > 0 ? charBuf.AsSpan(0, tail) : ReadOnlySpan<char>.Empty;
+                totalHits += _scoring.CountFlaggedWordsStreaming(
+                    finalSpan, ref carry, seenPatterns, isFinal: true, ref carryScannedLen);
                 if (tail > 0)
-                {
-                    var tailText = new string(charBuf, 0, tail);
-                    totalHits += _scoring.CountFlaggedWordsStreaming(tailText, ref carry, seenPatterns);
-                    AppendHeadTail(headBuilder, tailBuilder, tailText);
-                }
+                    AppendHeadTail(headBuilder, tailBuilder, finalSpan);
 
                 string combinedSample = tailBuilder.Length == 0
                     ? headBuilder.ToString()
@@ -161,10 +209,15 @@ internal sealed class InspectionPipelineOrchestrator : IPipelineOrchestrator
                 {
                     verdict = UnifiedVerdict.CreateBlock(
                         ctx.RequestId, SourceLayer.HeuristicHIL, decision.Probability,
-                        Constants.VerdictSeverityThresholdBlock, ReasonCode.ThresholdBlock);
+                        decision.Reason == ReasonCode.FailClosedError
+                            ? Constants.VerdictSeverityFailClosed
+                            : Constants.VerdictSeverityThresholdBlock,
+                        decision.Reason == ReasonCode.FailClosedError
+                            ? ReasonCode.FailClosedError
+                            : ReasonCode.ThresholdBlock);
                 }
                 else if (decision.Directive == ActionDirective.Allow &&
-                         !(grayPriorFromGate.HasValue && double.IsFinite(grayPriorFromGate.Value) && grayPriorFromGate.Value >= 0.75))
+                         !(double.IsFinite(grayPriorFromGate ?? ctx.PriorProbability) && (grayPriorFromGate ?? ctx.PriorProbability) >= 0.75))
                 {
                     verdict = UnifiedVerdict.CreateAllow(
                         ctx.RequestId, SourceLayer.HeuristicHIL, decision.Probability);
@@ -178,7 +231,9 @@ internal sealed class InspectionPipelineOrchestrator : IPipelineOrchestrator
 
                 // INSP-11: Pass final verdict.Reason & verdict.ProbabilityScore so L4 AI blocks feed back to DNS.
                 ReportFeedback(ctx.Url, verdict, verdict.Reason, verdict.ProbabilityScore);
-                if (_fastAccessGate is not null && !string.IsNullOrWhiteSpace(ctx.Url) &&
+                if (_fastAccessGate is not null &&
+                    verdict.Reason is not (ReasonCode.GrayEscalation or ReasonCode.SafeDefaultOverload or ReasonCode.FailClosedError) &&
+                    !string.IsNullOrWhiteSpace(ctx.Url) &&
                     Uri.TryCreate(ctx.Url, UriKind.Absolute, out var fbUri))
                 {
                     byte activeIntensity = _policyProvider is not null
@@ -188,7 +243,7 @@ internal sealed class InspectionPipelineOrchestrator : IPipelineOrchestrator
                         ? ComputeCostTier.L4OnnxText
                         : ComputeCostTier.L2DomText;
                     _fastAccessGate.RecordVerdictFeedback(
-                        fbUri.Host,
+                        fbUri.Host.TrimEnd('.'),
                         fbUri.PathAndQuery,
                         verdict.Directive,
                         activeIntensity,
@@ -202,7 +257,8 @@ internal sealed class InspectionPipelineOrchestrator : IPipelineOrchestrator
             finally
             {
                 System.Buffers.ArrayPool<byte>.Shared.Return(byteBuf);
-                System.Buffers.ArrayPool<char>.Shared.Return(charBuf);
+                if (charBuf is not null)
+                    System.Buffers.ArrayPool<char>.Shared.Return(charBuf);
             }
         }
         catch (OperationCanceledException) { throw; }
@@ -272,8 +328,9 @@ internal sealed class InspectionPipelineOrchestrator : IPipelineOrchestrator
                     ctx.RequestId, SourceLayer.HeuristicHIL, Math.Max(l2Probability, fusion.EffectiveThreshold),
                     Constants.VerdictSeverityThresholdBlock, ReasonCode.ThresholdBlock);
             }
-            // INSP-04: Do not let a 4 KB prefix DualScoring Allow override full-body hits or elevated priors (>= 0.70).
-            if (dual.Verdict == DualScoringEngine.Verdict.Allow && totalHits <= 2 && rawProb < 0.70)
+            // [SCR-20261222-06 / HIGH-65] Do not let DualScoring Allow override ANY L2 TextScoringEngine hit
+            // (including 1-2 obfuscated hits that DualScoring missed) or elevated priors (>= 0.70).
+            if (dual.Verdict == DualScoringEngine.Verdict.Allow && totalHits == 0 && rawProb < 0.70)
             {
                 return UnifiedVerdict.CreateAllow(
                     ctx.RequestId, SourceLayer.HeuristicHIL, Math.Min(l2Probability, 0.15));
@@ -385,12 +442,35 @@ internal sealed class InspectionPipelineOrchestrator : IPipelineOrchestrator
 
             if (isRoot && probability >= DomainRootBlockMinProb)
             {
-                _feedback.Report(host, ActionDirective.BlockConnection);
+                // SCR-20261222-08 / HIGH-54 Round-2 (C1): Forward observedPath to IDnsFeedbackReporter.
+                _feedback.Report(host, ActionDirective.BlockConnection, uri.AbsolutePath);
                 return;
             }
 
+            // CrossWave INSP-06: Partial eviction (trim 25% lowest-count entries) instead of global Clear()
+            // so a throwaway-host flood cannot wipe escalation state for active multi-hit hosts.
             if (_blockedPathsByHost.Count >= MaxTrackedHosts && !_blockedPathsByHost.ContainsKey(host))
-                _blockedPathsByHost.Clear();
+            {
+                int toEvict = Math.Max(1, MaxTrackedHosts / 4);
+                int evicted = 0;
+                foreach (var kv in _blockedPathsByHost)
+                {
+                    if (evicted >= toEvict) break;
+                    int cnt;
+                    lock (kv.Value) { cnt = kv.Value.Count; }
+                    if (cnt <= 1 && _blockedPathsByHost.TryRemove(kv.Key, out _))
+                        evicted++;
+                }
+                if (evicted == 0)
+                {
+                    foreach (var kv in _blockedPathsByHost)
+                    {
+                        if (evicted >= toEvict) break;
+                        if (_blockedPathsByHost.TryRemove(kv.Key, out _))
+                            evicted++;
+                    }
+                }
+            }
 
             var paths = _blockedPathsByHost.GetOrAdd(host, _ => new HashSet<string>(StringComparer.OrdinalIgnoreCase));
             bool shouldReportDomainBlock;
@@ -402,14 +482,14 @@ internal sealed class InspectionPipelineOrchestrator : IPipelineOrchestrator
             }
 
             if (shouldReportDomainBlock)
-                _feedback.Report(host, ActionDirective.BlockConnection);
+                _feedback.Report(host, ActionDirective.BlockConnection, uri.AbsolutePath);
 
             return;
         }
 
         if (verdict.Directive == ActionDirective.Allow && isRoot && !_blockedPathsByHost.ContainsKey(host))
         {
-            _feedback.Report(host, ActionDirective.Allow);
+            _feedback.Report(host, ActionDirective.Allow, uri.AbsolutePath);
         }
     }
 
@@ -445,5 +525,134 @@ internal sealed class InspectionPipelineOrchestrator : IPipelineOrchestrator
         Buffer.BlockCopy(raw, 0, packed, 0, headBudget);
         Buffer.BlockCopy(raw, tailStart, packed, headBudget, tailLen);
         return packed;
+    }
+
+    internal static Encoding SniffEncoding(ReadOnlySpan<byte> firstChunk, out int bomLength)
+    {
+        bomLength = 0;
+        if (firstChunk.Length >= 3 && firstChunk[0] == 0xEF && firstChunk[1] == 0xBB && firstChunk[2] == 0xBF)
+        {
+            bomLength = 3;
+            return Encoding.UTF8;
+        }
+        if (firstChunk.Length >= 4 && firstChunk[0] == 0xFF && firstChunk[1] == 0xFE && firstChunk[2] == 0x00 && firstChunk[3] == 0x00)
+        {
+            bomLength = 4;
+            return Encoding.UTF32;
+        }
+        if (firstChunk.Length >= 2 && firstChunk[0] == 0xFF && firstChunk[1] == 0xFE)
+        {
+            bomLength = 2;
+            return Encoding.Unicode;
+        }
+        if (firstChunk.Length >= 2 && firstChunk[0] == 0xFE && firstChunk[1] == 0xFF)
+        {
+            bomLength = 2;
+            return Encoding.BigEndianUnicode;
+        }
+
+        // ASCII-scan first <= 2048 bytes strictly inside <meta ...> tags (skipping HTML comments).
+        int scanLen = Math.Min(firstChunk.Length, 2048);
+        Span<char> ascii = scanLen <= 512 ? stackalloc char[scanLen] : new char[scanLen];
+        for (int i = 0; i < scanLen; i++)
+            ascii[i] = firstChunk[i] < 0x80 ? (char)firstChunk[i] : ' ';
+
+        ReadOnlySpan<char> head = ascii;
+        int pos = 0;
+        while (pos < head.Length)
+        {
+            int ltRel = head.Slice(pos).IndexOf('<');
+            if (ltRel < 0) break;
+            int lt = pos + ltRel;
+
+            // Skip HTML comments <!-- ... -->
+            if (lt + 3 < head.Length && head[lt + 1] == '!' && head[lt + 2] == '-' && head[lt + 3] == '-')
+            {
+                int endRel = head.Slice(lt + 4).IndexOf("-->".AsSpan(), StringComparison.Ordinal);
+                if (endRel < 0) break;
+                pos = lt + 4 + endRel + 3;
+                continue;
+            }
+
+            if (lt + 5 < head.Length &&
+                head.Slice(lt + 1, 4).Equals("meta", StringComparison.OrdinalIgnoreCase) &&
+                (char.IsWhiteSpace(head[lt + 5]) || head[lt + 5] == '/'))
+            {
+                int gtRel = head.Slice(lt + 5).IndexOf('>');
+                int tagEnd = gtRel < 0 ? head.Length : lt + 5 + gtRel;
+                ReadOnlySpan<char> metaAttrs = head.Slice(lt + 5, tagEnd - (lt + 5));
+                int mPos = 0;
+                while (mPos < metaAttrs.Length)
+                {
+                    int rel = metaAttrs.Slice(mPos).IndexOf("charset", StringComparison.OrdinalIgnoreCase);
+                    if (rel < 0) break;
+                    int p = mPos + rel + 7;
+                    while (p < metaAttrs.Length && char.IsWhiteSpace(metaAttrs[p])) p++;
+                    if (p < metaAttrs.Length && metaAttrs[p] == '=')
+                    {
+                        p++;
+                        while (p < metaAttrs.Length && char.IsWhiteSpace(metaAttrs[p])) p++;
+                        if (p < metaAttrs.Length && metaAttrs[p] is '"' or '\'')
+                            p++;
+                        int csStart = p;
+                        while (p < metaAttrs.Length && (char.IsAsciiLetterOrDigit(metaAttrs[p]) || metaAttrs[p] is '-' or '_'))
+                            p++;
+                        if (p > csStart)
+                        {
+                            string csName = new string(metaAttrs.Slice(csStart, p - csStart));
+                            if (TryResolveEncoding(csName, out var resolved))
+                                return resolved;
+                        }
+                    }
+                    mPos = p;
+                }
+                pos = gtRel < 0 ? head.Length : tagEnd + 1;
+                continue;
+            }
+
+            pos = lt + 1;
+        }
+
+        return Encoding.UTF8;
+    }
+
+    private static bool TryResolveEncoding(string name, out Encoding encoding)
+    {
+        if (name.Equals("utf-8", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("utf8", StringComparison.OrdinalIgnoreCase))
+        {
+            encoding = Encoding.UTF8;
+            return true;
+        }
+        if (name.Equals("windows-1255", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("cp1255", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("x-cp1255", StringComparison.OrdinalIgnoreCase))
+        {
+            encoding = Encoding.GetEncoding(1255);
+            return true;
+        }
+        if (name.Equals("iso-8859-8", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("iso-8859-8-i", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("hebrew", StringComparison.OrdinalIgnoreCase))
+        {
+            encoding = Encoding.GetEncoding(28598);
+            return true;
+        }
+        if (name.Equals("iso-8859-1", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("latin1", StringComparison.OrdinalIgnoreCase))
+        {
+            encoding = Encoding.Latin1;
+            return true;
+        }
+        try
+        {
+            encoding = Encoding.GetEncoding(name);
+            return true;
+        }
+        catch (ArgumentException)
+        {
+            encoding = Encoding.UTF8;
+            return false;
+        }
     }
 }

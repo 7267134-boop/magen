@@ -85,6 +85,8 @@ internal sealed class VisitHistoryCache : IDisposable
     }
 
     private readonly ReaderWriterLockSlim _rwLock = new(LockRecursionPolicy.NoRecursion);
+    // LOW-38 (SCR-20261226-22): Guard RWLock against ObjectDisposedException on shutdown races.
+    private int _disposed;
     private readonly Dictionary<CacheKey, Slot> _map = new(CacheKeyComparer.Instance);
     // Min-heap of (key, version) ordered by ExpiresTicks for O(log N) eviction under load.
     private readonly PriorityQueue<(CacheKey Key, long Version), long> _expiryHeap = new();
@@ -356,7 +358,11 @@ internal sealed class VisitHistoryCache : IDisposable
         }
     }
 
-    public void Dispose() => _rwLock.Dispose();
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            _rwLock.Dispose();
+    }
 
     // ── internals ────────────────────────────────────────────────────────
 

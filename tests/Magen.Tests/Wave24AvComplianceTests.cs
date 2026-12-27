@@ -216,7 +216,7 @@ public sealed class Wave24AvComplianceTests
             Assert.DoesNotContain("Install-Shielding.ps1", installerText, StringComparison.OrdinalIgnoreCase);
             Assert.DoesNotContain("SafeBoot\\Network", installerText, StringComparison.OrdinalIgnoreCase);
             Assert.DoesNotContain("https://magen.local", installerText, StringComparison.OrdinalIgnoreCase);
-            Assert.Contains("https://github.com/magen-project/magen", installerText, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("https://github.com/7267134-boop/magen", installerText, StringComparison.OrdinalIgnoreCase);
             Assert.Contains("--install-ca", installerText, StringComparison.OrdinalIgnoreCase);
             Assert.Contains("--uninstall-ca", installerText, StringComparison.OrdinalIgnoreCase);
         }

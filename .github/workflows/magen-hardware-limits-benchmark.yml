@@ -8,6 +8,16 @@ on:
       - 'src/**'
       - 'scripts/Measure-MagenHardwareLimits.ps1'
       - '.github/workflows/magen-hardware-limits-benchmark.yml'
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'src/**'
+      - 'scripts/Measure-MagenHardwareLimits.ps1'
+      - '.github/workflows/magen-hardware-limits-benchmark.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -34,6 +44,27 @@ jobs:
       - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: '10.0.x'
+
+      # HIGH-90 (SCR-20261222-10):
+      # What: Reassemble text_dictabert_int8.onnx from 24 Git chunks and verify SHA-256 before build/test.
+      # How:  Invokes src\Magen.AI.Worker\models\reassemble_model.ps1 idempotently if missing or hash differs.
+      # Why:  Prevents silent missing-model failures in DictaBERT integration and gate tests on fresh runners.
+      - name: Reassemble DictaBERT v2 INT8 ONNX & Verify SHA-256
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $target = Join-Path $env:GITHUB_WORKSPACE 'src\Magen.AI.Worker\models\text_dictabert_int8.onnx'
+          $expectedSha = '0eeb90693c9e7d0719e60a35ae6e2a9fe51b38d06618c0110ecb18592e9bd85f'
+          $needsReassemble = $true
+          if (Test-Path -LiteralPath $target) {
+            $actual = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -eq $expectedSha) { $needsReassemble = $false }
+          }
+          if ($needsReassemble) {
+            & (Join-Path $env:GITHUB_WORKSPACE 'src\Magen.AI.Worker\models\reassemble_model.ps1')
+          } else {
+            Write-Host "[OK] text_dictabert_int8.onnx already verified ($expectedSha)"
+          }
 
       - name: Strict Build (Release | x64)
         shell: pwsh

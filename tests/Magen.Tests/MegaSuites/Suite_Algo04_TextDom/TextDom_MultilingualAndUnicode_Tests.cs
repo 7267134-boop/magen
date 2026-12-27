@@ -232,7 +232,8 @@ public sealed class TextDom_MultilingualAndUnicode_Tests
     [Trait("TestId", "TXT-019")]
     public void TXT_019_ScriptDetector_MixedHebrewAndLatin_DetectedAsMixed()
     {
-        var tag = ScriptDetector.Detect("שלום עולם welcome to Magen filtering engine");
+        // SCR-20261225-15 (MED-87): Secondary script >= 30% of primary => ScriptTag.Mixed (15 Hebrew vs 21 Latin).
+        var tag = ScriptDetector.Detect("שלום עולם מגן מסנן welcome to Magen engine");
         Assert.Equal(ScriptTag.Mixed, tag);
         Assert.True(ScriptDetector.IsDictaBertSupported(tag));
     }

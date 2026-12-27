@@ -12,7 +12,7 @@ return await Magen.AI.Worker.WorkerMain.RunAsync(args);
 
 /// <summary>One inference result written back into the shared slot.</summary>
 internal readonly record struct InferenceResult(
-    float Probability, ActionDirective Directive, ReasonCode Reason);
+    float Probability, ActionDirective Directive, ReasonCode Reason, uint ClassBitmask = 0u);
 
 /// <summary>
 /// Payload scorer seam: real ONNX model when weights are present, deterministic
@@ -21,6 +21,9 @@ internal readonly record struct InferenceResult(
 internal interface IPayloadScorer : IDisposable
 {
     InferenceResult Score(string text);
+
+    /// <summary>Threshold-aware text scoring overload (SCR-20261225-15, MED-54).</summary>
+    InferenceResult Score(string text, float blockThreshold) => Score(text);
 }
 
 /// <summary>
@@ -367,8 +370,18 @@ internal sealed class OnnxTextScorer : IPayloadScorer, IDisposable
         return maxProb;
     }
 
-    public InferenceResult Score(string text)
+    public InferenceResult Score(string text) => Score(text, 0.5f);
+
+    /// <summary>
+    /// Threshold-aware ONNX text scorer honoring dynamic <paramref name="blockThreshold"/> (including &gt; 0.5)
+    /// and failing closed on NaN/Infinity outputs (SCR-20261225-15, MED-54).
+    /// </summary>
+    public InferenceResult Score(string text, float blockThreshold)
     {
+        float effectiveThreshold = float.IsFinite(blockThreshold) && blockThreshold >= 0.05f && blockThreshold <= 0.95f
+            ? blockThreshold
+            : 0.5f;
+
         float prob;
         if (_contract == OnnxModelContract.TransformerWordPiece)
         {
@@ -389,7 +402,7 @@ internal sealed class OnnxTextScorer : IPayloadScorer, IDisposable
                 ReasonCode.FailClosedError);
         }
 
-        return prob >= 0.5f
+        return prob >= effectiveThreshold
             ? new InferenceResult(prob, ActionDirective.BlockConnection,
                 ReasonCode.DecisiveBlock)
             : new InferenceResult(prob, ActionDirective.Allow, ReasonCode.None);
@@ -457,25 +470,42 @@ internal sealed class OnnxTextScorer : IPayloadScorer, IDisposable
 
     private IDisposableReadOnlyCollection<DisposableNamedOnnxValue> RunTransformerInference(string text)
     {
-        var encoded = _tokenizer!.Encode(text, _maxSequenceLength, padToMaxLength: true);
-        var dims = new[] { 1, _maxSequenceLength };
-
-        var inputIdsTensor = new DenseTensor<long>(encoded.InputIds.AsMemory(), dims);
-        var attentionMaskTensor = new DenseTensor<long>(encoded.AttentionMask.AsMemory(), dims);
-
-        var inputs = new List<NamedOnnxValue>(_hasTokenTypeIds ? 3 : 2)
+        // SCR-20261225-15 (MED-55): Use zero-allocation EncodeToIds with pooled buffers instead of allocating Encode().
+        var inputIds = ArrayPool<long>.Shared.Rent(_maxSequenceLength);
+        var attentionMask = ArrayPool<long>.Shared.Rent(_maxSequenceLength);
+        var tokenTypeIds = ArrayPool<long>.Shared.Rent(_maxSequenceLength);
+        try
         {
-            NamedOnnxValue.CreateFromTensor("input_ids", inputIdsTensor),
-            NamedOnnxValue.CreateFromTensor("attention_mask", attentionMaskTensor)
-        };
+            _tokenizer!.EncodeToIds(
+                text.AsSpan(),
+                inputIds.AsSpan(0, _maxSequenceLength),
+                attentionMask.AsSpan(0, _maxSequenceLength),
+                tokenTypeIds.AsSpan(0, _maxSequenceLength));
 
-        if (_hasTokenTypeIds)
-        {
-            var tokenTypeIdsTensor = new DenseTensor<long>(encoded.TokenTypeIds.AsMemory(), dims);
-            inputs.Add(NamedOnnxValue.CreateFromTensor("token_type_ids", tokenTypeIdsTensor));
+            var dims = new[] { 1, _maxSequenceLength };
+            var inputIdsTensor = new DenseTensor<long>(inputIds.AsMemory(0, _maxSequenceLength), dims);
+            var attentionMaskTensor = new DenseTensor<long>(attentionMask.AsMemory(0, _maxSequenceLength), dims);
+
+            var inputs = new List<NamedOnnxValue>(_hasTokenTypeIds ? 3 : 2)
+            {
+                NamedOnnxValue.CreateFromTensor("input_ids", inputIdsTensor),
+                NamedOnnxValue.CreateFromTensor("attention_mask", attentionMaskTensor)
+            };
+
+            if (_hasTokenTypeIds)
+            {
+                var tokenTypeIdsTensor = new DenseTensor<long>(tokenTypeIds.AsMemory(0, _maxSequenceLength), dims);
+                inputs.Add(NamedOnnxValue.CreateFromTensor("token_type_ids", tokenTypeIdsTensor));
+            }
+
+            return _session.Run(inputs);
         }
-
-        return _session.Run(inputs);
+        finally
+        {
+            ArrayPool<long>.Shared.Return(inputIds);
+            ArrayPool<long>.Shared.Return(attentionMask);
+            ArrayPool<long>.Shared.Return(tokenTypeIds);
+        }
     }
 
     /// <summary>

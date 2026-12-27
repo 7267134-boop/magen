@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <!--
     MAGEN.AI.WORKER — sandboxed inference process (Magen 2.4 - AV-Safe Hardened).
-    Runs inside an AppContainer: no network, no disk writes, no COM.
+    Runs inside an AppContainer: no network, no disk writes; in-process MediaFoundation COM video decode only.
     Sole I/O channel: the shared-memory ring (Magen.AI.Ipc.RingProtocol),
     compiled here as a LINKED source so core and worker share one layout.
   -->
@@ -34,9 +34,10 @@
     <PackageReference Include="SkiaSharp" Version="4.148.0" />
   </ItemGroup>
   <ItemGroup>
-    <Content Include="models\**" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="models\**" Exclude="models\reassemble_model.ps1" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="Magen.Tests" />
+    <InternalsVisibleTo Include="Magen.ValidationLabs" />
   </ItemGroup>
 </Project>

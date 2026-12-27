@@ -12,6 +12,10 @@ namespace Magen.AI.Worker;
 /// 2. Canonical Media Preprocessor: Anti-Decompression-Bomb gate, Texture-Flatness Gate, Extreme-AR 3-Tile coordinates.
 /// 3. Lean Single-Vision Meta-Combiner v3.4 (18 features with explicit Missing Modality flags).
 /// </summary>
+/// <remarks>
+/// SCR-20261226-23 (LOW-66): ACTIVE production YOLO-1C ROI person-gate engine referenced by
+/// VisionScorers.cs and WorkerLoop.cs (retained and NOT archival).
+/// </remarks>
 public sealed class MagenV34YoloAndMediaEngine : IDisposable
 {
     public static readonly int MaxSafeImagePixels = 36_000_000; // 36 MP Anti-Decompression-Bomb cap
@@ -24,6 +28,7 @@ public sealed class MagenV34YoloAndMediaEngine : IDisposable
     private InferenceSession? _lazyYoloSession;
     private string? _cachedInputName;
     private string[]? _cachedOutputNames;
+    private bool _disposed;
 
     public MagenV34YoloAndMediaEngine(string yoloModelPath)
     {
@@ -41,7 +46,7 @@ public sealed class MagenV34YoloAndMediaEngine : IDisposable
         _verifiedModelBytes = verifiedModelBytes;
     }
 
-    public bool IsYoloLoaded => _lazyYoloSession != null;
+    public bool IsYoloLoaded => Volatile.Read(ref _lazyYoloSession) is not null;
 
     /// <summary>Anti-Decompression-Bomb Header-First Gate (fails fast before bitmap allocation).</summary>
     public static bool ValidateMediaHeader(int width, int height, long compressedBytes)
@@ -118,61 +123,87 @@ public sealed class MagenV34YoloAndMediaEngine : IDisposable
         }
     }
 
-    /// <summary>Lazily loads 1-Class YOLOv11n only on borderline Vision cases (saves 708ms Cold Start + RAM!).</summary>
-    public float RunLazyYolo1ClassMaxPersonConf(DenseTensor<float> input320, float confThreshold = 0.25f)
+    /// <summary>
+    /// Extracts max person confidence from YOLO anchor confidences; returns <see cref="float.NaN"/>
+    /// fail-closed on any non-finite element (SCR-20261225-15, MED-57).
+    /// </summary>
+    internal static float ExtractMaxPersonConfidence(ReadOnlySpan<float> confidences, float confThreshold)
     {
-        if (_lazyYoloSession == null)
-        {
-            lock (_yoloLock)
-            {
-                if (_lazyYoloSession == null)
-                {
-                    using var opts = new SessionOptions
-                    {
-                        GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL,
-                        ExecutionMode = ExecutionMode.ORT_SEQUENTIAL,
-                        IntraOpNumThreads = 1,
-                        InterOpNumThreads = 1,
-                        EnableCpuMemArena = false, // Prevents arena bloat for infrequent borderline calls
-                    };
-                    opts.AddSessionConfigEntry("session.use_env_allocators", "1");
-                    opts.AddSessionConfigEntry("session.intra_op.allow_spinning", "0");
-                    if (_verifiedModelBytes is not null)
-                    {
-                        _lazyYoloSession = new InferenceSession(_verifiedModelBytes, opts);
-                        _verifiedModelBytes = null; // Free raw buffer once ORT session owns weights
-                    }
-                    else
-                    {
-                        _lazyYoloSession = new InferenceSession(_yoloModelPath, opts);
-                    }
-                    using var e = _lazyYoloSession.InputMetadata.Keys.GetEnumerator();
-                    _cachedInputName = e.MoveNext() ? e.Current : "images";
-                    _cachedOutputNames = _lazyYoloSession.OutputMetadata.ContainsKey("output0")
-                        ? YoloPrimaryOutputNames
-                        : null;
-                }
-            }
-        }
-
-        var inputs = new[] { NamedOnnxValue.CreateFromTensor(_cachedInputName ?? "images", input320) };
-        using var results = _cachedOutputNames is not null
-            ? _lazyYoloSession.Run(inputs, _cachedOutputNames)
-            : _lazyYoloSession.Run(inputs);
-        var outTensor = results[0].AsTensor<float>();
-        var dims = outTensor.Dimensions;
-        // 1-Class Pruned YOLOv11n contract: [1, 5, 2100] -> rows 0..3 = cx,cy,w,h, row 4 = person_conf!
-        if (dims.Length != 3 || dims[1] != 5)
-            throw new InvalidOperationException($"Expected 1-Class YOLOv11n output [1,5,N], got [{string.Join(",", dims.ToArray())}].");
-
-        int anchors = dims[2];
         float maxConf = 0f;
-        for (int a = 0; a < anchors; a++)
+        for (int a = 0; a < confidences.Length; a++)
         {
-            float c = outTensor[0, 4, a];
+            float c = confidences[a];
+            if (!float.IsFinite(c))
+                return float.NaN;
             if (c > maxConf) maxConf = c;
         }
         return maxConf >= confThreshold ? maxConf : 0f;
+    }
+
+    /// <summary>Lazily loads 1-Class YOLOv11n only on borderline Vision cases (saves 708ms Cold Start + RAM!).</summary>
+    public float RunLazyYolo1ClassMaxPersonConf(DenseTensor<float> input320, float confThreshold = 0.25f)
+    {
+        // SCR-20261225-15 (MED-57): Serialize initialization, inference, and Dispose() under _yoloLock,
+        // publish metadata BEFORE Volatile.Write(_lazyYoloSession), enforce ModelIntegrity on path constructor,
+        // and fail closed (NaN) on non-finite YOLO outputs instead of returning 0f ("no person").
+        lock (_yoloLock)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+
+            var session = Volatile.Read(ref _lazyYoloSession);
+            if (session is null)
+            {
+                using var opts = new SessionOptions
+                {
+                    GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL,
+                    ExecutionMode = ExecutionMode.ORT_SEQUENTIAL,
+                    IntraOpNumThreads = 1,
+                    InterOpNumThreads = 1,
+                    EnableCpuMemArena = false, // Prevents arena bloat for infrequent borderline calls
+                };
+                opts.AddSessionConfigEntry("session.use_env_allocators", "1");
+                opts.AddSessionConfigEntry("session.intra_op.allow_spinning", "0");
+                if (_verifiedModelBytes is not null)
+                {
+                    session = new InferenceSession(_verifiedModelBytes, opts);
+                    _verifiedModelBytes = null; // Free raw buffer once ORT session owns weights
+                }
+                else
+                {
+                    if (!ModelIntegrity.TryLoadVerifiedModel(_yoloModelPath, out var verifiedBytes, out var err, requireSignature: true))
+                        throw new InvalidOperationException($"YOLO model integrity verification failed: {err}");
+                    session = new InferenceSession(verifiedBytes, opts);
+                }
+
+                using var e = session.InputMetadata.Keys.GetEnumerator();
+                _cachedInputName = e.MoveNext() ? e.Current : "images";
+                _cachedOutputNames = session.OutputMetadata.ContainsKey("output0")
+                    ? YoloPrimaryOutputNames
+                    : null;
+                Volatile.Write(ref _lazyYoloSession, session);
+            }
+
+            var inputs = new[] { NamedOnnxValue.CreateFromTensor(_cachedInputName ?? "images", input320) };
+            using var results = _cachedOutputNames is not null
+                ? session.Run(inputs, _cachedOutputNames)
+                : session.Run(inputs);
+            var outTensor = results[0].AsTensor<float>();
+            var dims = outTensor.Dimensions;
+            // 1-Class Pruned YOLOv11n contract: [1, 5, 2100] -> rows 0..3 = cx,cy,w,h, row 4 = person_conf!
+            if (dims.Length != 3 || dims[1] != 5)
+                throw new InvalidOperationException($"Expected 1-Class YOLOv11n output [1,5,N], got [{string.Join(",", dims.ToArray())}].");
+
+            int anchors = dims[2];
+            float maxConf = 0f;
+            for (int a = 0; a < anchors; a++)
+            {
+                float c = outTensor[0, 4, a];
+                if (!float.IsFinite(c))
+                    return float.NaN;
+                if (c > maxConf) maxConf = c;
+            }
+            return maxConf >= confThreshold ? maxConf : 0f;
+        }
     }
 
     /// <summary>Builds exact 18-feature input vector for Lean Single-Vision Meta-Combiner v3.4.</summary>
@@ -204,7 +235,13 @@ public sealed class MagenV34YoloAndMediaEngine : IDisposable
 
     public void Dispose()
     {
-        _lazyYoloSession?.Dispose();
-        _lazyYoloSession = null;
+        lock (_yoloLock)
+        {
+            _disposed = true;
+            var session = Volatile.Read(ref _lazyYoloSession);
+            Volatile.Write(ref _lazyYoloSession, null);
+            _verifiedModelBytes = null;
+            session?.Dispose();
+        }
     }
 }
