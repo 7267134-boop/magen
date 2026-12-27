@@ -382,6 +382,7 @@ internal sealed class MagenWatchdogService : BackgroundService
         TimeSpan pollInterval,
         CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
         var status = getStatus();
         if (status == ServiceControllerStatus.Stopped)
             return true;
@@ -395,6 +396,7 @@ internal sealed class MagenWatchdogService : BackgroundService
                 status = getStatus();
             }
 
+            ct.ThrowIfCancellationRequested();
             if (status == ServiceControllerStatus.Stopped)
                 return true;
             if (status == ServiceControllerStatus.StartPending)
@@ -413,6 +415,7 @@ internal sealed class MagenWatchdogService : BackgroundService
                 return true;
         }
 
+        ct.ThrowIfCancellationRequested();
         return false;
     }
 

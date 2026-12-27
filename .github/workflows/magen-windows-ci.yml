@@ -141,8 +141,12 @@ jobs:
 
           $scope = if ([string]::IsNullOrWhiteSpace($env:TEST_SCOPE)) { 'all' } else { $env:TEST_SCOPE.Trim() }
           $testArgs = @('-result-xml', $xmlOut, '-result-junit', $junitOut, '-noLogo', '-noColor', '-longRunning', '60')
+          $runIsolatedSoak = $false
           switch ($scope) {
-            'all' { }
+            'all' {
+              $testArgs += @('-trait-', 'Category=SlaSoak')
+              $runIsolatedSoak = $true
+            }
             'core-and-windows-native' {
               $testArgs += @('-trait-', 'Category=AlgoBench', '-trait-', 'Category=SlaSoak')
             }
@@ -168,7 +172,28 @@ jobs:
           if ($checkTotal -le 0) {
             throw "ZERO tests executed for TEST_SCOPE='$scope'!"
           }
-          Write-Host "[OK] Executed $checkTotal tests (TEST_SCOPE=$scope)." -ForegroundColor Green
+          if ($runIsolatedSoak) {
+            $soakXmlOut   = Join-Path $resultsDir 'magen-xunit-soak.xml'
+            $soakJunitOut = Join-Path $resultsDir 'magen-junit-soak.xml'
+            $soakArgs = @('-trait', 'Category=SlaSoak', '-result-xml', $soakXmlOut, '-result-junit', $soakJunitOut, '-noLogo', '-noColor', '-longRunning', '60')
+            Write-Host "Executing isolated SlaSoak pass: $testExe $($soakArgs -join ' ')"
+            & $testExe @soakArgs 2>&1 | Tee-Object -FilePath $logOut -Append
+            $soakExit = $LASTEXITCODE
+            Write-Host "SlaSoak xUnit v3 exit code: $soakExit"
+            if ($soakExit -ne 0) { exit $soakExit }
+            if (-not (Test-Path -LiteralPath $soakXmlOut)) {
+              throw "Expected SlaSoak xUnit XML output missing at $soakXmlOut"
+            }
+            [xml]$soakDoc = [System.IO.File]::ReadAllText($soakXmlOut, [System.Text.Encoding]::UTF8)
+            $soakTotal = [int]$soakDoc.assemblies.assembly.total
+            if ($soakTotal -le 0) {
+              throw "ZERO SlaSoak tests executed in isolated pass!"
+            }
+            $checkTotal += $soakTotal
+            Write-Host "[OK] Executed $checkTotal tests including isolated SlaSoak ($soakTotal) (TEST_SCOPE=$scope)." -ForegroundColor Green
+          } else {
+            Write-Host "[OK] Executed $checkTotal tests (TEST_SCOPE=$scope)." -ForegroundColor Green
+          }
           exit 0
 
       - name: Generate Test Summary Report

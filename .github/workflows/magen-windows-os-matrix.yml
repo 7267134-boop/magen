@@ -84,18 +84,29 @@ jobs:
           $dll = 'tests\Magen.Tests\bin\x64\Release\net10.0-windows\Magen.Tests.dll'
           $xmlOut = "xunit-${{ matrix.os }}.xml"
           $junitOut = "junit-${{ matrix.os }}.xml"
-          dotnet exec $dll -result-xml $xmlOut -result-junit $junitOut -noLogo -noColor -longRunning 60
+          $soakXml = "xunit-${{ matrix.os }}-soak.xml"
+          $soakJunit = "junit-${{ matrix.os }}-soak.xml"
+          dotnet exec $dll -trait- "Category=SlaSoak" -result-xml $xmlOut -result-junit $junitOut -noLogo -noColor -longRunning 60
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet exec $dll -trait "Category=SlaSoak" -result-xml $soakXml -result-junit $soakJunit -noLogo -noColor -longRunning 60
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Test-Path -LiteralPath $xmlOut)) { throw "Missing xUnit XML report: $xmlOut" }
+          if (-not (Test-Path -LiteralPath $soakXml)) { throw "Missing SlaSoak xUnit XML report: $soakXml" }
           [xml]$doc = [System.IO.File]::ReadAllText($xmlOut, [System.Text.Encoding]::UTF8)
+          [xml]$soakDoc = [System.IO.File]::ReadAllText($soakXml, [System.Text.Encoding]::UTF8)
           $asm = $doc.assemblies.assembly
-          $total = [int]$asm.total
-          $passed = [int]$asm.passed
-          $failed = [int]$asm.failed
-          $skipped = [int]$asm.skipped
-          if ($total -le 0) { throw "ZERO tests executed on ${{ matrix.os }}!" }
+          $sasm = $soakDoc.assemblies.assembly
+          $mainTotal = [int]$asm.total
+          $soakTotal = [int]$sasm.total
+          if ($mainTotal -le 0) { throw "ZERO main tests executed on ${{ matrix.os }}!" }
+          if ($soakTotal -le 0) { throw "ZERO SlaSoak tests executed on ${{ matrix.os }}!" }
+          $total = $mainTotal + $soakTotal
+          $passed = [int]$asm.passed + [int]$sasm.passed
+          $failed = [int]$asm.failed + [int]$sasm.failed
+          $skipped = [int]$asm.skipped + [int]$sasm.skipped
+          $elapsed = [Math]::Round([double]$asm.time + [double]$sasm.time, 3)
           '## Magen OS Matrix — `${{ matrix.os }}`' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
-          "- **Status:** PASS | **OS:** \`${{ matrix.os }}\` | **Config:** Release x64 | **Tests:** $passed/$total passed ($failed failed, $skipped skipped, $($asm.time)s)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          "- **Status:** PASS | **OS:** \`${{ matrix.os }}\` | **Config:** Release x64 | **Tests:** $passed/$total passed ($failed failed, $skipped skipped, ${elapsed}s; isolated SlaSoak=$soakTotal)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
       - name: Upload JUnit Report
         if: always()
@@ -105,3 +116,5 @@ jobs:
           path: |
             junit-${{ matrix.os }}.xml
             xunit-${{ matrix.os }}.xml
+            junit-${{ matrix.os }}-soak.xml
+            xunit-${{ matrix.os }}-soak.xml

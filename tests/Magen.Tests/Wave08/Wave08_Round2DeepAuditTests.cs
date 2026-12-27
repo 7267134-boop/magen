@@ -511,10 +511,12 @@ public sealed class Wave08_Round2DeepAuditTests : IDisposable
         var ep = (IPEndPoint)server.Client.LocalEndPoint!;
         using var cts = new CancellationTokenSource();
         var staleSent = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var serverReady = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         int qCount = 0;
 
-        var serverTask = Task.Run(async () =>
+        var serverTask = Task.Factory.StartNew(async () =>
         {
+            serverReady.TrySetResult(true);
             while (!cts.IsCancellationRequested)
             {
                 try
@@ -537,7 +539,7 @@ public sealed class Wave08_Round2DeepAuditTests : IDisposable
                 }
                 catch { break; }
             }
-        }, TestContext.Current.CancellationToken);
+        }, TestContext.Current.CancellationToken, TaskCreationOptions.LongRunning, TaskScheduler.Default).Unwrap();
 
         try
         {
@@ -550,6 +552,7 @@ public sealed class Wave08_Round2DeepAuditTests : IDisposable
             });
             await using var responder = new DnsSinkholeResponder(engine, opts);
 
+            await serverReady.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
             var r1 = await responder.HandleQueryAsync(BuildDnsQuery("ipv6-cap-1.example", 0x7101), TestContext.Current.CancellationToken);
             Assert.NotNull(r1);
             Assert.Equal(41, r1[^1]);
