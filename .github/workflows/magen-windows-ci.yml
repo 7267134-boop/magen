@@ -780,6 +780,10 @@ jobs:
           if ($env:MAGEN_REQUIRE_SIGNED_RELEASE -eq '1' -and $adminSig.Status -ne 'Valid') {
             throw "REFUSING to publish unsigned Admin QA installer ($($adminSig.Status))."
           }
+          if ($adminSig.Status -ne 'Valid') {
+            Write-Warning "MED-130 / HIGH-91 SIGNING GATE: MagenAdminQA-Setup-3.7.3-x64.exe is unsigned (Status=$($adminSig.Status)). Skipping GitHub Release publish ($qaTag) — workflow intentionally keeps least-privilege permissions: contents: read."
+            exit 0
+          }
           # SCR-20261226-20 (MED-122): Stamp real installer SHA-256 into staged recovery-portal\version.json copy.
           $vpPath = Join-Path $stageFull 'recovery-portal\version.json'
           if ((Test-Path -LiteralPath $vpPath) -and (Test-Path -LiteralPath $setupExeForQa)) {
