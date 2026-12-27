@@ -2,7 +2,7 @@
 
 - **Date:** 2026-12-26
 - **Branch:** `ci/wave12-v3-and-sla-gates`
-- **Status:** IMPLEMENTED — Verification in GitHub Actions (11/11 Workflows)
+- **Status:** DONE — 11/11 GitHub Actions Workflows GREEN (`15,152/15,152` PASS) + `0` CodeQL Alerts
 - **Scope:** 27 Wave 23 items (`LOW-46..LOW-66`, `INFO-11..INFO-16`) + Wave 21/22 CI alignments (`M07_108`, `ADV_PR_018`, `M02_044`, `M02_067`, `M08-046`, `M08-048`, `Rule5` stale whitelist `VisionRulesEngine.cs`).
 
 ## Summary of Changes
@@ -57,3 +57,4 @@
 - **Test Harness Fixes:** Scoped `FileStream` closure before `File.ReadAllBytes` in `Wave16_AgentB.WriteGzipAndSha`; fixed swapped `(activeIntensity, maxHammingDistance)` arguments in `Wave17_AgentB`; matched `:sandbox-idr` suffix and `IsSyncKeyframe` in `Wave18_AgentA`; used shaded realistic skin patches in `Wave18_AgentB.MED95`; scoped `ConstWhitelist` check in `Wave20_AgentB.MED141`; initialized `IntensityProfile.FromIntensity(50)` + `governor` in `Wave21_AgentB.Low09`; asserted exact sorted frame indices `[0, 1, 25, 50, 74, 99]` in `Wave22_AgentD.Low42`.
 - **Watchdog Cancellation Race Fix (`MagenWatchdogService.EvaluateScmGracefulStopStateMachineAsync`):** Added `ct.ThrowIfCancellationRequested()` on entry and immediately after both the `StartPending` and `stopGrace` polling loops so cancellation always throws `OperationCanceledException` instead of silently returning `false` on busy runners (`Wave11.Med19`).
 - **CI Process Isolation & Determinism (`magen-windows-os-matrix.yml`, `magen-windows-ci.yml`, `Wave08.R2_07_HIGH53`, `Suite_R3_03`):** Executed `Category=SlaSoak` in a dedicated fresh OS process after the main full suite (preserving the strict `768 MB` Working Set ceiling and 0 skipped tests); switched `R2_07_HIGH53`'s mock IPv6 UDP server to a `TaskCreationOptions.LongRunning` thread with explicit `serverReady` barrier; expanded `R3_03` Aho-Corasick warmup to 35 iterations across 3 best-of-3 rounds while preserving the strict `< 1.0 B/op` zero-allocation gate.
+- **CodeQL PR Alert Cleanup & Full Documentation Sync:** Cleared both high-severity CodeQL PR #1 findings — explicit non-sensitive trace reason mapping in `WinDivertBoundary.cs:692` (`cs/cleartext-storage-of-sensitive-information` false positive) and `Assert.Contains("200", ...)` in `Sla01_LoopbackTrafficDeliveryTests.cs:593` (`cs/user-controlled-bypass`). Synchronized `docs/system_design.md` (12 projects, 6 verified Mermaid diagrams), `README.md`, `docs/adr/INDEX.md`, `docs/changelog/v3.7.3-drive-sync.md`, `docs/DRIVE-GITHUB-SYNC-AND-CI-RUNBOOK-HE.md`, and created the master end-to-end report [`docs/MAGEN-v3.7.3-COMPLETE-REMEDIATION-AND-CICD-JOURNEY-HE.md`](../MAGEN-v3.7.3-COMPLETE-REMEDIATION-AND-CICD-JOURNEY-HE.md).

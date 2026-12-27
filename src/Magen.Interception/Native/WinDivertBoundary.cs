@@ -689,7 +689,15 @@ internal sealed class WinDivertBoundary : IInterceptionEngine, ITrafficSteeringE
             }
             else
             {
-                _logger.LogTrace("IPv6 flow handled with disposition={Disposition} (fail-closed).", disp);
+                string dropReason = disp switch
+                {
+                    Ipv6PacketDisposition.DropMalformed => "DropMalformed",
+                    Ipv6PacketDisposition.DropEncryptedDnsOrQuic => "DropEncryptedDnsOrQuic",
+                    Ipv6PacketDisposition.RouteToDnsSinkhole => "RouteToDnsSinkhole",
+                    Ipv6PacketDisposition.RouteToMitm => "RouteToMitm",
+                    _ => "DropFailClosed",
+                };
+                _logger.LogTrace("IPv6 flow handled with disposition={Disposition} (fail-closed).", dropReason);
             }
             return;
         }

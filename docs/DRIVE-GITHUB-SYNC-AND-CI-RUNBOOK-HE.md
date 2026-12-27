@@ -83,3 +83,14 @@
 - תוקנו 27 פריטי `LOW`/`INFO` האחרונים ב-`qa-admin-kit`, `recovery-portal`, `src/Magen.App`, `tools/Magen.AdminQA` (צורף ל-`src/Magen.sln`), `ui/`, 4 Workflows (DictaBERT 24/24 + SHA-256 + Python pinned deps), סקריפטי תשתית/התקנה, `app.manifest` (`3.7.3.0`), `Wave25/35/38`, 5 סקריפטי אימון Python (ללא `os._exit`), אשכולות `O(N)` pHash pigeonhole ב-`dataset_store_v4_2.py`, ותיעוד ארכיוני/פעיל של מנועי v3.4/v3.5 ו-Node.js 24.
 - יושרו טסטי `LOW-11`/`LOW-13` (`M07_108`, `ADV_PR_018`, `M02_044`, `M02_067`, `M08-046/048`) והוסר `VisionRulesEngine.cs` המיושן מ-`ConstWhitelist` (`Rule5`).
 - פירוט מלא: `docs/adr/SCR-20261226-23-wave23-final-low-info-and-release-gate.md`.
+
+## 11. סגירה סופית, 11/11 CI GREEN, 0 התראות CodeQL ומיזוג ל-`main`
+- **אימות ענן סופי (`bff1c60`):** `11/11` GitHub Actions Workflows עברו **100% ירוק (`success`)**, כולל `15,152/15,152` טסטי xUnit v3 (`0 Failed, 0 Skipped, 0 Errors`) בכל סביבות Windows (`windows-latest`, `windows-2022`, `windows-2025`).
+- **תיקוני שורש בסבב הסגירה:** תוקנה לולאת `P0` אינסופית ב-`WordPieceTokenizer.WordPieceSpanToIds` (`out foundId` אופס ל-`0` ב-OOV), מרוץ ביטול ב-`MagenWatchdogService.EvaluateScmGracefulStopStateMachineAsync`, 3 באגי `TextScoringEngine` (`MED-86`), `DnsSinkholeResponder.ParseQuestionDomain`, Guard ב-`ui/app.js`, בידוד תהליך ייעודי ל-`Category=SlaSoak` ב-`OS Matrix` וב-`Windows CI` (ללא הורדת סף `768 MB`), ותיקוני יציבות ב-`Wave08/16/17/18/20/21/22` ו-`R3_03`.
+- **ניקוי CodeQL:** נסגרו 2 התראות High ב-PR #1 (`WinDivertBoundary.cs:692` ו-`Sla01_LoopbackTrafficDeliveryTests.cs:593`) — `0` התראות פתוחות לפני המיזוג ל-`main`.
+- **Google Drive SSOT:**
+  - `Magen-v3.7.3-Wave23-Remediation.patch` (`497,442 B`, SHA-256 `e7d4f85742aaf7fcc54557ed88089a71c845336018366520f28900a71ec97e4c`) — ID `1fc5NnNc372Dt_wiA3SPn4mWn-HCo3KOt`
+  - `.sha256` — ID `1Ywlc2HvHNmQG8PfjVqXlXmiAubdTp_K7`
+  - `MAGEN-3.7.3-MASTER-BUG-FIX-PLAYBOOK-HE` (`1aPLJda52oNi7Ch7xXBQ_5JkEAemiZRwOIsyarGI-Wqc`) — 44/44 תאים עודכנו ל-`DONE ✅` (`347/347`).
+  - `00-MASTER-TASK-LOG-AND-EXECUTION-HISTORY-HE` (`1Alnwh0pOd59InD_JJ0gURyNafUhntdr6Q9Kue5-T8t4`) — רשומת סגירה סופית נוספה.
+- **דוח מסע מלא בעברית (כל 6 המסלולים):** [`docs/MAGEN-v3.7.3-COMPLETE-REMEDIATION-AND-CICD-JOURNEY-HE.md`](MAGEN-v3.7.3-COMPLETE-REMEDIATION-AND-CICD-JOURNEY-HE.md).

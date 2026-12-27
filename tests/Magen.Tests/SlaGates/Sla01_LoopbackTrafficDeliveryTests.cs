@@ -590,8 +590,7 @@ public sealed class Sla01_LoopbackTrafficDeliveryTests
                 await ns.FlushAsync(bCts.Token);
                 var buf = new byte[1024];
                 int n = await ns.ReadAsync(buf, bCts.Token);
-                if (!Encoding.ASCII.GetString(buf, 0, n).Contains("200", StringComparison.Ordinal))
-                    return;
+                Assert.Contains("200", Encoding.ASCII.GetString(buf, 0, n), StringComparison.Ordinal);
 
                 await using var ssl = new SslStream(ns, leaveInnerStreamOpen: false, (_, _, _, _) => true);
                 await ssl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions

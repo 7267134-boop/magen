@@ -1,12 +1,12 @@
 # Project Magen v3.7.3 — System Architecture & Verified Diagrams (`docs/system_design.md`)
 
 > **Release:** `Magen v3.7.3` (`.NET 10.0 LTS` / `C# 14`, `Release | x64`, `TreatWarningsAsErrors=true`)  
-> **Governance & ADR Index:** [`docs/adr/INDEX.md`](adr/INDEX.md) · Latest: [`SCR-20261226-16`](adr/SCR-20261226-16-Wave16-FastPathDnsMedium.md)  
-> **Note:** All 6 Mermaid diagrams below are verified directly against the v3.7.3 Wave 16 C# source tree (`11` projects, `212 + 62` test files, `11` GitHub Actions workflows) and satisfy `.git/hooks/pre-commit`.
+> **Governance & ADR Index:** [`docs/adr/INDEX.md`](adr/INDEX.md) · Latest: [`SCR-20261226-23`](adr/SCR-20261226-23-wave23-final-low-info-and-release-gate.md)  
+> **Note:** All 6 Mermaid diagrams below are verified directly against the v3.7.3 Wave 23 C# source tree (`12` projects, `238 + 57` test files, `11` GitHub Actions workflows, `347/347` findings closed) and satisfy `.git/hooks/pre-commit`.
 
 ---
 
-## 1. Solution ProjectReference DAG (`src/Magen.sln` — 11 Projects)
+## 1. Solution ProjectReference DAG (`src/Magen.sln` — 12 Projects)
 
 ```mermaid
 flowchart TD
@@ -19,8 +19,9 @@ flowchart TD
     Core["Magen.Core (win-x64 Service) — Program, Worker, LoopbackConfigApi, Recovery, ACLs"]
     Watchdog["Magen.Watchdog (win-x64 Service) — Mutual Supervision, MagenHeartbeatPipe"]
     App["Magen.App (win-x64 WPF) — Desktop Control Studio & 7-Tier Calibration UI"]
-    Tests["Magen.Tests (212 active files, MTP xUnit v3, ExternAlias=aiworker)"]
-    Labs["Magen.ValidationLabs (62 active files, Staged Integration Labs)"]
+    AdminQA["Magen.AdminQA (win-x64 WPF) — Live QA Admin Studio & Diagnostics"]
+    Tests["Magen.Tests (238 active files, MTP xUnit v3, ExternAlias=aiworker)"]
+    Labs["Magen.ValidationLabs (57 active files, Staged Integration Labs)"]
 
     Interception --> Shared
     FastPath --> Shared
@@ -37,6 +38,7 @@ flowchart TD
 
     Watchdog -->|"InternalsVisibleTo (MagenWatchdogService, WatchdogArbiter, ServiceSecurity)"| Core
     App -->|"Loopback HTTP (127.0.0.1:8099)"| Core
+    AdminQA -->|"Loopback HTTP (127.0.0.1:8099)"| Core
 
     Tests --> Shared
     Tests --> Interception
@@ -181,7 +183,7 @@ flowchart LR
         GP["golden_parity/golden_parity_vision_v47.json"]
     end
 
-    Active -. "Planned Parity Integration (Wave 20)" .-> Staged
+    Active -. "Golden Parity Verified (Wave 20)" .-> Staged
 ```
 
 ---
@@ -224,10 +226,10 @@ flowchart TD
 
 ```mermaid
 flowchart LR
-    Local["Local Dev Host (IRON HOST-SAFETY: Dry-Run dotnet build ONLY, 0 local tests or binaries)"] -->|"git push (ci/wave12-v3-and-sla-gates)"| GitHub["GitHub PR #1: 7267134-boop/magen"]
+    Local["Local Dev Host (IRON HOST-SAFETY: Dry-Run dotnet build ONLY, 0 local tests or binaries)"] -->|"git push (ci/wave12-v3-and-sla-gates -> main)"| GitHub["GitHub PR #1 -> main: 7267134-boop/magen"]
     Drive["Google Drive Playbook & Release Keys (Scratch Wipe After Signing)"] -.->|"Offline Sign & Spec Sync"| Local
 
-    subgraph GHA["11 Hardened GitHub Actions Workflows (MTP xUnit v3, 14,500+ Tests)"]
+    subgraph GHA["11 Hardened GitHub Actions Workflows (MTP xUnit v3, 15,152 Tests, 0 CodeQL Alerts)"]
         W1["magen-windows-ci.yml (windows-latest/2025, TEST_SCOPE)"]
         W2["magen-comprehensive-security-quality-gate.yml (5 Jobs, MED-24 fail_on_unsigned=true)"]
         W3["magen-sla-performance-and-delivery-gate.yml (6-Pillar SLA: Ubuntu + Windows)"]
